@@ -86,6 +86,12 @@ PackedArithInstructionSpec getPackedArithInstructionSpec(PackedArithOp op);
 unsigned getPackedArithFp4Axis(PackedArithOp op);
 
 constexpr static char AttrTwoCTAsName[] = "ttng.two-ctas";
+constexpr static char AttrClusterFallbackName[] = "ttng.cluster-fallback";
+
+inline bool getModuleClusterFallback(ModuleOp mod) {
+  auto attr = mod->getAttrOfType<BoolAttr>(AttrClusterFallbackName);
+  return attr && attr.getValue();
+}
 
 inline bool getModuleTwoCTAs(ModuleOp mod) {
   auto attr = mod->getAttrOfType<BoolAttr>(AttrTwoCTAsName);

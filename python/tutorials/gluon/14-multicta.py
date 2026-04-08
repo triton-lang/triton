@@ -79,7 +79,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     tcgen05_mma_barrier_count,
     tensor_memory_descriptor,
 )
-from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma
+from triton.experimental.gluon.language.nvidia.hopper import cluster, mbarrier, tma
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 # Re-use baseline tutorials for comparisons.
@@ -547,6 +547,13 @@ def test_tma_multicast_copy():
 #
 # These functions are generic, so a pattern of this form would work also for non-multicast kernels
 # or non-2CTA kernels.
+#
+# On Blackwell and newer, `cluster_fallback=True` lets CUDA run this four-CTA
+# program as two independent pairs. The first pair computes rows 0–255 of C
+# and the second computes rows 256–511. Each pair reads its own rows of A
+# and the full B tile. B is read-only, so both pairs can load it independently.
+# With four CTAs, both pairs must finish reading B before the next multicast
+# overwrites either copy. With two CTAs, only the local pair uses that copy.
 
 
 @gluon.jit
@@ -562,9 +569,12 @@ def tma_tcgen05_kernel(a_desc, b_desc, out_desc, NUM_K_TILES: gl.constexpr, acc_
     tma_bar = mbarrier.allocate_mbarrier(two_ctas=True)
     mma_bar = mbarrier.allocate_mbarrier()
     mbarrier.init(tma_bar, count=1)
-    mbarrier.init(
-        mma_bar, count=tcgen05_mma_barrier_count([smem_a, smem_b], multicast=True,
-                                                 two_ctas=acc_tmem.type.layout.two_ctas))
+    smems: gl.constexpr = [smem_a, smem_b]
+    if cluster.num_ctas() == 2:
+        mbarrier.init(mma_bar, count=tcgen05_mma_barrier_count(smems, multicast=True, two_ctas=True,
+                                                               cluster_fallback=True))
+    else:
+        mbarrier.init(mma_bar, count=tcgen05_mma_barrier_count(smems, multicast=True, two_ctas=True))
 
     phase_tma = 0
     phase_mma = 0
@@ -622,6 +632,7 @@ def tma_tcgen05_example(a, b):
         acc_tmem_layout,
         num_warps=4,
         num_ctas=4,
+        cluster_fallback=True,
     )
     return out
 

@@ -29,6 +29,7 @@
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
+#include "mlir/IR/Matchers.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -48,6 +49,26 @@ void mlir::triton::NVIDIA::createFenceMBarrierInitReleaseCluster(
   PTXBuilder ptxBuilder;
   auto &fence = *ptxBuilder.create("fence.mbarrier_init.release.cluster");
   fence().predicate(pred);
+  ptxBuilder.launch(builder, loc, void_ty(builder.getContext()));
+}
+
+void mlir::triton::NVIDIA::createMBarrierInit(OpBuilder &builder, Location loc,
+                                              Value pred, Value barrierPtr,
+                                              Value count) {
+  PTXBuilder ptxBuilder;
+  SmallVector<PTXBuilder::Operand *> operands{
+      ptxBuilder.newOperand(pred, "b"), ptxBuilder.newOperand(barrierPtr, "r")};
+  llvm::APInt constant;
+  std::string countOperand;
+  if (matchPattern(count, m_ConstantInt(&constant))) {
+    countOperand = std::to_string(constant.getZExtValue());
+  } else {
+    operands.push_back(ptxBuilder.newOperand(count, "r"));
+    countOperand = "$2";
+  }
+  auto &init = *ptxBuilder.create("@$0 mbarrier.init.shared::cta.b64 [$1], " +
+                                  countOperand + ";");
+  init(operands, /*onlyAttachMLIRArgs=*/true);
   ptxBuilder.launch(builder, loc, void_ty(builder.getContext()));
 }
 
@@ -77,6 +98,20 @@ Value getElectWarp0OrThread0(const NVIDIA::TargetInfo &targetInfo,
   }
 }
 
+// Only bit 0 of the CTA rank varies within a fallback pair.
+Value getBarrierCount(Location loc, ConversionPatternRewriter &rewriter,
+                      unsigned fullCount, unsigned pairCount) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  auto mod =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (fullCount == pairCount ||
+      !triton::nvidia_gpu::getModuleClusterFallback(mod))
+    return b.i32_val(fullCount);
+  Value size = NVVM::ClusterDimBlocksXOp::create(rewriter, loc, i32_ty);
+  return b.select(b.icmp_eq(size, b.i32_val(2)), b.i32_val(pairCount),
+                  b.i32_val(fullCount));
+}
+
 struct FromCTALowering {
   Value pred;
   Value barrierPtr;
@@ -92,10 +127,17 @@ FromCTALowering getFromCTALowering(Location loc,
       (triton::gpu::lookupNumCTAs(rewriter) - 1) & ~fromCTA;
   Type i32Ty = rewriter.getIntegerType(32);
 
-  Value pred =
-      supportsMBarrierMulticast
-          ? b.icmp_eq(id, b.i32_val(0))
-          : b.icmp_ult(id, b.i32_val(1u << llvm::popcount(broadcastMask)));
+  // Lanes enumerate the destination bits from low to high. In a pair,
+  // only the first one or two lanes address CTAs in the running cluster.
+  Value pred;
+  if (supportsMBarrierMulticast) {
+    pred = b.icmp_eq(id, b.i32_val(0));
+  } else {
+    Value destinations =
+        getBarrierCount(loc, rewriter, 1u << llvm::popcount(broadcastMask),
+                        1u << (broadcastMask & 1));
+    pred = b.icmp_ult(id, destinations);
+  }
   Value ctaId = NVVM::ClusterId::create(rewriter, loc, i32Ty);
   Value sourceCTA = b.and_(ctaId, b.i32_val(broadcastMask));
   pred = b.and_(pred, b.icmp_eq(sourceCTA, b.i32_val(0)));
@@ -188,20 +230,13 @@ struct InitBarrierOpConversion
       pred = b.and_(pred, *leaderPred);
 
     auto numCTAs = triton::gpu::lookupNumCTAs(op);
-    auto initCount = op.getCount();
     // The lead barrier accounts for all arrives from CTAs that broadcast into
     // the same barrier.
-    initCount *= numCTAs / barrierTy.getNumElements();
-
-    ::mlir::triton::PTXBuilder ptxBuilder;
-    const std::string ptx = "@$0 mbarrier.init.shared::cta.b64 [$1], " +
-                            std::to_string(initCount) + ";";
-    auto &barSyncOp = *ptxBuilder.create(ptx);
-    barSyncOp({ptxBuilder.newOperand(pred, "b"),
-               ptxBuilder.newOperand(smemObj.getBase(), "r")},
-              /*onlyAttachMLIRArgs=*/true);
-    auto voidTy = void_ty(op->getContext());
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    auto countScale = numCTAs / barrierTy.getNumElements();
+    auto broadcastMask = LLVM::NVIDIA::getCGABroadcastMask(barrierTy);
+    Value count = getBarrierCount(loc, rewriter, op.getCount() * countScale,
+                                  op.getCount() << (broadcastMask & 1));
+    NVIDIA::createMBarrierInit(rewriter, loc, pred, smemObj.getBase(), count);
     rewriter.eraseOp(op);
     return success();
   }
@@ -510,7 +545,7 @@ struct CLCTryCancelOpConversion
     auto numCTAs = ttg::lookupNumCTAs(op);
     if (numCTAs > 1) {
       TritonLLVMOpBuilder b(loc, rewriter);
-      auto clusterCtaId = targetInfo->getClusterCTAId(rewriter, loc);
+      Value clusterCtaId = triton::nvgpu::ClusterCTAIdOp::create(rewriter, loc);
       pred = b.and_(pred, b.icmp_eq(clusterCtaId, b.i32_val(0)));
     }
 

@@ -281,7 +281,6 @@ struct AsyncSharedStoreOpConversion
     freeVarMasks[kBlock] = 0;
     Value threadPred =
         emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
-    Value mapPred = threadPred ? threadPred : b.true_val();
     regLayout = regLayout.removeZeroBasesAlongDim(str_attr("register"));
     auto sharedLayout = toLinearLayoutIgnoringPadding(dstTy);
     auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
@@ -292,10 +291,10 @@ struct AsyncSharedStoreOpConversion
                          ArrayRef<Value> values, Value shmemAddr, int idx,
                          VectorType vecTy, Value ctaId) -> SmallVector<Value> {
       Value targetCTAId = ctaId ? ctaId : currentCTAId;
-      Value dst = targetInfo.mapDShared(rewriter, storeLoc, shmemAddr,
-                                        targetCTAId, mapPred);
-      Value mbarrier = targetInfo.mapDShared(rewriter, storeLoc, mbarrierPtr,
-                                             targetCTAId, mapPred);
+      Value dst =
+          targetInfo.mapDShared(rewriter, storeLoc, shmemAddr, targetCTAId);
+      Value mbarrier =
+          targetInfo.mapDShared(rewriter, storeLoc, mbarrierPtr, targetCTAId);
       mbarrier = LLVM::NVIDIA::getLeaderAddress(storeLoc, rewriter, mbarrier,
                                                 mbarrierTy);
 
@@ -403,8 +402,7 @@ public:
           maybeAnd(rewriter, loc, info.threadPred,
                    info.maskValues.empty() ? Value() : info.maskValues[i]);
       bool isCluster = bool(addr.ctaId);
-      Value ptr =
-          targetInfo.mapDShared(rewriter, loc, addr.ptr, addr.ctaId, pred);
+      Value ptr = targetInfo.mapDShared(rewriter, loc, addr.ptr, addr.ctaId);
       if (isI32Inc) {
         Value result =
             emitSharedInc(rewriter, loc, ptr, returnOld, isCluster, pred);

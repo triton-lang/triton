@@ -561,6 +561,28 @@ def test_atomic_load_store_vectorization(op, dtype, stride, offset, mask_group, 
     assert f"{opcode}.relaxed.gpu.global{suffix}.b{word_bits}" in compiled.asm["ptx"]
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_atomic_read_cluster_fallback(device, monkeypatch):
+    skip_if_unsupported_cluster_size(4)
+
+    @gluon.jit
+    def kernel(flag, counter, out):
+        value = ttgl.atomic_load(flag)
+        matched = ttgl.atomic_poll(flag, 7, timeout_ns=0)
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0], cga_layout=[[1], [2]])
+        offsets = ttgl.arange(0, 128, layout=layout)
+        ttgl.store(out + offsets, value + matched.to(ttgl.int32))
+        ttgl.atomic_add(counter, 1)
+
+    flag = torch.full((1, ), 7, device=device, dtype=torch.int32)
+    counter = torch.zeros_like(flag)
+    out = torch.zeros((128, ), device=device, dtype=torch.int32)
+    compiled = kernel.warmup(flag, counter, out, grid=(1, ), num_warps=1, num_ctas=4, cluster_fallback=True)
+    _launch_cluster_fallback(compiled, monkeypatch, flag, counter, out)
+    torch.testing.assert_close(out, torch.full_like(out, 8))
+    assert counter.item() == 1
+
+
 @pytest.mark.parametrize("block_size", [1, 16, 128, 512])
 @pytest.mark.parametrize("num_warps", [4, 8])
 @pytest.mark.parametrize("timeout", [None, 0])
@@ -832,6 +854,65 @@ def test_async_shared_store():
     torch.testing.assert_close(out, torch.arange(block, device="cuda", dtype=torch.int32))
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_histogram_cluster_fallback(device, monkeypatch):
+    skip_if_unsupported_cluster_size(4)
+
+    @gluon.jit
+    def kernel(out):
+        # Each pair has the full input, split between its two CTAs.
+        src: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0], cga_layout=[[1], [0]])
+        dst: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0], cga_layout=[[1], [2]])
+        x = ttgl.arange(0, 256, layout=src) % 128
+        bins = ttgl.histogram(x, 128, layout=dst)
+        ttgl.store(out + ttgl.arange(0, 128, layout=dst), bins)
+
+    out = torch.zeros((128, ), device=device, dtype=torch.int32)
+    expected = torch.full_like(out, 2)
+    compiled = kernel[(1, )](out, num_warps=1, num_ctas=4, cluster_fallback=True)
+    torch.testing.assert_close(out, expected)
+    out.zero_()
+    _launch_cluster_fallback(compiled, monkeypatch, out)
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_async_shared_store_cluster_fallback(device, monkeypatch):
+    skip_if_unsupported_cluster_size(4)
+
+    @gluon.jit
+    def kernel(out):
+        # Each pair owns eight rows. Split them by row in registers and by
+        # column in shared memory so each CTA stores to itself and its peer.
+        src: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0], cga_layout=[[1, 0], [2, 0]])
+        dst: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0], cga_layout=[[0, 1], [1, 0]])
+        rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, src))
+        cols = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, src))
+        offsets = rows[:, None] * 32 + cols[None, :]
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [16, 32], dst)
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        mbarrier.expect(bar, smem.nbytes_per_cta)
+        hopper.async_store(smem, offsets, bar)
+        mbarrier.wait(bar, phase=0, deps=[smem])
+        ttgl.barrier(cluster=True)
+        values = smem.load(src)
+        ttgl.barrier(cluster=True)
+        mbarrier.invalidate(bar)
+        ttgl.store(out + offsets, values)
+
+    out = torch.full((16 * 32, ), -1, device=device, dtype=torch.int32)
+    expected = torch.arange(out.numel(), device=device, dtype=out.dtype)
+    fixed = kernel[(1, )](out, num_warps=4, num_ctas=4)
+    assert "%cluster_nctaid.x" not in fixed.asm["ptx"]
+    torch.testing.assert_close(out, expected)
+
+    out.fill_(-1)
+    compiled = kernel.warmup(out, grid=(1, ), num_warps=4, num_ctas=4, cluster_fallback=True)
+    _launch_cluster_fallback(compiled, monkeypatch, out)
+    torch.testing.assert_close(out, expected)
+
+
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
 def test_async_shared_store_packed_f16():
     block = 256
@@ -1047,10 +1128,13 @@ def test_tma_multicast_copy(ctas_per_cga, policy):
         policy,
         num_warps=4,
         num_ctas=num_ctas,
+        cluster_fallback=True,
     )
     assert (".L2::cache_hint" in compiled.asm["ptx"]) == (policy is not None)
     expect_multicast = any(ctas_per_cga[i] > cga_split_num[i] for i in range(len(ctas_per_cga)))
     assert (".multicast::cluster" in compiled.asm["ptx"]) == expect_multicast
+    if is_blackwell() and num_ctas > 2:
+        assert compiled.metadata.cluster_fallback
     torch.testing.assert_close(out, inp, atol=0, rtol=0)
 
 
@@ -1222,10 +1306,15 @@ def tcgen05_mma_multicast_commit_kernel(a_desc, b_desc, out_ptrs, BLOCK_M: ttgl.
     smem_b = ttgl.allocate_shared_memory(b_desc.dtype, b_desc.block_shape, b_desc.layout)
     acc_tmem = allocate_tensor_memory(ttgl.float32, [BLOCK_M, BLOCK_N], acc_tmem_layout)
 
-    tma_bar = mbarrier.allocate_mbarrier(two_ctas=acc_tmem_layout.two_ctas)
+    two_ctas: ttgl.constexpr = acc_tmem_layout.two_ctas
+    tma_bar = mbarrier.allocate_mbarrier(two_ctas=two_ctas)
     mbarrier.init(tma_bar, count=1)
     mma_bar = mbarrier.allocate_mbarrier()
-    mbarrier.init(mma_bar, count=tcgen05_mma_barrier_count([smem_a, smem_b], True, acc_tmem.type.layout.two_ctas))
+    smems: ttgl.constexpr = [smem_a, smem_b]
+    if hopper.cluster.num_ctas() == 2:
+        mbarrier.init(mma_bar, count=tcgen05_mma_barrier_count(smems, True, two_ctas, cluster_fallback=True))
+    else:
+        mbarrier.init(mma_bar, count=tcgen05_mma_barrier_count(smems, True, two_ctas))
 
     mbarrier.expect(tma_bar, a_desc.nbytes_per_cta + b_desc.nbytes_per_cta)
     tma.async_load(a_desc, [0, 0], tma_bar, smem_a, multicast=True)
@@ -1279,10 +1368,18 @@ def make_2cta_cga_layout(ctas_per_cga, cta_split, cta_order, two_cta_dim):
     return cga_layout
 
 
+def _launch_cluster_fallback(compiled, monkeypatch, *args):
+    # Force physical CTA pairs to execute one logical program.
+    assert compiled.metadata.cluster_fallback
+    warps, num_ctas, shared = compiled.packed_metadata
+    monkeypatch.setattr(compiled, "packed_metadata", (warps, 2, shared))
+    compiled[(num_ctas // 2, 1, 1)](*args)
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("ctas_per_cga", [[2, 1], [2, 4], [4, 4]])
 @pytest.mark.parametrize("two_ctas", [True, False] if is_blackwell() else [False])
-def test_tcgen05_mma_multicast_commit(ctas_per_cga, two_ctas):
+def test_tcgen05_mma_multicast_commit(ctas_per_cga, two_ctas, monkeypatch):
     skip_if_unsupported_cluster_size(math.prod(ctas_per_cga))
 
     if two_ctas:
@@ -1327,7 +1424,7 @@ def test_tcgen05_mma_multicast_commit(ctas_per_cga, two_ctas):
     blocked_c = ttgl.BlockedLayout([1, 2], [ctas_per_cga[1], 32 // ctas_per_cga[1]], [4, 1], [1, 0],
                                    cga_layout=cga_layout_c)
 
-    compiled = tcgen05_mma_multicast_commit_kernel[(1, )](
+    args = (
         a_desc,
         b_desc,
         out,
@@ -1335,9 +1432,9 @@ def test_tcgen05_mma_multicast_commit(ctas_per_cga, two_ctas):
         BLOCK_N,
         acc_tmem_layout,
         blocked_c,
-        num_warps=4,
-        num_ctas=ctas_per_cga[0] * ctas_per_cga[1],
     )
+    num_ctas = math.prod(ctas_per_cga)
+    compiled = tcgen05_mma_multicast_commit_kernel[(1, )](*args, num_warps=4, num_ctas=num_ctas, cluster_fallback=True)
 
     assert "tcgen05.commit.cta_group::" + ("2" if two_ctas else "1") in compiled.asm["ptx"]
     if two_ctas:
@@ -1345,7 +1442,12 @@ def test_tcgen05_mma_multicast_commit(ctas_per_cga, two_ctas):
     # For [2, 1] and two_ctas we don't multicast as there are not enough tiles
     # but we do a commit.multicast::cluster so let's grep that one instead
     assert ("multicast::cluster" in compiled.asm["ptx"])
-    torch.testing.assert_close(out, torch.matmul(a.to(out.dtype), b.to(out.dtype)))
+    expected = torch.matmul(a.to(out.dtype), b.to(out.dtype))
+    torch.testing.assert_close(out, expected)
+    if num_ctas > 2:
+        out.fill_(float("nan"))
+        _launch_cluster_fallback(compiled, monkeypatch, *args)
+        torch.testing.assert_close(out, expected)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -1969,6 +2071,39 @@ def test_mbarrier_automatic_warp_arrivals_noinline(worker_warps):
     assert arrive_counts == ["4"]
     kernel[(1, )](worker_warps, num_warps=4)
     torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("from_cta", [0, 1])
+def test_mbarrier_cluster_fallback(from_cta, device, monkeypatch):
+    skip_if_unsupported_cluster_size(4)
+
+    @gluon.jit
+    def kernel(out, FROM_CTA: ttgl.constexpr):
+        # CTAs with the same (rank & FROM_CTA) share one barrier.
+        layout: ttgl.constexpr = mbarrier.MBarrierLayout(cga_layout=[[FROM_CTA], [0]])
+        shared = ttgl.allocate_shared_memory(ttgl.int64, [1 + FROM_CTA], layout)
+        ack = mbarrier.allocate_mbarrier()
+        mbarrier.init(shared, count=1)
+        mbarrier.init(ack, count=2)
+        mbarrier.arrive(shared)
+        mbarrier.wait(shared, phase=0)
+        # The leader acknowledges the arrival on each participating CTA.
+        mbarrier.expect(ack, 0, from_cta=FROM_CTA)
+        mbarrier.arrive(ack, from_cta=FROM_CTA)
+        mbarrier.wait(ack, phase=0)
+        mbarrier.invalidate(ack)
+        mbarrier.invalidate(shared)
+        offsets = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [1], [0], cga_layout=[[1], [2]]))
+        ttgl.store(out + offsets, offsets)
+
+    out = torch.full((128, ), -1, device=device, dtype=torch.int32)
+    expected = torch.arange(128, device=device, dtype=out.dtype)
+    compiled = kernel[(1, )](out, from_cta, num_warps=1, num_ctas=4, cluster_fallback=True)
+    torch.testing.assert_close(out, expected)
+    out.fill_(-1)
+    _launch_cluster_fallback(compiled, monkeypatch, out, from_cta)
+    torch.testing.assert_close(out, expected)
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
@@ -8913,6 +9048,44 @@ def test_bulk_async_load_warp_specialized(device, instrumentation, fresh_knobs):
     expected = torch.full_like(out, -7)
     expected[:, :128] = src.reshape(2, 128)
     torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_warp_specialized_buffer_reuse_preferred_cluster_fallback(device, monkeypatch):
+
+    @gluon.jit
+    def copy_tiles(src, out, bars):
+        layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=[[0], [1]])
+        # Reusing the shared storage for the second multicast requires a cluster barrier in this partition.
+        for i in ttgl.static_range(2):
+            tile = ttgl.allocate_shared_memory(ttgl.int32, [256], layout)
+            bar = bars.index(i)
+            mbarrier.expect(bar, tile.nbytes_per_cta)
+            hopper.bulk.async_load(tile, src + i * 256, 256, bar, multicast=True)
+            mbarrier.wait(bar, phase=0, deps=[tile])
+            hopper.bulk.async_store(out + i * 256, tile, 256)
+            hopper.bulk.store_wait(0, deps=[tile])
+
+    @gluon.jit
+    def idle():
+        pass
+
+    @gluon.jit
+    def kernel(src, out):
+        bars = mbarrier.allocate_mbarrier(batch=2)
+        for i in ttgl.static_range(2):
+            mbarrier.init(bars.index(i), count=1)
+        ttgl.warp_specialize([(copy_tiles, (src, out, bars)), (idle, ())], [4])
+        for i in ttgl.static_range(2):
+            mbarrier.invalidate(bars.index(i))
+
+    src = torch.arange(512, dtype=torch.int32, device=device)
+    out = torch.full_like(src, -1)
+    fixed = kernel.warmup(src, out, grid=(1, ), num_warps=4, num_ctas=4)
+    assert not fixed.metadata.cluster_fallback
+    compiled = kernel.warmup(src, out, grid=(1, ), num_warps=4, num_ctas=4, cluster_fallback=True)
+    _launch_cluster_fallback(compiled, monkeypatch, src, out)
+    torch.testing.assert_close(out, src)
 
 
 @gluon.jit

@@ -393,11 +393,11 @@ Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x);
 
 // Return a predicate that is true only if the current thread holds unique data,
 // according to freeVarsMask. The predicate may be null to indicate no
-// predication is required.
+// predication is required. ctaId defaults to the logical CTA rank.
 Value emitRedundantThreadPredicate(
     const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, Location loc,
-    const TargetInfoBase &targetInfo);
+    const TargetInfoBase &targetInfo, Value ctaId = {});
 
 Value emitThreadPredicate(ThreadDomainAttr domain,
                           ConversionPatternRewriter &rewriter, Location loc,
@@ -407,7 +407,8 @@ Value emitThreadPredicate(ThreadDomainAttr domain,
 // An empty value means all participating threads can execute the operation.
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
-    ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo);
+    ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo,
+    Value ctaId = {});
 
 // Takes two values that may be boolean, or null to represent constant True.
 Value maybeAnd(OpBuilder &builder, Location loc, Value a, Value b);

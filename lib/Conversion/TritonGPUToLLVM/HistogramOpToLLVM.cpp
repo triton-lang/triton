@@ -219,11 +219,12 @@ public:
     auto srcType = op.getSrc().getType();
     auto freeVarMasks = getFreeVariableMasks(srcType);
     bool crossCTA = hasCrossCTAScratch(op);
-    // Each CTA computes its own histogram.
+    // Each physical cluster needs one partial histogram per distinct shard.
     if (!crossCTA)
       freeVarMasks[str_attr("block")] = 0;
-    Value threadPred =
-        emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
+    Value ctaId = targetInfo.getPhysicalClusterCTAId(rewriter, loc);
+    Value threadPred = emitRedundantThreadPredicate(freeVarMasks, rewriter, loc,
+                                                    targetInfo, ctaId);
 
     auto dstType = op.getType();
     auto dstLayout =

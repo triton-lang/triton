@@ -85,3 +85,83 @@ Assign the variable before the block so that it is defined on all paths:
         for _ in range(0, 1):
             value = 1.0
         tl.store(out_ptr, value)
+
+
+.. _cluster-fallback:
+
+Preferred Cluster Fallback
+--------------------------
+
+On NVIDIA SM100 and newer, ``cluster_fallback=True`` lets CUDA split a
+Triton or Gluon program into independently scheduled pairs of CTAs. This
+can keep more SMs busy when the GPU has room for a pair but not a full
+cluster. The flag defaults to ``False``.
+
+.. code-block:: python
+
+    kernel[grid](..., num_ctas=4, cluster_fallback=True)
+
+Here the preferred cluster size is ``num_ctas=4`` and the fallback size is
+``num_ctas=2``. In the same launch, CUDA can run some programs as a single
+cluster of four CTAs and others as two pairs. The grid, program IDs, and
+tensor layouts stay the same. Logical CTAs 2 and 3 still compute their
+part of the tile, even though their ranks within the second pair are 0 and 1.
+
+In Gluon, ``gl.num_ctas()`` returns the compile-time value 4 in both cases.
+``hopper.cluster.num_ctas()`` returns the actual cluster size at runtime,
+either 4 or 2.
+
+When is fallback safe?
+~~~~~~~~~~~~~~~~~~~~~~
+
+**When CUDA splits a program, each pair must be able to finish on its own.**
+The result must be correct regardless of how CUDA schedules the pairs.
+By setting ``cluster_fallback=True``, you promise that both conditions hold
+for your inputs and launch configuration. The compiler does not check them.
+
+For example, the :doc:`multi-CTA tutorial </getting-started/tutorials/gluon/multicta>`
+computes ``C = A @ B`` with 512 output rows. CTAs 0 and 1 compute the
+first 256 rows, and CTAs 2 and 3 compute the rest. Each pair covers the
+entire reduction dimension and can read all of ``B``. A reduction that
+exchanges partial sums between pairs through shared memory needs the
+full cluster.
+
+When deciding whether to enable fallback, check how the pairs interact.
+
+* **Reads and writes.** Each pair may load its own copy of a tile that the
+  full cluster loads once by multicast. This is safe for read-only ``B`` in
+  the example. If an output aliases an input, one pair can overwrite data
+  before the other reads it.
+* **Synchronization.** A cluster barrier waits only for the CTAs in the
+  running cluster. The other pair may not have started. Each pair can
+  perform its own ``atomic_load`` or ``atomic_poll`` of a replicated value.
+  Make sure repeated reads are safe and each pair can make progress.
+  Atomic updates still execute once per logical element. A pair cannot
+  use the result of an update performed by another pair. The same ordering
+  constraints apply to inline assembly and external calls.
+* **Asynchronous operations.** Match barrier arrivals, transaction bytes,
+  and waits to the CTAs that participate in each phase, including pipeline
+  startup. In the tutorial, both MMA pairs must finish reading ``B`` before
+  the full cluster can reuse its buffer. A fallback pair waits only for
+  its own MMA. The kernel checks ``hopper.cluster.num_ctas()`` and sets
+  the arrival count to 2 for the full cluster or 1 for a pair.
+  When several CTAs share one barrier, the compiler scales the count
+  passed to ``mbarrier.init`` by the number of CTAs sharing it in the
+  running cluster. ``from_cta`` also uses physical ranks. For example,
+  ``from_cta=0`` sends from logical CTA 0 in a full cluster, and from
+  logical CTAs 0 and 2 within their respective fallback pairs.
+* **Shared-memory addressing.** In a fallback pair, a CTA can access its
+  own shared memory and its partner's. For example, logical CTA 2 can use
+  ``hopper.async_store`` to write to CTA 3. The compiler maps their logical
+  ranks to physical ranks 0 and 1. Keep all shared-memory communication
+  within the pair, including transfers used by layout conversions,
+  reductions, and broadcasts of atomic results.
+
+Launch requirements
+~~~~~~~~~~~~~~~~~~~
+
+Fallback requires ``num_ctas > 2`` and a launcher built with CUDA 12.8 or
+newer headers. Otherwise CUDA uses the fixed cluster size. Combining
+``cluster_fallback=True`` with ``launch_cooperative_grid=True`` raises a
+``ValueError``. ConSan and GSan (including ``gsan-profile``) report a
+compile error when fallback is enabled.

@@ -94,6 +94,11 @@ std::optional<RegionEffects> getScalarRegionEffects(Operation *root) {
     auto atomic = dyn_cast<AtomicOpInterface>(op);
     if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
       return WalkResult::interrupt();
+    // A scalar atomic load needs a reader in each physical cluster. The
+    // atomic region below would restrict it to logical CTA 0.
+    if (isa<AtomicLoadOp>(op) &&
+        nvidia_gpu::getModuleClusterFallback(op->getParentOfType<ModuleOp>()))
+      return WalkResult::interrupt();
     if (!memory && !controlFlow && !barrier &&
         !isa<scf::ConditionOp, scf::YieldOp>(op) && !isArithmetic(op))
       return WalkResult::interrupt();
