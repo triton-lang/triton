@@ -1207,10 +1207,12 @@ class ReduceOps(ReduceScanOpInterface):
         return self.to_tensor(np.sum(input.handle.data, axis=self.axis, keepdims=self.keep_dims), input.dtype)
 
     def apply_impl(self, input):
+        # np.fmax/np.fmin.reduce ignore NaN like np.nanmax/np.nanmin but return
+        # NaN on all-NaN slices without emitting a RuntimeWarning.
         if self.combine_fn is tl.standard._elementwise_max_ignore_nan:
-            return self.min_max(input[0], np.nanmax)
+            return self.min_max(input[0], np.fmax.reduce)
         elif self.combine_fn is tl.standard._elementwise_min_ignore_nan:
-            return self.min_max(input[0], np.nanmin)
+            return self.min_max(input[0], np.fmin.reduce)
         elif self.combine_fn is tl.standard._elementwise_max_propagate_nan:
             return self.min_max(input[0], np.max)
         elif self.combine_fn is tl.standard._elementwise_min_propagate_nan:
