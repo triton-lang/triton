@@ -1584,9 +1584,11 @@ void init_gluon_ir(py::module_ &m) {
                                            std::to_string(mask));
            })
       .def("create_warp_pipeline_border",
-           [](GluonOpBuilder &self, const std::string &marker, int priority) {
-             ttag::createWarpPipelineBorder(
-                 self.getBuilder(), self.getLastLoc(), marker, priority);
+           [](GluonOpBuilder &self, const std::string &marker, int priority,
+              const std::string &scheduleHint, int delay) {
+             ttag::createWarpPipelineBorder(self.getBuilder(),
+                                            self.getLastLoc(), marker, priority,
+                                            scheduleHint, delay);
            });
 
   m.def("compute_tmem_reg_layout",
