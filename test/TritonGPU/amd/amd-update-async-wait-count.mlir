@@ -1,5 +1,13 @@
-// RUN: triton-opt %s -split-input-file --tritonamdgpu-update-async-wait-count=gfx-arch=gfx1250 | FileCheck %s
-// RUN: triton-opt %s -split-input-file --tritonamdgpu-update-async-wait-count=gfx-arch=gfx1250 --convert-scf-to-cf --allocate-shared-memory --triton-amdgpu-membar=gfx-arch=gfx1250 | FileCheck %s --check-prefix=SCOPE
+// The instruction counts in the comments describe CHECK, the knob-off path:
+// UpdateAsyncWaitCount counts ordinary async instructions and rewrites
+// ttg.async_wait to amdg.async_wait. STAGED preserves every ttg.async_wait
+// commit-group count for LLVM's staged asyncmark lowering, while TDM waits
+// lower to the same intrinsic counts in both modes. SCOPE and STAGED_SCOPE
+// run the same Membar pipeline in each mode.
+// RUN: env TRITON_HIP_USE_STAGED_ASYNC_MARKS=0 triton-opt %s -split-input-file --tritonamdgpu-update-async-wait-count=gfx-arch=gfx1250 | FileCheck %s
+// RUN: env TRITON_HIP_USE_STAGED_ASYNC_MARKS=1 triton-opt %s -split-input-file --tritonamdgpu-update-async-wait-count=gfx-arch=gfx1250 | FileCheck %s --check-prefix=STAGED
+// RUN: env TRITON_HIP_USE_STAGED_ASYNC_MARKS=0 triton-opt %s -split-input-file --tritonamdgpu-update-async-wait-count=gfx-arch=gfx1250 --convert-scf-to-cf --allocate-shared-memory --triton-amdgpu-membar=gfx-arch=gfx1250 | FileCheck %s --check-prefix=SCOPE
+// RUN: env TRITON_HIP_USE_STAGED_ASYNC_MARKS=1 triton-opt %s -split-input-file --tritonamdgpu-update-async-wait-count=gfx-arch=gfx1250 --convert-scf-to-cf --allocate-shared-memory --triton-amdgpu-membar=gfx-arch=gfx1250 | FileCheck %s --check-prefix=STAGED_SCOPE
 
 // Simple case without any branching
 
@@ -10,7 +18,9 @@
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: simple_waitcnt
+  // STAGED-LABEL: simple_waitcnt
   // SCOPE-LABEL: @simple_waitcnt(
+  // STAGED_SCOPE-LABEL: @simple_waitcnt(
   tt.func public @simple_waitcnt(%arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) -> tensor<128x16xf16, #blocked> {
     // Emits 1 direct to lds instruction
     %0 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
@@ -21,14 +31,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Wait on token %1: 4 instructions outstanding (second async_copy emits 4)
     // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 4 : i32
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 instructions outstanding
     // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 0 : i32
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %10 = ttg.async_wait %3 {num = 0 : i32}
     // SCOPE: amdg.async_wait
     // SCOPE: amdg.async_wait
     // SCOPE-SAME: may_complete_global_writes = false
     // SCOPE-NEXT: {{.*}} = tt.load
+    // A staged load-only wait also needs no rendezvous before the load.
+    // STAGED_SCOPE: ttg.async_wait
+    // STAGED_SCOPE: ttg.async_wait {{.*}} {num = 0 : i32}
+    // STAGED_SCOPE-NEXT: {{.*}} = tt.load
     %observed = tt.load %arg3 : tensor<128x16x!tt.ptr<f16>, #blocked>
     tt.return %observed : tensor<128x16xf16, #blocked>
   }
@@ -44,12 +60,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: waitcnt_partitioned_with_padded_inner_layout
+  // STAGED-LABEL: waitcnt_partitioned_with_padded_inner_layout
   tt.func public @waitcnt_partitioned_with_padded_inner_layout(
       %ptr: tensor<32x32x!tt.ptr<f32>, #blocked> {tt.divisibility = dense<16> : tensor<2xi32>, tt.contiguity = dense<[1, 4]> : tensor<2xi32>},
       %dst: !ttg.memdesc<32x32xf32, #shared, #smem, mutable>) {
     %copy = ttg.async_copy_global_to_local %ptr, %dst : tensor<32x32x!tt.ptr<f32>, #blocked> -> <32x32xf32, #shared, #smem, mutable>
     %group = ttg.async_commit_group
     // CHECK: amdg.async_wait {{.*}}num_inst = 4 : i32
+    // STAGED: ttg.async_wait {num = 1 : i32}
     %wait = ttg.async_wait {num = 1 : i32}
     tt.return
   }
@@ -66,6 +84,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: simple_buffer_load_to_local_waitcnt
+  // STAGED-LABEL: simple_buffer_load_to_local_waitcnt
   tt.func public @simple_buffer_load_to_local_waitcnt(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}, %arg1: tensor<128x16xi32, #blocked> {tt.contiguity = dense<16> : tensor<2xi32>, tt.divisibility = dense<16> : tensor<2xi32>}, %arg2: !tt.ptr<f16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}, %arg3: tensor<16x256xi32, #blocked1> {tt.contiguity = dense<16> : tensor<2xi32>, tt.divisibility = dense<16> : tensor<2xi32>}, %arg4: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg5: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>) {
     // Emits 1 direct to lds instruction
     %0 = amdg.buffer_load_to_local %arg0[%arg1] into %arg4 : !tt.ptr<f16>[tensor<128x16xi32, #blocked>]  -> <128x16xf16, #shared, #smem, mutable>
@@ -75,9 +94,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %3 = ttg.async_commit_group tokens %2
     // Wait on token %1: 2 instructions outstanding (second buffer_load emits 2)
     // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 2 : i32
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %4 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 instructions outstanding
     // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 0 : i32
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %5 = ttg.async_wait %3 {num = 0 : i32}
     tt.return
   }
@@ -94,6 +115,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: simple_waitcnt_reversed
+  // STAGED-LABEL: simple_waitcnt_reversed
   tt.func public @simple_waitcnt_reversed(%arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     // Emits 1 direct to lds instruction
     %0 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
@@ -104,9 +126,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Wait on token %3: 0 instructions outstanding (nothing after %3)
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %3 {num = 0 : i32}
     // Wait on token %1: 2 instructions outstanding (second async_copy emits 2)
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 2
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %10 = ttg.async_wait %1 {num = 0 : i32}
     tt.return
   }
@@ -123,6 +147,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: simple_waitcnt_with_tt_load
+  // STAGED-LABEL: simple_waitcnt_with_tt_load
   tt.func public @simple_waitcnt_with_tt_load(%arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     // Emits 1 direct to lds instruction
     %0 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
@@ -135,9 +160,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Wait on token %1: 2 instructions outstanding (tt.load ignored, second async_copy emits 2)
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 2
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 instructions outstanding
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %10 = ttg.async_wait %3 {num = 0 : i32}
     tt.return
   }
@@ -154,6 +181,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL wait_in_for_loop
+  // STAGED-LABEL wait_in_for_loop
   tt.func public @wait_in_for_loop(%arg0: i32, %arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -166,6 +194,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %8:2 = scf.for %arg14 = %c0_i32 to %arg0 step %c1_i32 iter_args(%arg15 = %1, %arg16 = %3) -> (!ttg.async.token, !ttg.async.token)  : i32 {
       // min over tokens: %arg16 has 0 outstanding → overall 0
       // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 0
+      // STAGED: ttg.async_wait {{.*}} {num = 2 : i32}
       %10 = ttg.async_wait %arg15, %arg16 {num = 2 : i32}
       %11 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
       %12 = ttg.async_commit_group tokens %11
@@ -174,6 +203,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %12, %14: !ttg.async.token, !ttg.async.token
     }
     // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %8#0, %8#1 {num = 0 : i32}
     tt.return
   }
@@ -190,6 +220,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL double_buffering
+  // STAGED-LABEL double_buffering
   tt.func public @double_buffering(%arg0: i32, %arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -206,6 +237,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %8:4 = scf.for %arg14 = %c0_i32 to %arg0 step %c1_i32 iter_args(%arg15 = %1, %arg16 = %5, %arg17 = %3, %arg18 = %7) -> (!ttg.async.token, !ttg.async.token, !ttg.async.token, !ttg.async.token)  : i32 {
       // 2 loads per buffer: first emits 1, second emits 2 → 3 per iteration
       // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 3
+      // STAGED: ttg.async_wait {{.*}} {num = 2 : i32}
       %10 = ttg.async_wait %arg15, %arg17 {num = 2 : i32}
       %11 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
       %12 = ttg.async_commit_group tokens %11
@@ -214,6 +246,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %arg16, %12, %arg18, %14 : !ttg.async.token, !ttg.async.token, !ttg.async.token, !ttg.async.token
     }
     // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %8#0, %8#1, %8#2, %8#3 {num = 0 : i32}
     tt.return
   }
@@ -229,6 +262,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: double_buffering_wait_in_if
+  // STAGED-LABEL: double_buffering_wait_in_if
   tt.func public @double_buffering_wait_in_if(%cond: i1, %arg0: i32, %arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -245,10 +279,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %8:4 = scf.for %arg14 = %c0_i32 to %arg0 step %c1_i32 iter_args(%arg15 = %1, %arg16 = %5, %arg17 = %3, %arg18 = %7) -> (!ttg.async.token, !ttg.async.token, !ttg.async.token, !ttg.async.token) : i32 {
       %103 = scf.if %cond -> (!ttg.async.token) {
         // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 3
+        // STAGED: ttg.async_wait {{.*}} {num = 2 : i32}
         %token1 = ttg.async_wait %arg15, %arg17 {num = 2 : i32}
         scf.yield %token1 : !ttg.async.token
       } else {
         // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 5
+        // STAGED: ttg.async_wait {{.*}} {num = 1 : i32}
         %token2 = ttg.async_wait %arg15 {num = 1 : i32}
         scf.yield %token2 : !ttg.async.token
       }
@@ -259,6 +295,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %arg16, %12, %arg18, %14 : !ttg.async.token, !ttg.async.token, !ttg.async.token, !ttg.async.token
     }
     // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %8#0, %8#1, %8#2, %8#3 {num = 0 : i32}
     tt.return
   }
@@ -275,6 +312,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: doube_buffering_wait_loads_in_if
+  // STAGED-LABEL: doube_buffering_wait_loads_in_if
   tt.func public @doube_buffering_wait_loads_in_if(%cond: i1, %arg0: i32, %arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -293,6 +331,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
         %cond_load = ttg.async_copy_global_to_local %arg4, %arg2 : tensor<16x256x!tt.ptr<f16>, #blocked1> -> <16x256xf16, #shared1, #smem, mutable>
         %cond_load_commit = ttg.async_commit_group tokens %cond_load
         // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 5
+        // STAGED: ttg.async_wait {{.*}} {num = 2 : i32}
         %token1 = ttg.async_wait %arg15, %arg17 {num = 2 : i32}
         scf.yield %token1 : !ttg.async.token
       } else {
@@ -305,6 +344,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %arg16, %12, %arg18, %14 : !ttg.async.token, !ttg.async.token, !ttg.async.token, !ttg.async.token
     }
     // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %8#0, %8#1, %8#2, %8#3 {num = 0 : i32}
     tt.return
   }
@@ -321,6 +361,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: double_buffering_uneven_then_else
+  // STAGED-LABEL: double_buffering_uneven_then_else
   tt.func public @double_buffering_uneven_then_else(%cond: i1, %arg0: i32, %arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<16x256xf16, #shared1, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %arg4: tensor<16x256x!tt.ptr<f16>, #blocked1> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -336,6 +377,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %7 = ttg.async_commit_group tokens %6
     %8:4 = scf.for %arg14 = %c0_i32 to %arg0 step %c1_i32 iter_args(%arg15 = %1, %arg16 = %5, %arg17 = %3, %arg18 = %7) -> (!ttg.async.token, !ttg.async.token, !ttg.async.token, !ttg.async.token)  : i32 {
       // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 3
+      // STAGED: ttg.async_wait {{.*}} {num = 2 : i32}
       %token1 = ttg.async_wait %arg15, %arg17 {num = 2 : i32}
 
       %103 = scf.if %cond -> (!ttg.async.token) {
@@ -353,6 +395,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %arg16, %103, %arg18, %14 : !ttg.async.token, !ttg.async.token, !ttg.async.token, !ttg.async.token
     }
     // CHECK: amdg.async_wait {{.*}}, {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %9 = ttg.async_wait %8#0, %8#1, %8#2, %8#3 {num = 0 : i32}
     tt.return
   }
@@ -367,6 +410,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: dynamic_loop_in_def_chain
+  // STAGED-LABEL: dynamic_loop_in_def_chain
   tt.func public @dynamic_loop_in_def_chain(%arg0: i32, %arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -380,6 +424,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // Dynamic iteration count
     %30 = scf.for %arg21 = %c0_i32 to %arg0 step %c1_i32 iter_args(%arg30 = %6) -> (!ttg.async.token) : i32 {
       // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 0
+      // STAGED: ttg.async_wait {{.*}} {num = 1 : i32}
       %31 = ttg.async_wait %arg30 {num = 1 : i32}
       // Emits 1 direct to lds instruction
       %32 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
@@ -387,6 +432,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %33 : !ttg.async.token
     }
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 1
+    // STAGED: ttg.async_wait {{.*}} {num = 1 : i32}
     %10 = ttg.async_wait %1 {num = 1 : i32}
     tt.return
   }
@@ -401,6 +447,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: constant_loop_in_def_chain
+  // STAGED-LABEL: constant_loop_in_def_chain
   tt.func public @constant_loop_in_def_chain(%arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     %c0_i32 = arith.constant 0 : i32
     %c1_i32 = arith.constant 1 : i32
@@ -413,6 +460,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %7 = ttg.async_commit_group tokens %6
     %30 = scf.for %arg21 = %c0_i32 to %c4_i32 step %c1_i32 iter_args(%arg30 = %6) -> (!ttg.async.token) : i32 {
       // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 0
+      // STAGED: ttg.async_wait {{.*}} {num = 1 : i32}
       %31 = ttg.async_wait %arg30 {num = 1 : i32}
       // Emits 1 direct to lds instruction
       %32 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
@@ -420,6 +468,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       scf.yield %33 : !ttg.async.token
     }
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 5
+    // STAGED: ttg.async_wait {{.*}} {num = 1 : i32}
     %10 = ttg.async_wait %1 {num = 1 : i32}
     tt.return
   }
@@ -434,6 +483,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: simple_tdm_waitcnt
+  // STAGED-LABEL: simple_tdm_waitcnt
   tt.func public @simple_tdm_waitcnt(%memDesc: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %tensorDesc: !tt.tensordesc<128x16xf16>, %mask: i32
   ) {
     %c0_i32 = arith.constant 0 : i32
@@ -444,9 +494,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Do not wait on the second tdm => waitcnt 1
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 1 : i32, may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 1 : i32, may_complete_global_writes = false
     %w1 = amdg.async_tdm_wait %1 {num = 0 : i32}
     // No async_copies in between => waitcnt 0
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, may_complete_global_writes = false
     %w2 = amdg.async_tdm_wait %2 {num = 0 : i32}
     tt.return
   }
@@ -459,6 +511,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: contiguity_hint_waitcnt
+  // STAGED-LABEL: contiguity_hint_waitcnt
   tt.func public @contiguity_hint_waitcnt(%arg1: !ttg.memdesc<64x32xf16, #shared, #smem, mutable>, %arg2: tensor<64x32x!tt.ptr<f16>, #blocked>) {
     // Dummy commit group to wait on both loads
     %0 = ttg.async_commit_group
@@ -472,8 +525,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %4 = ttg.async_commit_group tokens %3
 
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 2
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %5 = ttg.async_wait %2 {num = 0 : i32}
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 18
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %6 = ttg.async_wait %0 {num = 0 : i32}
 
     tt.return
@@ -489,7 +544,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: simple_local_to_global_waitcnt
+  // STAGED-LABEL: simple_local_to_global_waitcnt
   // SCOPE-LABEL: @simple_local_to_global_waitcnt(
+  // STAGED_SCOPE-LABEL: @simple_local_to_global_waitcnt(
   tt.func public @simple_local_to_global_waitcnt(%arg1: !ttg.memdesc<32x32xf32, #shared, #smem, mutable>, %arg2: tensor<32x32x!tt.ptr<f32>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) -> tensor<32x32xf32, #blocked> {
     // Emits 2 async store instructions (256 bits per thread, split into 2x128-bit stores)
     %0 = amdg.async_copy_local_to_global %arg1, %arg2 : !ttg.memdesc<32x32xf32, #shared, #smem, mutable> -> tensor<32x32x!tt.ptr<f32>, #blocked>
@@ -500,15 +557,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Wait on token %1: 2 store instructions outstanding
     // CHECK: amdg.async_wait {{.*}} {num_inst = 2 : i32
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     %9 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 outstanding
     // CHECK: amdg.async_wait {{.*}} {num_inst = 0 : i32
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     %10 = ttg.async_wait %3 {num = 0 : i32}
     // SCOPE: amdg.async_wait
     // SCOPE: amdg.async_wait
     // SCOPE-SAME: {num_inst = 0 : i32
     // SCOPE-NEXT: ttg.barrier local
     // SCOPE-NEXT: {{.*}} = tt.load
+    // Membar sees the staged wait's global-write scope the same way.
+    // STAGED_SCOPE: ttg.async_wait
+    // STAGED_SCOPE: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
+    // STAGED_SCOPE-NEXT: ttg.barrier local
+    // STAGED_SCOPE-NEXT: {{.*}} = tt.load
     %observed = tt.load %arg2 : tensor<32x32x!tt.ptr<f32>, #blocked>
     tt.return %observed : tensor<32x32xf32, #blocked>
   }
@@ -521,6 +585,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: bf16_local_to_global_split_waitcnt
+  // STAGED-LABEL: bf16_local_to_global_split_waitcnt
   tt.func public @bf16_local_to_global_split_waitcnt(%arg1: !ttg.memdesc<4x32xbf16, #shared, #smem, mutable>, %arg2: tensor<4x32x!tt.ptr<bf16>, #blocked>) {
     // Emits 2 async store intrinsics (16-bit store split into two 8-bit stores)
     %0 = amdg.async_copy_local_to_global %arg1, %arg2 : !ttg.memdesc<4x32xbf16, #shared, #smem, mutable> -> tensor<4x32x!tt.ptr<bf16>, #blocked>
@@ -530,8 +595,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %3 = ttg.async_commit_group tokens %2
 
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 2
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     %9 = ttg.async_wait %1 {num = 0 : i32}
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     %10 = ttg.async_wait %3 {num = 0 : i32}
     tt.return
   }
@@ -546,6 +613,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: mix_global_to_local_and_local_to_global
+  // STAGED-LABEL: mix_global_to_local_and_local_to_global
   tt.func public @mix_global_to_local_and_local_to_global(%arg1: !ttg.memdesc<32x32xf32, #shared, #smem, mutable>, %arg2: tensor<32x32x!tt.ptr<f32>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}) {
     // Emits 2 async load instructions
     %0 = ttg.async_copy_global_to_local %arg2, %arg1 : tensor<32x32x!tt.ptr<f32>, #blocked> -> <32x32xf32, #shared, #smem, mutable>
@@ -556,9 +624,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Wait on token %1: 2 store instructions outstanding
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 2
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     %9 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 outstanding
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     %10 = ttg.async_wait %3 {num = 0 : i32}
     tt.return
   }
@@ -573,6 +643,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: mix_async_copy_and_async_tdm_copy
+  // STAGED-LABEL: mix_async_copy_and_async_tdm_copy
   tt.func public @mix_async_copy_and_async_tdm_copy(%memDesc: !ttg.memdesc<128x8xf16, #shared, #smem, mutable>, %tensorDesc: !tt.tensordesc<128x8xf16>, %mask: i32, %ptr: tensor<128x8x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}
   ) {
     %c0_i32 = arith.constant 0 : i32
@@ -590,16 +661,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %51 = ttg.async_commit_group tokens %4, %5
 
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 1 : i32, may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 1 : i32, may_complete_global_writes = false
     %tw1 = amdg.async_tdm_wait %1 {num = 0 : i32}
 
     // Wait on token %21: 2 async_copy instructions outstanding
     // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 2 : i32
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %cw1 = ttg.async_wait %21 {num = 0 : i32}
 
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, may_complete_global_writes = false
     %w2 = amdg.async_tdm_wait %3 {num = 0 : i32}
 
     // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 0 : i32
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %cw2 = ttg.async_wait %51 {num = 0 : i32}
     tt.return
   }
@@ -614,6 +689,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: scf_if_without_else
+  // STAGED-LABEL: scf_if_without_else
   tt.func public @scf_if_without_else(%arg1: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %arg3: tensor<128x16x!tt.ptr<f16>, #blocked> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[16, 16]> : tensor<2xi32>}, %cond: i1) {
     // Emits 1 direct to lds instruction
     %0 = ttg.async_copy_global_to_local %arg3, %arg1 : tensor<128x16x!tt.ptr<f16>, #blocked> -> <128x16xf16, #shared, #smem, mutable>
@@ -629,6 +705,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Wait on token %1: if path contributes 1, else (skip) contributes 0 → min = 0
     // CHECK: amdg.async_wait {{.*}} {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
     %10 = ttg.async_wait %1 {num = 0 : i32}
     tt.return
   }
@@ -643,6 +720,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #idx_i16_parent = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_gather_scatter_multiple_instructions
+  // STAGED-LABEL: tdm_gather_scatter_multiple_instructions
   tt.func public @tdm_gather_scatter_multiple_instructions(
     %memDesc: !ttg.memdesc<256x128xf16, #shared, #smem, mutable>,
     %tensorDesc: !tt.tensordesc<64x128xf16>,
@@ -664,13 +742,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %token4 = amdg.async_tdm_scatter %tensorDesc[%row_indices_i16] from %memDesc : tensor<256xi16, #ttg.slice<{dim = 0, parent = #idx_i16_parent}>>, !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
 
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
     %w1 = amdg.async_tdm_wait %token4 {num = 0 : i32}
     // The full wait above retired all stores, including these older tokens.
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 4 : i32, may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 4 : i32, may_complete_global_writes = false
     %w2 = amdg.async_tdm_wait %token3 {num = 0 : i32}
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 8 : i32, may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 8 : i32, may_complete_global_writes = false
     %w3 = amdg.async_tdm_wait %token2 {num = 0 : i32}
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 10 : i32, may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 10 : i32, may_complete_global_writes = false
     %w4 = amdg.async_tdm_wait %token1 {num = 0 : i32}
 
     tt.return
@@ -686,6 +768,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #idx_parent = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_gather_partitioned_instruction_count
+  // STAGED-LABEL: tdm_gather_partitioned_instruction_count
   tt.func public @tdm_gather_partitioned_instruction_count(
     %rowsBuf: !ttg.memdesc<32x128xf16, #part_rows, #smem, mutable>,
     %tensorDesc: !tt.tensordesc<32x128xf16>,
@@ -696,8 +779,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %token2 = amdg.async_tdm_scatter %tensorDesc[%row_indices] from %rowsBuf : tensor<32xi16, #ttg.slice<{dim = 0, parent = #idx_parent}>>, !ttg.memdesc<32x128xf16, #part_rows, #smem, mutable> -> !tt.tensordesc<32x128xf16>
 
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 0
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}count = 0
     %w1 = amdg.async_tdm_wait %token2 {num = 0 : i32}
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 4
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}count = 4
     %w2 = amdg.async_tdm_wait %token1 {num = 0 : i32}
 
     tt.return
@@ -716,6 +801,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: warp_free_variable_lds_address_mask
+  // STAGED-LABEL: warp_free_variable_lds_address_mask
   tt.func public @warp_free_variable_lds_address_mask(
       %ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
       %offsets: tensor<64xi32, #linear_warp_free>,
@@ -724,6 +810,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %1 = ttg.async_commit_group
 
     // CHECK: amdg.async_wait {{.*}}num_inst = 1
+    // STAGED: ttg.async_wait {num = 1 : i32}
     %2 = ttg.async_wait {num = 1 : i32}
     tt.return
   }
@@ -739,6 +826,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: warp_free_variable_branch_returns_zero
+  // STAGED-LABEL: warp_free_variable_branch_returns_zero
   tt.func public @warp_free_variable_branch_returns_zero(
       %ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
       %offsets: tensor<64xi32, #linear_warp_free>,
@@ -749,6 +837,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %1 = ttg.async_commit_group
 
     // CHECK: amdg.async_wait {{.*}}num_inst = 0
+    // STAGED: ttg.async_wait {num = 1 : i32}
     %2 = ttg.async_wait {num = 1 : i32}
     tt.return
   }
@@ -765,6 +854,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: global_copy_redundant_warps_gfx1250
+  // STAGED-LABEL: global_copy_redundant_warps_gfx1250
   tt.func public @global_copy_redundant_warps_gfx1250(
       %ptrs: tensor<128x16x!tt.ptr<i8>, #blocked_redundant_warps> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
       %dest0: !ttg.memdesc<128x16xi8, #shared_scales, #smem, mutable>,
@@ -775,6 +865,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     %3 = ttg.async_commit_group
 
     // CHECK: amdg.async_wait {{.*}}num_inst = 1
+    // STAGED: ttg.async_wait {num = 1 : i32}
     %4 = ttg.async_wait {num = 1 : i32}
     tt.return
   }
@@ -789,6 +880,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // CHECK-LABEL: register_zero_bases_not_inflated
+  // STAGED-LABEL: register_zero_bases_not_inflated
   tt.func public @register_zero_bases_not_inflated(
       %ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
       %offsets: tensor<256xi32, #linear_reg_zero>,
@@ -797,6 +889,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %1 = ttg.async_commit_group
     // Register zero bases should not inflate count: 1 instruction
     // CHECK: amdg.async_wait {{.*}}num_inst = 1
+    // STAGED: ttg.async_wait {num = 1 : i32}
     %2 = ttg.async_wait {num = 1 : i32}
     tt.return
   }
@@ -812,6 +905,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_partitioned_shared_waitcnt
+  // STAGED-LABEL: tdm_partitioned_shared_waitcnt
   tt.func public @tdm_partitioned_shared_waitcnt(
     %memDesc: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>,
     %tensorDesc: !tt.tensordesc<128x16xf16>,
@@ -827,9 +921,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
     // Skip second copy (2 instructions) => count = 2
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {{.*}}count = 2
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {{.*}}count = 2
     %w1 = amdg.async_tdm_wait %1 {num = 0 : i32}
     // Nothing in between => count = 0
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {{.*}}count = 0
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {{.*}}count = 0
     %w2 = amdg.async_tdm_wait %2 {num = 0 : i32}
     tt.return
   }
@@ -843,20 +939,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @completion_scope_gather_only(
+  // STAGED-LABEL: @completion_scope_gather_only(
   // SCOPE-LABEL: @completion_scope_gather_only(
+  // STAGED_SCOPE-LABEL: @completion_scope_gather_only(
   tt.func @completion_scope_gather_only(%mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>, %desc: !tt.tensordesc<64x128xf16>, %indices: tensor<64xi32, #idx>, %ptr: tensor<64x128x!tt.ptr<f16>, #copy>) -> tensor<64x128xf16, #copy> {
     %g = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait
+    // STAGED: amdg.async_tdm_intrinsic_wait
     // CHECK-SAME: may_complete_global_writes = false
+    // STAGED-SAME: may_complete_global_writes = false
     %w = amdg.async_tdm_wait %g {num = 0 : i32}
     // SCOPE: amdg.async_tdm_intrinsic_wait
     // SCOPE-SAME: may_complete_global_writes = false
     // SCOPE-NEXT: {{.*}} = tt.load
+    // STAGED_SCOPE: amdg.async_tdm_intrinsic_wait
+    // STAGED_SCOPE-SAME: may_complete_global_writes = false
+    // STAGED_SCOPE-NEXT: {{.*}} = tt.load
     %observed = tt.load %ptr : tensor<64x128x!tt.ptr<f16>, #copy>
     tt.return %observed : tensor<64x128xf16, #copy>
   }
 
   // CHECK-LABEL: @completion_scope_load_loop_store(
+  // STAGED-LABEL: @completion_scope_load_loop_store(
   tt.func @completion_scope_load_loop_store(
       %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
       %desc: !tt.tensordesc<64x128xf16>,
@@ -866,25 +970,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Partial waits in a load-only phase do not require global ordering.
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
     amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     scf.for %i = %c0 to %n step %c1 : i32 {
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
       // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
+      // STAGED: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
       amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     }
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
     amdg.async_tdm_wait {num = 0 : i32}
     amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Stores require All scope until a full wait completes them.
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     // The retired store no longer affects scope, even without a new load.
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
     amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     tt.return
   }
 
   // CHECK-LABEL: @completion_scope_partial_mixed(
+  // STAGED-LABEL: @completion_scope_partial_mixed(
   tt.func @completion_scope_partial_mixed(
       %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
       %desc: !tt.tensordesc<64x128xf16>,
@@ -893,18 +1003,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // A partial wait may leave a store pending, even after later loads.
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32}
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     %load = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Waiting on the load also completes earlier stores in the same queue.
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait %load {num = 0 : i32}
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, may_complete_global_writes = false}
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32, may_complete_global_writes = false}
     amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     tt.return
   }
 
   // CHECK-LABEL: @completion_scope_independent_drains(
+  // STAGED-LABEL: @completion_scope_independent_drains(
   tt.func @completion_scope_independent_drains(
       %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
       %desc: !tt.tensordesc<64x128xf16>,
@@ -915,25 +1029,34 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // A TDM wait neither inherits nor clears ordinary pending stores.
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
     amdg.async_tdm_wait {num = 0 : i32}
     // CHECK: amdg.async_wait {{.*}} {num_inst = 0 : i32
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     ttg.async_wait %storeGroup {num = 0 : i32}
 
     amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     %copy = ttg.async_copy_global_to_local %ptr, %mem : tensor<64x128x!tt.ptr<f16>, #copy> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
     %group = ttg.async_commit_group tokens %copy
-    // The same independence holds with the queues reversed, across a barrier.
+    // The same independence holds with the queues reversed, across a barrier,
+    // for CHECK: its full hardware wait above drained the ordinary store. A
+    // staged ttg.async_wait cannot clear that bit, since it may leave
+    // uncommitted copies and unnamed stages outstanding, so STAGED keeps the
+    // conservative global-write scope here.
     ttg.barrier local
     // CHECK: amdg.async_wait {{.*}}may_complete_global_writes = false
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     ttg.async_wait %group {num = 0 : i32}
     // Draining ordinary copies must not discard the TDM store.
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
 
   // CHECK-LABEL: @completion_scope_branch_join(
+  // STAGED-LABEL: @completion_scope_branch_join(
   tt.func @completion_scope_branch_join(
       %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
       %desc: !tt.tensordesc<64x128xf16>,
@@ -945,14 +1068,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     }
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
 
   // CHECK-LABEL: @completion_scope_for_backedge(
+  // STAGED-LABEL: @completion_scope_for_backedge(
   tt.func @completion_scope_for_backedge(
       %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
       %desc: !tt.tensordesc<64x128xf16>,
@@ -964,15 +1090,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
       // The previous iteration's scatter reaches this wait.
       // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+      // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
       amdg.async_tdm_wait {num = 0 : i32}
       amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     }
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
 
   // CHECK-LABEL: @completion_scope_unsupported_region(
+  // STAGED-LABEL: @completion_scope_unsupported_region(
   tt.func @completion_scope_unsupported_region(
       %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
       %desc: !tt.tensordesc<64x128xf16>,
@@ -982,16 +1111,19 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
     default {
       // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
+      // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       ttg.warp_yield
     }
     partition0() num_warps(4) {
       // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
+      // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       ttg.warp_return
     } : () -> ()
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -1005,20 +1137,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @completion_scope_callee(
+  // STAGED-LABEL: @completion_scope_callee(
   tt.func private @completion_scope_callee(%mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>, %desc: !tt.tensordesc<64x128xf16>, %indices: tensor<64xi32, #idx>, %ptr: tensor<64x128x!tt.ptr<f16>, #copy>) {
     %g = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait
+    // STAGED: amdg.async_tdm_intrinsic_wait
     // CHECK-SAME: {count = 0 : i32, ttg.num_tdm_ops
+    // STAGED-SAME: {count = 0 : i32, ttg.num_tdm_ops
     %tw = amdg.async_tdm_wait %g {num = 0 : i32}
     tt.return
   }
 
   // CHECK-LABEL: @completion_scope_caller(
+  // STAGED-LABEL: @completion_scope_caller(
   tt.func @completion_scope_caller(%mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>, %desc: !tt.tensordesc<64x128xf16>, %indices: tensor<64xi32, #idx>, %ptr: tensor<64x128x!tt.ptr<f16>, #copy>) {
     tt.call @completion_scope_callee(%mem, %desc, %indices, %ptr) : (!ttg.memdesc<64x128xf16, #shared, #smem, mutable>, !tt.tensordesc<64x128xf16>, tensor<64xi32, #idx>, tensor<64x128x!tt.ptr<f16>, #copy>) -> ()
     %c = ttg.async_copy_global_to_local %ptr, %mem : tensor<64x128x!tt.ptr<f16>, #copy> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
     %group = ttg.async_commit_group tokens %c
     // CHECK: amdg.async_wait
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
     // CHECK-SAME: {num_inst = 0 : i32
     %cw = ttg.async_wait %group {num = 0 : i32}
     tt.return
@@ -1036,6 +1173,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_waitcnt_across_region_without_async_ops
+  // STAGED-LABEL: tdm_waitcnt_across_region_without_async_ops
   tt.func public @tdm_waitcnt_across_region_without_async_ops(%memDesc: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %tensorDesc: !tt.tensordesc<128x16xf16>, %x: tensor<128xf32, #blocked>) -> tensor<128xf32, #blocked> {
     %1 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<128x16xf16> -> !ttg.memdesc<128x16xf16, #shared, #smem, mutable>
     %2 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<128x16xf16> -> !ttg.memdesc<128x16xf16, #shared, #smem, mutable>
@@ -1047,6 +1185,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // Wait without a token, as Gluon emits it: one TDM op may stay outstanding
     // => waitcnt 1
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
     %w = amdg.async_tdm_wait {num = 1 : i32}
     tt.return %y : tensor<128xf32, #blocked>
   }
@@ -1063,6 +1202,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_waitcnt_across_region_with_commit_group
+  // STAGED-LABEL: tdm_waitcnt_across_region_with_commit_group
   tt.func public @tdm_waitcnt_across_region_with_commit_group(%memDesc: !ttg.memdesc<128x16xf16, #shared, #smem, mutable>, %tensorDesc: !tt.tensordesc<128x16xf16>, %idx: index) {
     %1 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<128x16xf16> -> !ttg.memdesc<128x16xf16, #shared, #smem, mutable>
     %2 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<128x16xf16> -> !ttg.memdesc<128x16xf16, #shared, #smem, mutable>
@@ -1076,6 +1216,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     }
     // One TDM op may stay outstanding => waitcnt 1
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
     %w = amdg.async_tdm_wait {num = 1 : i32}
     tt.return
   }
@@ -1090,6 +1231,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_waitcnt_one_piece_of_partitioned
+  // STAGED-LABEL: tdm_waitcnt_one_piece_of_partitioned
   tt.func public @tdm_waitcnt_one_piece_of_partitioned(%desc: !tt.tensordesc<1x64x256xui8, #shared>, %desc2: !tt.tensordesc<2x64x256xui8, #shared>) {
     %lds = ttg.local_alloc : () -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable>
     %p0 = ttg.memdesc_subslice %lds[0, 0, 0] : !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
@@ -1097,6 +1239,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     %0 = amdg.async_tdm_copy_global_to_local %desc into %p0 : !tt.tensordesc<1x64x256xui8, #shared> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
     %1 = amdg.async_tdm_copy_global_to_local %desc into %p1 : !tt.tensordesc<1x64x256xui8, #shared> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
     %w0 = amdg.async_tdm_wait %0 {num = 0 : i32}
 
     // A two-row piece of a four-row buffer: still one instruction per load.
@@ -1106,7 +1249,66 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     %2 = amdg.async_tdm_copy_global_to_local %desc2 into %q0 : !tt.tensordesc<2x64x256xui8, #shared> -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable, 4x64x256>
     %3 = amdg.async_tdm_copy_global_to_local %desc2 into %q1 : !tt.tensordesc<2x64x256xui8, #shared> -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable, 4x64x256>
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
+    // STAGED: amdg.async_tdm_intrinsic_wait {{.*}}count = 1
     %w1 = amdg.async_tdm_wait %2 {num = 0 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+// A staged wait can name the tensor stage, or every stage, so its completion
+// scope is not limited to ordinary copies. Knob-off waits count only ordinary
+// instructions and cannot complete a TDM write at all.
+#copy = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#idx = #ttg.slice<{dim = 0, parent = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @completion_scope_staged_tensor_token(
+  // STAGED-LABEL: @completion_scope_staged_tensor_token(
+  tt.func @completion_scope_staged_tensor_token(
+      %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
+      %desc: !tt.tensordesc<64x128xf16>,
+      %indices: tensor<64xi32, #idx>) {
+    %store = amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
+    %group = ttg.async_commit_group tokens %store
+    // The staged wait names the tensor stage, so it may complete the scatter.
+    // CHECK: amdg.async_wait {{.*}}may_complete_global_writes = false
+    // STAGED: ttg.async_wait {{.*}} {may_complete_global_writes = true, num = 0 : i32}
+    ttg.async_wait %group {num = 0 : i32}
+    tt.return
+  }
+
+  // CHECK-LABEL: @completion_scope_staged_all_stages(
+  // STAGED-LABEL: @completion_scope_staged_all_stages(
+  tt.func @completion_scope_staged_all_stages(
+      %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
+      %desc: !tt.tensordesc<64x128xf16>,
+      %indices: tensor<64xi32, #idx>) {
+    amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
+    // Without tokens the staged wait names every stage, tensor included.
+    // CHECK: amdg.async_wait {{.*}}may_complete_global_writes = false
+    // STAGED: ttg.async_wait {may_complete_global_writes = true, num = 0 : i32}
+    ttg.async_wait {num = 0 : i32}
+    tt.return
+  }
+
+  // CHECK-LABEL: @completion_scope_staged_copy_independent(
+  // STAGED-LABEL: @completion_scope_staged_copy_independent(
+  tt.func @completion_scope_staged_copy_independent(
+      %mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
+      %desc: !tt.tensordesc<64x128xf16>,
+      %indices: tensor<64xi32, #idx>,
+      %ptr: tensor<64x128x!tt.ptr<f16>, #copy>) {
+    amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
+    %copy = ttg.async_copy_global_to_local %ptr, %mem : tensor<64x128x!tt.ptr<f16>, #copy> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
+    %group = ttg.async_commit_group tokens %copy
+    // A wait provably naming only ordinary load stages does not inherit the
+    // pending TDM scatter.
+    // CHECK: amdg.async_wait {{.*}}may_complete_global_writes = false
+    // STAGED: ttg.async_wait {{.*}} {num = 0 : i32}
+    ttg.async_wait %group {num = 0 : i32}
     tt.return
   }
 }

@@ -12,13 +12,14 @@
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include <limits>
 
 // Lower async waits to hardware instruction counts and annotate their
-// completion scope for AMD Membar. On asyncmark targets, retain ordinary
-// commit-group waits and let LLVM compute their hardware counts; TDM waits
-// still need lowering.
+// completion scope for AMD Membar. On plain and staged asyncmark targets,
+// retain ordinary commit-group waits and let LLVM compute their hardware
+// counts; TDM waits still need lowering.
 //
 // For instruction-counted waits, token operands take precedence over `num`.
 // Follow each token's definition and count the instructions issued after it,
@@ -78,6 +79,7 @@ class AsyncCompletionAnalysis {
   DenseMap<Operation *, unsigned> waitScopes;
   SmallVector<Operation *> worklist;
   bool unsupported = false;
+  bool stagedAsyncMarks;
 
   // Schedule first visits even with zero bits, and revisit only if state grows.
   // Already queued entries pick up merged state when processed.
@@ -105,13 +107,71 @@ class AsyncCompletionAnalysis {
   }
 
   // Use final hardware counts. An asyncmark wait may leave uncommitted copies
-  // outstanding even with num=0, so it cannot clear the ordinary queue's bit.
+  // outstanding even with num=0, and a staged wait may also name only some
+  // stages, so a ttg.async_wait cannot clear either queue's bit.
   static unsigned getDrainedQueue(Operation *op) {
     if (auto wait = dyn_cast<amdgpu::AsyncWaitOp>(op))
       return wait.getNumInst() == 0 ? CopyGlobalWrite : 0;
     if (auto wait = dyn_cast<amdgpu::AsyncTDMIntrinsicWait>(op))
       return wait.getCount() == 0 ? TDMGlobalWrite : 0;
     return 0;
+  }
+
+  // Queues a staged wait may complete, following the token provenance that
+  // LoadStoreOpToLLVM uses to name the wait's stages. A tokenless or empty
+  // commit/wait, a block argument, a repeated token and any other producer
+  // map to every stage there, so they map to both queues here. In particular
+  // an all-stage or tensor-stage ttg.async_wait can complete TDM global
+  // writes, which the ordinary-queue mask alone would miss. A wait whose
+  // tokens provably come only from ordinary copies, or only from TDM ops,
+  // keeps the independence of the two queues.
+  static unsigned getStagedTokenQueues(Value token, DenseSet<Value> &visited) {
+    constexpr unsigned both = CopyGlobalWrite | TDMGlobalWrite;
+    if (!visited.insert(token).second)
+      return both;
+    Operation *def = token.getDefiningOp();
+    if (!def)
+      return both;
+    if (auto commit = dyn_cast<ttg::AsyncCommitGroupOp>(def)) {
+      if (commit.getInputTokens().empty())
+        return both;
+      unsigned mask = 0;
+      for (Value input : commit.getInputTokens())
+        mask |= getStagedTokenQueues(input, visited);
+      return mask;
+    }
+    if (auto wait = dyn_cast<ttg::AsyncWaitOp>(def)) {
+      if (wait.getAsyncToken().empty())
+        return both;
+      unsigned mask = 0;
+      for (Value input : wait.getAsyncToken())
+        mask |= getStagedTokenQueues(input, visited);
+      return mask;
+    }
+    if (isa<ttg::AsyncCopyGlobalToLocalOp, amdgpu::BufferLoadToLocalOp,
+            amdgpu::AsyncCopyLocalToGlobalOp>(def))
+      return CopyGlobalWrite;
+    if (isa<amdgpu::AsyncTDMCopyGlobalToLocalOp,
+            amdgpu::AsyncTDMFusedCopyGlobalToLocalOp,
+            amdgpu::AsyncTDMCopyLocalToGlobalOp, amdgpu::AsyncTDMScatterOp,
+            amdgpu::AsyncTDMGatherOp>(def))
+      return TDMGlobalWrite;
+    return both;
+  }
+
+  unsigned getWaitQueues(Operation *op) const {
+    if (isa<amdgpu::AsyncTDMWait, amdgpu::AsyncTDMIntrinsicWait>(op))
+      return TDMGlobalWrite;
+    auto wait = dyn_cast<ttg::AsyncWaitOp>(op);
+    if (!stagedAsyncMarks || !wait)
+      return CopyGlobalWrite;
+    if (wait.getAsyncToken().empty())
+      return CopyGlobalWrite | TDMGlobalWrite;
+    DenseSet<Value> visited;
+    unsigned mask = 0;
+    for (Value token : wait.getAsyncToken())
+      mask |= getStagedTokenQueues(token, visited);
+    return mask;
   }
 
   // Follow existing block successors or return to the enclosing structured op.
@@ -182,6 +242,9 @@ class AsyncCompletionAnalysis {
   }
 
 public:
+  explicit AsyncCompletionAnalysis(bool stagedAsyncMarks)
+      : stagedAsyncMarks(stagedAsyncMarks) {}
+
   // Finish the forward fixed point before annotating waits. Unvisited waits,
   // unsupported regions and unknown entry state retain All scope.
   void annotate(FunctionOpInterface function, bool unknownEntry) {
@@ -199,10 +262,7 @@ public:
     function.walk([&](ttg::MemWaitOpInterface wait) {
       Operation *op = wait.getOperation();
       auto found = waitScopes.find(op);
-      unsigned mask =
-          isa<amdgpu::AsyncTDMWait, amdgpu::AsyncTDMIntrinsicWait>(op)
-              ? TDMGlobalWrite
-              : CopyGlobalWrite;
+      unsigned mask = getWaitQueues(op);
       bool mayWrite = unsupported || unknownEntry ||
                       found == waitScopes.end() || (found->second & mask);
       setMayCompleteGlobalWrites(wait, mayWrite);
@@ -229,7 +289,7 @@ static void annotateCompletionScopes(ModuleOp module,
           .wasInterrupted();
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (auto function = dyn_cast<FunctionOpInterface>(op)) {
-      AsyncCompletionAnalysis analysis;
+      AsyncCompletionAnalysis analysis(targetFeatures.useStagedAsyncMarks());
       analysis.annotate(function,
                         hasCalls || hasAsyncToken(function.getArgumentTypes()));
       return WalkResult::skip();
@@ -645,12 +705,17 @@ struct TritonAMDGPUUpdateAsyncWaitCountPass
 
     ModuleOp m = getOperation();
 
-    // With asyncmark/wait_asyncmark, LLVM handles vmcnt computation —
-    // Triton no longer needs to walk the IR and count outstanding async
-    // intrinsics. Preserve ttg.async_wait and its commit-group count for
-    // lowering to wait_asyncmark later; scope annotation still runs below.
-    if (!targetFeatures.useAsyncMarks()) {
-      // CDNA5 (and future arches without asyncmark) use instruction counting.
+    // With plain or staged asyncmark/wait_asyncmark, LLVM handles the
+    // hardware count computation: Triton no longer needs to walk the IR and
+    // count outstanding ordinary async intrinsics, so the redundant-warp and
+    // partition-padding counts below only matter when staged marks are off.
+    // Preserve ttg.async_wait and its commit-group count for lowering to
+    // wait_asyncmark later. TDM wait lowering and completion-scope
+    // annotation still run below on every target.
+    if (!targetFeatures.useAsyncMarks() &&
+        !targetFeatures.useStagedAsyncMarks()) {
+      // Arches without asyncmark, and CDNA5 with staged marks disabled, use
+      // instruction counting.
       SmallVector<ttg::AsyncWaitOp> waitOps;
       getOperation()->walk(
           [&](ttg::AsyncWaitOp waitOp) { waitOps.push_back(waitOp); });
