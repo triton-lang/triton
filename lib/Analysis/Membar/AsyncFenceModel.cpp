@@ -8,8 +8,6 @@
 namespace mlir::triton::membar {
 namespace {
 
-constexpr unsigned proxyScopes = coverage(SyncKind::ClusterProxyFence);
-
 using FenceCFG = MembarCFG<AsyncFenceFacts>;
 
 bool mayObserveBarrier(const Node<AsyncFenceFacts> &node,
@@ -18,18 +16,6 @@ bool mayObserveBarrier(const Node<AsyncFenceFacts> &node,
          llvm::any_of(barriers, [&](const auto *barrier) {
            return mayOverlap(barrier, node.effects.completionBarrier);
          });
-}
-
-// A cluster fence covers both windows. A CTA fence covers a peer generic
-// access once the owner has acquired it.
-unsigned applyFixed(unsigned state, unsigned sync) {
-  if (sync & bit(SyncKind::ClusterProxyFence))
-    return 0;
-  if (!(state & bit(SyncKind::ClusterBarrier)))
-    state &= ~(sync & bit(SyncKind::CTAProxyFence));
-  if (sync & bit(SyncKind::ClusterBarrier))
-    state &= ~bit(SyncKind::ClusterBarrier);
-  return state & proxyScopes ? state : 0;
 }
 
 } // namespace
@@ -41,9 +27,9 @@ void AsyncFenceModel::describeThreadPredicate(Node<AsyncFenceFacts> &node,
   block.walk([&](Operation *op) {
     Node<Facts> nested{.op = op};
     describe(nested);
-    assert(nested.effects.proxy == gpu::SharedKind::Generic &&
+    assert(nested.effects.async.empty() &&
            "unexpected async payload in compiler-generated thread guard");
-    llvm::append_range(node.effects.accesses, nested.effects.accesses);
+    llvm::append_range(node.effects.generic, nested.effects.generic);
   });
 }
 
@@ -71,21 +57,19 @@ bool AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
   for (const MemoryAccess &access : getMemoryAccesses(op)) {
     if (!access.isShared() || access.isShared(gpu::SharedKind::Barrier))
       continue;
-    assert((facts.accesses.empty() || facts.proxy == *access.sharedKind) &&
-           "mixed shared payload proxies");
-    facts.proxy = *access.sharedKind;
-    facts.accesses.push_back(getSharedAccess(op, access));
+    auto &payload =
+        access.isShared(gpu::SharedKind::Async) ? facts.async : facts.generic;
+    payload.push_back(getSharedAccess(op, access));
   }
   if (op->hasAttr("allocation.size")) {
-    assert(facts.proxy == gpu::SharedKind::Generic &&
-           "async proxy operation with generic scratch");
     auto *scratch = getScratchFootprint(op);
     // Each CTA writes its own scratch. A distributed layout can read a peer's.
-    facts.accesses.push_back({scratch, /*isWrite=*/true});
+    facts.generic.push_back({scratch, /*isWrite=*/true});
     if (hasCrossCTAScratch(op))
-      facts.accesses.push_back({scratch, /*isWrite=*/false, /*crossCTA=*/true});
+      facts.generic.push_back({scratch, /*isWrite=*/false, /*crossCTA=*/true});
   }
-  return !facts.accesses.empty() || usesCompletionBarrier ||
+  return !facts.generic.empty() || !facts.async.empty() ||
+         usesCompletionBarrier ||
          isa<gpu::AsyncCommitGroupOp, gpu::AsyncWaitOp>(op);
 }
 
@@ -103,9 +87,9 @@ static void recordCompletedWrites(FenceCFG &cfg) {
     // st.async names its barrier. A cp.async may signal any copy barrier.
     auto barriers = copy ? copyBarriers.getArrayRef()
                          : ArrayRef(producer.effects.completionBarrier);
-    const SharedAccess &write = producer.effects.accesses.front();
+    const SharedAccess &write = producer.effects.generic.front();
     walkEdges(
-        cfg, producer, /*committed=*/false,
+        cfg, producer, /*committed=*/0u,
         [&](unsigned point, bool committed,
             bool canExitWorker) -> std::optional<unsigned> {
           auto &node = cfg.nodes[point];
@@ -119,8 +103,8 @@ static void recordCompletedWrites(FenceCFG &cfg) {
           bool roleExit =
               !inherited && isa<gpu::WarpYieldOp, gpu::WarpReturnOp>(node.op);
           if ((groupWait || roleExit || mayObserveBarrier(node, barriers)) &&
-              !llvm::is_contained(node.effects.accesses, write))
-            node.effects.accesses.push_back(write);
+              !llvm::is_contained(node.effects.generic, write))
+            node.effects.generic.push_back(write);
           if (groupWait && !inherited && wait.getNum() == 0)
             return std::nullopt;
           return committed || (copy && isa<gpu::AsyncCommitGroupOp>(node.op));
@@ -130,37 +114,24 @@ static void recordCompletedWrites(FenceCFG &cfg) {
 
 SmallVector<Demand> AsyncFenceModel::discoverDemands(FenceCFG &cfg) {
   recordCompletedWrites(cfg);
-  unsigned scopes = numCTAs == 1 ? bit(SyncKind::CTAProxyFence) : proxyScopes;
+  // Observing async-proxy completion already orders subsequent generic
+  // accesses. Only the generic -> async direction needs an explicit fence.
   SmallVector<Demand> demands;
-  for (unsigned source = 0; source < cfg.nodes.size(); ++source) {
-    const auto &producer = cfg.nodes[source];
-    if (producer.effects.proxy != gpu::SharedKind::Generic)
-      continue;
-    for (const SharedAccess &access : producer.effects.accesses) {
-      unsigned state =
-          scopes | (access.crossCTA ? bit(SyncKind::ClusterBarrier) : 0);
-      walkEdges(
-          cfg, producer, state,
-          [&](unsigned sink, unsigned live, bool) -> std::optional<unsigned> {
-            const auto &in = cfg.nodes[sink].effects;
-            if (in.proxy == gpu::SharedKind::Async)
-              for (const SharedAccess &other : in.accesses) {
-                SyncKind need = other.crossCTA ? SyncKind::ClusterProxyFence
-                                               : SyncKind::CTAProxyFence;
-                if ((live & bit(need)) && (access.isWrite || other.isWrite) &&
-                    mayOverlap(access.footprint, other.footprint)) {
-                  Path path = !other.crossCTA && access.crossCTA
-                                  ? Path::ClusterThenProxy
-                                  : Path::Any;
-                  demands.push_back({source, sink, need, path});
-                  break;
-                }
-              }
-            return live;
-          },
-          applyFixed);
-    }
-  }
+  for (auto [sink, consumer] : llvm::enumerate(cfg.nodes))
+    for (const auto &async : consumer.effects.async)
+      for (auto [source, producer] : llvm::enumerate(cfg.nodes))
+        for (const auto &generic : producer.effects.generic) {
+          if (!generic.conflicts(async))
+            continue;
+          // The async operand selects the address window. A CTA fence
+          // covers peer accesses only after the owner acquires them.
+          SyncKind fence = async.crossCTA ? SyncKind::ClusterProxyFence
+                                          : SyncKind::CTAProxyFence;
+          Path path = generic.crossCTA && !async.crossCTA
+                          ? Path::ClusterThenProxy
+                          : Path::Any;
+          demands.push_back({unsigned(source), unsigned(sink), fence, path});
+        }
   coalesceDemands(demands);
   return demands;
 }

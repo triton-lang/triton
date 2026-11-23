@@ -92,7 +92,7 @@ LogicalResult placeAcrossRoles(const CallGraph<T> &calls, Model &model,
 } // namespace
 
 LogicalResult placeProxyFences(ModuleOp module, BufferRegionAnalysis &regions) {
-  AsyncFenceModel model(regions, gpu::TritonGPUDialect::getNumCTAs(module));
+  AsyncFenceModel model(regions);
   return placeAcrossRoles(
       CallGraph<int>(module), model,
       {SyncKind::ClusterProxyFence, SyncKind::CTAProxyFence});
