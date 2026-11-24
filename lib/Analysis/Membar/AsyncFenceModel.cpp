@@ -45,6 +45,9 @@ void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
   }
   fixed = FixedSync::fromStages(nvidia_gpu::getClusterBarrierStages(op),
                                 bit(SyncKind::ClusterBarrier));
+  auto getFootprint = [&](Value value) {
+    return regions.getKernelFootprint(regions.getFootprint(value));
+  };
   if (isa<gpu::AsyncCopyGlobalToLocalOp>(op))
     facts.event = Event::Copy;
   else if (isa<gpu::AsyncCommitGroupOp>(op))
@@ -67,10 +70,11 @@ void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
       continue;
     auto &payload =
         access.isShared(gpu::SharedKind::Async) ? facts.async : facts.generic;
-    payload.push_back(getSharedAccess(op, access));
+    payload.push_back(
+        {getFootprint(access.value), access.isWrite, mayCrossCTA(op, access)});
   }
   if (op->hasAttr("allocation.size")) {
-    auto *scratch = getScratchFootprint(op);
+    auto *scratch = regions.getKernelFootprint(regions.getScratchFootprint(op));
     // Each CTA writes its own scratch. A distributed layout can read a peer's.
     facts.generic.push_back({scratch, /*isWrite=*/true});
     if (fixed.inside)
@@ -91,7 +95,7 @@ static void recordCompletedWrites(FenceCFG &cfg) {
     // st.async names its barrier. A cp.async may signal any copy barrier.
     auto barriers = copy ? copyBarriers.getArrayRef()
                          : ArrayRef(producer.effects.completionBarrier);
-    const SharedAccess &write = producer.effects.generic.front();
+    const auto &write = producer.effects.generic.front();
     walkEdges(
         cfg, producer, /*committed=*/0u,
         [&](unsigned point, bool committed, bool) -> std::optional<unsigned> {

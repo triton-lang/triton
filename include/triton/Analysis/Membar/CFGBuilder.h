@@ -142,9 +142,8 @@ template <typename Facts> struct MembarCFG {
 class MembarModel {
 public:
   using Facts = OpModel;
-  MembarModel(std::map<Operation *, SMemModel> &models,
-              BufferRegionAnalysis &regions, TMemModel *tmem)
-      : models(models), regions(regions), tmem(tmem) {}
+  MembarModel(ModuleAllocation &allocation, BufferRegionAnalysis &regions,
+              SMemModel::Mode mode, TMemModel *tmem = nullptr);
 
   const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
 
@@ -156,9 +155,10 @@ public:
   void describeThreadPredicate(Node<Facts> &node, Block &block);
 
 private:
-  std::map<Operation *, SMemModel> &models;
+  std::map<Operation *, SMemModel> models;
   BufferRegionAnalysis &regions;
   TMemModel *tmem;
+  bool cluster;
 };
 
 template <typename Model> class MembarCFGBuilder {

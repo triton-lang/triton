@@ -2,7 +2,6 @@
 #include "triton/Analysis/CallGraph.h"
 #include "triton/Analysis/Membar/AsyncFenceModel.h"
 #include "triton/Analysis/Membar/CFGBuilder.h"
-#include "triton/Analysis/Membar/ClusterBarrierModel.h"
 #include "triton/Analysis/Membar/Dependencies.h"
 #include "triton/Analysis/Membar/Solver.h"
 #include "triton/Analysis/Membar/TmemModel.h"
@@ -10,8 +9,6 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/Support/Debug.h"
-
-#include <map>
 
 #define DEBUG_TYPE "membar-placement"
 
@@ -75,15 +72,14 @@ placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
   return std::move(cut->sites);
 }
 
-template <typename T, typename Model>
+template <typename T, typename Model, typename Discover>
 LogicalResult placeAcrossRoles(const CallGraph<T> &calls, Model &model,
-                               ArrayRef<SyncKind> actions) {
+                               Discover discover, ArrayRef<SyncKind> actions) {
   MembarCFGBuilder builder(model, calls.getModuleOp());
   for (auto function : calls.getRoots()) {
     auto cfg =
         builder.build(function.getFunctionBody(), /*expandWarpRoles=*/true);
-    if (failed(
-            placeRequired(function, cfg, model.discoverDemands(cfg), actions)))
+    if (failed(placeRequired(function, cfg, discover(cfg), actions)))
       return failure();
   }
   return success();
@@ -94,7 +90,7 @@ LogicalResult placeAcrossRoles(const CallGraph<T> &calls, Model &model,
 LogicalResult placeProxyFences(ModuleOp module, BufferRegionAnalysis &regions) {
   AsyncFenceModel model(regions);
   return placeAcrossRoles(
-      CallGraph<int>(module), model,
+      CallGraph<int>(module), model, AsyncFenceModel::discoverDemands,
       {SyncKind::ClusterProxyFence, SyncKind::CTAProxyFence});
 }
 
@@ -114,9 +110,9 @@ LogicalResult placeClusterBarriers(ModuleAllocation &allocation,
         nvidia_gpu::ClusterBarrierOp::create(builder, ret.getLoc());
       }
     });
-  ClusterBarrierModel model(regions);
+  MembarModel model(allocation, regions, SMemModel::Mode::Cluster);
   return placeAcrossRoles(
-      allocation, model,
+      allocation, model, discoverClusterDemands,
       {SyncKind::ClusterBarrier, SyncKind::ClusterFenceMbarInit});
 }
 
@@ -132,13 +128,8 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
   auto sharedMode = mode == PlacementMode::TensorMemory
                         ? SMemModel::Mode::SynchronizationOnly
                         : SMemModel::Mode::AllEffects;
-  // Graph accesses borrow index expressions from the issuing function.
-  std::map<Operation *, SMemModel> models;
-  for (auto function : module.getOps<FunctionOpInterface>())
-    models.try_emplace(function, *moduleAllocation.getFuncData(function),
-                       regions, sharedMode);
-
-  MembarModel model(models, regions, tmem ? &*tmem : nullptr);
+  MembarModel model(moduleAllocation, regions, sharedMode,
+                    tmem ? &*tmem : nullptr);
   MembarCFGBuilder builder(model, module);
   for (auto function : moduleAllocation.getRoots()) {
     // Callee footprints are in kernel coordinates.

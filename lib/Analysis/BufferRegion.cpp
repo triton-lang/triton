@@ -594,7 +594,8 @@ LogicalResult BufferRegionAnalysis::initialize(Operation *top) {
 }
 
 bool mayOverlap(const BufferRegionFootprint *lhs,
-                const BufferRegionFootprint *rhs, AllocationOrigin origin) {
+                const BufferRegionFootprint *rhs, AllocationOrigin origin,
+                Operation *lhsAllocation) {
   if (!lhs || !rhs || !lhs->memorySpace || !rhs->memorySpace)
     return true;
   if (lhs->memorySpace != rhs->memorySpace)
@@ -605,6 +606,8 @@ bool mayOverlap(const BufferRegionFootprint *lhs,
       right.kind != RegionInfo::Kind::Exact || right.views.empty())
     return true;
   return llvm::any_of(left.views, [&](const BufferRegionView &a) {
+    if (lhsAllocation && a.allocation != lhsAllocation)
+      return false;
     return llvm::any_of(right.views, [&](const BufferRegionView &b) {
       bool sameFrame =
           a.allocationFrame && a.allocationFrame == b.allocationFrame;

@@ -42,8 +42,6 @@
 #include <compare>
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <optional>
 
 namespace mlir {
 
@@ -64,7 +62,9 @@ struct ThreadEffects {
     SharedCompletion = 1 << 3, // May overlap independent global reads.
     FullCompletion = 1 << 4,   // Must also finish before reads and kernel exit.
     Completions = SharedCompletion | FullCompletion,
-    PeerWait = 1 << 5, // A peer notification can advance the counter phase.
+    PeerWait = 1 << 5,   // A peer notification can advance the counter phase.
+    PeerInit = 1 << 6,   // Publish the hardware counter before a peer signal.
+    ShadowInit = 1 << 7, // Publish GSan's global shadow before a peer arrival.
   };
 
   // Effects left pending when the operation exits.
@@ -103,6 +103,9 @@ struct SMemAccess {
   // Exposed to predecessors and successors respectively. An internal
   // rendezvous separates the first scratch write from the final read.
   Kind entry, exit;
+  // Scratch can be local at entry and read by peers at exit.
+  bool entryCrossCTA = false;
+  bool exitCrossCTA = false;
   // A transfer can signal a counter and access a separate payload.
   bool isMBarrier = false;
   // Only the backend barrier filter should inspect this operation.
@@ -117,7 +120,9 @@ struct SMemAccess {
 
   // The caller supplies physical storage in its own coordinate system.
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
-                                   BufferIndexAnalysis &indices);
+                                   RelativeAddress relative);
+  bool hasStorageHazard(const SMemAccess &sink, AllocationOrigin origin,
+                        Operation *sourceAllocation = nullptr) const;
   Conflict conflict(const SMemAccess &sink, const MembarFilterFn &filter,
                     Allocation &allocation) const;
   auto operator<=>(const SMemAccess &) const = default;
@@ -131,49 +136,24 @@ struct SMemData {
   // to observe.
   ThreadEffects threads;
 
+  // Keep even uninitialized local_alloc nodes to detect new lifetimes.
+  bool allocates = false;
+  // GSan publishes the matching counter's global shadow.
+  const BufferRegionFootprint *shadowCounter = nullptr;
+
   void merge(const SMemData &other);
   Conflict conflict(const SMemData &sink, const MembarFilterFn &filter,
                     Allocation &allocation) const;
   bool operator==(const SMemData &) const = default;
 };
 
-// Proxy and cluster placement need the physical footprint and CTA routing.
-struct SharedAccess {
-  const BufferRegionFootprint *footprint;
-  bool isWrite;
-  bool crossCTA = false;
-
-  bool conflicts(const SharedAccess &other,
-                 AllocationOrigin origin = AllocationOrigin::Any) const {
-    return (isWrite || other.isWrite) &&
-           mayOverlap(footprint, other.footprint, origin);
-  }
-  bool operator==(const SharedAccess &) const = default;
-};
-
-/// Physical shared accesses in kernel coordinates for whole-function placement.
-class SharedAccessModel {
-public:
-  explicit SharedAccessModel(BufferRegionAnalysis &regions)
-      : regions(regions) {}
-  const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
-
-protected:
-  SharedAccess getSharedAccess(Operation *op, const MemoryAccess &access);
-  const BufferRegionFootprint *getFootprint(Value value);
-  const BufferRegionFootprint *getScratchFootprint(Operation *op);
-
-private:
-  BufferRegionAnalysis &regions;
-  std::map<Operation *, BufferIndexAnalysis> indices;
-};
-
+bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {
 public:
-  enum class Mode { AllEffects, SynchronizationOnly };
+  enum class Mode { AllEffects, SynchronizationOnly, Cluster };
 
   SMemModel(Allocation &allocation, BufferRegionAnalysis &regions, Mode mode)
       : allocation(allocation), regions(regions), mode(mode),
@@ -191,7 +171,6 @@ public:
 private:
   bool isRegionLocal(Value value);
   bool mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses);
-  std::optional<ThreadEffects> getCompletion(Operation *op);
   ThreadEffects getThreadEffects(Operation *op, bool hasScratch,
                                  ArrayRef<MemoryAccess> accesses);
 
