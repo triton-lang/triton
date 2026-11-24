@@ -177,7 +177,7 @@ bool hasRegionLocalUses(Value root);
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {
 public:
-  enum class Mode { Role, FunctionSummary, SynchronizationOnly };
+  enum class Mode { AllEffects, SynchronizationOnly };
 
   SMemModel(Allocation &allocation, BufferRegionAnalysis &regions, Mode mode,
             CompletionScopeFn completionScope = nullptr)
@@ -186,7 +186,7 @@ public:
         bufferIndexAnalysis(
             cast<FunctionOpInterface>(allocation.getOperation())) {}
 
-  /// Describe the ordering requirements and fixed barriers of one operation.
+  /// Describe one operation with each footprint in its allocation frame.
   /// SynchronizationOnly records fixed barriers, including scratch rendezvous.
   SMemData describe(Operation *op, FixedSync &fixed,
                     ArrayRef<MemoryAccess> accesses);
@@ -203,8 +203,7 @@ private:
   // Scratch belongs to the function. Descriptor footprints are module-wide.
   Allocation &allocation;
   BufferRegionAnalysis &regions;
-  // A role shares thread identities and kernel coordinates across calls.
-  // AMD function summaries translate storage at each call site.
+  // Standalone TMEM placement only needs the fixed synchronization stages.
   Mode mode;
   // AMD refines a wait's scope when assigning hardware wait counts.
   CompletionScopeFn completionScope;

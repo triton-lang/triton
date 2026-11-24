@@ -144,6 +144,10 @@ std::optional<OpModel> MembarModel::describe(Operation *op, FixedSync &fixed,
 
   auto accesses = getMemoryAccesses(op);
   effects.shared = models.at(function).describe(op, fixed, accesses);
+  // A role graph compares accesses across calls, including callee scratch.
+  // Express every possible allocation origin in kernel coordinates.
+  for (auto &access : effects.shared.accesses)
+    access.footprint = regions.getKernelFootprint(access.footprint);
   // Retain the notification mode even in synchronization-only placement.
   if (auto barrier = dyn_cast<ttg::MBarrierOpInterface>(op);
       barrier && barrier.isPerWarp())

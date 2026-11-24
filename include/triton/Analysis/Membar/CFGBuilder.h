@@ -153,8 +153,9 @@ template <typename Facts> struct MembarCFG {
 class MembarModel {
 public:
   using Facts = OpModel;
-  MembarModel(std::map<Operation *, SMemModel> &models, TMemModel *tmem)
-      : models(models), tmem(tmem) {}
+  MembarModel(std::map<Operation *, SMemModel> &models,
+              BufferRegionAnalysis &regions, TMemModel *tmem)
+      : models(models), regions(regions), tmem(tmem) {}
 
   const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
   std::optional<Facts> describe(Operation *op, FixedSync &fixed,
@@ -162,6 +163,7 @@ public:
 
 private:
   std::map<Operation *, SMemModel> &models;
+  BufferRegionAnalysis &regions;
   TMemModel *tmem;
 };
 

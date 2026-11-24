@@ -133,14 +133,14 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
 
   auto sharedMode = mode == PlacementMode::TensorMemory
                         ? SMemModel::Mode::SynchronizationOnly
-                        : SMemModel::Mode::Role;
+                        : SMemModel::Mode::AllEffects;
   // Graph accesses borrow index expressions from the issuing function.
   std::map<Operation *, SMemModel> models;
   for (auto function : module.getOps<FunctionOpInterface>())
     models.try_emplace(function, *moduleAllocation.getFuncData(function),
                        regions, sharedMode, completionScope);
 
-  MembarModel model(models, tmemModel);
+  MembarModel model(models, regions, tmemModel);
   MembarCFGBuilder builder(model, module);
   for (auto function : moduleAllocation.getRoots()) {
     // Callee footprints are in kernel coordinates.

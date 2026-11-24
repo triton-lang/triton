@@ -453,9 +453,6 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
         {.entry = SMemAccess::Write,
          .exit = fixed.inside ? SMemAccess::Read : SMemAccess::Write,
          .footprint = regions.getScratchFootprint(op)});
-  if (mode == Mode::Role)
-    for (auto &access : data.accesses)
-      access.footprint = regions.getKernelFootprint(access.footprint);
   return data;
 }
 

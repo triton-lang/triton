@@ -1,7 +1,7 @@
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar | FileCheck %s
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar -test-print-membar | FileCheck %s
-// RUN: triton-opt %s -split-input-file -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-SCF
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-CF
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar | FileCheck %s --check-prefixes=CHECK,COMMON
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar -test-print-membar | FileCheck %s --check-prefixes=CHECK,COMMON
+// RUN: triton-opt %s -split-input-file -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-SCF,COMMON
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-CF,COMMON
 
 #AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #A_SHARED = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 4, order = [1, 0]}>
@@ -656,11 +656,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 
   // The callee writes only the second slot in the caller's frame.
   // Its entry is disjoint from the first store. Its exit conflicts with the gather.
-  // FLOW-LABEL: @caller_owned_slots
-  // FLOW: ttg.local_store
-  // FLOW-NEXT: tt.call @write_slot
-  // FLOW-NEXT: ttg.barrier local
-  // FLOW-NEXT: {{.*}} = ttg.local_gather
+  // COMMON-LABEL: @caller_owned_slots
+  // COMMON: ttg.local_store
+  // COMMON-NEXT: tt.call @write_slot
+  // COMMON-NEXT: ttg.barrier local
+  // COMMON-NEXT: {{.*}} = ttg.local_gather
   tt.func @caller_owned_slots(%input: !values, %indices: !values) -> (!values, !values) {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32

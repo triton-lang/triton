@@ -93,8 +93,7 @@ public:
                  triton::BufferRegionAnalysis &regions,
                  CompletionScopeFn completionScope = nullptr)
       : allocation(allocation), regions(regions), filter(std::move(filter)),
-        shared(allocation, regions,
-               triton::membar::SMemModel::Mode::FunctionSummary,
+        shared(allocation, regions, triton::membar::SMemModel::Mode::AllEffects,
                completionScope) {}
 
 private:
