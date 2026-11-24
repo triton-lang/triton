@@ -131,14 +131,10 @@ static TMemData::Boundary getTMemBoundary(Operation *op) {
   // Assumptions do not publish pending TMEM accesses.
   if (isa<LLVM::AssumeOp>(op))
     return Boundary::None;
-  // An acquire does not publish earlier TMEM accesses. Keep them pending.
-  if (isa<WaitBarrierOp>(op))
+  // Keep transfers pending across warp and CTA barriers, mbarrier waits,
+  // and counter initialization or invalidation.
+  if (isa<gpu::BarrierOp, WaitBarrierOp, InitBarrierOp, InvalBarrierOp>(op))
     return Boundary::None;
-  // Defer completion at CTA barriers until a hazard or boundary needs it.
-  // Complete each warp's accesses before its rendezvous, retaining
-  // dependencies on other warps for later hazards and publications.
-  if (auto barrier = dyn_cast<gpu::BarrierOp>(op))
-    return barrier.isWarp() ? Boundary::WaitAll : Boundary::None;
   // Roles have separate CFGs. Complete transfers before launch and join.
   if (isa<gpu::WarpSpecializeOp, gpu::WarpYieldOp, gpu::WarpReturnOp>(op))
     return Boundary::WaitAll;
@@ -149,12 +145,9 @@ static TMemData::Boundary getTMemBoundary(Operation *op) {
     if (atomic.getMemSemantic() == MemSemantic::RELEASE ||
         atomic.getMemSemantic() == MemSemantic::ACQUIRE_RELEASE)
       return Boundary::WaitNonLocal;
-  if (auto barrier = dyn_cast<gpu::MBarrierOpInterface>(op)) {
-    if (isa<InitBarrierOp, InvalBarrierOp>(op))
-      return Boundary::WaitAll;
+  if (auto barrier = dyn_cast<gpu::MBarrierOpInterface>(op))
     return barrier.getBarriers().empty() ? Boundary::None
                                          : Boundary::WaitNonLocal;
-  }
   // Global loads and prefetches do not publish earlier TMEM accesses.
   if (isa<triton::LoadOp, PrefetchBulkOp>(op))
     return Boundary::None;

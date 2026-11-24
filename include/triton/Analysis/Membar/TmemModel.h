@@ -43,6 +43,7 @@ struct TMemData {
   enum class Boundary : uint8_t {
     None,
     // Each warp waits for all its pending native TMEM loads and stores.
+    // This assumes the next op provides bar.sync or stronger synchronization.
     WaitAll,
     // Order accesses that may cross regions before signaling peers.
     WaitNonLocal,

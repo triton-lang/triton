@@ -152,12 +152,8 @@ void MembarModel::describe(Node<Facts> &node) {
   if (auto barrier = dyn_cast<ttg::MBarrierOpInterface>(op);
       barrier && barrier.isPerWarp())
     effects.arrivalMode = ArrivalMode::PerWarp;
-  if (tmem) {
+  if (tmem)
     effects.tensor = tmem->describe(op, fixed, accesses);
-    // Native transfers already order their own publication.
-    if (effects.tensor.isTransfer())
-      effects.shared.threads.pending = 0;
-  }
 }
 
 template <typename Model>
