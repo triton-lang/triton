@@ -2237,8 +2237,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
 // -----
 
 #rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#cols = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
 #replica = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32, CGALayout = [[0, 0]]}>
 !rows = tensor<32x32xf32, #rows>
+!cols = tensor<32x32xf32, #cols>
 !tile = !ttg.memdesc<32x32xf32, #replica, #ttg.shared_memory, mutable>
 !desc = !tt.tensordesc<32x32xf32, #replica>
 
@@ -2285,6 +2287,24 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
+  }
+
+  // Converting row shards to column shards acquires the peer store. The
+  // owning CTA then publishes the acquired replica to its local TMA reader.
+  // CHECK-LABEL: @peer_store_to_tma_across_conversion
+  // CHECK: ttg.local_store
+  // CHECK-NEXT: {{.*}} = ttg.convert_layout
+  // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
+  // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+  tt.func @peer_store_to_tma_across_conversion(%value: !rows, %out: !desc) -> !cols {
+    %c0 = arith.constant 0 : i32
+    %tile = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !tile
+    ttg.local_store %value, %tile : !rows -> !tile
+    %cols = ttg.convert_layout %value {allocation.offset = 4096 : i32, allocation.size = 2048 : i32} : !rows -> !cols
+    ttng.fence_async_shared {bCluster = false}
+    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
+    ttng.async_tma_store_wait {pendings = 0 : i32}
+    tt.return %cols : !cols
   }
 
   tt.func private @local_proxy_fence() {

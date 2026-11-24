@@ -330,13 +330,20 @@ TEST(MembarCut, CTAFenceAfterClusterAcquire) {
       cfg, demand,
       [](const llvm::BitVector &s) { return s[2] || s[4] || s[6]; }, fences);
 
-  cfg.nodes[2].fixed.after = bit(SyncKind::ClusterBarrier);
-  checkPlacements(
-      cfg, demand,
-      [](const llvm::BitVector &s) {
-        return s[2] || s[4] || s[6] || s[7]; // Cluster at 1/2/3 or CTA at 3.
-      },
-      fences);
+  const unsigned acquire = bit(SyncKind::ClusterBarrier);
+  // Peer scratch reads begin after the producer's internal rendezvous.
+  cfg.nodes[0].fixed.inside = acquire;
+  for (auto fixed : {FixedSync{.before = acquire}, FixedSync{.inside = acquire},
+                     FixedSync{.after = acquire}}) {
+    cfg.nodes[2].fixed = fixed;
+    checkPlacements(
+        cfg, demand,
+        [](const llvm::BitVector &s) {
+          // Cluster at 1/2/3 or CTA at 3.
+          return s[2] || s[4] || s[6] || s[7];
+        },
+        fences);
+  }
 
   auto alreadyCovered = [](const llvm::BitVector &) { return true; };
   cfg.nodes[1].fixed.after = coverage(SyncKind::ClusterProxyFence);

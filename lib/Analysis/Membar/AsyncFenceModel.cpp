@@ -42,11 +42,8 @@ bool AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
                                                : SyncKind::CTAProxyFence);
     return true;
   }
-  if (auto barrier = dyn_cast<nvidia_gpu::ClusterBarrierOp>(op)) {
-    if (!barrier.getRelaxed())
-      fixed.after = bit(SyncKind::ClusterBarrier);
-    return fixed != FixedSync{};
-  }
+  fixed = FixedSync::fromStages(nvidia_gpu::getClusterBarrierStages(op),
+                                bit(SyncKind::ClusterBarrier));
   bool usesCompletionBarrier =
       isa<nvidia_gpu::AsyncSharedStoreOp, nvidia_gpu::AsyncCopyMbarrierArriveOp,
           nvidia_gpu::WaitBarrierOp>(op);
@@ -65,11 +62,11 @@ bool AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
     auto *scratch = getScratchFootprint(op);
     // Each CTA writes its own scratch. A distributed layout can read a peer's.
     facts.generic.push_back({scratch, /*isWrite=*/true});
-    if (hasCrossCTAScratch(op))
+    if (fixed.inside)
       facts.generic.push_back({scratch, /*isWrite=*/false, /*crossCTA=*/true});
   }
-  return !facts.generic.empty() || !facts.async.empty() ||
-         usesCompletionBarrier ||
+  return fixed != FixedSync{} || !facts.generic.empty() ||
+         !facts.async.empty() || usesCompletionBarrier ||
          isa<gpu::AsyncCommitGroupOp, gpu::AsyncWaitOp>(op);
 }
 
