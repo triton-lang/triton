@@ -1420,9 +1420,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 
-  // A distinct worker-visible allocation reuses the pool's first two columns.
+  // A separate allocation used by a worker reuses the pool's first two columns.
   // Only the overlapping store must complete before the release atomic.
-  // The two private loads can share a wait across the call to @publish.
+  // The two region-local loads can share a wait across the call to @publish.
   // GUARD-LABEL: @reused_storage
   // GUARD: ttng.tmem_store
   // GUARD-NEXT: ttng.tmem_wait store
@@ -1571,8 +1571,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 !tile = !ttg.memdesc<128x1xi32, #tmem, #ttng.tensor_memory, mutable>
 !bar = !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
-  // Notifications on an unrelated counter let each private transfer batch
-  // with the next transfer of the same kind.
+  // Region-local transfers of the same kind can share a wait across
+  // notifications on an unrelated counter.
   // GUARD-LABEL: @batch_private_accesses
   // GUARD: ttng.tmem_store
   // GUARD-NOT: ttng.tmem_wait store

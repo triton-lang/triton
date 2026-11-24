@@ -128,7 +128,6 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
   std::optional<TMemModel> tmem;
   if (mode != PlacementMode::Shared)
     tmem.emplace(module, regions);
-  auto *tmemModel = tmem ? &*tmem : nullptr;
 
   auto sharedMode = mode == PlacementMode::TensorMemory
                         ? SMemModel::Mode::SynchronizationOnly
@@ -139,7 +138,7 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
     models.try_emplace(function, *moduleAllocation.getFuncData(function),
                        regions, sharedMode);
 
-  MembarModel model(models, regions, tmemModel);
+  MembarModel model(models, regions, tmem ? &*tmem : nullptr);
   MembarCFGBuilder builder(model, module);
   for (auto function : moduleAllocation.getRoots()) {
     // Callee footprints are in kernel coordinates.
@@ -157,7 +156,7 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
         if (distributable.erase(node.op))
           node.effects.arrivalMode = ArrivalMode::Either;
       auto [required, optional] =
-          discoverDemands(cfg, allocation, sharedFilter, tmemModel);
+          discoverDemands(cfg, allocation, sharedFilter);
       auto sites = placeRequired(function, cfg, required, ACTIONS);
       if (failed(sites))
         return failure();

@@ -2,22 +2,66 @@
 #define TRITON_ANALYSIS_MEMBAR_TMEMMODEL_H
 
 #include "triton/Analysis/BufferRegion.h"
+#include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace mlir {
 class ModuleOp;
+class RankedTensorType;
+namespace triton {
+class LinearLayout;
+}
 } // namespace mlir
 
 namespace mlir::triton::membar {
 
 struct FixedSync;
-struct OpModel;
+enum class SyncKind;
 
 struct TMemAccess {
+  // Packed elements and reused allocations can touch the same 32-bit word.
+  // A null footprint may overlap any word.
   const BufferRegionFootprint *footprint;
+  // Overlapping accesses conflict when at least one writes.
   bool isWrite;
+  // A native wait suffices if each overlapping word has the same issuing warp.
+  // Null means that a unique warp per word could not be proven.
+  const LinearLayout *wordToWarp = nullptr;
 
+  bool sameWarp(const TMemAccess &other) const;
   bool operator==(const TMemAccess &) const = default;
+};
+
+struct TMemData {
+  enum class Issue : uint8_t {
+    None,            // MMA and copies complete through their own mbarriers.
+    RegionLocal,     // Only this region can access the transfer's TMEM words.
+    MayCrossRegions, // Another region may access or reuse those words.
+    Opaque,          // Inline asm may use multiple warps and descriptors.
+  };
+  enum class Boundary : uint8_t {
+    None,
+    // Each warp waits for all its pending native TMEM loads and stores.
+    WaitAll,
+    // Order accesses that may cross regions before signaling peers.
+    WaitNonLocal,
+  };
+  enum class Scope { None, Warp, Region };
+
+  // MMA and copies can still conflict with an earlier transfer.
+  SmallVector<TMemAccess, 0> accesses;
+  // Determines how to complete and publish this operation's accesses.
+  Issue issue = Issue::None;
+  // Handoffs can require ordering without touching the same words.
+  Boundary boundary = Boundary::None;
+
+  bool isTransfer() const {
+    return issue == Issue::RegionLocal || issue == Issue::MayCrossRegions;
+  }
+  std::optional<SyncKind> firstAction() const;
+  Scope observe(const TMemData &sink) const;
+  bool operator==(const TMemData &) const = default;
 };
 
 bool usesTensorMemory(ModuleOp module);
@@ -27,19 +71,21 @@ class TMemModel {
 public:
   TMemModel(ModuleOp module, BufferRegionAnalysis &regions);
   ~TMemModel();
-  void describe(Operation *op, OpModel &model, FixedSync &fixed,
-                ArrayRef<MemoryAccess> accesses);
-  // Transfers in one placement graph execute in the same warp role.
-  bool isSameWarp(Operation *lhs, Operation *rhs);
+  TMemData describe(Operation *op, FixedSync &fixed,
+                    ArrayRef<MemoryAccess> accesses);
 
 private:
-  struct Info;
-  const Info *getInfo(Operation *op);
-  bool isPrivate(const BufferRegionFootprint *footprint) const;
+  const LinearLayout *getWordToWarp(RankedTensorType regTy,
+                                    gpu::MemDescType memTy);
+  bool isRegionLocal(const BufferRegionFootprint *footprint) const;
 
+  // Footprints use module coordinates to capture overlap across calls.
   BufferRegionAnalysis &regions;
+  // Each allocation's owning region, or null if its uses may cross regions.
   SmallVector<std::pair<const BufferRegionFootprint *, Region *>> allocations;
-  DenseMap<Operation *, std::unique_ptr<Info>> info;
+  // The register and descriptor types determine the warp map. Nodes borrow
+  // it across insertions into this cache.
+  DenseMap<std::pair<Type, Type>, std::unique_ptr<LinearLayout>> warpMaps;
 };
 
 } // namespace mlir::triton::membar
