@@ -26,7 +26,6 @@ NVIDIA Rubin
     allocate_tensor_memory
     async_store
     fence_async_global
-    exp2
     fence_async_shared
     fma2
     fma4
