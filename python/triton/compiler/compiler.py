@@ -474,9 +474,14 @@ class CompiledKernel:
             # after the subsequent raise. otherwise, the CompiledKernel instance
             # saved in the (global) kernel cache will keep references to all the
             # locals in the traceback via the exception instance in the closure.
+            # also drop the local after raising: the traceback holds this frame,
+            # so the local would form a cycle that pins every caller's frame.
             cloned_err = copy.deepcopy(err)
             self._run = functools.partial(_raise_error, cloned_err)
-            raise err
+            try:
+                raise err
+            finally:
+                del err
 
         device = driver.active.get_current_device()
         # create launcher
