@@ -786,7 +786,8 @@ struct ClampFOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    if (isClipPattern(op)) {
+    if ((elemTy.isF32() || elemTy.isF16() || elemTy.isBF16()) &&
+        isClipPattern(op)) {
       return emitOptimization(op, rewriter, elemTy, operands, loc);
     }
     return {};
