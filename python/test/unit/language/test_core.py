@@ -8907,3 +8907,70 @@ def test_thread_regions_conditional_poll(abort, device, fresh_knobs):
     assert out.tolist() == ([0, 1] if abort else [7, 0])
     assert compiled.metadata.shared == 0
     assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype_str", ["float8_e5m2", "float8_e4m3fn"])
+def test_fp8_elementwise_arithmetic(dtype_str, device):
+    check_type_supported(dtype_str, device)
+    if not is_interpreter() and is_hip() and dtype_str == "float8_e4m3fn" and not (
+            is_hip_cdna3() or is_hip_cdna4() or is_hip_rdna4() or is_hip_rdna4m() or is_hip_cdna5()):
+        pytest.skip("float8e4nv requires CDNA3, RDNA4 or newer")
+
+    @triton.jit
+    def kernel(a_ptr, b_ptr, c_ptr, out_add, out_sub, out_mul, out_neg, out_min, out_max, out_clamp, out_fma, out_sadd,
+               out_lt, out_eq, N: tl.constexpr):
+        offs = tl.arange(0, N)
+        a = tl.load(a_ptr + offs)
+        b = tl.load(b_ptr + offs)
+        c = tl.load(c_ptr + offs)
+        tl.store(out_add + offs, a + b)
+        tl.store(out_sub + offs, a - b)
+        tl.store(out_mul + offs, a * b)
+        tl.store(out_neg + offs, -a)
+        tl.store(out_min + offs, tl.minimum(a, b))
+        tl.store(out_max + offs, tl.maximum(a, b))
+        lo = tl.minimum(a, b)
+        hi = tl.maximum(a, b)
+        tl.store(out_clamp + offs, tl.clamp(c, lo, hi))
+        tl.store(out_fma + offs, tl.math.fma(a, b, c))
+        tl.store(out_sadd + offs, a + 1.5)
+        tl.store(out_lt + offs, (a < b).to(tl.int32))
+        tl.store(out_eq + offs, (a == b).to(tl.int32))
+
+    N = 16
+    torch_dtype = getattr(torch, dtype_str)
+    a = torch.tensor([1.0, -2.0, 0.5, 4.0, 0.0, 3.5, -1.5, 8.0, 0.25, -0.5, 2.0, -4.0, 1.25, -1.25, 6.0, -0.25],
+                     dtype=torch.float32, device=device).to(torch_dtype)
+    b = torch.tensor([2.0, -2.0, -1.5, 0.25, 0.0, 1.5, 2.5, 2.0, -0.25, 0.5, -2.0, 1.0, 0.75, -1.25, 3.0, 0.25],
+                     dtype=torch.float32, device=device).to(torch_dtype)
+    c = torch.tensor([1.5, 0.0, -3.0, 10.0, -1.0, 2.0, 0.0, -5.0, 0.5, 0.5, 1.0, -2.0, 1.0, 0.0, -4.0, 0.0],
+                     dtype=torch.float32, device=device).to(torch_dtype)
+    outs = {
+        k: torch.empty(N, dtype=torch_dtype, device=device)
+        for k in ("add", "sub", "mul", "neg", "min", "max", "clamp", "fma", "sadd")
+    }
+    out_lt = torch.empty(N, dtype=torch.int32, device=device)
+    out_eq = torch.empty(N, dtype=torch.int32, device=device)
+    kernel[(1, )](a, b, c, outs["add"], outs["sub"], outs["mul"], outs["neg"], outs["min"], outs["max"], outs["clamp"],
+                  outs["fma"], outs["sadd"], out_lt, out_eq, N=N)
+
+    af, bf, cf = a.to(torch.float32), b.to(torch.float32), c.to(torch.float32)
+    refs = {
+        "add": (af + bf).to(torch_dtype),
+        "sub": (af - bf).to(torch_dtype),
+        "mul": (af * bf).to(torch_dtype),
+        "neg": (-af).to(torch_dtype),
+        "min": torch.minimum(af, bf).to(torch_dtype),
+        "max": torch.maximum(af, bf).to(torch_dtype),
+        "clamp": torch.clamp(cf, torch.minimum(af, bf), torch.maximum(af, bf)).to(torch_dtype),
+        "fma": (af * bf + cf).to(torch_dtype),
+        "sadd": (af + 1.5).to(torch_dtype),
+    }
+    for key, ref in refs.items():
+        if device not in ["cuda"] or is_interpreter():
+            torch.testing.assert_close(outs[key].to(torch.float32), ref.to(torch.float32), rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(outs[key], ref, rtol=0, atol=0)
+    torch.testing.assert_close(out_lt, (af < bf).to(torch.int32))
+    torch.testing.assert_close(out_eq, (af == bf).to(torch.int32))

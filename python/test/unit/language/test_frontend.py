@@ -2363,3 +2363,49 @@ def test_cache_policy_ir_attrs():
         tl.store(Out + offsets, value, cache_modifier=".wt", eviction_policy="evict_last")
 
     run_filecheck_test(kernel, args=(MockTensor(tl.float32), MockTensor(tl.float32), 128))
+
+
+@pytest.mark.parametrize(
+    "dtype, target_args",
+    [
+        (tl.float8e5, ("cuda", 100, 32)),
+        (tl.float8e4nv, ("cuda", 100, 32)),
+        (tl.float8e4b15, ("cuda", 80, 32)),
+        (tl.float8e4b8, ("hip", "gfx942", 64)),
+        (tl.float8e5b16, ("hip", "gfx942", 64)),
+    ],
+)
+def test_fp8_elementwise_arithmetic_ttir(dtype, target_args):
+    from triton.backends.compiler import GPUTarget
+
+    @triton.jit
+    def kernel(a_ptr, b_ptr, c_ptr, out_ptr, cmp_ptr, DTYPE: tl.constexpr):
+        a = tl.load(a_ptr).to(DTYPE)
+        b = tl.load(b_ptr).to(DTYPE)
+        c = tl.load(c_ptr).to(DTYPE)
+        add_res = a + b
+        sub_res = a - b
+        mul_res = a * b
+        neg_res = -a
+        min_res = tl.minimum(add_res, sub_res)
+        max_res = tl.maximum(min_res, mul_res)
+        clamp_res = tl.clamp(c, min_res, max_res)
+        fma_res = tl.math.fma(a, b, clamp_res)
+        scalar_res = fma_res + 1.5
+        res = neg_res + scalar_res
+        lt_res = a < b
+        eq_res = a == b
+        tl.static_assert(res.dtype == DTYPE)
+        tl.static_assert(lt_res.dtype == tl.int1)
+        tl.static_assert(eq_res.dtype == tl.int1)
+        tl.store(out_ptr, res.to(tl.float32))
+        tl.store(cmp_ptr, (lt_res | eq_res).to(tl.int32))
+
+    args = (MockTensor(tl.float32), MockTensor(tl.float32), MockTensor(tl.float32), MockTensor(tl.float32),
+            MockTensor(tl.int32), dtype)
+    module = run_parser(kernel, args=args, target=GPUTarget(*target_args))
+    assert module.verify()
+    text = module.str_nodebug()
+    for op in ("arith.addf", "arith.subf", "arith.mulf", "arith.minnumf", "arith.maxnumf", "arith.cmpf", "math.fma"):
+        assert op in text
+    assert "tt.fp_to_fp" in text

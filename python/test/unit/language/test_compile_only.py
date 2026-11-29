@@ -603,6 +603,47 @@ def test_fp8_compiles_for_multiple_architectures_cuda():
     triton.compile(src, target=GPUTarget("cuda", 80, 32))
 
 
+@pytest.mark.parametrize(
+    "target, dtypes",
+    [
+        (GPUTarget("cuda", 86, 32), ("fp8e5", "fp8e4b15")),
+        (GPUTarget("cuda", 90, 32), ("fp8e5", "fp8e4nv")),
+        (GPUTarget("hip", "gfx942", 64), ("fp8e5", "fp8e4nv", "fp8e4b8", "fp8e5b16")),
+        (GPUTarget("hip", "gfx950", 64), ("fp8e5", "fp8e4nv", "fp8e4b8", "fp8e5b16")),
+    ],
+)
+def test_fp8_elementwise_arithmetic_compiles(target, dtypes):
+
+    @triton.jit
+    def kernel(a_ptr, b_ptr, c_ptr, out_ptr, cmp_ptr):
+        a = tl.load(a_ptr)
+        b = tl.load(b_ptr)
+        c = tl.load(c_ptr)
+        r = (a + b) - (a * b)
+        r = -r
+        r = tl.minimum(r, tl.maximum(a, b))
+        r = tl.clamp(r, a, b)
+        r = tl.math.fma(a, b, c)
+        r = r + 1.5
+        tl.store(out_ptr, r)
+        cond = (a < b) | (a <= b) | (a > b) | (a >= b) | (a == b) | (a != b)
+        tl.store(cmp_ptr, tl.where(cond, 1, 0))
+
+    for dtype in dtypes:
+        src = ASTSource(
+            fn=kernel,
+            signature={
+                "a_ptr": f"*{dtype}",
+                "b_ptr": f"*{dtype}",
+                "c_ptr": f"*{dtype}",
+                "out_ptr": f"*{dtype}",
+                "cmp_ptr": "*i32",
+            },
+            constexprs={},
+        )
+        triton.compile(src, target=target)
+
+
 def test_ir_module_lifetime(tmp_path):
     import gc
     from triton._C.libtriton import ir

@@ -279,5 +279,4 @@ def fma(x, y, z, _semantic=None):
     x = core._unwrap_if_constexpr(x)
     y = core._unwrap_if_constexpr(y)
     z = core._unwrap_if_constexpr(z)
-    x, y, z = _semantic.ternary_op_type_checking_impl(x, y, z)
-    return core.tensor(_semantic.builder.create_fma(x.handle, y.handle, z.handle), x.type)
+    return _semantic.fma(x, y, z)
