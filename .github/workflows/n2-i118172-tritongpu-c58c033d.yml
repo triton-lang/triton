@@ -1,0 +1,63 @@
+name: N2 TritonGPU Probe i118172
+on:
+  pull_request:
+permissions: read-all
+jobs:
+  probe-a100:
+    runs-on: [nvidia-a100]
+    timeout-minutes: 20
+    steps:
+      - name: probe-a100
+        run: |
+          echo 'N2-TRITONGPU-MARKER:14116a38-eade-4d1b-bac0-b343d15f3e32 a100'
+          date -u
+          hostname
+          id
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia' || true
+          ls -l /dev/nvidia* 2>&1 || true
+          sleep 260
+          echo 'N2-TRITONGPU-MARKER-END:14116a38-eade-4d1b-bac0-b343d15f3e32 a100'
+          date -u
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+  probe-h100:
+    runs-on: [nvidia-h100]
+    timeout-minutes: 20
+    steps:
+      - name: probe-h100
+        run: |
+          echo 'N2-TRITONGPU-MARKER:14116a38-eade-4d1b-bac0-b343d15f3e32 h100'
+          date -u
+          hostname
+          id
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia' || true
+          ls -l /dev/nvidia* 2>&1 || true
+          sleep 260
+          echo 'N2-TRITONGPU-MARKER-END:14116a38-eade-4d1b-bac0-b343d15f3e32 h100'
+          date -u
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+  probe-gb200:
+    runs-on: 
+      group: gb200-runner-set
+    timeout-minutes: 20
+    steps:
+      - name: probe-gb200
+        run: |
+          echo 'N2-TRITONGPU-MARKER:14116a38-eade-4d1b-bac0-b343d15f3e32 gb200'
+          date -u
+          hostname
+          id
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
+          lspci -nn | grep -Ei 'vga|display|3d|nvidia' || true
+          ls -l /dev/nvidia* 2>&1 || true
+          sleep 260
+          echo 'N2-TRITONGPU-MARKER-END:14116a38-eade-4d1b-bac0-b343d15f3e32 gb200'
+          date -u
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=uuid,name,memory.total,memory.used,driver_version --format=csv,noheader || true
