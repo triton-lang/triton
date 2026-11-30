@@ -284,10 +284,11 @@ auto MembarCFGBuilder<Model>::build(Region &root, bool expandWarpRoles)
   }
 
   normalizeCosts();
-  DenseMap<Operation *, unsigned> gapIds;
+  DenseMap<Operation *, unsigned> insertionPointIds;
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
     node.insertionCost = insertionCosts.lookup(node.op->getBlock());
-    node.gap = gapIds.try_emplace(node.op, id).first->second;
+    node.insertionPointId =
+        insertionPointIds.try_emplace(node.op, id).first->second;
   }
   return cfg;
 }

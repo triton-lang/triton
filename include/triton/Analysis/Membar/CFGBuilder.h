@@ -102,7 +102,7 @@ struct FixedSync {
 // ├── insertionCost                 unsigned    0 forbids insertion here
 // ├── loopDepth                     unsigned    Breaks placement ties
 // ├── body                          unsigned    First point of this body
-// ├── gap                           unsigned    Site shared by copies of op
+// ├── insertionPointId              unsigned    Insertion point before op
 // ├── inWorker                      bool        In a worker partition
 // ├── next                          SmallVector<Edge, 2>
 // │   └── [j]                       Edge
@@ -131,8 +131,8 @@ template <typename Facts> struct Node {
   FixedSync fixed;
   Facts effects;
   SmallVector<Edge, 2> next;
-  // First CFG point for this operation. Copies in different roles share a gap.
-  unsigned gap = 0;
+  // Index of the first CFG node for op, shared across warp roles.
+  unsigned insertionPointId = 0;
   bool inWorker = false;
 };
 
