@@ -106,7 +106,7 @@ struct FixedSync {
 // │   └── after                     unsigned    0 | warpBarrier | fullBarrier
 // │
 // │   # Dependencies Info
-// └── effects                       OpModel     See the tree in SmemModel.h
+// └── effects                       OpModel     See SmemModel.h and TmemModel.h
 //
 // Arrival observes incoming effects. Departure starts outgoing dependencies.
 // A fixed internal rendezvous orders paths passing through the operation.

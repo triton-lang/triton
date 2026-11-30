@@ -1,6 +1,36 @@
 #ifndef TRITON_ANALYSIS_MEMBAR_TMEMMODEL_H
 #define TRITON_ANALYSIS_MEMBAR_TMEMMODEL_H
 
+// Tensor-memory fields of OpModel (see Node in CFGBuilder.h).
+// The earlier op's issue and the later op's boundary can require ordering
+// even when the two ops access disjoint words.
+//
+// clang-format off
+// cfg.nodes[i].effects               OpModel
+// ├── arrivalMode                    ArrivalMode   Scalar | PerWarp | Either
+// └── tensor                         TMemData
+//     ├── accesses                   SmallVector<TMemAccess, 0>
+//     │   └── [j]                    TMemAccess
+//     │       ├── footprint          const BufferRegionFootprint*
+//     │       ├── isWrite            bool                 True if the op may write
+//     │       └── wordToWarp         const LinearLayout*  Issuing warp per word, if known
+//     ├── issue                      TMemData::Issue      None | RegionLocal | MayCrossRegions | Opaque
+//     └── boundary                   TMemData::Boundary   None | WaitAll | WaitNonLocal
+// clang-format on
+//
+// For a native TMEM store followed by a load
+//
+// store.observe(load)                TMemData::Scope
+// ├── None    Disjoint words. No wait needed for this pair.
+// ├── Warp    Same warp for each overlapping word. WaitStore suffices.
+// └── Region  Warps may differ. WaitStore must precede a region barrier.
+//
+// For a MayCrossRegions store followed by an mbarrier arrival:
+// - Scalar arrival: Each warp executes WaitStore, then the warps synchronize
+//   with bar.sync before the arrival.
+// - Per-warp arrival: Each warp executes WaitStore and arrives independently.
+//   No extra bar.sync is needed.
+
 #include "triton/Analysis/BufferRegion.h"
 #include <cstdint>
 #include <memory>
