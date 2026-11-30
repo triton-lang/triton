@@ -15,9 +15,7 @@ struct AsyncFenceFacts {
     WaitGroup,     // May leave copy groups pending (ttg.async_wait num > 0).
     WaitAllGroups, // Waits for all committed groups (ttg.async_wait num = 0).
     CopyArrival,   // cp.async.arrive may signal writes via this mbarrier.
-    WaitBarrier,   // mbarrier.wait may observe writes via this mbarrier.
-    RoleExit       // ttg.warp_yield or ttg.warp_return ends a role.
-                   // A sibling may have observed the write before the join.
+    WaitBarrier    // mbarrier.wait may observe writes via this mbarrier.
   };
 
   // Generic accesses, including writes observed to complete here, may

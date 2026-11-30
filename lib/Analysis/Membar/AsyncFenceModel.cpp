@@ -51,8 +51,6 @@ void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
     facts.event = Event::CommitGroup;
   else if (auto wait = dyn_cast<gpu::AsyncWaitOp>(op))
     facts.event = wait.getNum() ? Event::WaitGroup : Event::WaitAllGroups;
-  else if (isa<gpu::WarpYieldOp, gpu::WarpReturnOp>(op))
-    facts.event = Event::RoleExit;
   else if (auto store = dyn_cast<nvidia_gpu::AsyncSharedStoreOp>(op)) {
     facts.event = Event::Store;
     facts.completionBarrier = getFootprint(store.getBarrier());
@@ -94,30 +92,25 @@ static void recordCompletedWrites(FenceCFG &cfg) {
     auto barriers = copy ? copyBarriers.getArrayRef()
                          : ArrayRef(producer.effects.completionBarrier);
     const SharedAccess &write = producer.effects.generic.front();
-    walkEdges(cfg, producer, /*committed=*/0u,
-              [&](unsigned point, bool committed,
-                  bool canExitWorker) -> std::optional<unsigned> {
-                auto &node = cfg.nodes[point];
-                // A worker that inherited the copy may reuse its issuer's
-                // warps. Only a wait by the original issuer can retire it.
-                bool inherited = node.inWorker && !canExitWorker;
-                Event event = node.effects.event;
-                bool groupWait = copy &&
-                                 (event == Event::WaitGroup ||
-                                  event == Event::WaitAllGroups) &&
-                                 producer.inWorker == node.inWorker &&
-                                 (committed || inherited);
-                // A sibling may have observed the write before the roles
-                // rejoin.
-                bool roleExit = !inherited && event == Event::RoleExit;
-                if ((groupWait || roleExit ||
-                     mayObserveBarrier(node.effects, barriers)) &&
-                    !llvm::is_contained(node.effects.generic, write))
-                  node.effects.generic.push_back(write);
-                if (groupWait && !inherited && event == Event::WaitAllGroups)
-                  return std::nullopt;
-                return committed || (copy && event == Event::CommitGroup);
-              });
+    walkEdges(
+        cfg, producer, /*committed=*/0u,
+        [&](unsigned point, bool committed, bool) -> std::optional<unsigned> {
+          auto &node = cfg.nodes[point];
+          // The parent and default region share warps. Users fence
+          // completion handoffs into or out of a worker partition.
+          if (node.inWorker != producer.inWorker)
+            return std::nullopt;
+          Event event = node.effects.event;
+          bool groupWait =
+              copy && committed &&
+              (event == Event::WaitGroup || event == Event::WaitAllGroups);
+          if ((groupWait || mayObserveBarrier(node.effects, barriers)) &&
+              !llvm::is_contained(node.effects.generic, write))
+            node.effects.generic.push_back(write);
+          if (groupWait && event == Event::WaitAllGroups)
+            return std::nullopt;
+          return committed || (copy && event == Event::CommitGroup);
+        });
   }
 }
 

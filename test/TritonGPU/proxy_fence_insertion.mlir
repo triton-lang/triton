@@ -117,7 +117,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
 
   // The worker observes completion of the default role's write before the join.
-  // The issuer's earlier fence cannot order that completion against parent TMA.
+  // The user fences the completed write after the roles rejoin.
   // CHECK-LABEL: @sibling_observes_store_before_join
   tt.func @sibling_observes_store_before_join(%value: tensor<32x32xf32, #store_blocked>, %desc: !tt.tensordesc<32x32xf32, #store_shared>) {
     %c0 = arith.constant 0 : i32
@@ -129,7 +129,6 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.warp_specialize(%bar) attributes {allocation.offset = 4112 : i32, allocation.size = 12 : i32, warpGroupStartIds = array<i32: 4>}
     default {
       ttng.async_shared_store %value, %dst, %bar : tensor<32x32xf32, #store_blocked> -> !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>, !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
-      ttng.fence_async_shared {bCluster = false}
       ttg.warp_yield
     }
     partition0(%b: !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>) num_warps(4) {
@@ -137,9 +136,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       ttng.wait_barrier %b, %phase : !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
       ttg.warp_return
     } : (!ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>) -> ()
+    // CHECK-NOT: ttng.fence_async_shared
     // CHECK: ttg.warp_return
     // CHECK: ttng.fence_async_shared {bCluster = false}
     // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+    ttng.fence_async_shared {bCluster = false}
     ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %dst : !tt.tensordesc<32x32xf32, #store_shared>, !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     ttng.inval_barrier %bar : !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
