@@ -1608,7 +1608,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // TMEM: tt.return
   tt.func public @batch_loads_across_barriers(%value: !data) -> !data {
     %bar = ttg.local_alloc : () -> !bar
-    %tile = ttng.tmem_alloc %value {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (!data) -> !tile
+    // Keep these words disjoint from both tiles in @batch_private_accesses.
+    %tile = ttng.tmem_alloc %value {tensor_memory_col_offset = 8 : i32, tensor_memory_row_offset = 0 : i32} : (!data) -> !tile
     %a = ttng.tmem_load %tile : !tile -> !data
     ttng.init_barrier %bar, 1 : !bar
     ttg.barrier warp local
