@@ -15,7 +15,7 @@
 
 namespace mlir {
 
-struct triton::membar::Subslice {
+struct Subslice {
   Value source;
   // Bounds borrowed from the immutable offset attribute and result type.
   ArrayRef<int32_t> offsets;
@@ -248,7 +248,6 @@ triton::gpu::MemDescIndexOp extractBufferIndex(Value value) {
   // index operand identifies the slot. MemDescViewTrait producers (trans,
   // reshape, reinterpret, subslice) are slot-preserving, so we can walk
   // through them to find the underlying MemDescIndexOp.
-  // A single-block pipeline stage also forwards the slot through its yield.
   // Stop at block arguments, which may carry a different slot on each edge.
   while (auto *def = value.getDefiningOp()) {
     if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def))
@@ -257,6 +256,9 @@ triton::gpu::MemDescIndexOp extractBufferIndex(Value value) {
       value = def->getOperand(0);
       continue;
     }
+    // AMD's ConvertWarpPipeline checks for conflicts before SCF-to-CF.
+    // Follow the yield of a single-block scf.execute_region to recover
+    // the slot of a descriptor passed from one stage to another.
     auto stage = dyn_cast<scf::ExecuteRegionOp>(def);
     if (!stage || !stage.getRegion().hasOneBlock())
       break;
@@ -286,9 +288,8 @@ BufferIndexAnalysis::BufferIndexAnalysis(FunctionOpInterface funcOp)
 
 BufferIndexAnalysis::~BufferIndexAnalysis() = default;
 
-triton::membar::RelativeAddress
-BufferIndexAnalysis::getRelativeAddress(Value value, bool useIndex) {
-  using triton::membar::Subslice;
+RelativeAddress BufferIndexAnalysis::getRelativeAddress(Value value,
+                                                        bool useIndex) {
   // Disabling slot analysis still preserves the direct subslice coordinates.
   auto *index = useIndex ? getIndexExpr(value) : nullptr;
   auto view = value.getDefiningOp<triton::gpu::MemDescSubsliceOp>();
@@ -301,7 +302,7 @@ BufferIndexAnalysis::getRelativeAddress(Value value, bool useIndex) {
   return {index, coords.get()};
 }
 
-bool triton::membar::RelativeAddress::disjoint(RelativeAddress other) const {
+bool RelativeAddress::disjoint(RelativeAddress other) const {
   if (index && other.index && index->isProvablyDifferentFrom(*other.index))
     return true;
 

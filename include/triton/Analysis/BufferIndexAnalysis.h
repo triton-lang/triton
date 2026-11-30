@@ -15,9 +15,6 @@ class Block;
 class CFGLoopInfo;
 class Operation;
 struct BufferIndexExpr;
-
-namespace triton::membar {
-
 struct Subslice;
 
 /// Relative coordinates of a descriptor. Two views can be disjoint even
@@ -31,8 +28,6 @@ struct RelativeAddress {
   bool disjoint(RelativeAddress other) const;
   auto operator<=>(const RelativeAddress &) const = default;
 };
-
-} // namespace triton::membar
 
 /// Extends membar's slice disjointness check for multi-buffered shared-memory
 /// allocations selected by `ttg.memdesc_index`.
@@ -78,8 +73,7 @@ public:
   ~BufferIndexAnalysis();
 
   /// Obtain direct subslice coordinates and the slot selected through views.
-  triton::membar::RelativeAddress getRelativeAddress(Value value,
-                                                     bool useIndex = true);
+  RelativeAddress getRelativeAddress(Value value, bool useIndex = true);
 
   /// Returns true if `successor` may revisit definitions from `terminator`'s
   /// dynamic iteration. Uses dominance for reducible cf-form loops and
@@ -102,7 +96,7 @@ private:
   mutable DenseMap<Region *, std::unique_ptr<CFGLoopInfo>> loops;
   bool hasReducibleCFG;
   std::vector<std::unique_ptr<BufferIndexExpr>> expressions;
-  DenseMap<Value, std::unique_ptr<triton::membar::Subslice>> subslices;
+  DenseMap<Value, std::unique_ptr<Subslice>> subslices;
 };
 
 } // namespace mlir
