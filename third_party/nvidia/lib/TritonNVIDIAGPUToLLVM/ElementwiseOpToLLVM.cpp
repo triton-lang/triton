@@ -110,9 +110,15 @@ convertF16ToE5M2RtzPacked(Location loc, ConversionPatternRewriter &rewriter,
   return unpackLLVector(loc, b.bitcast(result, vec_ty(i8_ty, 4)), rewriter);
 }
 
-static ConverterT makeSoftwareE5M2Converter(bool fromFp32) {
-  return [fromFp32](Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &values) -> SmallVector<Value> {
+static Value convertFpTrunc(Location loc, ConversionPatternRewriter &rewriter,
+                            Type dstType, Value value,
+                            triton::RoundingMode rounding);
+
+static ConverterT makeSoftwareE5M2Converter(bool fromFp32,
+                                            bool hasPackedF32ToF16) {
+  return [fromFp32, hasPackedF32ToF16](
+             Location loc, ConversionPatternRewriter &rewriter,
+             const SmallVector<Value> &values) -> SmallVector<Value> {
     assert(values.size() == 4 && "expected four packed elements");
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     SmallVector<Value> rounded;
@@ -129,9 +135,16 @@ static ConverterT makeSoftwareE5M2Converter(bool fromFp32) {
               b.and_(b.add(bits, b.i32_val(0xffff)), b.i32_val(0x10000));
           inputs.push_back(b.bitcast(b.or_(bits, sticky), f32_ty));
         }
-        halves = NVVM::ConvertF32x2ToF16x2Op::create(
-            rewriter, loc, vec_ty(f16_ty, 2), inputs[1], inputs[0], Value(),
-            NVVM::FPRoundingMode::RZ, NVVM::SaturationMode::NONE, false);
+        if (hasPackedF32ToF16) {
+          halves = NVVM::ConvertF32x2ToF16x2Op::create(
+              rewriter, loc, vec_ty(f16_ty, 2), inputs[1], inputs[0], Value(),
+              NVVM::FPRoundingMode::RZ, NVVM::SaturationMode::NONE, false);
+        } else {
+          for (Value &input : inputs)
+            input =
+                convertFpTrunc(loc, rewriter, f16_ty, input, RoundingMode::RTZ);
+          halves = packLLVector(loc, inputs, rewriter);
+        }
       } else {
         halves = packLLVector(loc, ArrayRef(values).slice(2 * i, 2), rewriter);
       }
@@ -286,7 +299,8 @@ struct FpToFpOpConversion
 
     if (isa<Float8E5M2Type>(dstTy) && (srcTy.isF16() || srcTy.isF32()) &&
         roundingMode == RoundingMode::RTNE)
-      return {makeSoftwareE5M2Converter(srcTy.isF32()), 4};
+      return {makeSoftwareE5M2Converter(srcTy.isF32(), computeCapability >= 80),
+              4};
     if (computeCapability < 89 && isa<Float8E5M2Type>(srcTy) &&
         dstTy.isBF16() && !roundingMode) {
       return {[](Location loc, ConversionPatternRewriter &rewriter,

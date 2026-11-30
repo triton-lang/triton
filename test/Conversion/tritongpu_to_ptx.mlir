@@ -10,6 +10,7 @@
 // RUN: triton-opt %t/f64_bf16.mlir --allocate-shared-memory-nv='compute-capability=90 ptx-version=83' --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_90 -mattr=+ptx83 | FileCheck --check-prefix=F64BF16 --dump-input-context=20 %s
 // RUN: triton-opt %t/f64_bf16.mlir --allocate-shared-memory-nv='compute-capability=100 ptx-version=87' --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_100 -mattr=+ptx87 | FileCheck --check-prefix=F64BF16 --dump-input-context=20 %s
 // RUN: triton-opt %t/f64_bf16.mlir --allocate-shared-memory-nv='compute-capability=80 ptx-version=83' --convert-triton-gpu-to-llvm='compute-capability=80 ptx-version=83' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_80 -mattr=+ptx83 | FileCheck --check-prefix=F64BF16-SM80 --dump-input-context=20 %s
+// RUN: triton-opt %t/fp8e5_sm75.mlir --allocate-shared-memory-nv='compute-capability=75 ptx-version=83' --convert-triton-gpu-to-llvm='compute-capability=75 ptx-version=83' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_75 -mattr=+ptx83 | FileCheck %s --check-prefix=SM75 --dump-input-context=20
 // RUN: triton-opt %t/clmul.mlir --convert-triton-gpu-to-llvm='compute-capability=80 ptx-version=93' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_80 -mattr=+ptx93 | FileCheck %s --check-prefix=CLMUL
 
 //--- mma-partition.mlir
@@ -864,6 +865,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
   tt.func public @fp_trunc_f64_to_bf16_rtz(%out: !tt.ptr<bf16>, %arg: f64) {
     %result = tt.fp_to_fp %arg, rounding = rtz : f64 -> bf16
     tt.store %out, %result : !tt.ptr<bf16>
+    tt.return
+  }
+}
+
+//--- fp8e5_sm75.mlir
+#blocked = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [2], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // SM75-LABEL: .entry fp32_to_fp8e5_rtne(
+  // SM75-NOT: f16x2.f32
+  // SM75: cvt.rz.f16.f32
+  // SM75-NOT: f16x2.f32
+  // SM75: ret;
+  tt.func public @fp32_to_fp8e5_rtne(%ptr: !tt.ptr<f8E5M2> {tt.divisibility = 16 : i32}, %arg: tensor<512xf32, #blocked>) {
+    %result = tt.fp_to_fp %arg, rounding = rtne : tensor<512xf32, #blocked> -> tensor<512xf8E5M2, #blocked>
+    %offsets = tt.make_range {end = 512 : i32, start = 0 : i32} : tensor<512xi32, #blocked>
+    %base = tt.splat %ptr : !tt.ptr<f8E5M2> -> tensor<512x!tt.ptr<f8E5M2>, #blocked>
+    %ptrs = tt.addptr %base, %offsets : tensor<512x!tt.ptr<f8E5M2>, #blocked>, tensor<512xi32, #blocked>
+    tt.store %ptrs, %result : tensor<512x!tt.ptr<f8E5M2>, #blocked>
     tt.return
   }
 }
