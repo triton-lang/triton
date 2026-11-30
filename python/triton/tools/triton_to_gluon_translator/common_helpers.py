@@ -133,6 +133,7 @@ def get_split_src_layout(shape: ttgl.constexpr, num_warps: ttgl.constexpr, targe
     for dim in range(rank - 2, -1, -1):
         threads_per_warp[dim] = min(shape[dim], remaining_threads)
         remaining_threads = remaining_threads // threads_per_warp[dim]
+    threads_per_warp[0] *= remaining_threads
     warps_per_cta = [1 for _ in range(rank)]
     warps_per_cta[0] = num_warps
     order = list(range(rank - 1, -1, -1))
