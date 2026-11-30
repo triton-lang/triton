@@ -18,6 +18,8 @@ from triton.tools.triton_to_gluon_translator.common_helpers import (
 )
 from triton.tools.triton_to_gluon_translator.nvidia_helpers import *  # noqa: F401,F403
 from triton.tools.triton_to_gluon_translator.nvidia_helpers import (
+    _get_default_input_precision,
+    tl_dot_fma,
     tl_dot_mma_sync,
     get_shared_memory_mma_operand,
 )
@@ -38,19 +40,6 @@ def _get_default_max_num_imprecise_acc(
     if a_ty.element_ty.is_fp8() and b_ty.element_ty.is_fp8():
         return max_num_imprecise_acc_default
     return 0
-
-
-@gluon.constexpr_function
-def _get_default_input_precision(
-    allow_tf32: bool | None,
-    input_precision: str | None,
-) -> str:
-    assert input_precision is None or allow_tf32 is None, "Only one of input_precision and allow_tf32 can be specified"
-    if input_precision is not None:
-        return input_precision
-
-    allow_tf32 = allow_tf32 or True
-    return "tf32" if allow_tf32 else "ieee"
 
 
 @gluon.constexpr_function
@@ -232,6 +221,8 @@ def tl_dot(
 
     if tl_dot_mmav3_supported(a.type, b.type, num_warps, input_prec, max_num_imprecise, out_dtype):
         return tl_dot_mmav3(a, b, acc, input_prec, max_num_imprecise, out_dtype)
+    elif a.type.element_ty.is_fp32() and input_prec == "ieee":
+        return tl_dot_fma(a, b, acc, out_dtype)
     else:
         return tl_dot_mma_sync(a, b, acc, input_precision, out_dtype)
 

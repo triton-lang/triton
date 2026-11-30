@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 import pytest
+from triton.backends.compiler import GPUTarget
+from triton.experimental.gluon import GluonASTSource
 from triton.tools.tensor_descriptor import TensorDescriptor
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 
@@ -36,9 +38,10 @@ def _convert_host_descriptor(desc):
     return convert_host_descriptor(desc)
 
 
-def convert_kernel(kernel, kernel_name, tmp_path):
-    t = current_target()
-    target = TranslatorTarget(f"sm{t.arch}" if t.backend == "cuda" else t.arch)
+def convert_kernel(kernel, kernel_name, tmp_path, target=None):
+    if target is None:
+        t = current_target()
+        target = TranslatorTarget(f"sm{t.arch}" if t.backend == "cuda" else t.arch)
 
     converted = convert_triton_to_gluon([kernel], target=target)
 
@@ -112,6 +115,40 @@ def test_triton_to_gluon_dot_minimal(tmp_path):
     ref = torch.empty_like(c)
     matmul_tile_kernel[grid](a, b, ref, M, N, K, num_warps=8)
     torch.testing.assert_close(c, ref, atol=0, rtol=0)
+
+
+@triton.jit
+def fp32_dot_precision_kernel(a_ptr, b_ptr, c_ptr, INPUT_PRECISION: tl.constexpr, ALLOW_TF32: tl.constexpr):
+    offs_m = tl.arange(0, 64)[:, None]
+    offs_n = tl.arange(0, 64)[None, :]
+    offs_k = tl.arange(0, 16)
+    a = tl.load(a_ptr + offs_m * 16 + offs_k[None, :])
+    b = tl.load(b_ptr + offs_k[:, None] * 64 + offs_n)
+    acc = tl.zeros((64, 64), dtype=tl.float32)
+    acc = tl.dot(a, b, acc, input_precision=INPUT_PRECISION, allow_tf32=ALLOW_TF32)
+    tl.store(c_ptr + offs_m * 64 + offs_n, acc)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("arch", [90, 100])
+@pytest.mark.parametrize("input_precision, allow_tf32, expect_tf32", [
+    (None, None, True),
+    (None, True, True),
+    (None, False, False),
+    ("ieee", None, False),
+])
+def test_triton_to_gluon_fp32_dot_input_precision(arch, input_precision, allow_tf32, expect_tf32, tmp_path):
+    kernel = convert_kernel(fp32_dot_precision_kernel, "fp32_dot_precision_kernel", tmp_path,
+                            target=TranslatorTarget(f"sm{arch}"))
+    signature = {
+        "a_ptr": "*fp32", "b_ptr": "*fp32", "c_ptr": "*fp32", "INPUT_PRECISION": "constexpr", "ALLOW_TF32": "constexpr"
+    }
+    constexprs = {"INPUT_PRECISION": input_precision, "ALLOW_TF32": allow_tf32}
+    src = GluonASTSource(kernel, signature, constexprs)
+    ptx = triton.compile(src, target=GPUTarget("cuda", arch, 32), options={"num_warps": 4}).asm["ptx"]
+    assert ("tf32" in ptx) == expect_tf32
+    if not expect_tf32:
+        assert "fma.rn.f32" in ptx
 
 
 @triton.jit

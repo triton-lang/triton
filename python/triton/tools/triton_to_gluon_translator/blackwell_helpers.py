@@ -21,6 +21,8 @@ from triton.tools.triton_to_gluon_translator.common_helpers import (
 )
 from triton.tools.triton_to_gluon_translator.nvidia_helpers import *  # noqa: F401,F403
 from triton.tools.triton_to_gluon_translator.nvidia_helpers import (
+    _get_default_input_precision,
+    tl_dot_fma,
     tl_dot_mma_sync,
     get_shared_memory_mma_operand,
 )
@@ -107,8 +109,11 @@ def tl_dot(
     out_dtype=ttgl.float32,
 ):
     num_warps: ttgl.constexpr = ttgl.num_warps()
+    input_prec: ttgl.constexpr = _get_default_input_precision(allow_tf32, input_precision)
     if tl_dot_mmav5_supported(a.type, b.type, num_warps, input_precision, allow_tf32, max_num_imprecise_acc):
         return tl_dot_blackwell(a, b, acc, input_precision, allow_tf32, max_num_imprecise_acc, out_dtype)
+    elif a.type.element_ty.is_fp32() and input_prec == "ieee":
+        return tl_dot_fma(a, b, acc, out_dtype)
     else:
         return tl_dot_mma_sync(a, b, acc, input_precision, out_dtype)
 

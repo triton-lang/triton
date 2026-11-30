@@ -53,6 +53,35 @@ def tl_dot_mma_sync(a, b, acc_init=None, input_precision=None, out_dtype=ttgl.fl
     return result
 
 
+@gluon.jit
+def tl_dot_fma(a, b, acc_init=None, out_dtype=ttgl.float32):
+    c_shape: ttgl.constexpr = a.shape[:-1] + [b.shape[-1]]
+    layout: ttgl.constexpr = default_blocked_layout(c_shape, ttgl.num_warps())
+    a_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=layout, operand_index=0, k_width=0)
+    b_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=layout, operand_index=1, k_width=0)
+    a = ttgl.convert_layout(a, a_layout)
+    b = ttgl.convert_layout(b, b_layout)
+    if acc_init is not None:
+        acc = ttgl.convert_layout(acc_init, layout)
+    else:
+        acc = ttgl.zeros(c_shape, out_dtype, layout=layout)
+    result = ttgl.dot_fma(a, b, acc)
+    if acc_init is not None:
+        result = ttgl.convert_layout(result, acc_init.type.layout)
+    return result
+
+
+@gluon.constexpr_function
+def _get_default_input_precision(
+    allow_tf32: bool | None,
+    input_precision: str | None,
+) -> str:
+    assert input_precision is None or allow_tf32 is None, "Only one of input_precision and allow_tf32 can be specified"
+    if input_precision is not None:
+        return input_precision
+    return "tf32" if allow_tf32 or allow_tf32 is None else "ieee"
+
+
 @gluon.constexpr_function
 def get_shared_memory_mma_layout(type, operand_index, allow_transpose, is_fp4_padded=False, force_transpose=False):
     if not allow_transpose:
