@@ -143,6 +143,11 @@ struct SharedAccess {
   bool isWrite;
   bool crossCTA = false;
 
+  bool conflicts(const SharedAccess &other,
+                 AllocationOrigin origin = AllocationOrigin::Any) const {
+    return (isWrite || other.isWrite) &&
+           mayOverlap(footprint, other.footprint, origin);
+  }
   bool operator==(const SharedAccess &) const = default;
 };
 
