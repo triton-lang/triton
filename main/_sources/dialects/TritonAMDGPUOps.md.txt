@@ -427,15 +427,14 @@ actual number of TDM assembly instructions (e.g., tensor_load_to_lds,
 tensor_store_from_lds) that are emitted. Which is required for the lowering
 to LLVM.
 
-Traits: `MemWaitOpTrait`
-
-Interfaces: `InferTypeOpInterface`
+Interfaces: `InferTypeOpInterface`, `MemWaitOpInterface`
 
 #### Attributes:
 
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>count</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute whose value is non-negative</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 
 #### Operands:
@@ -545,15 +544,14 @@ This operation counts the number of TDM IR operations
 (AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp,
 AsyncTDMCopyLocalToGlobalOp, AsyncTDMScatterOp, AsyncTDMGatherOp).
 
-Traits: `MemWaitOpTrait`
-
-Interfaces: `InferTypeOpInterface`
+Interfaces: `InferTypeOpInterface`, `MemWaitOpInterface`
 
 #### Attributes:
 
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>num</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute whose value is non-negative</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 
 #### Operands:
@@ -585,15 +583,14 @@ ttg.async_commit_groups this op waits on the number of outstanding async
 instructions/intrinsics as required for the lowering to LLVM on the AMD
 backend.
 
-Traits: `MemWaitOpTrait`
-
-Interfaces: `InferTypeOpInterface`
+Interfaces: `InferTypeOpInterface`, `MemWaitOpInterface`
 
 #### Attributes:
 
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>num_inst</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 
 #### Operands:

@@ -98,19 +98,22 @@ operation ::= `ttg.async_wait` ($asyncToken^)? attr-dict
 The `async_wait` op waits until at most "num" async copy groups are outstanding without synchronising CTA execution.
 It takes zero or more `asyncToken` plus an integer `num` that specifies how many async copy groups can remain
 outstanding after the `async_wait` op is completed. `num = 0` waits until all groups of async copies are complete.
+Backends that use the same queue for async stores set `may_complete_global_writes`
+when this wait may also complete a store.
 
 This operation does not provide any synchronization in the CTA, if synchronization is needed use `ttg.local_barrier`
 in addition to this operation.
 
-Traits: `MemWaitOpTrait`, `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
+Traits: `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
 
-Interfaces: `InferTypeOpInterface`
+Interfaces: `InferTypeOpInterface`, `MemWaitOpInterface`
 
 #### Attributes:
 
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>num</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 
 #### Operands:

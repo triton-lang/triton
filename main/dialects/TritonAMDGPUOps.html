@@ -833,13 +833,13 @@ before it is used.</p>
 actual number of TDM assembly instructions (e.g., tensor_load_to_lds,
 tensor_store_from_lds) that are emitted. Which is required for the lowering
 to LLVM.</p>
-<p>Traits: <code class="docutils literal notranslate"><span class="pre">MemWaitOpTrait</span></code></p>
-<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code></p>
+<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code>, <code class="docutils literal notranslate"><span class="pre">MemWaitOpInterface</span></code></p>
 <section id="id17">
 <h3>Attributes:<a class="headerlink" href="#id17" title="Link to this heading"></a></h3>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>count</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute whose value is non-negative</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 </section>
 <section id="id18">
@@ -979,13 +979,13 @@ or HBM (store, scatter) before it is used.</p>
 <p>This operation counts the number of TDM IR operations
 (AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp,
 AsyncTDMCopyLocalToGlobalOp, AsyncTDMScatterOp, AsyncTDMGatherOp).</p>
-<p>Traits: <code class="docutils literal notranslate"><span class="pre">MemWaitOpTrait</span></code></p>
-<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code></p>
+<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code>, <code class="docutils literal notranslate"><span class="pre">MemWaitOpInterface</span></code></p>
 <section id="id23">
 <h3>Attributes:<a class="headerlink" href="#id23" title="Link to this heading"></a></h3>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>num</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute whose value is non-negative</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 </section>
 <section id="id24">
@@ -1030,13 +1030,13 @@ AsyncTDMCopyLocalToGlobalOp, AsyncTDMScatterOp, AsyncTDMGatherOp).</p>
 ttg.async_commit_groups this op waits on the number of outstanding async
 instructions/intrinsics as required for the lowering to LLVM on the AMD
 backend.</p>
-<p>Traits: <code class="docutils literal notranslate"><span class="pre">MemWaitOpTrait</span></code></p>
-<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code></p>
+<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code>, <code class="docutils literal notranslate"><span class="pre">MemWaitOpInterface</span></code></p>
 <section id="id26">
 <h3>Attributes:<a class="headerlink" href="#id26" title="Link to this heading"></a></h3>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>num_inst</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 </section>
 <section id="id27">

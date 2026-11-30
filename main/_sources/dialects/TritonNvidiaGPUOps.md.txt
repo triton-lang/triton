@@ -470,7 +470,9 @@ set, only wait until their reads from shared memory have completed. This is
 needed before shared memory can be written to again. Optional dependencies
 keep the source buffers live through this wait.
 
-Traits: `MemWaitOpTrait`, `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
+Traits: `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
+
+Interfaces: `MemWaitOpInterface`
 
 #### Attributes:
 

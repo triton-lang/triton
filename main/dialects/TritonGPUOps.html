@@ -415,16 +415,19 @@ completion of <code class="docutils literal notranslate"><span class="pre">async
 </div>
 <p>The <code class="docutils literal notranslate"><span class="pre">async_wait</span></code> op waits until at most “num” async copy groups are outstanding without synchronising CTA execution.
 It takes zero or more <code class="docutils literal notranslate"><span class="pre">asyncToken</span></code> plus an integer <code class="docutils literal notranslate"><span class="pre">num</span></code> that specifies how many async copy groups can remain
-outstanding after the <code class="docutils literal notranslate"><span class="pre">async_wait</span></code> op is completed. <code class="docutils literal notranslate"><span class="pre">num</span> <span class="pre">=</span> <span class="pre">0</span></code> waits until all groups of async copies are complete.</p>
+outstanding after the <code class="docutils literal notranslate"><span class="pre">async_wait</span></code> op is completed. <code class="docutils literal notranslate"><span class="pre">num</span> <span class="pre">=</span> <span class="pre">0</span></code> waits until all groups of async copies are complete.
+Backends that use the same queue for async stores set <code class="docutils literal notranslate"><span class="pre">may_complete_global_writes</span></code>
+when this wait may also complete a store.</p>
 <p>This operation does not provide any synchronization in the CTA, if synchronization is needed use <code class="docutils literal notranslate"><span class="pre">ttg.local_barrier</span></code>
 in addition to this operation.</p>
-<p>Traits: <code class="docutils literal notranslate"><span class="pre">MemWaitOpTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
-<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code></p>
+<p>Traits: <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
+<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code>, <code class="docutils literal notranslate"><span class="pre">MemWaitOpInterface</span></code></p>
 <section id="id3">
 <h3>Attributes:<a class="headerlink" href="#id3" title="Link to this heading"></a></h3>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>num</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute</td></tr>
+<tr><td><code>may_complete_global_writes</code></td><td>::mlir::BoolAttr</td><td>bool attribute</td></tr>
 </table>
 </section>
 <section id="id4">
