@@ -317,6 +317,19 @@ void BufferEmitter::fillCommonArgs(Type type, Value rsrcDesc,
   if (!isAtomicRMW && usesDefaultDescriptor)
     outOfBounds = std::numeric_limits<int32_t>::min();
   Value vOffsetOutOfBounds = b.int_val(32, outOfBounds);
+  // Other descriptors can be bounded up to 2^32 - 1 bytes, where only -1 is
+  // out of bounds. Read the 32-bit NumRecords, at bit 57 on CDNA5 and bit 64
+  // elsewhere, and use the aligned -16 when the bound is at most 0xFFFFFFF0.
+  if (!isAtomicRMW && !usesDefaultDescriptor) {
+    unsigned numRecordsShift =
+        targetInfo.getISAFamily() == ISAFamily::CDNA5 ? 57 : 64;
+    Value bits = b.ptrtoint(rewriter.getIntegerType(128), rsrcDesc);
+    Value numRecords =
+        b.trunc(i32_ty, b.lshr(bits, b.int_val(128, numRecordsShift)));
+    Value alignedOutOfBounds = b.i32_val(-16);
+    vOffsetOutOfBounds = b.select(b.icmp_ule(numRecords, alignedOutOfBounds),
+                                  alignedOutOfBounds, vOffsetOutOfBounds);
+  }
   // Please note: the index passed is not in bytes, but in number of elements
   // In order to pass the index to the buffer operation, we need to convert in
   // bytes (i.e., we need to multiply by `elementByteWidth`)

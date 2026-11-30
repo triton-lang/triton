@@ -4922,7 +4922,7 @@ def test_buffer_descriptor_tensor_soffset(num_elements, rows_per_thread):
 @pytest.mark.skipif(not (is_hip_cdna3() or is_hip_cdna4()), reason="Requires CDNA3 or CDNA4")
 @pytest.mark.parametrize("dtype", [torch.int8, torch.int32])
 @pytest.mark.parametrize("lane_bytes", ["element", 16])
-@pytest.mark.parametrize("num_records", [2**31, 2**32 - 4, 2**32 - 1])
+@pytest.mark.parametrize("num_records", [2**31, 2**32 - 16, 2**32 - 15, 2**32 - 4, 2**32 - 1])
 @pytest.mark.parametrize("soffset", [0, 5])
 def test_buffer_descriptor_full_range_mask(dtype, lane_bytes, num_records, soffset):
     elem_bytes = dtype.itemsize

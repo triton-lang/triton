@@ -83,3 +83,19 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// CDNA5 packs NumRecords at bit 57 of the descriptor.
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: buffer_descriptor_mask
+  tt.func @buffer_descriptor_mask(%desc: !amdg.buffer_desc<f32>, %offsets: tensor<32xi32, #blocked>, %mask: tensor<32xi1, #blocked>) {
+    // CHECK: %[[BITS:.*]] = llvm.ptrtoint %{{.*}} : !llvm.ptr<8> to i128
+    // CHECK: %[[SHIFT:.*]] = llvm.mlir.constant(57 : i128) : i128
+    // CHECK: llvm.lshr %[[BITS]], %[[SHIFT]] : i128
+    %x = amdg.buffer_load %desc[%offsets], %mask : !amdg.buffer_desc<f32> -> tensor<32xf32, #blocked>
+    tt.return
+  }
+}

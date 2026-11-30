@@ -491,7 +491,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
   // CHECK-LABEL: buffer_descriptor_mask
   tt.func @buffer_descriptor_mask(%desc: !amdg.buffer_desc<f32>, %offsets: tensor<64xi32, #blocked>, %mask: tensor<64xi1, #blocked>) {
-    // CHECK: %[[OOB:.*]] = llvm.mlir.constant(-1 : i32) : i32
+    // CHECK: %[[SAFE:.*]] = llvm.mlir.constant(-1 : i32) : i32
+    // CHECK: %[[BITS:.*]] = llvm.ptrtoint %{{.*}} : !llvm.ptr<8> to i128
+    // CHECK: %[[SHIFT:.*]] = llvm.mlir.constant(64 : i128) : i128
+    // CHECK: %[[HIGH:.*]] = llvm.lshr %[[BITS]], %[[SHIFT]] : i128
+    // CHECK: %[[BOUND:.*]] = llvm.trunc %[[HIGH]] : i128 to i32
+    // CHECK: %[[ALIGNED:.*]] = llvm.mlir.constant(-16 : i32) : i32
+    // CHECK: %[[FITS:.*]] = llvm.icmp "ule" %[[BOUND]], %[[ALIGNED]] : i32
+    // CHECK: %[[OOB:.*]] = llvm.select %[[FITS]], %[[ALIGNED]], %[[SAFE]] : i1, i32
     // CHECK: %[[OFF:.*]] = llvm.select %{{.*}}, %{{.*}}, %[[OOB]] : i1, i32
     // CHECK: rocdl.raw.ptr.buffer.load %{{.*}}, %[[OFF]], %{{.*}}, 0 : f32
     %x = amdg.buffer_load %desc[%offsets], %mask : !amdg.buffer_desc<f32> -> tensor<64xf32, #blocked>
