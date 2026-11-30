@@ -5158,27 +5158,35 @@ def test_packed_arith(op, dtype):
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_packed_exp2(dtype):
+@pytest.mark.parametrize("packed", [False, True])
+def test_packed_exp2(dtype, packed):
 
     @gluon.jit
-    def kernel(inp_ptr, out_ptr):
-        layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
-        offsets = ttgl.arange(0, 256, layout=layout)
+    def kernel(inp_ptr, out_ptr, PACKED: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([2 if PACKED else 1], [32], [4], [0])
+        offsets = ttgl.arange(0, 256 if PACKED else 128, layout=layout)
         value = ttgl.load(inp_ptr + offsets)
         result = ttgl.exp2(value)
         ttgl.static_assert(result.dtype == value.dtype)
         ttgl.store(out_ptr + offsets, result)
 
-    inp = torch.linspace(-4.0, 4.0, 256, dtype=torch.float32, device="cuda").to(dtype)
+    inp = torch.linspace(-4.0, 4.0, 256 if packed else 128, dtype=torch.float32, device="cuda").to(dtype)
+    special = torch.tensor(
+        [-float("inf"), float("inf"), float("nan"), -150.0, -128.0, -126.0, -25.0, -24.0], dtype=dtype, device="cuda")
+    inp[:special.numel()].copy_(special)
     out = torch.empty_like(inp)
-    compiled = kernel[(1, )](inp, out)
+    compiled = kernel[(1, )](inp, out, packed)
 
     reference = torch.exp2(inp.to(device="cpu", dtype=torch.float32)).to(device="cuda", dtype=dtype)
+    if dtype == torch.bfloat16:
+        reference = torch.where(reference.abs() < torch.finfo(dtype).tiny, 0.0, reference)
     tolerance = 2e-3 if dtype == torch.float16 else 1e-2
-    torch.testing.assert_close(reference, out, atol=0, rtol=tolerance)
+    torch.testing.assert_close(reference, out, atol=0, rtol=tolerance, equal_nan=True)
 
-    mnemonic = "ex2.approx.f16x2" if dtype == torch.float16 else "ex2.approx.ftz.bf16x2"
-    assert mnemonic in compiled.asm["ptx"]
+    mnemonic = "ex2.approx.f16" if dtype == torch.float16 else "ex2.approx.ftz.bf16"
+    assert (mnemonic + "x2" if packed else mnemonic) in compiled.asm["ptx"]
+    if not packed:
+        assert mnemonic + "x2" not in compiled.asm["ptx"]
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
