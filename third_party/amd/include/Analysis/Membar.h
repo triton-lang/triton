@@ -90,11 +90,10 @@ public:
   /// Temporary storage of operations such as Reduce contributes an incoming
   /// scratch write and an outgoing scratch read.
   MembarAnalysis(Allocation &allocation, MembarFilterFn filter,
-                 triton::BufferRegionAnalysis &regions,
-                 CompletionScopeFn completionScope = nullptr)
+                 triton::BufferRegionAnalysis &regions)
       : allocation(allocation), regions(regions), filter(std::move(filter)),
-        shared(allocation, regions, triton::membar::SMemModel::Mode::AllEffects,
-               completionScope) {}
+        shared(allocation, regions,
+               triton::membar::SMemModel::Mode::AllEffects) {}
 
 private:
   void updateSuccessor(Operation *terminator, Block *successor,
@@ -129,15 +128,14 @@ public:
         triton::BufferRegionAnalysis::Mode::AllMemory, &moduleAllocation);
     if (failed(solver->initializeAndRun(moduleAllocation.getModuleOp())))
       llvm::report_fatal_error("failed to analyze allocated buffer regions");
-    runAnalysis<MembarAnalysis>(*regions);
+    run(*regions);
   }
 
-  template <typename AnalysisT>
-  void runAnalysis(triton::BufferRegionAnalysis &regions) {
-    AnalysisT::runModule(
+  void run(triton::BufferRegionAnalysis &regions) {
+    MembarAnalysis::runModule(
         moduleAllocation.getModuleOp(), [&](FunctionOpInterface function) {
           auto &allocation = *moduleAllocation.getFuncData(function);
-          return AnalysisT(allocation, filter, regions);
+          return MembarAnalysis(allocation, filter, regions);
         });
   }
 

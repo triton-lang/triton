@@ -123,7 +123,6 @@ LogicalResult placeClusterBarriers(ModuleAllocation &allocation,
 LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
                             BufferRegionAnalysis &regions,
                             MembarFilterFn sharedFilter, PlacementMode mode,
-                            CompletionScopeFn completionScope,
                             DenseSet<Operation *> distributable) {
   ModuleOp module = moduleAllocation.getModuleOp();
   std::optional<TMemModel> tmem;
@@ -138,7 +137,7 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
   std::map<Operation *, SMemModel> models;
   for (auto function : module.getOps<FunctionOpInterface>())
     models.try_emplace(function, *moduleAllocation.getFuncData(function),
-                       regions, sharedMode, completionScope);
+                       regions, sharedMode);
 
   MembarModel model(models, regions, tmemModel);
   MembarCFGBuilder builder(model, module);

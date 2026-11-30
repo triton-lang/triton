@@ -178,7 +178,6 @@ LogicalResult placeBarriersAndArrivals(ModuleAllocation &allocation,
   auto mode = usesTensorMemory(mod) ? PlacementMode::SharedAndTensorMemory
                                     : PlacementMode::Shared;
   if (failed(placeBarriers(allocation, regions, std::move(filter), mode,
-                           /*completionScope=*/nullptr,
                            std::move(distributable))))
     return failure();
   for (const BarrierUses &uses : groups)

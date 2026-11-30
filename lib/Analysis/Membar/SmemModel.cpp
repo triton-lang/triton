@@ -115,33 +115,6 @@ template <typename Op> uint8_t getNotificationIssuer(Op op) {
   return op.getPerWarp() ? ThreadEffects::WarpLeaders : ThreadEffects::Thread0;
 }
 
-// A completion establishes ordering in the issuing threads. Its scope
-// determines which consumers must rendezvous with those threads.
-// nullopt identifies an ordinary operation that may consume prior effects.
-std::optional<CompletionSync> getCompletion(Operation *op) {
-  // Acquires and proxy fences do not consume payload. Wait dependencies
-  // only keep allocations live. Each thread fences its own completed accesses.
-  if (isa<ttng::WaitBarrierOp, ttng::FenceAsyncSharedOp>(op))
-    return CompletionSync::None;
-  // These waits establish shared-memory completion without guaranteeing
-  // completion of global writes.
-  if (isa<triton::gpu::AsyncWaitOp>(op))
-    return CompletionSync::Shared;
-  if (auto wait = dyn_cast<ttng::TMAStoreWaitOp>(op);
-      wait && wait.getReadOnly())
-    return CompletionSync::Shared;
-  if (op->hasTrait<OpTrait::MemWaitOpTrait>() ||
-      isa<ttng::TensormapFenceproxyAcquireOp>(op))
-    return CompletionSync::All;
-  if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(op)) {
-    // WGMMA waits only synchronize the issuing warp group.
-    return !wait.getWarpGroupLocal() && triton::gpu::lookupNumWarps(op) > 4
-               ? CompletionSync::All
-               : CompletionSync::None;
-  }
-  return std::nullopt;
-}
-
 uint8_t payloadIssuer(Operation *op) {
   // Each issuing CTA elects a lane in its partition's warp zero.
   // Init and inval use thread zero before SM90.
@@ -372,24 +345,44 @@ static uint8_t joinedCompletions(Operation *op) {
   return ThreadEffects::Completions;
 }
 
-ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
-                                          ArrayRef<MemoryAccess> accesses) {
-  ThreadEffects threads;
-  if (auto completion = getCompletion(op)) {
-    // Acquires and waits leave effects to publish but consume no payload.
-    // A wait does not consume unpublished effects from earlier waits.
-    auto scope = *completion;
-    if (completionScope && scope != CompletionSync::None)
-      scope = completionScope(op, scope);
-    threads.pending = ThreadEffects::AnyIssuer | static_cast<uint8_t>(scope);
+// Waits and fences leave work to publish without joining earlier completions.
+// Wait dependencies only keep allocations live.
+std::optional<ThreadEffects> SMemModel::getCompletion(Operation *op) {
+  ThreadEffects threads{.pending = ThreadEffects::AnyIssuer};
+  if (isa<ttng::FenceAsyncSharedOp>(op))
+    return threads;
+  if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op)) {
     // Finish waiting before a notification lets a peer advance the phase.
     // Storage hazards already order updates to private counters.
-    if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op);
-        wait && !isRegionLocal(wait.getAlloc()))
+    if (!isRegionLocal(wait.getAlloc()))
       threads.pending |= ThreadEffects::PeerWait;
     return threads;
   }
+  if (auto wait = dyn_cast<gpu::MemWaitOpInterface>(op)) {
+    threads.pending |= wait.getMayCompleteGlobalWrites()
+                           ? ThreadEffects::Completions
+                           : ThreadEffects::SharedCompletion;
+    return threads;
+  }
+  if (isa<ttng::TensormapFenceproxyAcquireOp>(op)) {
+    threads.pending |= ThreadEffects::Completions;
+    return threads;
+  }
+  if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(op)) {
+    // WGMMA waits only synchronize the issuing warp group.
+    if (!wait.getWarpGroupLocal() && gpu::lookupNumWarps(op) > 4)
+      threads.pending |= ThreadEffects::Completions;
+    return threads;
+  }
+  return std::nullopt;
+}
 
+ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
+                                          ArrayRef<MemoryAccess> accesses) {
+  if (auto effects = getCompletion(op))
+    return *effects;
+
+  ThreadEffects threads;
   if (auto issuer = publicationIssuer(op)) {
     threads.pending = issuer;
     // Routed signals have no guaranteed participant. Direct signals join

@@ -43,6 +43,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 
 namespace mlir {
 
@@ -89,16 +90,6 @@ struct SMemAccess;
 using MembarFilterFn =
     std::function<bool(const triton::membar::SMemAccess &,
                        const triton::membar::SMemAccess &, Allocation &)>;
-
-// A wait leaves these completion effects pending in its issuing threads.
-enum class CompletionSync : uint8_t {
-  None = 0,
-  Shared = triton::membar::ThreadEffects::SharedCompletion,
-  All = triton::membar::ThreadEffects::Completions,
-};
-
-/// The backend can refine the completion scope of an individual wait.
-using CompletionScopeFn = CompletionSync (*)(Operation *, CompletionSync);
 
 namespace triton::membar {
 
@@ -179,10 +170,8 @@ class SMemModel {
 public:
   enum class Mode { AllEffects, SynchronizationOnly };
 
-  SMemModel(Allocation &allocation, BufferRegionAnalysis &regions, Mode mode,
-            CompletionScopeFn completionScope = nullptr)
+  SMemModel(Allocation &allocation, BufferRegionAnalysis &regions, Mode mode)
       : allocation(allocation), regions(regions), mode(mode),
-        completionScope(completionScope),
         bufferIndexAnalysis(
             cast<FunctionOpInterface>(allocation.getOperation())) {}
 
@@ -197,6 +186,7 @@ public:
 private:
   bool isRegionLocal(Value value);
   bool mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses);
+  std::optional<ThreadEffects> getCompletion(Operation *op);
   ThreadEffects getThreadEffects(Operation *op, bool hasScratch,
                                  ArrayRef<MemoryAccess> accesses);
 
@@ -205,8 +195,6 @@ private:
   BufferRegionAnalysis &regions;
   // Standalone TMEM placement only needs the fixed synchronization stages.
   Mode mode;
-  // AMD refines a wait's scope when assigning hardware wait counts.
-  CompletionScopeFn completionScope;
   // Owns the slot expressions and subslice records borrowed by this
   // function's nodes.
   BufferIndexAnalysis bufferIndexAnalysis;
