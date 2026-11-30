@@ -49,9 +49,12 @@ static bool hasAsyncToken(TypeRange types) {
                       [](Type type) { return isa<ttg::AsyncTokenType>(type); });
 }
 
-static bool isAsyncWait(Operation *op) {
-  return isa<ttg::AsyncWaitOp, amdgpu::AsyncWaitOp, amdgpu::AsyncTDMWait,
-             amdgpu::AsyncTDMIntrinsicWait>(op);
+static void setMayCompleteGlobalWrites(ttg::MemWaitOpInterface wait,
+                                       bool mayWrite) {
+  llvm::TypeSwitch<Operation *>(wait.getOperation())
+      .Case<ttg::AsyncWaitOp, amdgpu::AsyncWaitOp, amdgpu::AsyncTDMWait,
+            amdgpu::AsyncTDMIntrinsicWait>(
+          [&](auto op) { op.setMayCompleteGlobalWrites(mayWrite); });
 }
 
 // One global-write bit per queue is the cheapest model for load/store phases:
@@ -139,7 +142,7 @@ class AsyncCompletionAnalysis {
   // entries. Accumulate wait scope before a full wait clears its queue's bit.
   void scan(Operation *op, unsigned pendingGlobalWrites) {
     for (; op; op = op->getNextNode()) {
-      if (isAsyncWait(op)) {
+      if (isa<ttg::MemWaitOpInterface>(op)) {
         waitScopes[op] |= pendingGlobalWrites;
         pendingGlobalWrites &= ~getDrainedQueue(op);
         continue;
@@ -180,8 +183,7 @@ class AsyncCompletionAnalysis {
 public:
   // Finish the forward fixed point before annotating waits. Unvisited waits,
   // unsupported regions and unknown entry state retain All scope.
-  void annotate(FunctionOpInterface function, bool unknownEntry,
-                StringAttr name, StringAttr shared, StringAttr all) {
+  void annotate(FunctionOpInterface function, bool unknownEntry) {
     if (!unknownEntry) {
       for (Region &region : function->getRegions())
         if (!region.empty())
@@ -193,18 +195,16 @@ public:
         scan(op, entry.pendingGlobalWrites);
       }
     }
-    function.walk([&](Operation *op) {
-      if (!isAsyncWait(op))
-        return;
+    function.walk([&](ttg::MemWaitOpInterface wait) {
+      Operation *op = wait.getOperation();
       auto found = waitScopes.find(op);
       unsigned mask =
           isa<amdgpu::AsyncTDMWait, amdgpu::AsyncTDMIntrinsicWait>(op)
               ? TDMGlobalWrite
               : CopyGlobalWrite;
-      // An empty queue also permits Shared; no shared producer is required.
-      bool sharedOnly = !unsupported && !unknownEntry &&
-                        found != waitScopes.end() && !(found->second & mask);
-      op->setAttr(name, sharedOnly ? shared : all);
+      bool mayWrite = unsupported || unknownEntry ||
+                      found == waitScopes.end() || (found->second & mask);
+      setMayCompleteGlobalWrites(wait, mayWrite);
     });
   }
 };
@@ -213,16 +213,12 @@ public:
 // retain All scope module-wide: callees can wait on work issued by callers.
 static void annotateCompletionScopes(ModuleOp module,
                                      const TargetFeatures &targetFeatures) {
-  auto *ctx = module.getContext();
-  auto name = StringAttr::get(ctx, amdgpu::kAsyncCompletionScopeAttrName);
-  auto shared = StringAttr::get(ctx, "shared");
   // Without ordinary or TDM async stores, even unknown producers cannot write
   // global memory. Skip dataflow and its conservative fallbacks.
   if (!targetFeatures.supportsDirectFromLdsStoreBitWidth(32) &&
       !targetFeatures.supportsTDM()) {
-    module.walk([&](Operation *op) {
-      if (isAsyncWait(op))
-        op->setAttr(name, shared);
+    module.walk([](ttg::MemWaitOpInterface wait) {
+      setMayCompleteGlobalWrites(wait, false);
     });
     return;
   }
@@ -230,19 +226,15 @@ static void annotateCompletionScopes(ModuleOp module,
   bool hasCalls =
       module.walk([](CallOpInterface) { return WalkResult::interrupt(); })
           .wasInterrupted();
-  auto all = StringAttr::get(ctx, "all");
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (auto function = dyn_cast<FunctionOpInterface>(op)) {
       AsyncCompletionAnalysis analysis;
       analysis.annotate(function,
-                        hasCalls || hasAsyncToken(function.getArgumentTypes()),
-                        name, shared, all);
+                        hasCalls || hasAsyncToken(function.getArgumentTypes()));
       return WalkResult::skip();
     }
-    if (isAsyncWait(op)) {
-      op->setAttr(name, all);
-      return WalkResult::skip();
-    }
+    if (auto wait = dyn_cast<ttg::MemWaitOpInterface>(op))
+      setMayCompleteGlobalWrites(wait, true);
     return WalkResult::advance();
   });
 }
