@@ -18,8 +18,8 @@ public:
   AsyncFenceModel(BufferRegionAnalysis &regions, int numCTAs)
       : SharedAccessModel(regions), numCTAs(numCTAs) {}
 
-  std::optional<Facts> describe(Operation *op, FixedSync &fixed,
-                                Block *active = nullptr);
+  bool describe(Node<AsyncFenceFacts> &node);
+  void describeThreadPredicate(Node<AsyncFenceFacts> &node, Block &block);
   SmallVector<Demand> discoverDemands(MembarCFG<Facts> &cfg);
 
 private:

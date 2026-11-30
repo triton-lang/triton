@@ -158,8 +158,14 @@ public:
       : models(models), regions(regions), tmem(tmem) {}
 
   const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
-  std::optional<Facts> describe(Operation *op, FixedSync &fixed,
-                                Block *active = nullptr);
+
+  /// Fill the node's effects and fixed synchronization and return whether to
+  /// keep it. The builder always keeps calls, terminators and warp launches.
+  bool describe(Node<Facts> &node);
+
+  /// For a cf.cond_br on ttg.thread_predicate, record the true block's
+  /// effects on the branch node.
+  void describeThreadPredicate(Node<Facts> &node, Block &block);
 
 private:
   std::map<Operation *, SMemModel> &models;
