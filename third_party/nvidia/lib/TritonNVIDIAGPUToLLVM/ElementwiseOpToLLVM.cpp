@@ -689,9 +689,10 @@ struct ClampFOpConversion
       : ElementwiseOpConversionBase(typeConverter, axisAnalysisPass, benefit),
         computeCapability(computeCapability) {}
 
-  bool isClipPattern(ClampFOp op) const {
-    // min.xorsign.abs requires hopper or newer
-    if (computeCapability < 90) {
+  bool isClipPattern(ClampFOp op, Type elemTy) const {
+    // Use min.xorsign.abs for f16, bf16, and f32 on SM90+.
+    if (computeCapability < 90 ||
+        !(elemTy.isF32() || elemTy.isF16() || elemTy.isBF16())) {
       return false;
     }
 
@@ -786,7 +787,7 @@ struct ClampFOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    if (isClipPattern(op)) {
+    if (isClipPattern(op, elemTy)) {
       return emitOptimization(op, rewriter, elemTy, operands, loc);
     }
     return {};
