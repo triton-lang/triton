@@ -372,6 +372,48 @@ def test_triton_to_gluon_dot_transposed_operands(lhs_transposed, rhs_transposed,
 
 
 @triton.jit
+def dot_2d_no_acc_kernel(a_ptr, b_ptr, c_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+                         IEEE: tl.constexpr):
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    a = tl.load(a_ptr + offs_m[:, None] * BLOCK_K + offs_k[None, :])
+    b = tl.load(b_ptr + offs_k[:, None] * BLOCK_N + offs_n[None, :])
+    if IEEE:
+        c = tl.dot(a, b, input_precision="ieee")
+    else:
+        c = tl.dot(a, b)
+    tl.store(c_ptr + offs_m[:, None] * BLOCK_N + offs_n[None, :], c)
+
+
+@pytest.mark.parametrize(
+    "dtype,block_m,block_n,block_k,ieee",
+    [
+        pytest.param(torch.float16, 32, 32, 32, False, id="fp16-m32-mma-sync"),
+        pytest.param(torch.float32, 64, 64, 16, True, id="fp32-ieee-fma"),
+    ],
+)
+def test_triton_to_gluon_dot_2d_no_acc(dtype, block_m, block_n, block_k, ieee, tmp_path):
+    # Regression test for #12983: a 2D tl.dot(a, b) with acc=None must not crash when it
+    # falls back from WGMMA/MMAv5 to tl_dot_mma_sync (M=32) or to the FMA path (fp32 ieee).
+    if not is_hopper_or_newer():
+        pytest.skip("Requires Hopper or newer")
+
+    kernel = convert_kernel(dot_2d_no_acc_kernel, "dot_2d_no_acc_kernel", tmp_path)
+    device = "cuda"
+    a = torch.randn((block_m, block_k), device=device, dtype=dtype)
+    b = torch.randn((block_k, block_n), device=device, dtype=dtype)
+    c = torch.empty((block_m, block_n), device=device, dtype=torch.float32)
+    ref = torch.empty_like(c)
+
+    grid = (1, )
+    args = (block_m, block_n, block_k, ieee)
+    kernel[grid](a, b, c, *args, num_warps=4)
+    dot_2d_no_acc_kernel[grid](a, b, ref, *args, num_warps=4)
+    torch.testing.assert_close(c, ref, atol=1e-5, rtol=1e-5)
+
+
+@triton.jit
 def matmul_kernel(  #
     a_ptr,
     b_ptr,

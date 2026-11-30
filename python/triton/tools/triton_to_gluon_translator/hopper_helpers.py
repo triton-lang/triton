@@ -18,7 +18,9 @@ from triton.tools.triton_to_gluon_translator.common_helpers import (
 )
 from triton.tools.triton_to_gluon_translator.nvidia_helpers import *  # noqa: F401,F403
 from triton.tools.triton_to_gluon_translator.nvidia_helpers import (
+    tl_dot_fma,
     tl_dot_mma_sync,
+    tl_dot_mma_sync_supported,
     get_shared_memory_mma_operand,
 )
 
@@ -232,8 +234,10 @@ def tl_dot(
 
     if tl_dot_mmav3_supported(a.type, b.type, num_warps, input_prec, max_num_imprecise, out_dtype):
         return tl_dot_mmav3(a, b, acc, input_prec, max_num_imprecise, out_dtype)
-    else:
+    elif tl_dot_mma_sync_supported(a.type, b.type, input_precision, allow_tf32):
         return tl_dot_mma_sync(a, b, acc, input_precision, out_dtype)
+    else:
+        return tl_dot_fma(a, b, acc, out_dtype)
 
 
 # ---- NVIDIA Hopper dot-scaled ----

@@ -32,25 +32,73 @@ def tl_dot_mma_sync_k_width(a_ty, b_ty):
     return max(32 // min_bitwidth, 1)
 
 
+@gluon.constexpr_function
+def _operand_supports_mma_sync(dtype: ttgl.dtype) -> bool:
+    # FP8 is not natively supported on all mma versions, but it can always be
+    # promoted to fp16, so it is supported as well.
+    return (dtype.is_fp8() or dtype.is_fp16() or dtype.is_bf16() or dtype.is_fp64() or dtype.is_int8())
+
+
+@gluon.constexpr_function
+def tl_dot_mma_sync_supported(
+    a_ty: ttgl.block_type,
+    b_ty: ttgl.block_type,
+    input_precision: str | None,
+    allow_tf32: bool | None,
+) -> bool:
+    # Mirrors supportMMA(..., version=2) in lib/Analysis/Utility.cpp.
+    assert input_precision is None or allow_tf32 is None, (
+        "Only one of input_precision and allow_tf32 can be specified")
+    if input_precision is None and (allow_tf32 or allow_tf32 is None):
+        input_precision = "tf32"
+
+    # tl_dot_mma_sync_layout only handles 2D and batched 3D shapes.
+    if len(a_ty.shape) not in [2, 3] or len(b_ty.shape) not in [2, 3]:
+        return False
+
+    a_dtype = a_ty.element_ty
+    b_dtype = b_ty.element_ty
+    # fp32 operands require tf32; fp32 + ieee has to fall back to FMA.
+    if a_dtype.is_fp32() and b_dtype.is_fp32():
+        return input_precision == "tf32"
+    return _operand_supports_mma_sync(a_dtype) and _operand_supports_mma_sync(b_dtype)
+
+
 @gluon.jit
 def tl_dot_mma_sync(a, b, acc_init=None, input_precision=None, out_dtype=ttgl.float32):
     mma_layout: ttgl.constexpr = tl_dot_mma_sync_layout(a.type.shape, ttgl.num_warps())
     k_width: ttgl.constexpr = tl_dot_mma_sync_k_width(a.type, b.type)
     a_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=mma_layout, operand_index=0, k_width=k_width)
     b_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=mma_layout, operand_index=1, k_width=k_width)
+    c_shape: ttgl.constexpr = a.shape[:-1] + [b.shape[-1]]
     a = ttgl.convert_layout(a, a_layout)
     b = ttgl.convert_layout(b, b_layout)
     if acc_init is not None:
         acc = ttgl.convert_layout(acc_init, mma_layout)
+        ret_layout: ttgl.constexpr = acc_init.type.layout
     else:
-        acc = ttgl.full([a.shape[0], a.shape[1], b.shape[2]], 0.0, out_dtype, layout=mma_layout)
+        acc = ttgl.zeros(c_shape, out_dtype, layout=mma_layout)
+        ret_layout: ttgl.constexpr = default_blocked_layout(c_shape, ttgl.num_warps())
     result = mma_v2(a, b, acc, input_precision)
+    return ttgl.convert_layout(result, ret_layout)
+
+
+@gluon.jit
+def tl_dot_fma(a, b, acc_init=None, out_dtype=ttgl.float32):
+    """Last-resort dot for operands that no MMA flavour supports (e.g. fp32 + ieee)."""
+    c_shape: ttgl.constexpr = a.shape[:-1] + [b.shape[-1]]
+    fma_layout: ttgl.constexpr = default_blocked_layout(c_shape, ttgl.num_warps())
     if acc_init is not None:
-        layout: ttgl.constexpr = acc_init.type.layout
+        acc = ttgl.convert_layout(acc_init, fma_layout)
+        ret_layout: ttgl.constexpr = acc_init.type.layout
     else:
-        layout: ttgl.constexpr = default_blocked_layout(result.type.shape, ttgl.num_warps())
-    result = ttgl.convert_layout(result, layout)
-    return result
+        acc = ttgl.zeros(c_shape, out_dtype, layout=fma_layout)
+        ret_layout: ttgl.constexpr = fma_layout
+    a_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=fma_layout, operand_index=0, k_width=0)
+    b_layout: ttgl.constexpr = ttgl.DotOperandLayout(parent=fma_layout, operand_index=1, k_width=0)
+    a = ttgl.convert_layout(a, a_layout)
+    b = ttgl.convert_layout(b, b_layout)
+    return ttgl.convert_layout(ttgl.dot_fma(a, b, acc), ret_layout)
 
 
 @gluon.constexpr_function
