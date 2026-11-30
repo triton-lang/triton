@@ -27,6 +27,7 @@ from triton._internal_testing import (
     is_hip_cdna,
     is_hip_cdna3,
     is_hip_cdna4,
+    is_hip_cdna5,
     is_hopper_or_newer,
     is_hopper,
     skip_if_unsupported_cluster_size,
@@ -5224,6 +5225,113 @@ def test_buffer_atomic_load_store_bounds_mask(num_records):
     expected = torch.full((69, ), -1, dtype=torch.int32, device="cuda")
     expected[soffset:] = torch.where(active, index + 1, -1).int()
     torch.testing.assert_close(dst, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna5() or THREADS_PER_WARP != 32, reason="Requires gfx1250 wave32")
+@pytest.mark.parametrize("op", ["add", "cas"])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("num_elements, soffset", [(0, 0), (32, 0), (20, 5), (32, 5)])
+def test_buffer_descriptor_atomic_bounds_soffset(op, dtype, num_elements, soffset):
+
+    @gluon.jit
+    def kernel(src, out, num_elements, soffset, OP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0])
+        offsets = ttgl.arange(0, 32, layout=layout)
+        elem_bytes: ttgl.constexpr = src.dtype.element_ty.primitive_bitwidth // 8
+        desc = ttgl.amd.cdna5.buffer.make_buffer_descriptor(src + 4, num_elements * elem_bytes)
+        if OP == "add":
+            old = ttgl.amd.cdna5.buffer.atomic_add(desc, offsets, 7, mask=offsets % 3 != 0, soffset=soffset)
+        else:
+            # Even offsets match; odd offsets fail their comparison.
+            cmp = 104 + soffset + offsets + offsets % 2
+            old = ttgl.amd.cdna5.buffer.atomic_cas(desc, offsets, cmp, -7, sem="acq_rel", scope="cta", soffset=soffset)
+        ttgl.store(out + offsets, old)
+
+    # Every attempted address is backed even when outside the descriptor bound.
+    # Prefix/suffix guards catch an incorrect base, byte scale, or OOB update.
+    initial = torch.arange(100, 100 + 4 + soffset + 32 + 8, dtype=dtype, device="cuda")
+    src = initial.clone()
+    out = torch.empty(32, dtype=dtype, device="cuda")
+    kernel[(1, )](src, out, num_elements, soffset, op, num_warps=1)
+    offsets = torch.arange(32, device="cuda")
+    index = 4 + soffset + offsets
+    active = soffset + offsets < num_elements
+    if op == "add":
+        active &= offsets % 3 != 0
+    torch.testing.assert_close(out[active], initial[index[active]], atol=0, rtol=0)
+    expected = initial.clone()
+    if op == "add":
+        expected[index[active]] += 7
+    else:
+        expected[index[active & (offsets % 2 == 0)]] = -7
+    torch.testing.assert_close(src, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna5() or THREADS_PER_WARP != 32, reason="Requires gfx1250 wave32")
+@pytest.mark.parametrize("op", ["add", "cas"])
+@pytest.mark.parametrize("block, num_warps", [(32, 1), (16, 4)])
+def test_buffer_descriptor_atomic_contended_redundant(op, block, num_warps):
+
+    @gluon.jit
+    def kernel(counter, out, BLOCK: ttgl.constexpr, OP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [ttgl.num_warps()], [0])
+        offsets = ttgl.arange(0, BLOCK, layout=layout)
+        desc = ttgl.amd.cdna5.buffer.make_buffer_descriptor(counter, 4)
+        index = ttgl.program_id(0) * BLOCK + offsets
+        if OP == "add":
+            old = ttgl.amd.cdna5.buffer.atomic_add(desc, offsets * 0, 1, sem="relaxed", scope="gpu")
+        else:
+            old = ttgl.amd.cdna5.buffer.atomic_cas(desc, offsets * 0, 0, index + 1, sem="relaxed", scope="gpu")
+        ttgl.store(out + index, old)
+
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.empty(8 * block, dtype=torch.int32, device="cuda")
+    kernel[(8, )](counter, out, block, op, num_warps=num_warps)
+    # No assumptions about lane, warp, or CTA issue order.
+    if op == "add":
+        assert counter.item() == out.numel()
+        torch.testing.assert_close(out.sort().values, torch.arange(out.numel(), dtype=out.dtype, device="cuda"), atol=0,
+                                   rtol=0)
+    else:
+        winner = counter.item()
+        assert 1 <= winner <= out.numel()
+        expected = torch.full_like(out, winner)
+        expected[winner - 1] = 0
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna5() or THREADS_PER_WARP != 32, reason="Requires gfx1250 wave32")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("return_old", [False, True])
+def test_buffer_descriptor_atomic_add_packed_bounds(dtype, return_old):
+
+    @gluon.jit
+    def kernel(src, out, soffset, RETURN_OLD: ttgl.constexpr):
+        # Contiguous pairs, pair-uniform masks and redundant warps. The bound
+        # ends on a complete pair; do not infer partial-pair atomic behavior.
+        layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+        offsets = ttgl.arange(0, 64, layout=layout)
+        soffset = ttgl.multiple_of(soffset, 2)
+        desc = ttgl.amd.cdna5.buffer.make_buffer_descriptor(src + 4, 52 * 2)
+        old = ttgl.amd.cdna5.buffer.atomic_add(desc, offsets, 1, mask=(offsets // 2) % 3 != 0, sem="relaxed",
+                                               soffset=soffset)
+        if RETURN_OLD:
+            ttgl.store(out + offsets, old)
+
+    soffset = 4
+    initial = (torch.arange(4 + soffset + 64 + 8, device="cuda") % 16).to(dtype)
+    src = initial.clone()
+    out = torch.empty(64, dtype=dtype, device="cuda")
+    compiled = kernel[(1, )](src, out, soffset, return_old, num_warps=4)
+    assert "llvm.amdgcn.raw.ptr.buffer.atomic.fadd.v2" in compiled.asm["llir"]
+    offsets = torch.arange(64, device="cuda")
+    index = 4 + soffset + offsets
+    active = ((offsets // 2) % 3 != 0) & (soffset + offsets < 52)
+    expected = initial.clone()
+    expected[index[active]] += 1
+    torch.testing.assert_close(src, expected, atol=0, rtol=0)
+    if return_old:
+        torch.testing.assert_close(out[active], initial[index[active]], atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not (is_hip_cdna3() or is_hip_cdna4()), reason="Requires CDNA3 or CDNA4")

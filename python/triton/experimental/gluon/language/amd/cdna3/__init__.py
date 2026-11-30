@@ -98,8 +98,8 @@ def _buffer_atomic_rmw_impl(op, ptr, offsets, value, arch, mask, sem, scope, _se
     sem = _semantic._str_to_sem(sem)
     scope = _semantic._str_to_scope(scope)
     return _semantic.tensor(
-        _semantic.builder.create_buffer_atomic_rmw(op, ptr.handle, offsets.handle, value.handle, sem, scope, mask),
-        value.type)
+        _semantic.builder.create_buffer_atomic_rmw(op, ptr.handle, offsets.handle, value.handle, sem, scope, mask,
+                                                   ir.value()), value.type)
 
 
 @builtin
