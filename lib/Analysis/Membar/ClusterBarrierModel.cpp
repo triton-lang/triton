@@ -129,12 +129,12 @@ void recordCompletions(ClusterCFG &cfg) {
 
 } // namespace
 
-std::optional<ClusterBarrierFacts>
-ClusterBarrierModel::describe(Operation *op, FixedSync &fixed, Block *) {
+bool ClusterBarrierModel::describe(Node<Facts> &node) {
   using namespace nvidia_gpu;
-  // Physical guards keep their distributed scratch handoffs outside the arms.
+  Operation *op = node.op;
+  auto &facts = node.effects;
+  auto &fixed = node.fixed;
   fixed = FixedSync::fromStages(getClusterBarrierStages(op), cluster);
-  Facts facts;
   if (isa<gpu::WarpSpecializeOp, ClusterBarrierOp>(op) || hasOpaqueSync(op))
     facts.initDeadline = SyncKind::ClusterFenceMbarInit;
   // Peer arrivals need the owner's shadow counter published in global memory.
@@ -178,11 +178,10 @@ ClusterBarrierModel::describe(Operation *op, FixedSync &fixed, Block *) {
       facts.sources.emplace_back(access, live);
     }
   }
-  if (facts.accesses.empty() && !facts.initDeadline &&
-      !isa<gpu::LocalAllocOp, gpu::AsyncWaitOp, TMAStoreWaitOp,
-           WarpGroupDotWaitOp>(op))
-    return std::nullopt;
-  return facts;
+  return fixed != FixedSync{} || !facts.accesses.empty() ||
+         facts.initDeadline ||
+         isa<gpu::LocalAllocOp, gpu::AsyncWaitOp, TMAStoreWaitOp,
+             WarpGroupDotWaitOp>(op);
 }
 
 SmallVector<Demand>

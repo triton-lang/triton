@@ -2,6 +2,7 @@
 #define TRITON_ANALYSIS_MEMBAR_ASYNCFENCEMODEL_H
 
 #include "triton/Analysis/Membar/Dependencies.h"
+#include "triton/Dialect/TritonGPU/IR/Attributes.h"
 
 namespace mlir::triton::membar {
 
@@ -17,8 +18,8 @@ public:
   AsyncFenceModel(BufferRegionAnalysis &regions, int numCTAs)
       : SharedAccessModel(regions), numCTAs(numCTAs) {}
 
-  std::optional<Facts> describe(Operation *op, FixedSync &fixed,
-                                Block *active = nullptr);
+  bool describe(Node<AsyncFenceFacts> &node);
+  void describeThreadPredicate(Node<AsyncFenceFacts> &node, Block &block);
   SmallVector<Demand> discoverDemands(MembarCFG<Facts> &cfg);
 
 private:

@@ -940,9 +940,8 @@ private:
         bool hasAsyncState =
             hooks.getAsyncProxyFenceInfo(op) ||
             !hooks.getWaitOpInfo(op).empty() ||
-            op->hasTrait<OpTrait::MemWaitOpTrait>() ||
             isa<ttg::AsyncCommitGroupOp, ttng::WarpGroupDotWaitOp,
-                ttg::AsyncWaitOp>(op);
+                ttg::MemWaitOpInterface>(op);
         bool hasControlState =
             isa<ttg::WarpSpecializeOp, ttg::WarpSpecializePartitionsOp,
                 ttng::ClusterBarrierOp>(op) ||
