@@ -36,6 +36,7 @@
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/FormatVariadic.h"
 #include <limits>
+#include <numeric>
 #include <optional>
 
 // clang-format off
@@ -45,16 +46,47 @@
 
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/Utility/CommonUtils.h"
-#include "third_party/amd/lib/TritonAMDGPUToLLVM/TDMUtility.h"
 
 using namespace mlir;
 using namespace mlir::triton::amdgpu;
 using mlir::triton::gpu::PartitionedSharedEncodingAttr;
 
+namespace {
+// Lets the AMD-specific cache policy attributes sit in the `cachePolicy` slot
+// of memory ops.
+class TritonAMDGPUCachePolicyInterface
+    : public triton::DialectCachePolicyInterface {
+public:
+  using DialectCachePolicyInterface::DialectCachePolicyInterface;
+
+  LogicalResult verifyCachePolicy(
+      Attribute cachePolicy, triton::CachePolicyOperation operation,
+      function_ref<InFlightDiagnostic()> emitError) const override {
+    if (isa<CachePolicyGfx9Attr>(cachePolicy))
+      return success();
+    if (auto gfx12Policy = dyn_cast<CachePolicyGfx12Attr>(cachePolicy)) {
+      // TH 3 means last use for loads but write-back for stores.
+      if (gfx12Policy.getTemporal() == TemporalHintGfx12::LastUse &&
+          operation != triton::CachePolicyOperation::Load)
+        return emitError() << "the last_use temporal hint is only valid for "
+                              "loads";
+      return success();
+    }
+    return emitError() << "unsupported AMDGPU cache policy attribute "
+                       << cachePolicy;
+  }
+};
+} // namespace
+
 void mlir::triton::amdgpu::TritonAMDGPUDialect::initialize() {
   addAttributes<
 #define GET_ATTRDEF_LIST
 #include "Dialect/TritonAMDGPU/IR/TritonAMDGPUAttrDefs.cpp.inc"
+      >();
+
+  addTypes<
+#define GET_TYPEDEF_LIST
+#include "Dialect/TritonAMDGPU/IR/TritonAMDGPUTypes.cpp.inc"
       >();
 
   addOperations<
@@ -63,12 +95,30 @@ void mlir::triton::amdgpu::TritonAMDGPUDialect::initialize() {
       >();
 
   addInterfaces<TritonInlinerInterface>();
+  addInterfaces<TritonAMDGPUCachePolicyInterface>();
 }
 
 #include "Dialect/TritonAMDGPU/IR/TritonAMDGPUEnums.cpp.inc"
 
 #define GET_ATTRDEF_CLASSES
 #include "Dialect/TritonAMDGPU/IR/TritonAMDGPUAttrDefs.cpp.inc"
+
+#define GET_TYPEDEF_CLASSES
+#include "Dialect/TritonAMDGPU/IR/TritonAMDGPUTypes.cpp.inc"
+
+namespace mlir::triton::amdgpu {
+Type getBufferElementType(Type base) {
+  if (auto desc = dyn_cast<BufferDescType>(base))
+    return desc.getElementType();
+  return triton::getPointeeType(base);
+}
+
+bool elementTypeMatchesBufferBase(Type value, Type base) {
+  if (auto desc = dyn_cast<BufferDescType>(base))
+    return getElementTypeOrSelf(value) == desc.getElementType();
+  return triton::elementTypeMatchesPointee(value, base);
+}
+} // namespace mlir::triton::amdgpu
 
 #define GET_OP_CLASSES
 #include "Dialect/TritonAMDGPU/IR/Ops.cpp.inc"
@@ -90,8 +140,12 @@ std::string getStringFromCoords(mlir::triton::AMD::ElemLocationKey coords) {
 
 // Helper function to verify TDM block dimensions
 LogicalResult verifyTDMBlockSize(Operation *op, ArrayRef<int64_t> blockShape) {
+  if (blockShape.empty() || blockShape.size() > 5)
+    return op->emitOpError("TDM supports 1D to 5D descriptors");
   constexpr int64_t maxBlockSize = std::numeric_limits<uint16_t>::max();
   for (size_t i = 0; i < blockShape.size(); ++i) {
+    if (blockShape[i] <= 0)
+      return op->emitOpError("TDM block dimensions must be positive");
     if (blockShape[i] > maxBlockSize) {
       return op->emitOpError("TDM block dimension ")
              << i << " (" << blockShape[i] << ") exceeds maximum size of "
@@ -99,6 +153,83 @@ LogicalResult verifyTDMBlockSize(Operation *op, ArrayRef<int64_t> blockShape) {
     }
   }
   return success();
+}
+
+LogicalResult verifyTDMDescriptor(Operation *op,
+                                  triton::TensorDescType descTy) {
+  if (failed(verifyTDMBlockSize(op, descTy.getShape())))
+    return failure();
+  if (auto layout = descTy.getSharedLayout()) {
+    auto shared = dyn_cast<gpu::SharedEncodingTrait>(layout);
+    if (!shared || cast<gpu::LayoutEncodingTrait>(layout).getRank() !=
+                       descTy.getShape().size())
+      return op->emitOpError("TDM descriptor shared layout rank must match "
+                             "the descriptor rank");
+  }
+  unsigned bitWidth = getIntOrFloatOrPtrBitWidth(descTy.getElementType());
+  // The data-size field has two bits and encodes log2(bytes per element).
+  if (bitWidth != 8 && bitWidth != 16 && bitWidth != 32 && bitWidth != 64)
+    return op->emitOpError("TDM requires 8-, 16-, 32-, or 64-bit elements");
+  return success();
+}
+
+// Compare logical views, not allocation sizes: a subview cannot use the
+// storage outside its bounds even when the underlying allocation is larger.
+// Loads may fill a smaller contiguous block, checked separately by
+// verifyTDMBlockFitsSharedMemory.
+LogicalResult verifyTDMBuffer(Operation *op, triton::TensorDescType descTy,
+                              gpu::MemDescType smemTy,
+                              std::optional<int64_t> numRows = std::nullopt) {
+  if (!isa<gpu::SharedMemorySpaceAttr>(smemTy.getMemorySpace()))
+    return op->emitOpError("TDM buffer must be in shared memory");
+  if (descTy.getSignlessBlockType().getElementType() != smemTy.getElementType())
+    return op->emitOpError(
+        "TDM descriptor and buffer element types must match");
+
+  if (cast<gpu::LayoutEncodingTrait>(smemTy.getEncoding()).getRank() !=
+      smemTy.getRank())
+    return op->emitOpError(
+        "TDM buffer must not have an unsliced pipeline dimension; "
+        "select an individual pipeline buffer before the transfer");
+
+  auto shape = descTy.getShape();
+  if (numRows) {
+    // Gather/scatter transfer one shared row per index. Use a subview when
+    // transferring only part of a larger allocation.
+    if (smemTy.getRank() != 2 || smemTy.getShape()[0] != *numRows ||
+        smemTy.getShape()[1] != shape[1])
+      return op->emitOpError(
+          "TDM gather/scatter buffer shape must match the index count "
+          "and descriptor column count");
+  } else {
+    // Rank reduction may only remove leading unit dimensions. Loads check
+    // block bounds and contiguity separately instead of requiring equality.
+    while (shape.size() > smemTy.getRank() && shape.front() == 1)
+      shape = shape.drop_front();
+    bool isLoad =
+        isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp>(op);
+    if (shape.size() != smemTy.getRank() ||
+        (!isLoad && shape != smemTy.getShape()))
+      return op->emitOpError("TDM buffer shape must match the descriptor block "
+                             "shape, up to leading unit dimensions");
+  }
+  return success();
+}
+
+// Require the standard row-major mapping from offsets to coordinates.
+bool isCanonicalRowMajor(gpu::PaddedSharedEncodingAttr layout) {
+  auto ll = layout.getLinearComponent();
+  auto dims = llvm::to_vector(ll.getOutDimNames());
+  auto shape = llvm::to_vector_of<int64_t>(ll.getOutDimSizes());
+  auto perCTA = gpu::getShapePerCTA(layout, shape);
+  auto order =
+      llvm::to_vector(llvm::reverse(llvm::seq<unsigned>(shape.size())));
+  auto offset = StringAttr::get(layout.getContext(), "offset");
+  return ll.sublayout({offset}, dims)
+      .equalIgnoringOutDimSizes(
+          triton::identityStandardND(
+              offset, llvm::to_vector_of<unsigned>(perCTA), order)
+              .transposeOuts(dims));
 }
 
 // Verify the descriptor and allocation carry a consistent TDM shared layout
@@ -111,27 +242,73 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
   Attribute allocLayout = smemTy.getEncoding();
 
   bool compatible = descLayout == allocLayout;
-  // Rank-reducing descriptor loads drop leading unit dimensions from the
+  // Rank-reducing descriptor accesses drop leading unit dimensions from the
   // allocation, so the two swizzled encodings have different ranks even though
-  // they describe the same LDS layout. Compare the physical layouts with the
-  // dropped dimensions projected away.
-  int descRank = descTy.getShape().size();
+  // they describe the same LDS layout. Compare their layouts of the block, with
+  // the dropped dimensions removed from the descriptor's. The block may cover
+  // only part of the allocation, which verifyTDMBlockFitsSharedMemory and
+  // verifyTDMSharedMemorySubview check against the allocation's layout.
+  ArrayRef<int64_t> blockShape = descTy.getShape();
+  int descRank = blockShape.size();
   int allocRank = smemTy.getRank();
-  if (descRank > allocRank &&
-      llvm::isa<gpu::SwizzledSharedEncodingAttr>(descLayout) &&
-      llvm::isa<gpu::SwizzledSharedEncodingAttr>(allocLayout)) {
-    auto descLL = gpu::toLinearLayout(descTy.getShape(), descLayout);
-    for (int i = 0; i < descRank - allocRank; ++i)
+  int numDropped = descRank - allocRank;
+  auto allocSwizzled =
+      llvm::dyn_cast<gpu::SwizzledSharedEncodingAttr>(allocLayout);
+  if (numDropped > 0 &&
+      llvm::isa<gpu::SwizzledSharedEncodingAttr>(descLayout) && allocSwizzled &&
+      allocSwizzled.getRank() == smemTy.getRank() &&
+      llvm::all_of(blockShape.take_front(numDropped),
+                   [](int64_t dim) { return dim == 1; })) {
+    LinearLayout descLL = gpu::toLinearLayout(blockShape, descLayout);
+    for (int i = 0; i < numDropped; ++i)
       descLL = triton::removeStandardDim(descLL, 0);
-    compatible = descLL == gpu::toLinearLayout(smemTy);
+    compatible = descLL == gpu::toLinearLayout(
+                               blockShape.drop_front(numDropped), allocLayout);
   }
-  // Padded layouts bake in the tile shape, so compare the physical padding
-  // only.
+  // Padded layouts must match in both padding and coordinate mapping, after
+  // projecting away only leading unit dimensions.
   auto descPad = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(descLayout);
   auto allocPad = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(allocLayout);
-  if (descPad && allocPad)
-    compatible = descPad.getIntervals() == allocPad.getIntervals() &&
-                 descPad.getPaddings() == allocPad.getPaddings();
+  if (!compatible && descPad && allocPad && numDropped >= 0 &&
+      llvm::all_of(blockShape.take_front(numDropped),
+                   [](int64_t dim) { return dim == 1; }) &&
+      descPad.getIntervals() == allocPad.getIntervals() &&
+      descPad.getPaddings() == allocPad.getPaddings()) {
+    auto descLL = descPad.getLinearComponent();
+    for (int i = 0; i < numDropped; ++i)
+      descLL = triton::removeStandardDim(descLL, 0);
+    compatible = descLL == allocPad.getLinearComponent();
+    if (!compatible &&
+        isa<AsyncTDMGatherOp, AsyncTDMScatterOp, AsyncTDMCopyGlobalToLocalOp,
+            AsyncTDMFusedCopyGlobalToLocalOp, AsyncTDMCopyLocalToGlobalOp>(
+            op)) {
+      // Gather/scatter use one buffer row per index, independently of the
+      // descriptor's row count. Loads may fill a contiguous prefix of rows;
+      // stores may read full-row subviews of a larger allocation.
+      // These are allowed for canonical row-major mappings with matching
+      // padding and CTA distribution. Only loads may differ in column count;
+      // bounds and contiguity are checked separately.
+      auto descShape = llvm::to_vector_of<int64_t>(descLL.getOutDimSizes());
+      auto allocShape = llvm::to_vector_of<int64_t>(
+          allocPad.getLinearComponent().getOutDimSizes());
+      bool sameColumns =
+          ArrayRef(descShape).drop_front() == ArrayRef(allocShape).drop_front();
+      bool isLoad =
+          isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp>(
+              op);
+      bool sameCTA = descPad.getCGALayout() == allocPad.getCGALayout();
+      if (isLoad && numDropped > 0) {
+        auto allocLL = allocPad.getLinearComponent();
+        auto kBlock = StringAttr::get(op->getContext(), "block");
+        sameCTA =
+            descLL.sublayout({kBlock}, llvm::to_vector(descLL.getOutDimNames()))
+                .equalIgnoringOutDimSizes(allocLL.sublayout(
+                    {kBlock}, llvm::to_vector(allocLL.getOutDimNames())));
+      }
+      compatible = (sameColumns || isLoad) && isCanonicalRowMajor(descPad) &&
+                   isCanonicalRowMajor(allocPad) && sameCTA;
+    }
+  }
 
   if (!compatible)
     return op->emitOpError("shared layout of the tensor descriptor (")
@@ -144,19 +321,133 @@ LogicalResult verifyTDMLayoutConsistency(Operation *op,
   return success();
 }
 
+// The order in which TDM writes each CTA's part of a block of `shape`:
+// row-major, whatever the order of the shared layout `enc`.
+LinearLayout getTDMWriteLayout(Attribute enc, ArrayRef<int64_t> shape) {
+  auto shapePerCTA =
+      llvm::to_vector_of<unsigned>(gpu::getShapePerCTA(enc, shape));
+  SmallVector<unsigned> rowMajor(shape.size());
+  std::iota(rowMajor.rbegin(), rowMajor.rend(), 0);
+  return gpu::combineCtaCgaWithShape(
+      identityStandardND(StringAttr::get(enc.getContext(), "offset"),
+                         shapePerCTA, rowMajor),
+      gpu::getCGALayout(enc), shape);
+}
+
+// TDM transfers each CTA's region as consecutive row-major elements before
+// layout padding, starting at the region's origin in the allocation.
+LogicalResult verifyTDMContiguousRegion(
+    function_ref<InFlightDiagnostic()> emitError, StringRef region,
+    Attribute enc, ArrayRef<int64_t> shape, ArrayRef<int64_t> allocShape) {
+  auto fail = [&](auto &&...msg) -> LogicalResult {
+    if (emitError)
+      (emitError() << ... << msg);
+    return failure();
+  };
+  if (shape == allocShape)
+    return success();
+  bool padded = isa<gpu::PaddedSharedEncodingAttr>(enc);
+  if (!padded && !isa<gpu::SwizzledSharedEncodingAttr>(enc))
+    return fail("TDM only supports a ", region,
+                " of a swizzled or padded shared layout");
+  MLIRContext *ctx = enc.getContext();
+  auto kOffset = StringAttr::get(ctx, "offset");
+  auto kBlock = StringAttr::get(ctx, "block");
+  LinearLayout allocLayout =
+      gpu::toLinearLayoutIgnoringPadding(allocShape, enc);
+  // Map each (offset, block) that TDM writes for the region to its location in
+  // the allocation, before padding. TDM addresses each CTA's part of the region
+  // from that CTA's base, so only offsets within a CTA can differ.
+  LinearLayout viewToAlloc =
+      getTDMWriteLayout(enc, shape).invertAndCompose(allocLayout);
+  if (!viewToAlloc.isIdentityOnOutDim(kBlock) ||
+      !viewToAlloc.sublayoutIsZero({kBlock}, {kOffset}))
+    return fail("the ", region, " is sliced across CTAs");
+  for (int i = 0; i < viewToAlloc.getInDimSizeLog2(kOffset); ++i)
+    if (viewToAlloc.getBasis(kOffset, i, kOffset) != (int64_t(1) << i))
+      return fail("TDM requires the ", region,
+                  " to be contiguous in the allocation");
+  return success();
+}
+
+LogicalResult verifyTDMSharedMemorySubview(Operation *op,
+                                           gpu::MemDescType smemTy) {
+  auto emitSubviewError = [&]() {
+    return op->emitOpError("TDM cannot access the shared memory subview ")
+           << smemTy << ": ";
+  };
+  Attribute enc = smemTy.getEncoding();
+  return verifyTDMContiguousRegion(
+      emitSubviewError, "subview", enc,
+      gpu::dropPipeliningDim(smemTy.getShape(), enc),
+      gpu::dropPipeliningDim(smemTy.getAllocShape(), enc));
+}
+
+// TDM loads the descriptor block into the start of the shared memory.
+// Rank-reducing loads drop leading unit dimensions of the block from the shared
+// memory shape. Loads may fill only the start of the shared memory with a
+// smaller block, which must then be a contiguous region of the allocation like
+// a subview.
+LogicalResult verifyTDMBlockFitsSharedMemory(Operation *op,
+                                             triton::TensorDescType descTy,
+                                             gpu::MemDescType smemTy) {
+  ArrayRef<int64_t> blockShape = descTy.getShape();
+  ArrayRef<int64_t> smemShape = smemTy.getShape();
+  auto emitMismatchError = [&]() {
+    return op->emitOpError("shared memory shape (")
+           << smemShape << ") must match the TDM block shape (" << blockShape
+           << "), up to leading unit dimensions dropped from the block";
+  };
+  if (smemShape.size() > blockShape.size() ||
+      !llvm::all_of(blockShape.drop_back(smemShape.size()),
+                    [](int64_t dim) { return dim == 1; }))
+    return emitMismatchError();
+  ArrayRef<int64_t> blockDims = blockShape.take_back(smemShape.size());
+  if (blockDims == smemShape)
+    return success();
+  for (auto [blockDim, smemDim] : llvm::zip_equal(blockDims, smemShape))
+    if (blockDim > smemDim)
+      return op->emitOpError("TDM block shape (")
+             << blockShape << ") exceeds the shared memory shape (" << smemShape
+             << ")";
+  Attribute enc = smemTy.getEncoding();
+  auto emitBlockError = [&]() {
+    return op->emitOpError("TDM cannot load the block (")
+           << blockShape << ") into the start of the shared memory " << smemTy
+           << ": ";
+  };
+  return verifyTDMContiguousRegion(
+      emitBlockError, "partial block", enc,
+      gpu::dropPipeliningDim(blockDims, enc),
+      gpu::dropPipeliningDim(smemTy.getAllocShape(), enc));
+}
+
 // Verify the TDM layout constraints common to all TDM ops
 LogicalResult verifyTDMCommonLayout(Operation *op,
                                     triton::TensorDescType descTy,
                                     gpu::MemDescType smemTy) {
-  if (failed(verifyTDMBlockSize(op, descTy.getShape())))
+  if (failed(verifyTDMDescriptor(op, descTy)))
     return failure();
+
+  if (auto partitioned =
+          dyn_cast<gpu::PartitionedSharedEncodingAttr>(smemTy.getEncoding())) {
+    auto shapePerCTA = gpu::getShapePerCTA(smemTy);
+    unsigned dim = partitioned.getPartitionDim();
+    if (shapePerCTA[dim] % partitioned.getNumLogicalPieces() != 0)
+      return op->emitOpError(
+          "partitioned TDM shape per CTA must be divisible by "
+          "numLogicalPieces along partitionDim");
+  }
 
   auto swizzledEnc =
       llvm::dyn_cast<gpu::SwizzledSharedEncodingAttr>(smemTy.getEncoding());
   if (swizzledEnc && swizzledEnc.getMaxPhase() != 1)
     return op->emitOpError("TDM does not support swizzling");
 
-  return verifyTDMLayoutConsistency(op, descTy, smemTy);
+  if (failed(verifyTDMLayoutConsistency(op, descTy, smemTy)))
+    return failure();
+
+  return verifyTDMSharedMemorySubview(op, smemTy);
 }
 
 LogicalResult verifyTDMGatherScatterLayout(Operation *op,
@@ -187,10 +478,7 @@ LogicalResult verifyTDMGatherScatterLayout(Operation *op,
         "incompatible with the warp-level TDM instruction. Change layout "
         "to broadcast the same indices to all lanes in a warp.");
 
-  auto paddedEnc =
-      dyn_cast<gpu::PaddedSharedEncodingAttr>(smemTy.getEncoding());
-  auto sharedLL = paddedEnc ? paddedEnc.getLinearComponent()
-                            : triton::gpu::toLinearLayout(smemTy);
+  auto sharedLL = triton::gpu::toLinearLayoutIgnoringPadding(smemTy);
   auto kDim0 = StringAttr::get(op->getContext(), "dim0");
   auto indexBlockIt = indexLL.getBases().find(kBlock);
   auto sharedBlockIt = sharedLL.getBases().find(kBlock);
@@ -269,12 +557,16 @@ LogicalResult verifyRegisterConsecutiveGroups(Operation *op,
   return success();
 }
 
-std::optional<TargetFeatures> getScaledUpcastTarget(Operation *op) {
+std::optional<TargetFeatures> getModuleTargetFeatures(Operation *op) {
   auto module = op->getParentOfType<ModuleOp>();
   if (!module)
     return std::nullopt;
-  TargetFeatures features = TargetFeatures::fromModuleOp(module);
-  if (!features.supportsHwScaledUpcast())
+  return TargetFeatures::tryFromModuleOp(module);
+}
+
+std::optional<TargetFeatures> getScaledUpcastTarget(Operation *op) {
+  auto features = getModuleTargetFeatures(op);
+  if (!features || !features->supportsHwScaledUpcast())
     return std::nullopt;
   return features;
 }
@@ -419,10 +711,15 @@ std::optional<Attribute> inferScaledDowncastScaleEncoding(OpT op,
       op.getContext(), compact->removeZeroBasesAlongDim(kRegister));
 }
 
+// Verifies that the scale's shape and layout fit the output and the target's
+// v_cvt_scalef32 groups. Sizes are in dst elements: a packed fp4 element is one
+// i8 holding two fp4 values.
 template <typename OpT>
-LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t groupSize,
-                                              StringRef groupDescription,
-                                              StringRef blockDescription) {
+LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t packFactor,
+                                              StringRef valueName) {
+  auto countOf = [](int64_t count, StringRef noun) {
+    return (Twine(count) + " " + noun + (count == 1 ? "" : "s")).str();
+  };
   auto scaleTy = op.getScale().getType();
   auto outputTy = op.getOutput().getType();
   auto scaleEnc = scaleTy.getEncoding();
@@ -433,42 +730,59 @@ LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t groupSize,
   if (!scaleEnc)
     return success();
 
+  std::optional<int64_t> groupSize;
+  if (auto features = getModuleTargetFeatures(op)) {
+    groupSize = features->getScaledDowncastGroupSize(packFactor);
+    if (!groupSize)
+      return op.emitError() << "scaled downcast requires a CDNA4 or CDNA5 "
+                               "target, but the module targets "
+                            << features->getArch();
+  }
+
   auto elementsPerBlock = scaledDowncastScaleBlock(op);
   if (!elementsPerBlock)
     return op.emitError() << "scale shape is not compatible with the output "
                              "shape along the scaled axis";
-  if (*elementsPerBlock == 1)
-    return op.emitError()
-           << "scaled_downcast requires compact scales along the scaled axis; "
-              "expanded scales (one scale per output element) are not "
-              "supported";
-  if (*elementsPerBlock % groupSize != 0)
-    return op.emitError()
-           << "each scale block along the scaled axis must cover "
-           << blockDescription << ", but got " << *elementsPerBlock
-           << " output elements per scale";
-  auto outputLL = gpu::toLinearLayout(
-      outputTy.getShape(), cast<gpu::LayoutEncodingTrait>(outputEnc));
+  if (groupSize && *elementsPerBlock % *groupSize != 0) {
+    InFlightDiagnostic diag = op.emitError();
+    diag << "each scale block along the scaled axis must cover a multiple of "
+         << countOf(*groupSize * packFactor, valueName);
+    if (packFactor > 1)
+      diag << " (" << countOf(*groupSize, "packed byte") << ")";
+    diag << ", but got " << countOf(*elementsPerBlock * packFactor, valueName);
+    if (packFactor > 1)
+      diag << " (" << countOf(*elementsPerBlock, "packed byte") << ")";
+    return diag << " per scale";
+  }
+
+  // The lowering converts each thread's unique values, so form groups after
+  // dropping registers that repeat an element.
+  auto kRegister = StringAttr::get(op.getContext(), "register");
+  auto outputLL = gpu::toLinearLayout(outputTy.getShape(),
+                                      cast<gpu::LayoutEncodingTrait>(outputEnc))
+                      .removeZeroBasesAlongDim(kRegister);
   auto compact =
       OpT::computeScaleLayout(outputLL, op.getAxis(), *elementsPerBlock);
   if (!compact)
     return op.emitError() << "the scale block along the scaled axis must be a "
                              "power of two";
 
-  auto kRegister = StringAttr::get(op.getContext(), "register");
-  if (!groupSharesSingleScale(*compact, kRegister, groupSize))
-    return op.emitError()
-           << "each v_cvt_scalef32_pk8 group of " << groupDescription
-           << " must share a single scale; the scale block along the scaled "
-              "axis must be a "
-           << blockDescription;
+  // The lowering zero-pads a thread with fewer values than a group, so those
+  // values only need to share one scale.
+  if (groupSize &&
+      !groupSharesSingleScale(
+          *compact, kRegister,
+          std::min<int64_t>(*groupSize, compact->getInDimSize(kRegister))))
+    return op.emitError() << "each v_cvt_scalef32 group of "
+                          << countOf(*groupSize * packFactor, valueName)
+                          << " must share a single scale, but the layout "
+                             "places a thread's group in more than one scale "
+                             "block";
 
-  auto stripRegisters = [&](RankedTensorType type, Attribute enc) {
-    return gpu::toLinearLayout(type.getShape(),
-                               cast<gpu::LayoutEncodingTrait>(enc))
-        .removeZeroBasesAlongDim(kRegister);
-  };
-  auto actualLayout = stripRegisters(scaleTy, scaleEnc);
+  auto actualLayout =
+      gpu::toLinearLayout(scaleTy.getShape(),
+                          cast<gpu::LayoutEncodingTrait>(scaleEnc))
+          .removeZeroBasesAlongDim(kRegister);
   auto expectedLayout = compact->removeZeroBasesAlongDim(kRegister);
   if (actualLayout != expectedLayout)
     return op.emitError()
@@ -943,9 +1257,8 @@ LogicalResult ScaledDowncastFp4Op::verify() {
   if (failed(verifyScaledDowncastScaleShapeAndAxis(*this, outputTy, scaleTy)))
     return failure();
 
-  if (failed(verifyScaledDowncastScaleLayout(
-          *this, /*groupSize=*/4, /*groupDescription=*/"8 fp4 values",
-          /*blockDescription=*/"a multiple of 8 fp4 values (4 packed bytes)")))
+  if (failed(verifyScaledDowncastScaleLayout(*this, /*packFactor=*/2,
+                                             /*valueName=*/"fp4 value")))
     return failure();
 
   // Reuse fp4tofp verifier for packed/unpacked relationship
@@ -1013,6 +1326,23 @@ LogicalResult ScaledUpcastFp8Op::verify() {
   auto features = getScaledUpcastTarget(*this);
   if (!features)
     return success();
+  // Strict arch has no Block16 support. To use native instructions, lane
+  // pairs n and n+16 must have the same scale value. Otherwise, lowering
+  // handles it.
+  if (features->supportsCvtPkScalePk8Upcast() &&
+      !features->supportsCvtPkScalePk8Block16()) {
+    RankedTensorType scaleTy = getScale().getType();
+    LinearLayout scaleLL = triton::gpu::toLinearLayout(scaleTy);
+    auto kLane = StringAttr::get(scaleTy.getContext(), "lane");
+    constexpr int kLane16Pos = 4;
+    bool broadcast = scaleLL.getInDimSizeLog2(kLane) <= kLane16Pos;
+    if (!broadcast) {
+      ArrayRef<int32_t> basis16 = scaleLL.getBasis(kLane, kLane16Pos);
+      broadcast = llvm::all_of(basis16, [](int32_t v) { return v == 0; });
+    }
+    if (!broadcast)
+      return success();
+  }
   if (failed(
           verifyScaledUpcastScaleType(*this, getScale().getType(), *features)))
     return failure();
@@ -1036,10 +1366,8 @@ LogicalResult ScaledDowncastFp8Op::verify() {
   if (failed(verifyScaledDowncastScaleShapeAndAxis(*this, outputTy, scaleTy)))
     return failure();
 
-  return verifyScaledDowncastScaleLayout(
-      *this, /*groupSize=*/8,
-      /*groupDescription=*/"8 elements",
-      /*blockDescription=*/"a multiple of 8 elements");
+  return verifyScaledDowncastScaleLayout(*this, /*packFactor=*/1,
+                                         /*valueName=*/"fp8 value");
 }
 
 Attribute ScaledDowncastFp8Op::inferDstEncoding(unsigned opIdx,
@@ -1166,7 +1494,71 @@ LogicalResult ConcatOp::verify() {
   return success();
 }
 
+// The legacy cache modifiers imply an architecture-specific scope, so they
+// can't be combined with an explicit `scope`.
+static LogicalResult
+verifyBufferAccessPolicy(Operation *op, Attribute cachePolicy,
+                         std::optional<triton::MemSyncScope> scope,
+                         triton::CachePolicyOperation operation) {
+  if (failed(triton::verifyCachePolicy(op, cachePolicy, operation)))
+    return failure();
+  if (scope && isa_and_nonnull<triton::CachePolicyAttr>(cachePolicy))
+    return op->emitOpError("a cache modifier can't be combined with scope");
+  // On gfx12, TH 3 at system scope encodes a cache bypass, not last use.
+  if (auto gfx12Policy = dyn_cast_if_present<CachePolicyGfx12Attr>(cachePolicy);
+      gfx12Policy && gfx12Policy.getTemporal() == TemporalHintGfx12::LastUse &&
+      scope == triton::MemSyncScope::SYSTEM)
+    return op->emitOpError(
+        "the last_use temporal hint can't be combined with the sys scope");
+  return success();
+}
+
+// TDM ops take a gfx12 cache policy and scope like buffer ops, or a legacy
+// cache modifier, which implies its own scope.
+static LogicalResult
+verifyTDMAccessPolicy(Operation *op, triton::CacheModifier cache,
+                      Attribute cachePolicy,
+                      std::optional<triton::MemSyncScope> scope,
+                      triton::CachePolicyOperation operation) {
+  if (cache != triton::CacheModifier::NONE && (cachePolicy || scope))
+    return op->emitOpError(
+        "a cache modifier can't be combined with a cache policy or scope");
+  return verifyBufferAccessPolicy(op, cachePolicy, scope, operation);
+}
+
+LogicalResult MakeBufferDescOp::verify() {
+  if (triton::getAddressSpace(getBase().getType()) !=
+      triton::PtrAddrSpace::Global)
+    return emitOpError("requires a global address space base");
+  return success();
+}
+
+// A tensor scalar offset gives each element its own value, so it must match
+// the offsets element for element.
+static LogicalResult verifyBufferScalarOffset(Operation *op, Value soffset,
+                                              Value offsets) {
+  if (soffset && isa<RankedTensorType>(soffset.getType()) &&
+      soffset.getType() != offsets.getType())
+    return op->emitOpError(
+        "a tensor soffset must have the type of the offsets");
+  return success();
+}
+
+LogicalResult BufferLoadOp::verify() {
+  if (failed(
+          verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
+    return failure();
+  return verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
+                                  getScope(),
+                                  triton::CachePolicyOperation::Load);
+}
+
 LogicalResult BufferLoadToLocalOp::verify() {
+  if (failed(verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
+                                      getScope(),
+                                      triton::CachePolicyOperation::Load)))
+    return failure();
+
   auto mod = getOperation()->getParentOfType<ModuleOp>();
   if (!mod)
     return success();
@@ -1178,21 +1570,69 @@ LogicalResult BufferLoadToLocalOp::verify() {
 }
 
 // A buffer write's scalar base must be global memory (address space 1).
+// A descriptor's base is checked when the descriptor is made.
 static LogicalResult verifyBufferWriteBase(Operation *op, Value ptr) {
+  if (isa<BufferDescType>(ptr.getType()))
+    return success();
   if (triton::getAddressSpace(ptr.getType()) != triton::PtrAddrSpace::Global)
     return op->emitOpError("buffer writes require a global address space base");
   return success();
 }
 
 LogicalResult BufferStoreOp::verify() {
+  if (failed(
+          verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
+    return failure();
+  if (failed(verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
+                                      getScope(),
+                                      triton::CachePolicyOperation::Store)))
+    return failure();
   return verifyBufferWriteBase(getOperation(), getPtr());
 }
 
+static LogicalResult verifyBufferAtomicLoadStoreType(Operation *op, Type ptr) {
+  Type elementTy = getBufferElementType(ptr);
+  if (!elementTy.isIntOrFloat())
+    return op->emitOpError("only supports integer and floating-point elements");
+  unsigned bitWidth = elementTy.getIntOrFloatBitWidth();
+  if (bitWidth < 8 || bitWidth > 64)
+    return op->emitOpError("only supports elements of 8 to 64 bits");
+  return success();
+}
+
+LogicalResult BufferAtomicLoadOp::verify() {
+  if (getSem() != triton::MemSemantic::ACQUIRE &&
+      getSem() != triton::MemSemantic::RELAXED)
+    return emitOpError("only supports acquire and relaxed semantics");
+  if (failed(
+          verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
+    return failure();
+  return verifyBufferAtomicLoadStoreType(getOperation(), getPtr().getType());
+}
+
+LogicalResult BufferAtomicStoreOp::verify() {
+  if (getSem() != triton::MemSemantic::RELEASE &&
+      getSem() != triton::MemSemantic::RELAXED)
+    return emitOpError("only supports release and relaxed semantics");
+  if (failed(
+          verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
+    return failure();
+  if (failed(verifyBufferWriteBase(getOperation(), getPtr())))
+    return failure();
+  return verifyBufferAtomicLoadStoreType(getOperation(), getPtr().getType());
+}
+
 LogicalResult BufferAtomicRMWOp::verify() {
+  if (failed(
+          verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
+    return failure();
   return verifyBufferWriteBase(getOperation(), getPtr());
 }
 
 LogicalResult BufferAtomicCASOp::verify() {
+  if (failed(
+          verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
+    return failure();
   return verifyBufferWriteBase(getOperation(), getPtr());
 }
 
@@ -1356,6 +1796,7 @@ LogicalResult verifyTDMSharedMemoryEncoding(Operation *op,
 
     auto innerPadded =
         llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(partitionLayout);
+    paddedEnc = innerPadded;
     if (!innerPadded && !innerSwizzled)
       return op->emitOpError(
           "Invalid inner layout for partitioned shared memory in TDM");
@@ -1367,15 +1808,25 @@ LogicalResult verifyTDMSharedMemoryEncoding(Operation *op,
   Type elementType = smemTy.getElementType();
   unsigned elementBitWidth = getIntOrFloatOrPtrBitWidth(elementType);
   if (paddedEnc) {
+    if (paddedEnc.getIntervals().size() != 1)
+      return op->emitOpError("TDM only supports a single padding interval");
     unsigned dwordSize = 32;
     for (auto [interval, padding] :
          llvm::zip(paddedEnc.getIntervals(), paddedEnc.getPaddings())) {
       auto intervalInDwords = interval * elementBitWidth / dwordSize;
+      if (interval * elementBitWidth % dwordSize != 0 ||
+          padding * elementBitWidth % dwordSize != 0)
+        return op->emitOpError("TDM padding must be aligned to dwords");
+      if (intervalInDwords > 256)
+        return op->emitOpError(
+            "TDM padding interval must be at most 256 dwords");
       if (intervalInDwords < 2)
         return op->emitOpError(
             "TDM padding interval must be at least 2 dwords");
 
       auto paddingInDwords = padding * elementBitWidth / dwordSize;
+      if (paddingInDwords > 128)
+        return op->emitOpError("TDM padding amount must be at most 128 dwords");
       if (paddingInDwords < 1)
         return op->emitOpError("TDM padding amount must be at least 1 dword");
     }
@@ -1416,11 +1867,25 @@ LogicalResult verifyPartitionedHintFitsSingleInstruction(
 LogicalResult AsyncTDMCopyGlobalToLocalOp::verify() {
   auto tensorDescTy = getDesc().getType();
   auto smemTy = getResult().getType();
+  if (!smemTy.getMutableMemory())
+    return emitOpError("Cannot store into immutable memory");
+
+  if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy)))
+    return failure();
 
   if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
     return failure();
 
+  if (failed(
+          verifyTDMBlockFitsSharedMemory(getOperation(), tensorDescTy, smemTy)))
+    return failure();
+
   if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy)))
+    return failure();
+
+  if (failed(verifyTDMAccessPolicy(getOperation(), getCache(),
+                                   getCachePolicyAttr(), getScope(),
+                                   triton::CachePolicyOperation::Load)))
     return failure();
 
   if (auto warpUsedHintAttr = getWarpUsedHintAttr()) {
@@ -1444,8 +1909,9 @@ LogicalResult AsyncCopyLocalToGlobalOp::verify() {
   if (!isa<gpu::SharedMemorySpaceAttr>(srcTy.getMemorySpace()))
     return emitOpError("source must be in shared memory");
 
-  return triton::verifyCachePolicy(getOperation(), getCachePolicyAttr(),
-                                   triton::CachePolicyOperation::Store);
+  return verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
+                                  getScope(),
+                                  triton::CachePolicyOperation::Store);
 }
 
 LogicalResult AsyncTDMFusedCopyGlobalToLocalOp::verify() {
@@ -1459,6 +1925,11 @@ LogicalResult AsyncTDMFusedCopyGlobalToLocalOp::verify() {
   if (getWarpUsedHints().size() != numMembers)
     return emitOpError("requires one warp_used_hint per member");
 
+  if (failed(verifyTDMAccessPolicy(getOperation(), getCache(),
+                                   getCachePolicyAttr(), getScope(),
+                                   triton::CachePolicyOperation::Load)))
+    return failure();
+
   auto firstDescTy = cast<triton::TensorDescType>(getDescs().front().getType());
   unsigned rank = firstDescTy.getShape().size();
   uint32_t hintUnion = 0;
@@ -1468,7 +1939,14 @@ LogicalResult AsyncTDMFusedCopyGlobalToLocalOp::verify() {
     auto [desc, dest, hint] = member;
     auto tensorDescTy = cast<triton::TensorDescType>(desc.getType());
     auto smemTy = cast<gpu::MemDescType>(dest.getType());
+    if (!smemTy.getMutableMemory())
+      return emitOpError("Cannot store into immutable memory");
+    if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy)))
+      return failure();
     if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+      return failure();
+    if (failed(verifyTDMBlockFitsSharedMemory(getOperation(), tensorDescTy,
+                                              smemTy)))
       return failure();
     if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy)))
       return failure();
@@ -1497,10 +1975,31 @@ LogicalResult AsyncTDMCopyLocalToGlobalOp::verify() {
   auto tensorDescTy = getDesc().getType();
   auto smemTy = getSrc().getType();
 
+  // Until store lowering handles rank differences, require one shared memory
+  // dimension per descriptor dimension.
+  if (tensorDescTy.getShape().size() != smemTy.getRank())
+    return emitOpError("TDM store requires the tensor descriptor and shared "
+                       "memory source to have the same rank; rank-reducing "
+                       "stores are not yet supported");
+
+  if (failed(verifyTDMAccessPolicy(getOperation(), getCache(),
+                                   getCachePolicyAttr(), getScope(),
+                                   triton::CachePolicyOperation::Store)))
+    return failure();
+
+  if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy)))
+    return failure();
+
   if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
     return failure();
 
   auto enc = smemTy.getEncoding();
+  auto partitionedEnc = llvm::dyn_cast<gpu::PartitionedSharedEncodingAttr>(enc);
+  if (partitionedEnc) {
+    if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy)))
+      return failure();
+    enc = partitionedEnc.getPartitionLayout();
+  }
   auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc);
   if (!paddedEnc && !llvm::isa<gpu::SwizzledSharedEncodingAttr>(enc))
     return emitOpError("Invalid shared memory layout for TDM");
@@ -1513,7 +2012,14 @@ LogicalResult AsyncTDMCopyLocalToGlobalOp::verify() {
     if (intervals.size() != 1)
       return emitOpError("TDM store only supports single interval paddings.");
 
-    auto shapePerCTA = triton::gpu::getShapePerCTA(paddedEnc, blockShape);
+    SmallVector<int64_t> shapePerCTA;
+    if (partitionedEnc) {
+      shapePerCTA = triton::gpu::getShapePerCTA(smemTy);
+      if (partitionedEnc.getPartitionDim() == shapePerCTA.size() - 1)
+        shapePerCTA.back() /= partitionedEnc.getNumLogicalPieces();
+    } else {
+      shapePerCTA = triton::gpu::getShapePerCTA(paddedEnc, blockShape);
+    }
     if (intervals[0] != shapePerCTA.back())
       return emitOpError("TDM store padding is only supported when padding "
                          "interval equals the innermost block dimension (got "
@@ -1535,10 +2041,21 @@ LogicalResult AsyncTDMScatterOp::verify() {
     return emitOpError("TDM scatter only supports 2D tensors, got ")
            << blockShape.size() << "D";
 
-  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+  if (failed(verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
+                                      getScope(),
+                                      triton::CachePolicyOperation::Store)))
     return failure();
 
   auto enc = smemTy.getEncoding();
+  if (auto partitionedEnc =
+          llvm::dyn_cast<gpu::PartitionedSharedEncodingAttr>(enc)) {
+    if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy)))
+      return failure();
+    if (partitionedEnc.getPartitionDim() != 0)
+      return emitOpError("NYI: TDM scatter only supports partitioning along "
+                         "rows (partitionDim 0)");
+    enc = partitionedEnc.getPartitionLayout();
+  }
   if (!llvm::isa<gpu::PaddedSharedEncodingAttr>(enc) &&
       !llvm::isa<gpu::SwizzledSharedEncodingAttr>(enc))
     return emitOpError("Invalid shared memory layout for TDM");
@@ -1557,6 +2074,12 @@ LogicalResult AsyncTDMScatterOp::verify() {
   if (!llvm::isPowerOf2_64(numIndices))
     return emitOpError("dst_row_indices size must be a power of 2, got ")
            << numIndices;
+
+  if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy, numIndices)))
+    return failure();
+
+  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+    return failure();
 
   if (auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
     // Check if we can apply the padding workaround, see the lowering to LLVM
@@ -1584,6 +2107,8 @@ LogicalResult AsyncTDMScatterOp::verify() {
 LogicalResult AsyncTDMGatherOp::verify() {
   auto tensorDescTy = getDesc().getType();
   auto smemTy = getDst().getType();
+  if (!smemTy.getMutableMemory())
+    return emitOpError("Cannot store into immutable memory");
 
   // TDM gather mode only supports 2D tensors
   auto blockShape = tensorDescTy.getShape();
@@ -1591,10 +2116,21 @@ LogicalResult AsyncTDMGatherOp::verify() {
     return emitOpError("TDM gather only supports 2D tensors, got ")
            << blockShape.size() << "D";
 
-  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+  if (failed(verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
+                                      getScope(),
+                                      triton::CachePolicyOperation::Load)))
     return failure();
 
   auto enc = smemTy.getEncoding();
+  if (auto partitionedEnc =
+          llvm::dyn_cast<gpu::PartitionedSharedEncodingAttr>(enc)) {
+    if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy)))
+      return failure();
+    if (partitionedEnc.getPartitionDim() != 0)
+      return emitOpError("NYI: TDM gather only supports partitioning along "
+                         "rows (partitionDim 0)");
+    enc = partitionedEnc.getPartitionLayout();
+  }
   if (!llvm::isa<gpu::PaddedSharedEncodingAttr>(enc) &&
       !llvm::isa<gpu::SwizzledSharedEncodingAttr>(enc))
     return emitOpError("Invalid shared memory layout for TDM");
@@ -1613,6 +2149,12 @@ LogicalResult AsyncTDMGatherOp::verify() {
   if (!llvm::isPowerOf2_64(numIndices))
     return emitOpError("src_row_indices size must be a power of 2, got ")
            << numIndices;
+
+  if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy, numIndices)))
+    return failure();
+
+  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+    return failure();
 
   if (auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
     if (!(paddedEnc.getIntervals().size() == 1 &&
@@ -1638,6 +2180,8 @@ LogicalResult AsyncTDMGatherOp::verify() {
 // -- UpdateTensorDescriptorOp --
 LogicalResult UpdateTensorDescriptorOp::verify() {
   auto descTy = getDesc().getType();
+  if (failed(verifyTDMDescriptor(getOperation(), descTy)))
+    return failure();
   size_t rank = descTy.getShape().size();
 
   if (!getAddOffsets().empty() && getAddOffsets().size() != rank)
@@ -1687,6 +2231,14 @@ LogicalResult ArriveBarrierOp::verify() {
 
 TypedValue<gpu::MemDescType> ArriveBarrierOp::getBarrier() {
   return getAlloc();
+}
+
+LogicalResult TDMPrefetchOp::verify() {
+  if (failed(verifyTDMDescriptor(getOperation(), getDesc().getType())))
+    return failure();
+  if (getIndices().size() != getDesc().getType().getShape().size())
+    return emitOpError("requires one index per descriptor dimension");
+  return success();
 }
 
 // -- TDMPrefetchOp --

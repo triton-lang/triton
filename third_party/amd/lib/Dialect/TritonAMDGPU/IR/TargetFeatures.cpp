@@ -67,6 +67,15 @@ TargetFeatures TargetFeatures::fromModuleOp(ModuleOp moduleOp) {
   return TargetFeatures(targetName.drop_front(sizeof(kTargetPrefix) - 1));
 }
 
+std::optional<TargetFeatures>
+TargetFeatures::tryFromModuleOp(ModuleOp moduleOp) {
+  auto targetAttr =
+      moduleOp->getAttrOfType<StringAttr>(triton::gpu::AttrTargetName);
+  if (!targetAttr || !targetAttr.getValue().starts_with(kTargetPrefix))
+    return std::nullopt;
+  return fromModuleOp(moduleOp);
+}
+
 StringRef TargetFeatures::getArch() const { return arch; }
 
 StringRef TargetFeatures::getBaseArch() const { return baseArch; }
@@ -313,6 +322,7 @@ int32_t TargetFeatures::getBufferAtomicCachePolicy(bool hasUsers) const {
 bool TargetFeatures::supportMaximumMinimum() const {
   return getISAFamily() == ISAFamily::CDNA4 ||
          getISAFamily() == ISAFamily::RDNA4m ||
+         getISAFamily() == ISAFamily::RDNA4 ||
          getISAFamily() == ISAFamily::CDNA5;
 }
 
@@ -334,14 +344,12 @@ bool TargetFeatures::supportsPermlaneSwap() const {
          getISAFamily() == ISAFamily::CDNA5;
 }
 
+bool TargetFeatures::supportsCvtPkScalePk2() const { return isCDNA4(); }
+
 bool TargetFeatures::supportsCvtPkScalePk8() const { return isCDNA5(); }
 
 bool TargetFeatures::supportsCvtPkScalePk8Upcast() const {
-  // TODO: gfx1250-strict implements the v_cvt_scale_pk8_* upcasts in Block32
-  // mode, but LLVM gates them behind block16-cvt-scale-insts, which it does
-  // not enable for gfx1250-strict. Drop the strict check once LLVM ticket is
-  // merged. May require LLVM bump
-  return supportsCvtPkScalePk8() && !isGFX1250Strict();
+  return supportsCvtPkScalePk8();
 }
 
 bool TargetFeatures::supportsCvtPkScalePk8Block16() const {
@@ -360,7 +368,18 @@ bool TargetFeatures::supportsHwScaledUpcast() const {
 }
 
 bool TargetFeatures::supportsHwScaledDowncast() const {
-  return getISAFamily() == ISAFamily::CDNA4 || supportsCvtPkScalePk8();
+  return supportsCvtPkScalePk2() || supportsCvtPkScalePk8();
+}
+
+std::optional<int64_t>
+TargetFeatures::getScaledDowncastGroupSize(int64_t packFactor) const {
+  assert((packFactor == 1 || packFactor == 2) &&
+         "expected fp8 or packed fp4 output elements");
+  if (supportsCvtPkScalePk8())
+    return 8 / packFactor;
+  if (supportsCvtPkScalePk2())
+    return 2 / packFactor;
+  return std::nullopt;
 }
 
 bool TargetFeatures::supportBitwidth16Elementwise() const { return true; }

@@ -9,7 +9,6 @@
 #include "triton/Tools/StrUtil.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Signals.h"
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace mlir {
@@ -154,14 +153,14 @@ protected:
 TEST_F(LinearLayoutConversionsTest, SimpleBlocked) {
   auto layout =
       toLinearLayout({16}, blocked({1}, {4}, {4}, {1}, {1}, {0}, {0}));
-  EXPECT_THAT(layout, LinearLayout(
-                          {
-                              {S("register"), {}},
-                              {S("lane"), {{1}, {2}}},
-                              {S("warp"), {{4}, {8}}},
-                              {S("block"), {}},
-                          },
-                          {S("dim0")}));
+  EXPECT_EQ(layout, LinearLayout(
+                        {
+                            {S("register"), {}},
+                            {S("lane"), {{1}, {2}}},
+                            {S("warp"), {{4}, {8}}},
+                            {S("block"), {}},
+                        },
+                        {S("dim0")}));
 }
 
 TEST_F(LinearLayoutConversionsTest, CTADuplication) {
@@ -2977,13 +2976,13 @@ TEST_F(LinearLayoutConversionsTest, LeadingOffset_64x4x32_1_8_32b_transposed) {
                       {2, 0, 0},
                       {4, 0, 0},
                       {8, 0, 0},
-                      {0, 0, 4},
-                      {4, 0, 8},
-                      {8, 0, 16},
+                      {0, 0, 1},
+                      {4, 0, 2},
+                      {8, 0, 4},
+                      {0, 0, 8},
+                      {0, 0, 16},
                       {0, 1, 0},
                       {0, 2, 0},
-                      {0, 0, 1},
-                      {0, 0, 2},
                       {16, 0, 0},
                       {32, 0, 0}}},
                     {S("block"), {}}},
@@ -3245,7 +3244,7 @@ TEST_F(LinearLayoutConversionsTest, TensorMemory_two_ctas_one_column) {
                   LinearLayout::identity1D(2, S("block"), S("dim0"));
   EXPECT_EQ(toLinearLayout({128, 1}, enc), expected);
 
-  auto oneColumnEnc = TensorMemoryEncodingAttr::get(&ctx, 64, 1, 1, cga,
+  auto oneColumnEnc = TensorMemoryEncodingAttr::get(&ctx, 64, 2, 1, cga,
                                                     /*twoCTAs=*/true);
   EXPECT_EQ(toLinearLayout({128, 1}, oneColumnEnc),
             expected.resizeInDim(S("col"), 1));
@@ -3604,7 +3603,7 @@ TEST_F(LinearLayoutConversionsTest,
       // For contiguous dim, use a size that requires multiple messages.
       // With swizzle, the contiguous dim block size = swizzleBytes / elemBytes.
       // Use 2x the max swizzle size to ensure multiple messages in dim1.
-      int64_t dim1 = (swizzleBytes == 0) ? 64 : (128 / elementBytes) * 2;
+      int64_t dim1 = (swizzleBytes == 0) ? 512 : (128 / elementBytes) * 2;
 
       auto encoding =
           nvmmaShared(swizzleBytes, /*transposed=*/false, elementBitWidth,

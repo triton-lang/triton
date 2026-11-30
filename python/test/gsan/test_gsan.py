@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 import triton
@@ -10,9 +12,11 @@ from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.language.nvidia import hopper
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from triton._internal_testing import is_blackwell, is_cuda, is_ampere_or_newer, is_hopper_or_newer, is_sm12x
-from triton.experimental.gsan import create_mem_pool
-from triton._C.libtriton.gsan_testing import AtomicScope, ScalarClock, shadow_granularity as get_shadow_granularity, shadow_cell_address
+from triton._internal_testing import (is_blackwell, is_cuda, is_ampere_or_newer, is_hopper_or_newer, is_sm12x,
+                                      run_in_process, skip_if_unsupported_cluster_size)
+from triton.experimental.gsan import configure, create_mem_pool
+from triton._C.libtriton.gsan_testing import AtomicScope, ScalarClock
+from triton.experimental.gsan._testing import shadow_granularity as get_shadow_granularity, shadow_cell_address
 from triton.experimental.gsan._testing_utils import (atomic_poll, load_one_i32, shadow_cell_from_address, store_one_i32,
                                                      thread_state_from_smid)
 
@@ -420,7 +424,8 @@ def test_gluon_warp_specialize_completes(with_gsan):
     expected = torch.arange(256, dtype=torch.int32, device="cuda")
 
     out = torch.full((256, ), -1, dtype=torch.int32, device="cuda")
-    _gluon_ws_completion_kernel[(1, )](out, num_warps=4)
+    compiled = _gluon_ws_completion_kernel[(1, )](out, num_warps=4)
+    assert 'asm sideeffect "barrier.sync $0, $1;"' in compiled.asm["llir"]
     torch.cuda.synchronize()
     torch.testing.assert_close(out, expected)
 
@@ -1006,6 +1011,103 @@ def _cross_sm_atomic_load_store_sync_kernel(payload_ptr, flag_ptr, out_ptr, scop
             ready = tl.atomic_load(flag_ptr, sem="acquire", scope=scope)
         result = tl.load(payload_ptr)
         tl.store(out_ptr, result)
+
+
+@triton.jit
+def _atomic_acquire_wraparound_kernel(payload, ready, ack, out, KIND: tl.constexpr, SCOPE: tl.constexpr,
+                                      READERS: tl.constexpr, ROUNDS: tl.constexpr):
+    pid = tl.program_id(0)
+    readers = tl.arange(0, READERS)
+    for epoch in range(1, ROUNDS + 1):
+        if pid == 0:
+            tl.store(payload, epoch + 1000)
+            tl.atomic_store(ready, epoch, sem="release", scope=SCOPE)
+            tl.atomic_poll(ack + readers, epoch, sem="acquire", scope=SCOPE)
+        else:
+            if KIND == "poll":
+                tl.atomic_poll(ready, epoch, sem="acquire", scope=SCOPE)
+            else:
+                value = tl.atomic_load(ready, sem="acquire", scope=SCOPE)
+                while value != epoch:
+                    value = tl.atomic_load(ready, sem="acquire", scope=SCOPE)
+            value = tl.load(payload)
+            tl.store(out + (epoch - 1) * READERS + pid - 1, value)
+            tl.atomic_store(ack + pid - 1, epoch, sem="release", scope=SCOPE)
+
+
+def _run_atomic_acquire_wraparound(kind, scope, buffer_size):
+    configure(clock_buffer_size=buffer_size)
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+    pool = create_mem_pool()
+    readers, rounds = 4, 32
+    with torch.cuda.use_mem_pool(pool):
+        payload = torch.zeros(1, dtype=torch.int32, device="cuda")
+        ready = torch.zeros_like(payload)
+        ack = torch.zeros(readers, dtype=torch.int32, device="cuda")
+        out = torch.empty((rounds, readers), dtype=torch.int32, device="cuda")
+        _atomic_acquire_wraparound_kernel[(readers + 1, )](payload, ready, ack, out, kind, scope, readers, rounds,
+                                                           num_warps=4)
+        expected = torch.arange(1001, 1001 + rounds, dtype=torch.int32, device="cuda")
+        torch.testing.assert_close(out, expected[:, None].expand_as(out))
+        # Acknowledgements keep each token live until its import ends, while
+        # both the publisher and the readers repeatedly reuse their slots.
+        token = shadow_cell_from_address(ready.data_ptr()).write_clock.epoch
+        assert token >= rounds
+
+
+@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@pytest.mark.parametrize("kind", ["load", "poll"])
+@pytest.mark.parametrize("scope", ["gpu", "sys"])
+@pytest.mark.parametrize("buffer_size", [2, 4])
+def test_atomic_acquire_clock_buffer_wraparound(kind, scope, buffer_size):
+    result = run_in_process(_run_atomic_acquire_wraparound, args=(kind, scope, buffer_size))
+    assert result.exc is None, (result.exc, result.driver_stderr_output)
+    assert not result.driver_stderr_output
+
+
+@triton.jit
+def _atomic_acquire_live_snapshot_kernel(payload, ready, scratch, entered, out, KIND: tl.constexpr,
+                                         SCOPE: tl.constexpr):
+    pid = tl.program_id(0)
+    if pid == 0:
+        tl.store(payload, 1234)
+        tl.atomic_store(ready, 1, sem="release", scope=SCOPE)
+        tl.atomic_poll(entered, 1, sem="relaxed", scope=SCOPE)
+        # Advance the head while readers import the original snapshot, but
+        # never retire its slot. Validation must allow unrelated publications.
+        for epoch in range(32):
+            tl.atomic_store(scratch, epoch, sem="release", scope=SCOPE)
+    else:
+        tl.atomic_store(entered, 1, sem="relaxed", scope=SCOPE)
+        for i in range(64):
+            if KIND == "poll":
+                tl.atomic_poll(ready, 1, sem="acquire", scope=SCOPE)
+            else:
+                value = tl.atomic_load(ready, sem="acquire", scope=SCOPE)
+                while value != 1:
+                    value = tl.atomic_load(ready, sem="acquire", scope=SCOPE)
+            tl.store(out + (pid - 1) * 64 + i, tl.load(payload))
+
+
+def _run_atomic_acquire_live_snapshot(kind, scope):
+    configure(clock_buffer_size=64)
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+    pool = create_mem_pool()
+    with torch.cuda.use_mem_pool(pool):
+        cells = [torch.zeros(1, dtype=torch.int32, device="cuda") for _ in range(4)]
+        out = torch.empty((4, 64), dtype=torch.int32, device="cuda")
+        _atomic_acquire_live_snapshot_kernel[(5, )](*cells, out, kind, scope, num_warps=4)
+        torch.testing.assert_close(out, torch.full_like(out, 1234))
+        assert shadow_cell_from_address(cells[2].data_ptr()).write_clock.epoch >= 33
+
+
+@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@pytest.mark.parametrize("kind", ["load", "poll"])
+@pytest.mark.parametrize("scope", ["gpu", "sys"])
+def test_atomic_acquire_allows_unrelated_publications(kind, scope):
+    result = run_in_process(_run_atomic_acquire_live_snapshot, args=(kind, scope))
+    assert result.exc is None, (result.exc, result.driver_stderr_output)
+    assert not result.driver_stderr_output
 
 
 @triton.jit
@@ -1818,6 +1920,109 @@ def test_tma_load_store_uses_pool_granularity(fresh_knobs, with_allocator, shado
         assert cell.num_reads != 0
 
 
+@gluon.jit
+def tma_im2col_gsan_kernel(desc, out, pred, COORDS: gl.constexpr, OFFSETS: gl.constexpr, MULTICAST: gl.constexpr):
+    smem = gl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+    bar = hopper.mbarrier.allocate_mbarrier()
+    hopper.mbarrier.init(bar, count=1)
+    hopper.mbarrier.expect(bar, desc.nbytes_per_cta, pred=pred)
+    hopper.tma.async_load_im2col(desc, COORDS, OFFSETS, bar, smem, pred=pred, multicast=MULTICAST)
+    hopper.mbarrier.wait(bar, phase=0, pred=pred, deps=[smem])
+    hopper.mbarrier.invalidate(bar)
+    if pred:
+        layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [gl.num_warps(), 1], [1, 0],
+                                                cga_layout=desc.layout.cga_layout)
+        values = smem.load(layout)
+        rows = gl.arange(0, desc.block_shape[0], layout=gl.SliceLayout(1, layout))
+        cols = gl.arange(0, desc.block_shape[1], layout=gl.SliceLayout(0, layout))
+        gl.store(out + rows[:, None] * desc.block_shape[1] + cols[None, :], values)
+
+
+def _im2col_reference(desc, coords, offsets, pred, rows_per_cta):
+    source = desc.base.cpu()
+    expected = source.new_zeros(desc.block_shape)
+    if not pred:
+        return expected
+
+    element_strides = desc.element_strides or [1] * source.ndim
+    # Each pixel-split CTA starts a separate TMA traversal at its own W coordinate.
+    for first_row in range(0, desc.block_shape[0], rows_per_cta):
+        pixel = list(coords[:-1])
+        pixel[-1] += first_row
+        for row in range(first_row, first_row + rows_per_cta):
+            index = (pixel[0], *(p + offset for p, offset in zip(pixel[1:], offsets)))
+            if all(0 <= i < size for i, size in zip(index, source.shape)):
+                channels = source[index][coords[-1]:coords[-1] + desc.block_shape[1]]
+                expected[row, :channels.numel()] = channels
+
+            for dim in reversed(range(1, len(pixel))):
+                pixel[dim] += element_strides[dim]
+                if pixel[dim] < source.shape[dim] + desc.pixel_box_upper_corner[dim - 1]:
+                    break
+                pixel[dim] = desc.pixel_box_lower_corner[dim - 1]
+            else:
+                pixel[0] += element_strides[0]
+    return expected
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
+@pytest.mark.parametrize("rank, num_warps", [(3, 1), (4, 4), (5, 8)])
+@pytest.mark.parametrize("pred", [False, True])
+@pytest.mark.parametrize("cga_layout", [
+    pytest.param([], id="single"),
+    pytest.param([[0, 0]], id="multicast"),
+    pytest.param([[1, 0]], id="split-pixels"),
+    pytest.param([[0, 1]], id="split-channels"),
+])
+def test_tma_im2col_gsan_load(with_gsan, with_allocator, rank, num_warps, pred, cga_layout):
+    num_ctas = 2**len(cga_layout)
+    skip_if_unsupported_cluster_size(num_ctas)
+    # A pixel split shifts the second CTA's starting W coordinate by eight.
+    # Keep that start inside the box while allowing traversal to wrap.
+    width = 19 if cga_layout == [[1, 0]] else 3
+    storage_shape = [5] + [3] * (rank - 3) + [width, 56]
+    layout = gl.NVMMASharedLayout(128, 32, rank=2, cga_layout=cga_layout)
+    # Rank 3 exercises the high bit of the unsigned 16-bit filter offset.
+    # Distinct corners at higher ranks check the order of the spatial fields.
+    lower = [-32768] if rank == 3 else list(range(2 - rank, 0))
+    upper = lower if rank == 3 else [c + 1 for c in lower]
+    coords = (0, ) + tuple(c + 1 for c in lower) + (4, )
+    offsets = tuple(-c for c in lower)
+    storage = torch.arange(1, math.prod(storage_shape) + 1, dtype=torch.int32, device="cuda").reshape(storage_shape)
+    source = storage[..., :52]  # Leave a gap between adjacent pixels.
+    desc = gluon.nvidia.hopper.TensorDescriptorIm2Col.from_tensor(source, [16, 64], layout,
+                                                                  element_strides=[2] * (rank - 1) + [1],
+                                                                  pixel_box_lower_corner=lower,
+                                                                  pixel_box_upper_corner=upper)
+    output = storage.new_zeros(desc.block_shape)
+    compiled = tma_im2col_gsan_kernel[(1, )](desc, output, pred, coords, offsets, cga_layout == [[0, 0]],
+                                             num_ctas=num_ctas, num_warps=num_warps)
+    assert "__triton_gsan_load_im2col_tensor_desc" in compiled.asm["llir"]
+    rows_per_cta = desc.block_shape[0] // (num_ctas if cga_layout == [[1, 0]] else 1)
+    expected = _im2col_reference(desc, coords, offsets, pred, rows_per_cta)
+    torch.testing.assert_close(output.cpu(), expected)
+    first_pixel = (0, ) + (1, ) * (rank - 2)
+    assert bool(shadow_cell_from_address(source[first_pixel + (4, )].data_ptr()).num_reads) == pred
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell FP4 TMA")
+@pytest.mark.parametrize("shadow_granularity", [1], indirect=True)
+def test_tma_im2col_gsan_fp4_padded_load(with_gsan, with_allocator):
+    # The first message reads the final 64 packed bytes. The second is out of bounds.
+    storage = torch.arange(1, 129, dtype=torch.uint8, device="cuda").reshape(1, 1, 128)
+    layout = gl.NVMMASharedLayout(128, 8, rank=2, fp4_padded=True)
+    desc = gluon.nvidia.hopper.TensorDescriptorIm2Col.from_tensor(storage, [8, 128], layout, pixel_box_lower_corner=[0],
+                                                                  pixel_box_upper_corner=[0])
+    output = storage.new_zeros(desc.block_shape)
+    coords = (0, 0, 64)
+    offsets = (0, )
+    tma_im2col_gsan_kernel[(1, )](desc, output, True, coords, offsets, False)
+    expected = _im2col_reference(desc, coords, offsets, pred=True, rows_per_cta=desc.block_shape[0])
+    torch.testing.assert_close(output.cpu(), expected)
+    assert shadow_cell_from_address(storage.data_ptr() + 63).num_reads == 0
+    assert shadow_cell_from_address(storage.data_ptr() + 64).num_reads != 0
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_host_tma_gather_updates_shadow(fresh_knobs, shadow_granularity):
@@ -2043,3 +2248,113 @@ def test_explicit_graph_storage_survives_executable_close(with_gsan):
     graph._collect_pending()
     assert reference() is None
     assert completion.clock.numel() > 0
+
+
+@gluon.jit
+def _bulk_shadow_kernel(src, out, take_copy, bar, WORDS: gl.constexpr, OFFSET: gl.constexpr, CGA: gl.constexpr,
+                        BLOCK: gl.constexpr, MULTICAST: gl.constexpr):
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=CGA)
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=CGA)
+    smem = gl.allocate_shared_memory(gl.int32, [BLOCK], shared, gl.full((BLOCK, ), -1, gl.int32, layout))
+    hopper.mbarrier.expect(bar, WORDS * smem.nbytes_per_cta // smem.numel, pred=take_copy)
+    hopper.bulk.async_load(smem, src + OFFSET, WORDS, bar, pred=take_copy, multicast=MULTICAST)
+    hopper.mbarrier.wait(bar, phase=0, pred=take_copy)
+    gl.store(out + gl.arange(0, BLOCK, layout), smem.load(layout))
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
+@pytest.mark.parametrize("take_copy", [False, True])
+@pytest.mark.parametrize("cga,multicast,words,offset", [
+    ([], False, 4, 0),
+    ([], False, 12, 4),
+    ([], False, 28, 4),
+    ([], False, 132, 4),
+    ([[1]], False, 32, 0),
+    ([[1]], False, 256, 4),
+    ([[0]], True, 32, 0),
+    ([[0]], True, 256, 4),
+    ([[1], [0]], False, 32, 0),
+    ([[1], [0]], False, 256, 4),
+    ([[0], [1]], True, 32, 0),
+    ([[0], [1]], True, 256, 4),
+])
+@pytest.mark.parametrize("warp_specialized", [False, True])
+@pytest.mark.parametrize("source_granularity", [4, 16])
+def test_bulk_async_load_source_range(fresh_knobs, words, offset, take_copy, cga, multicast, warp_specialized,
+                                      source_granularity):
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+
+    @gluon.jit
+    def idle():
+        pass
+
+    @gluon.jit
+    def kernel(src, out, take_copy, WORDS: gl.constexpr, OFFSET: gl.constexpr, CGA: gl.constexpr, BLOCK: gl.constexpr,
+               MULTICAST: gl.constexpr, WARP_SPECIALIZED: gl.constexpr):
+        bar = hopper.mbarrier.allocate_mbarrier()
+        hopper.mbarrier.init(bar, count=1)
+        if WARP_SPECIALIZED:
+            gl.warp_specialize([(idle, ()),
+                                (_bulk_shadow_kernel,
+                                 (src, out, take_copy, bar, WORDS, OFFSET, CGA, BLOCK, MULTICAST))], [4])
+        else:
+            _bulk_shadow_kernel(src, out, take_copy, bar, WORDS, OFFSET, CGA, BLOCK, MULTICAST)
+        hopper.mbarrier.invalidate(bar)
+
+    cga = tuple(map(tuple, cga))
+    tiles = 2**sum(any(basis) for basis in cga)
+    block_per_cta = max(32, triton.next_power_of_2(words))
+    block = block_per_cta * tiles
+    source_pool = create_mem_pool(shadow_granularity=source_granularity)
+    with torch.cuda.use_mem_pool(source_pool):
+        src = torch.arange(block + 8, device="cuda", dtype=torch.int32)
+    output_pool = create_mem_pool(shadow_granularity=4)
+    with torch.cuda.use_mem_pool(output_pool):
+        out = torch.empty(block, device="cuda", dtype=torch.int32)
+    before = _shadow_cells_for_tensor(src)
+    kernel[(1, )](src, out, take_copy, words * tiles, offset, cga, block, multicast, warp_specialized,
+                  num_ctas=2**len(cga))
+    torch.cuda.synchronize()
+    after = _shadow_cells_for_tensor(src)
+    changed = torch.zeros(block + 8, dtype=torch.bool)
+    if take_copy:
+        changed[offset:offset + tiles * words] = True
+    _assert_shadow_mask([before], [after], changed[None, :], access_kind="read")
+    expected = torch.full_like(out, -1)
+    if take_copy:
+        for tile in range(tiles):
+            dst_start = tile * block_per_cta
+            src_start = offset + tile * words
+            expected[dst_start:dst_start + words] = src[src_start:src_start + words]
+    torch.testing.assert_close(out, expected)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
+@pytest.mark.parametrize("take_copy", [False, True])
+@pytest.mark.parametrize("words,granularity", [(12, 4), (132, 4), (12, 16), (132, 16)])
+def test_bulk_async_store_destination_range(fresh_knobs, take_copy, words, granularity):
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+
+    @gluon.jit
+    def kernel(out, pred, WORDS: gl.constexpr):
+        layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
+        smem = gl.allocate_shared_memory(gl.int32, [256], gl.SwizzledSharedLayout(1, 1, 1, [0]),
+                                         gl.full((256, ), 17, gl.int32, layout))
+        hopper.bulk.async_store(out + 4, smem, WORDS, pred=pred)
+        hopper.bulk.store_wait(0, read_only=False, deps=[smem])
+
+    pool = create_mem_pool(shadow_granularity=granularity)
+    with torch.cuda.use_mem_pool(pool):
+        out = torch.full((264, ), -1, device="cuda", dtype=torch.int32)
+    before = _shadow_cells_for_tensor(out)
+    kernel[(1, )](out, take_copy, words)
+    torch.cuda.synchronize()
+    after = _shadow_cells_for_tensor(out)
+    changed = torch.zeros(264, dtype=torch.bool)
+    if take_copy:
+        changed[4:4 + words] = True
+    _assert_shadow_mask([before], [after], changed[None, :], access_kind="write")
+    expected = torch.full_like(out, -1)
+    if take_copy:
+        expected[4:4 + words] = 17
+    torch.testing.assert_close(out, expected)

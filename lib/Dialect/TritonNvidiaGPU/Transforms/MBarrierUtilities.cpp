@@ -12,13 +12,16 @@ namespace mlir::triton::nvidia_gpu {
 namespace ttg = mlir::triton::gpu;
 namespace ttng = mlir::triton::nvidia_gpu;
 
-bool isCrossCTALoadStore(ttg::MemDescType memDescTy, RankedTensorType regTy) {
+bool isCrossCTALoadStore(ttg::MemDescType memDescTy, RankedTensorType regTy,
+                         bool isStore) {
   auto kRegister = StringAttr::get(memDescTy.getContext(), "register");
   auto kBlock = StringAttr::get(memDescTy.getContext(), "block");
   LinearLayout regLayout =
       ttg::toLinearLayout(regTy).removeZeroBasesAlongDim(kRegister);
-  LinearLayout conversion = invertAndComposeLocal(
-      ttg::toLinearLayoutIgnoringPadding(memDescTy), regLayout, {kBlock});
+  LinearLayout sharedLayout = ttg::toLinearLayoutIgnoringPadding(memDescTy);
+  LinearLayout conversion =
+      isStore ? invertAndComposeStore(sharedLayout, regLayout)
+              : invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
   return !conversion.isIdentityOnOutDim(kBlock);
 }
 
@@ -36,21 +39,18 @@ bool isCrossCTAGatherScatter(ttg::MemDescType memDescTy, RankedTensorType regTy,
   if (!sharedLayout.sublayoutIsZero({kBlock}, {axisDim}))
     return true;
 
-  LinearLayout regLayout = ttg::toLinearLayout(regTy)
-                               .removeZeroBasesAlongDim(kRegister)
-                               .transposeOuts(allDims);
-  // Replace `axis` with a descriptor-sized input, then check whether the
-  // remaining result coordinates select a remote CTA.
-  SmallVector<StringAttr> nonIndexedDims = allDims;
-  nonIndexedDims.erase(nonIndexedDims.begin() + axis);
-  LinearLayout indexedLayout =
-      regLayout.sublayout(llvm::to_vector(regLayout.getInDimNames()),
-                          nonIndexedDims) *
-      LinearLayout::identity1D(sharedLayout.getOutDimSize(axisDim), axisDim,
-                               axisDim);
-  indexedLayout = indexedLayout.transposeOuts(allDims);
+  // High coordinate bits fixed by the subview origin may select a peer.
+  if (memDescTy.getShape() != memDescTy.getAllocShape()) {
+    auto inverse = sharedLayout.pseudoinvert();
+    for (auto [dim, size] : llvm::zip_equal(allDims, memDescTy.getShape()))
+      if (getInputBasisMask(inverse, dim, {kBlock}) >= uint64_t(size))
+        return true;
+  }
+
+  LinearLayout regLayout =
+      ttg::toLinearLayout(regTy).removeZeroBasesAlongDim(kRegister);
   LinearLayout conversion =
-      invertAndComposeLocal(sharedLayout, indexedLayout, {kBlock});
+      getGatherScatterLayout(sharedLayout, regLayout, axisDim);
   return !conversion.isIdentityOnOutDim(kBlock);
 }
 
@@ -64,10 +64,12 @@ std::optional<bool> hasCrossCTASharedAccess(Operation *op) {
     return isCrossCTALoadStore(load.getSrc().getType(), load.getType());
   if (auto store = dyn_cast<ttg::LocalStoreOp>(op))
     return isCrossCTALoadStore(store.getDst().getType(),
-                               store.getSrc().getType());
+                               store.getSrc().getType(),
+                               /*isStore=*/true);
   if (auto alloc = dyn_cast<ttg::LocalAllocOp>(op))
     return alloc.getSrc() &&
-           isCrossCTALoadStore(alloc.getType(), alloc.getSrc().getType());
+           isCrossCTALoadStore(alloc.getType(), alloc.getSrc().getType(),
+                               /*isStore=*/true);
   if (auto gather = dyn_cast<ttg::LocalGatherOp>(op))
     return isCrossCTAGatherScatter(gather.getSrc().getType(), gather.getType(),
                                    gather.getAxis());
@@ -79,16 +81,8 @@ std::optional<bool> hasCrossCTASharedAccess(Operation *op) {
     return isCrossCTAGatherScatter(atomic.getDst().getType(),
                                    atomic.getValues().getType(),
                                    atomic.getAxis());
-  if (auto tma = dyn_cast<ttng::TMALoadLikeOpInterface>(op)) {
-    if (tma.getMulticast())
-      return true;
-    auto type = cast<ttg::MemDescType>(tma.getResult().getType());
-    auto encoding = type.getEncoding();
-    // Subview offsets can select another CTA.
-    if (ttg::dropPipeliningDim(type.getShape(), encoding) ==
-        ttg::dropPipeliningDim(type.getAllocShape(), encoding))
-      return false;
-  }
+  if (isa<ttng::AsyncLoadOpInterface>(op))
+    return hasCrossCTAAsyncSharedAccess(op);
   return std::nullopt;
 }
 
@@ -108,7 +102,7 @@ bool hasCrossCTAMBarrierUse(ttg::MBarrierOpInterface barrier) {
   int numCTAs = ttg::lookupNumCTAs(op);
   if (numCTAs == 1)
     return false;
-  if (auto tma = dyn_cast<ttng::TMALoadLikeOpInterface>(op))
+  if (auto tma = dyn_cast<ttng::AsyncLoadOpInterface>(op))
     return tma.getMulticast();
   if (isa<ttng::CLCTryCancelOp>(op))
     return true;

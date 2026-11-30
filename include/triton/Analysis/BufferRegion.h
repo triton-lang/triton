@@ -27,10 +27,13 @@ class ModuleAllocation;
 } // namespace mlir
 
 namespace mlir::triton::gpu {
+class MemDescType;
 enum class SharedKind : uint32_t;
-}
+} // namespace mlir::triton::gpu
 
 namespace mlir::triton {
+
+class LinearLayout;
 
 //===----------------------------------------------------------------------===//
 // Exact physical address sets
@@ -122,6 +125,11 @@ struct BufferRegion {
 
 /// A physical region and the provenance required to compose descriptor views.
 struct BufferRegionView {
+  /// Enumerate a single CTA's access using its mapping to shared memory.
+  llvm::SmallVector<BufferRegion::CTAAddresses, 2>
+  getAccessAddresses(gpu::MemDescType type, const LinearLayout &conversion,
+                     unsigned issuer, bool includeCTAReplicas) const;
+
   const BufferRegion region;
   const uint32_t storageBase;
   const uint32_t affineOffset;
@@ -191,6 +199,7 @@ private:
 /// indexed by the input region order and all have numLanes bits.
 struct BufferStatePlan {
   unsigned numLanes = 0;
+  llvm::SmallVector<AddressSet> laneAddresses;
   llvm::SmallVector<llvm::SmallBitVector> regionMasks;
   llvm::SmallBitVector unknownMask;
 };
@@ -276,10 +285,13 @@ struct BufferRegionFootprint {
   RegionInfo regionInfo;
 };
 
+enum class AllocationOrigin { Any, Same, Different };
+
 /// Prove disjointness only if every candidate pair is disjoint. Missing views
 /// and unnormalized allocation frames may overlap, never denote empty storage.
 bool mayOverlap(const BufferRegionFootprint *lhs,
-                const BufferRegionFootprint *rhs);
+                const BufferRegionFootprint *rhs,
+                AllocationOrigin origin = AllocationOrigin::Any);
 
 enum class RW { Read, Write };
 
@@ -301,6 +313,18 @@ getMemoryAccesses(Operation *op,
 bool hasSharedAccess(Operation *op,
                      std::optional<gpu::SharedKind> kind = std::nullopt,
                      std::optional<RW> rw = std::nullopt);
+
+struct MemDescSubsliceOffsets {
+  uint32_t storageOffset = 0;
+  uint32_t byteOffset = 0;
+  uint32_t partitionOffset = 0;
+  uint32_t ctaOffset = 0;
+};
+
+/// Map a shared-memory subslice's logical offsets to unpadded physical offsets.
+MemDescSubsliceOffsets
+getMemDescSubsliceUnpaddedOffsets(gpu::MemDescType type,
+                                  llvm::ArrayRef<int64_t> offsets);
 
 //===----------------------------------------------------------------------===//
 // BufferRegionAnalysis (Sparse Forward Dataflow)
@@ -342,12 +366,18 @@ public:
 
   /// Translate callee-local views into the caller's allocation frame, caching
   /// the complete footprint and preserving views already in other frames.
+  /// TODO: Remove this method and callsiteFootprints once legacy Membar
+  /// stops importing callee summaries.
   const BufferRegionFootprint *
   translateToCallsite(const BufferRegionFootprint *footprint,
                       CallOpInterface call, FunctionOpInterface callee);
 
   /// Shared-memory offset of the callee frame in the caller's allocation.
   uint32_t getCallOffset(CallOpInterface call) const;
+
+  /// Merge every physical placement of a shared-memory footprint.
+  const BufferRegionFootprint *
+  getKernelFootprint(const BufferRegionFootprint *footprint);
 
   uint32_t getOperationId(Operation *operation) const {
     return operationInterner.idFor(operation);
@@ -368,6 +398,13 @@ public:
   }
 
   void calculateUsedBufferRegions(Operation *op);
+
+  /// Compose a subview using physical offsets and its result type.
+  BufferRegionView getSubView(Type type, const BufferRegionView &view,
+                              uint32_t storageOffset = 0,
+                              uint32_t byteOffset = 0,
+                              uint32_t partitionOffset = 0,
+                              uint32_t ctaOffset = 0);
 
   // ------------------------------
   // Required overrides
@@ -393,11 +430,6 @@ private:
 
   BufferRegionView getAllocView(Value allocation, uint32_t storageBase,
                                 llvm::ArrayRef<uint32_t> partitionBases = {});
-  BufferRegionView getSubView(Type type, const BufferRegionView &view,
-                              uint32_t storageOffset = 0,
-                              uint32_t byteOffset = 0,
-                              uint32_t partitionOffset = 0,
-                              uint32_t ctaOffset = 0);
   // Global registry of all regions
   std::set<BufferRegion> usedBufferRegions[NUM_REGION_TYPES];
   bool usedUnknownBufferRegions[NUM_REGION_TYPES] = {};
@@ -410,6 +442,9 @@ private:
   llvm::DenseMap<std::pair<const BufferRegionFootprint *, Operation *>,
                  std::unique_ptr<BufferRegionFootprint>>
       callsiteFootprints;
+  llvm::DenseMap<const BufferRegionFootprint *,
+                 std::unique_ptr<BufferRegionFootprint>>
+      kernelFootprints;
   llvm::UniqueVector<Operation *> operationInterner;
 };
 

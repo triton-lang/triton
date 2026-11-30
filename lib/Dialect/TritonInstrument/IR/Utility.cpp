@@ -14,10 +14,14 @@
 #include "triton/Dialect/TritonInstrument/IR/FunctionBuilder.h"
 #include "triton/Dialect/TritonInstrument/Transforms/ConSanTargetHooks.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/TMAUtils.h"
 #include "triton/Tools/LayoutUtils.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVectorExtras.h"
+
+#include <set>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -81,7 +85,7 @@ ValueType createBufferDescriptorsTensor(ImplicitLocOpBuilder &builder,
 
 ValueType createInitStateTensor(ImplicitLocOpBuilder &b,
                                 ArrayRef<int64_t> shape, int bitWidth,
-                                int64_t initialValue,
+                                ArrayRef<int64_t> initialValues,
                                 FunctionBuilder &funcBuilder) {
   auto type =
       getIntTensorType(b.getInsertionBlock()->getParent(), shape, bitWidth);
@@ -95,7 +99,6 @@ ValueType createInitStateTensor(ImplicitLocOpBuilder &b,
   auto alloc = createThirdPartyScratchAlloc(b, b.getLoc(), ptrType, sizeInBytes,
                                             /*alignment=*/16,
                                             /*sharedClusterState=*/true);
-  Value cstInit = arith::ConstantIntOp::create(b, initialValue, bitWidth);
   Value ctaId = ExperimentalClusterCTAIdOp::create(b, b.getLoc());
   Value zero = arith::ConstantIntOp::create(b, 0, 32);
   Value isCTA0 =
@@ -110,7 +113,19 @@ ValueType createInitStateTensor(ImplicitLocOpBuilder &b,
   cf::CondBranchOp::create(b, isCTA0, ifBlock, ValueRange{}, thenBlock,
                            ValueRange{});
   b.setInsertionPointToStart(ifBlock);
-  funcBuilder.createFillGlobalTensorCall(b, alloc, type, cstInit);
+  // The last dimension is the slowest-varying in scratch memory.
+  int64_t count = numEls / initialValues.size();
+  auto typePerValue =
+      getIntTensorType(b.getInsertionBlock()->getParent(), {count}, bitWidth);
+  for (auto [idx, initial] : llvm::enumerate(initialValues)) {
+    Value ptr = alloc;
+    if (idx) {
+      Value offset = arith::ConstantIntOp::create(b, idx * count, 32);
+      ptr = triton::AddPtrOp::create(b, ptrType, alloc, offset);
+    }
+    Value val = arith::ConstantIntOp::create(b, initial, bitWidth);
+    funcBuilder.createFillGlobalTensorCall(b, ptr, typePerValue, val);
+  }
   b.setInsertionPointToStart(thenBlock);
   return {alloc, type};
 }
@@ -118,7 +133,7 @@ ValueType createInitStateTensor(ImplicitLocOpBuilder &b,
 ValueType createZeroInitStateTensor(ImplicitLocOpBuilder &b,
                                     ArrayRef<int64_t> shape, int bitWidth,
                                     FunctionBuilder &funcBuilder) {
-  return createInitStateTensor(b, shape, bitWidth, 0, funcBuilder);
+  return createInitStateTensor(b, shape, bitWidth, {0}, funcBuilder);
 }
 
 bool hasCpAsync(ModuleOp module) {
@@ -172,6 +187,19 @@ LogicalResult verifyConSanCaptureReservation(FuncOp func, int captureCounter,
 } // namespace
 
 namespace mlir::triton::instrument {
+
+uint32_t translateXorMask(uint32_t mask, uint32_t translation, int numCTAs) {
+  uint32_t translated = 0;
+  for (int value = 0; value < numCTAs; ++value) {
+    if (!(mask & (1u << value)))
+      continue;
+    uint32_t target = value ^ translation;
+    assert(target < static_cast<uint32_t>(numCTAs) &&
+           "target CTA exceeds the cluster size");
+    translated |= 1u << target;
+  }
+  return translated;
+}
 
 static Value createCurrentCTAMask(OpBuilder &b, Location loc,
                                   RankedTensorType tensorType);
@@ -409,12 +437,14 @@ FuncOp getEntryPoint(ModuleOp module) {
   return publicFuncs.front();
 }
 
-AuxDataMap::ThreadLayout getThreadLayout(FuncOp entryPoint,
-                                         const ConSanTargetHooks &hooks) {
+FailureOr<AuxDataMap::ThreadLayout>
+getThreadLayout(FuncOp entryPoint, const ConSanTargetHooks &hooks) {
   AuxDataMap::ThreadLayout layout;
   bool hasTMA = false;
   bool hasTC = false;
+  bool hasTCARead = false;
   bool hasCLC = false;
+  bool hasAsyncCopyMbarrierArrive = false;
 
   entryPoint.walk([&](Operation *op) {
     if (auto wsOp = dyn_cast<WarpSpecializeOp>(op))
@@ -425,7 +455,10 @@ AuxDataMap::ThreadLayout getThreadLayout(FuncOp entryPoint,
           layout.numBaseThreads, wsOp.getPartitionRegions().size() + 1);
     hasTMA |= hooks.isTMAOp(op) || isa<AsyncCopyMbarrierArriveOp>(op);
     hasTC |= isa<MMAv5OpInterface, TCGen5CommitOp, TMEMCopyOp>(op);
+    if (auto commit = dyn_cast<TCGen5CommitOp>(op))
+      hasTCARead |= commit.getEarlyARelease();
     hasCLC |= hooks.isCLCOp(op);
+    hasAsyncCopyMbarrierArrive |= hooks.usesAsyncCopyMbarrierArriveThread(op);
   });
 
   assert(layout.numBaseThreads <= MAX_NUM_BASE_THREADS &&
@@ -440,14 +473,27 @@ AuxDataMap::ThreadLayout getThreadLayout(FuncOp entryPoint,
     layout.tcThreadOffset = nextThread;
     nextThread += layout.numBaseThreads;
   }
+  if (hasTCARead) {
+    layout.tcAReadThreadOffset = nextThread;
+    nextThread += layout.numBaseThreads;
+  }
   if (hasCLC) {
     layout.clcThreadOffset = nextThread;
     nextThread += layout.numBaseThreads;
   }
+  if (hasAsyncCopyMbarrierArrive) {
+    layout.asyncCopyMbarrierArriveThreadOffset = nextThread;
+    nextThread += layout.numBaseThreads;
+  }
   layout.totalNumThreads = nextThread;
+  if (layout.totalNumThreads > 64) {
+    entryPoint.emitError()
+        << "ConSan requires " << layout.totalNumThreads
+        << " tracking identities for " << layout.numBaseThreads
+        << " base execution regions, but supports at most 64";
+    return failure();
+  }
   layout.numThreadSlots = llvm::PowerOf2Ceil(layout.totalNumThreads);
-  assert(layout.totalNumThreads <= 64 &&
-         "ConSan thread bitsets are stored in i64 masks");
   return layout;
 }
 
@@ -489,6 +535,10 @@ Region *AuxDataMap::RegionToValueMap::getEnclosingParitionOrFunctionRegion(
   return nullptr;
 }
 
+bool tracksLoadSeparately(Operation *op) {
+  return isa<AsyncLoadOpInterface>(op) && lookupNumCTAs(op) > 1;
+}
+
 LogicalResult
 AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
                                             FunctionBuilder &fb,
@@ -497,9 +547,20 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
   if (failed(getBuffersAndBarriers(module, entryPoint, barrierRegions, hooks)))
     return failure();
   int numCTAs = lookupNumCTAs(module);
-  threadLayout = getThreadLayout(entryPoint, hooks);
-  entryPoint.walk(
-      [&](AsyncCopyMbarrierArriveOp) { hasAsyncCopyMbarriers = true; });
+  auto layout = getThreadLayout(entryPoint, hooks);
+  if (failed(layout))
+    return failure();
+  threadLayout = *layout;
+  bool hasClusterLoads = false;
+  entryPoint.walk([&](Operation *op) {
+    hasClusterLoads |= tracksLoadSeparately(op);
+    std::optional<MemEffectsOpInfo> info = hooks.getMemEffectsOpInfo(op);
+    if (info && llvm::any_of(info->barriers, [](const auto &barrier) {
+          return barrier.trackingMode ==
+                 MemEffectsOpInfo::BarrierTrackingMode::AsyncCopies;
+        }))
+      hasAsyncCopyMbarriers = true;
+  });
   int frontierBitWidth = threadLayout.totalNumThreads <= 32 ? 32 : 64;
   hasAsyncProxyFenceTracking =
       hooks.needsAsyncProxyFenceTracking(module) &&
@@ -510,7 +571,11 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
   Region *entryRegion = &entryPoint.getBody();
 
   int numMBarriers = barrierRegions.size();
-  entryPoint.walk([&](ClusterBarrierOp op) {
+  entryPoint.walk([&](Operation *op) {
+    BarrierStages stages = hooks.getClusterBarrierStages(op);
+    operations.emplace_back(op, stages);
+    if (!stages.hasBarrier() && !isa<ClusterBarrierOp>(op))
+      return;
     Region *group = getClusterBarrierGroupRegion(op);
     clusterBarrierSlots.try_emplace(group,
                                     numMBarriers + clusterBarrierSlots.size());
@@ -534,9 +599,15 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
 
     int numBufs = llvm::NextPowerOf2(bufferStatePlans[iMemType].numLanes - 1);
 
+    SmallVector<int64_t> shape{numCTAs, numBufs, numCTAs};
+    SmallVector<int64_t> initial{0};
+    if (hasClusterLoads && memType == MemType::SHARED_MEM) {
+      shape.push_back(2);
+      initial.push_back(-1); // No outstanding load before the first issue.
+    }
     writeVisibility[iMemType].insert(
-        entryRegion, createZeroInitStateTensor(b, {numCTAs, numBufs, numCTAs},
-                                               frontierBitWidth, fb));
+        entryRegion,
+        createInitStateTensor(b, shape, frontierBitWidth, initial, fb));
     passValueToWarpSpecialize(writeVisibility[iMemType].at(entryRegion),
                               writeVisibility[iMemType]);
     readVisibility[iMemType].insert(
@@ -584,7 +655,7 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
     passValueToWarpSpecialize(waiting.at(entryRegion), waiting);
 
     activeMasks.insert(entryRegion,
-                       createInitStateTensor(b, {numCTAs}, 32, 1, fb));
+                       createInitStateTensor(b, {numCTAs}, 32, {1}, fb));
     passValueToWarpSpecialize(activeMasks.at(entryRegion), activeMasks);
     for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {
       int iMemType = (int)memType;
@@ -594,10 +665,11 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
               ? 0
               : llvm::NextPowerOf2(bufferStatePlans[iMemType].numLanes - 1);
       if (numMBarriers > 0 && numBufs > 0) {
+        SmallVector<int64_t> shape{numCTAs, numBufs, numCTAs, numBarriers, 2};
+        if (hasClusterLoads && memType == MemType::SHARED_MEM)
+          shape.push_back(2);
         writeTracking[iMemType].insert(
-            entryRegion,
-            createZeroInitStateTensor(
-                b, {numCTAs, numBufs, numCTAs, numBarriers, 2}, 8, fb));
+            entryRegion, createZeroInitStateTensor(b, shape, 8, fb));
         passValueToWarpSpecialize(writeTracking[iMemType].at(entryRegion),
                                   writeTracking[iMemType]);
         readTracking[iMemType].insert(
@@ -622,27 +694,6 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
     }
   }
 
-  // Create lock variable allocation
-  Value lockVal = createLockVariable(b);
-  // Initialize the shared-cluster lock once, then synchronize before any CTA
-  // can enter the first instrumented critical section.
-  Value ctaId = ExperimentalClusterCTAIdOp::create(b, b.getLoc());
-  Value zero = arith::ConstantIntOp::create(b, 0, 32);
-  Value isCTA0 =
-      arith::CmpIOp::create(b, arith::CmpIPredicate::eq, ctaId, zero);
-  ExperimentalLockReleaseOp::create(b, lockVal, isCTA0);
-  if (numCTAs > 1) {
-    SmallVector<Operation *> clusterBarriers =
-        hooks.createInitClusterBarrier(b);
-    assert(!clusterBarriers.empty() &&
-           "target must provide a cluster initialization barrier");
-    llvm::append_range(internalClusterBarriers, clusterBarriers);
-  } else {
-    BarrierOp::create(b, b.getLoc(), AddrSpace::Local);
-  }
-  lock.insert(entryRegion, {lockVal, lockVal.getType()});
-  passValueToWarpSpecialize(lock.at(entryRegion), lock);
-
   auto createCommitTensor = [&](CommitKind::Kind commitKind) {
     unsigned numLanes = bufferStatePlans[(int)MemType::SHARED_MEM].numLanes;
     int numBufs = numLanes == 0 ? 0 : llvm::NextPowerOf2(numLanes - 1);
@@ -666,6 +717,24 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
     if (commits[kind].empty())
       createCommitTensor(kind);
 
+  // Create lock variable allocation
+  Value lockVal = createLockVariable(b);
+  // Initialize the shared-cluster lock once, then synchronize before any CTA
+  // can enter the first instrumented critical section. Other CTAs may use the
+  // state as soon as they pass the barrier, so CTA0 must fill all of it above.
+  Value ctaId = ExperimentalClusterCTAIdOp::create(b, b.getLoc());
+  Value zero = arith::ConstantIntOp::create(b, 0, 32);
+  Value isCTA0 =
+      arith::CmpIOp::create(b, arith::CmpIPredicate::eq, ctaId, zero);
+  auto lockRelease = ExperimentalLockReleaseOp::create(b, lockVal, isCTA0);
+  lockInitialization = lockRelease;
+  if (numCTAs > 1)
+    startupClusterBarrierAnchor = lockRelease;
+  else
+    BarrierOp::create(b, b.getLoc(), AddrSpace::Local);
+  lock.insert(entryRegion, {lockVal, lockVal.getType()});
+  passValueToWarpSpecialize(lock.at(entryRegion), lock);
+
   // Verify the actual capture count matches the expected one.
   if (captureCounter > 0) {
     int numActiveMemTypes = 0;
@@ -685,6 +754,122 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
                                             captureBytes)))
     return failure();
   return success();
+}
+
+void AuxDataMap::createStartupClusterBarrier(const ConSanTargetHooks &hooks) {
+  if (!startupClusterBarrierAnchor)
+    return;
+  ImplicitLocOpBuilder b(startupClusterBarrierAnchor->getLoc(),
+                         startupClusterBarrierAnchor);
+  b.setInsertionPointAfter(startupClusterBarrierAnchor);
+  startupClusterBarrierAnchor = nullptr;
+  SmallVector<Operation *> barriers = hooks.createInitClusterBarrier(b);
+  assert(!barriers.empty() &&
+         "target must provide a cluster initialization barrier");
+}
+
+static SharedMemoryAccess getTMAAccess(TMALoadLikeOpInterface load) {
+  auto type = cast<MemDescType>(load.getResult().getType());
+  auto mode = isa<TensorDescIm2ColType>(load.getDesc().getType())
+                  ? TMAMode::Im2Col
+                  : TMAMode::Tiled;
+  auto shape = getTMABlockShape(type, /*packedSize=*/true, mode);
+  LinearLayout messages;
+  if (auto gather = dyn_cast<AsyncTMAGatherOp>(load.getOperation())) {
+    messages = getTMAGatherScatterLayouts(gather.getXOffsets().getType(), type)
+                   .messageToShared;
+    shape[0] = 1; // messageToShared already enumerates every gathered row.
+  } else {
+    messages = getTMAMessageLayouts(type, mode).messageToShared;
+  }
+
+  // Add the elements within each message to its starting shared address.
+  auto shared = toLinearLayoutIgnoringPadding(type);
+  auto elements = shared.pseudoinvert();
+  auto *ctx = type.getContext();
+  for (auto [dim, extent] : standardOutDimPairs(ctx, shape))
+    elements = elements.resizeInDim(dim, extent);
+  auto block = StringAttr::get(ctx, "block");
+  uint32_t mask =
+      load.getMulticast() ? shared.getFreeVariableMasks().lookup(block) : 0;
+  return {load.getResult(), messages.concatIns(elements), mask};
+}
+
+std::optional<SharedMemoryAccess> getSharedMemoryAccess(Operation *op) {
+  if (lookupNumCTAs(op) == 1)
+    return std::nullopt;
+  if (auto load = dyn_cast<TMALoadLikeOpInterface>(op))
+    return getTMAAccess(load);
+  Value buffer, tensor;
+  if (auto load = dyn_cast<LocalLoadOp>(op)) {
+    buffer = load.getSrc();
+    tensor = load.getResult();
+  } else if (auto store = dyn_cast<LocalStoreOp>(op)) {
+    buffer = store.getDst();
+    tensor = store.getSrc();
+  } else if (auto store = dyn_cast<AsyncSharedStoreOp>(op)) {
+    buffer = store.getDst();
+    tensor = store.getSrc();
+  } else if (auto alloc = dyn_cast<LocalAllocOp>(op)) {
+    buffer = alloc.getResult();
+    tensor = alloc.getSrc();
+  }
+  if (!tensor || !cast<RankedTensorType>(tensor.getType()).getEncoding())
+    return std::nullopt;
+  auto elements = toLinearLayout(cast<RankedTensorType>(tensor.getType()));
+  auto shared =
+      toLinearLayoutIgnoringPadding(cast<MemDescType>(buffer.getType()));
+  auto block = StringAttr::get(op->getContext(), "block");
+  auto conversion = isa<LocalStoreOp, LocalAllocOp>(op)
+                        ? invertAndComposeStore(shared, elements)
+                        : invertAndComposeLocal(shared, elements, {block});
+  return SharedMemoryAccess{buffer, std::move(conversion), 0};
+}
+
+namespace {
+
+SmallVector<BufferAccessRegion>
+getSharedAccessRegions(const SharedMemoryAccess &access,
+                       BufferRegionAnalysis &analysis) {
+  auto block = StringAttr::get(access.buffer.getContext(), "block");
+  if (access.conversion.isTrivialOver({block}))
+    return {};
+  auto type = cast<MemDescType>(access.buffer.getType());
+  std::set<BufferAccessRegion> regions;
+  for (unsigned issuer = 0; issuer < access.conversion.getInDimSize(block);
+       ++issuer) {
+    if (issuer & access.multicastMask)
+      continue;
+    for (const BufferRegionView &view :
+         analysis.getRegionInfo(access.buffer).views)
+      for (auto &addresses : view.getAccessAddresses(
+               type, access.conversion, issuer, access.multicastMask))
+        regions.insert({1u << view.affineCTAOffset,
+                        issuer,
+                        {view.region.baseOffset,
+                         view.region.length,
+                         {std::move(addresses)}}});
+  }
+  return llvm::to_vector(regions);
+}
+
+} // namespace
+
+std::pair<unsigned, llvm::SmallBitVector> AuxDataMap::getBufferAccessState(
+    const BufferAccessRegion &access,
+    const BufferStateCandidates &candidates) const {
+  auto candidate = llvm::find_if(candidates.cases, [&](const auto &entry) {
+    return entry.baseOffset == access.region.baseOffset &&
+           entry.ctaMask == access.candidateCTAs;
+  });
+  assert(candidate != candidates.cases.end());
+  const auto &plan = bufferStatePlans[static_cast<int>(MemType::SHARED_MEM)];
+  const auto &addresses = access.region.ctaAddresses.front().second;
+  llvm::SmallBitVector mask(plan.numLanes);
+  for (unsigned lane : candidate->mask.set_bits())
+    if (plan.laneAddresses[lane].intersects(addresses))
+      mask.set(lane);
+  return {std::distance(candidates.cases.begin(), candidate), std::move(mask)};
 }
 
 LogicalResult
@@ -729,14 +914,17 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
     for (const MemoryAccess &access : getMemoryAccesses(op))
       collectCandidates(access.value);
 
+    if (numCTAs > 1 && !isa<AsyncSharedStoreOp>(op)) {
+      if (auto access = getSharedMemoryAccess(op)) {
+        auto regions = getSharedAccessRegions(*access, *analysis);
+        if (!regions.empty())
+          bufferAccessRegions[{op, access->buffer}] = std::move(regions);
+      }
+    }
+
     auto info = getConSanMemEffectsOpInfo(hooks, op);
     if (!info)
       return;
-    if (info->trackingKind == MemEffectsOpInfo::TrackingKind::CommitCount &&
-        info->commitKind == CommitKind::AsyncCp)
-      hasAsyncCopyReads |= llvm::any_of(
-          info->operandEffects,
-          [](const MemEffectsOpInfo::Effects &e) { return e.rw == RW::Read; });
     for (const auto &barrier : info->barriers)
       collectCandidates(barrier.barrier);
     for (const auto &effect : info->operandEffects)
@@ -757,8 +945,17 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
                           : BufferRegionAnalysis::TENSOR_MEMORY;
     SmallVector<BufferRegion> regions =
         analysis->getAllUsedBufferRegions(regionType);
-    if (memType == MemType::SHARED_MEM)
+    if (memType == MemType::SHARED_MEM) {
       llvm::append_range(regions, staticSharedRegions);
+      // TMA messages define independently completed regions. Register tiles
+      // select lanes from this partition without subdividing them further.
+      for (const auto &[key, accesses] : bufferAccessRegions) {
+        if (!isa<TMALoadLikeOpInterface>(key.first))
+          continue;
+        for (const auto &access : accesses)
+          regions.push_back(access.region);
+      }
+    }
     llvm::sort(regions);
     regions.erase(std::unique(regions.begin(), regions.end()), regions.end());
     bool hasUnknown = analysis->hasUnknownUsedBufferRegions(regionType);
@@ -817,6 +1014,16 @@ AuxDataMap::getBuffersAndBarriers(ModuleOp module, FuncOp entryPoint,
       bufferCandidates[iMemType].try_emplace(value, std::move(stateCandidates));
     }
   }
+  // Keep descriptor tracking when every issuer covers its full footprint.
+  bufferAccessRegions.remove_if([&](const auto &entry) {
+    const auto &candidates =
+        bufferCandidates[static_cast<int>(MemType::SHARED_MEM)].at(
+            entry.first.second);
+    return llvm::all_of(entry.second, [&](const auto &access) {
+      auto [candidateIndex, mask] = getBufferAccessState(access, candidates);
+      return mask == candidates.cases[candidateIndex].mask;
+    });
+  });
   return success();
 }
 

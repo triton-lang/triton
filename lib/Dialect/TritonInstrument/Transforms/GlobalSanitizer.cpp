@@ -4,12 +4,14 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "triton/Analysis/Alias.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -42,22 +44,76 @@ static constexpr int64_t kGSanClusterBarrierScratchBytes = 128;
 static constexpr int64_t kGSanMBarrierTableHeaderBytes = 16;
 static constexpr int64_t kGSanMBarrierRecordBytes = 176;
 
-static void instrumentAsyncTMALoad(ttng::AsyncTMACopyGlobalToLocalOp op) {
-  if (isa<ttng::TensorDescIm2ColType>(op.getDesc().getType()))
-    return;
+static Value predicateMulticastLeader(ImplicitLocOpBuilder &b, Value pred,
+                                      Value ctaId, uint32_t broadcastMask) {
+  Value replica = arith::AndIOp::create(
+      b, ctaId, arith::ConstantIntOp::create(b, broadcastMask, 32));
+  Value leader = arith::CmpIOp::create(b, arith::CmpIPredicate::eq, replica,
+                                       arith::ConstantIntOp::create(b, 0, 32));
+  return arith::AndIOp::create(b, pred, leader);
+}
 
-  OpBuilder builder(op);
-  ExperimentalGSanTensorDescAccessOp::create(builder, op.getLoc(), op.getDesc(),
-                                             op.getCoord(), op.getPred(),
-                                             /*isStore=*/false);
+static void instrumentAsyncTMALoad(ttng::AsyncTMACopyGlobalToLocalOp op) {
+  ImplicitLocOpBuilder b(op.getLoc(), op);
+  Value pred = op.getPred();
+  Value result;
+  if (isa<ttng::TensorDescIm2ColType>(op.getDesc().getType())) {
+    result = op.getResult();
+    if (op.getMulticast()) {
+      auto layout =
+          ttg::toLinearLayoutIgnoringPadding(op.getResult().getType());
+      auto mask =
+          layout.getFreeVariableMasks().lookup(b.getStringAttr("block"));
+      Value ctaId = ExperimentalClusterCTAIdOp::create(b, b.getLoc());
+      pred = predicateMulticastLeader(b, pred, ctaId, mask);
+    }
+  }
+  ExperimentalGSanTensorDescAccessOp::create(
+      b, b.getLoc(), op.getDesc(), op.getCoord(), op.getOffsets(), result, pred,
+      /*isStore=*/false);
+}
+
+static void instrumentAsyncBulkCopy(Operation *op, ttg::MemDescType sharedTy,
+                                    Value pointer, int numBytes, Value pred,
+                                    bool leaderOnly, bool isStore) {
+  // Each issuing CTA accesses one contiguous row. Pass its exact byte range to
+  // the runtime instead of materializing a tensor of source pointers.
+  ImplicitLocOpBuilder b(op->getLoc(), op);
+  auto copyLayout = ttng::getBulkCopyLayout(sharedTy);
+  Value ctaId = ExperimentalClusterCTAIdOp::create(b, b.getLoc());
+  Value sourceOffset = arith::ConstantIntOp::create(b, 0, 32);
+  unsigned stride = numBytes;
+  for (unsigned bit = 1; bit <= copyLayout.splitMask; bit <<= 1) {
+    if (!(copyLayout.splitMask & bit))
+      continue;
+    Value set = arith::AndIOp::create(b, ctaId,
+                                      arith::ConstantIntOp::create(b, bit, 32));
+    Value index = arith::DivUIOp::create(
+        b, set, arith::ConstantIntOp::create(b, bit, 32));
+    Value delta = arith::MulIOp::create(
+        b, index, arith::ConstantIntOp::create(b, stride, 32));
+    sourceOffset = arith::AddIOp::create(b, sourceOffset, delta);
+    stride *= 2;
+  }
+  Value issuerPred = pred;
+  if (leaderOnly)
+    issuerPred =
+        predicateMulticastLeader(b, pred, ctaId, copyLayout.broadcastMask);
+  auto ptrTy = tt::PointerType::get(b.getI8Type());
+  Value ptr = tt::BitcastOp::create(b, ptrTy, pointer);
+  ptr = tt::AddPtrOp::create(b, ptrTy, ptr, sourceOffset);
+  if (isStore)
+    ExperimentalGSanStoreRangeOp::create(b, ptr, numBytes, issuerPred);
+  else
+    ExperimentalGSanLoadRangeOp::create(b, ptr, numBytes, issuerPred);
 }
 
 static void instrumentAsyncTMAStore(Operation *op, Value descValue,
                                     ValueRange coords) {
   OpBuilder builder(op);
-  ExperimentalGSanTensorDescAccessOp::create(builder, op->getLoc(), descValue,
-                                             coords, /*pred=*/Value{},
-                                             /*isStore=*/true);
+  ExperimentalGSanTensorDescAccessOp::create(
+      builder, op->getLoc(), descValue, coords, /*offsets=*/ValueRange{},
+      /*result=*/Value{}, /*pred=*/Value{}, /*isStore=*/true);
 }
 
 static void instrumentAsyncTMAReduce(ttng::AsyncTMAReduceOp op) {
@@ -536,6 +592,16 @@ public:
           })
           .Case([&](ttng::AsyncTMACopyGlobalToLocalOp op) {
             instrumentAsyncTMALoad(op);
+          })
+          .Case([&](ttng::AsyncBulkCopyGlobalToLocalOp op) {
+            instrumentAsyncBulkCopy(op, op.getDst().getType(), op.getSrc(),
+                                    op.getNumBytesPerCTA(), op.getPred(),
+                                    op.getMulticast(), /*isStore=*/false);
+          })
+          .Case([&](ttng::AsyncBulkCopyLocalToGlobalOp op) {
+            instrumentAsyncBulkCopy(op, op.getSrc().getType(), op.getDst(),
+                                    op.getNumBytesPerCTA(), op.getPred(),
+                                    /*leaderOnly=*/true, /*isStore=*/true);
           })
           .Case(
               [&](ttng::AsyncTMAGatherOp op) { instrumentAsyncTMAGather(op); })

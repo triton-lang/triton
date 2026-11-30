@@ -1,3 +1,4 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -14,7 +15,9 @@ auto convertValue(Value value, const FloatType &scalarToType,
                   PatternRewriter &rewriter) -> mlir::Value {
   auto fromType = cast<RankedTensorType>(value.getType());
   auto toType = fromType.cloneWith(std::nullopt, scalarToType);
-  return T::create(rewriter, value.getLoc(), toType, value).getResult();
+  return T::create(rewriter, value.getLoc(), TypeRange{toType},
+                   ValueRange{value}, typename T::Properties{})
+      .getResult();
 }
 
 auto splitF32(Value input, unsigned N, PatternRewriter &rewriter)
