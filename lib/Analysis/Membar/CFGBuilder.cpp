@@ -127,7 +127,7 @@ void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
   });
 }
 
-bool MembarModel::describe(Node<Facts> &node) {
+void MembarModel::describe(Node<Facts> &node) {
   Operation *op = node.op;
   auto &effects = node.effects;
   auto &fixed = node.fixed;
@@ -139,7 +139,7 @@ bool MembarModel::describe(Node<Facts> &node) {
       // completions need a SHMEM rendezvous at exit.
       effects.shared.threads.joins = ThreadEffects::FullCompletion;
     }
-    return true;
+    return;
   }
 
   auto accesses = getMemoryAccesses(op);
@@ -154,7 +154,6 @@ bool MembarModel::describe(Node<Facts> &node) {
     effects.arrivalMode = ArrivalMode::PerWarp;
   if (tmem)
     tmem->describe(op, effects, fixed, accesses);
-  return fixed != FixedSync{} || effects != OpModel{};
 }
 
 template <typename Model>
@@ -197,8 +196,9 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
         model.describeThreadPredicate(node, *thenBlock);
       } else if (!isa<CallOpInterface>(&op)) {
         // Calls link to the callee's effects, including its scratch.
-        bool keep = model.describe(node);
-        if (!keep && &op != term && !isa<ttg::WarpSpecializeOp>(&op))
+        model.describe(node);
+        if (&op != term && !isa<ttg::WarpSpecializeOp>(&op) &&
+            node.fixed == FixedSync{} && node.effects == Facts{})
           continue;
       }
       unsigned id = cfg.nodes.size();
