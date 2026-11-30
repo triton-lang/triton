@@ -74,7 +74,7 @@ class TritonSemantic(Generic[TensorTy]):
         raise TypeError(f"unexpected signedness {a_sn} and {b_sn}")
 
     def computation_type_impl(self, a_ty: tl.dtype, a_is_scalar: bool, b_ty: tl.dtype, b_is_scalar: bool,
-                              div_or_mod: bool) -> tl.dtype:
+                              div_or_mod: bool, preserve_fp8: bool = False) -> tl.dtype:
         if a_ty in (tl.float4e2m1x2, tl.float8e8m0fnu) or b_ty in (tl.float4e2m1x2, tl.float8e8m0fnu):
             if a_ty != b_ty:
                 raise TypeError(f"Implicit promotion between {a_ty} and {b_ty} is not supported")
@@ -109,9 +109,9 @@ class TritonSemantic(Generic[TensorTy]):
             return tl.bfloat16
         if a_ty.is_bf16() or b_ty.is_bf16():
             return tl.float32
-        # 6) return fp16 if operands are different fp8
+        # 6) promote fp8 operands to fp16 unless the op preserves matching fp8 (e.g. tl.where)
         if a_ty.is_fp8() and b_ty.is_fp8():
-            return a_ty if a_ty == b_ty else tl.float16
+            return a_ty if (preserve_fp8 and a_ty == b_ty) else tl.float16
         if not a_ty.is_int() or not b_ty.is_int():
             raise TypeError(f"unexpected type {a_ty} and {b_ty}")
         # 6 ) both operands are integer and undergo
@@ -181,7 +181,7 @@ class TritonSemantic(Generic[TensorTy]):
 
     def binary_op_type_checking_impl(self, lhs: TensorTy | numbers.Number, rhs: TensorTy | numbers.Number,
                                      allow_lhs_ptr=False, allow_rhs_ptr=False, arithmetic_check=True,
-                                     div_or_mod=False) -> Tuple[TensorTy, TensorTy]:
+                                     div_or_mod=False, preserve_fp8=False) -> Tuple[TensorTy, TensorTy]:
         lhs_is_scalar = isinstance(lhs, numbers.Number)
         rhs_is_scalar = isinstance(rhs, numbers.Number)
         # implicit typecasting
@@ -190,7 +190,8 @@ class TritonSemantic(Generic[TensorTy]):
         self.check_ptr_type_impl(lhs_sca_ty, rhs_sca_ty, allow_lhs_ptr)
         self.check_ptr_type_impl(rhs_sca_ty, lhs_sca_ty, allow_rhs_ptr)
         if arithmetic_check and not lhs_sca_ty.is_ptr() and not rhs_sca_ty.is_ptr():
-            ret_sca_ty = self.computation_type_impl(lhs_sca_ty, lhs_is_scalar, rhs_sca_ty, rhs_is_scalar, div_or_mod)
+            ret_sca_ty = self.computation_type_impl(lhs_sca_ty, lhs_is_scalar, rhs_sca_ty, rhs_is_scalar, div_or_mod,
+                                                    preserve_fp8)
             lhs = self._cast_to_computation_type(lhs, ret_sca_ty)
             rhs = self._cast_to_computation_type(rhs, ret_sca_ty)
         else:
@@ -256,21 +257,6 @@ class TritonSemantic(Generic[TensorTy]):
         msg = f"int{lhs_sca_ty.int_bitwidth} overflow detected for operation {binary_op.__name__}"
         self.device_assert(cond, msg, None)
 
-    @staticmethod
-    def _is_arithmetic_fp8(dtype: tl.dtype) -> bool:
-        # E8M0 is a scale-only format without FP32 cast lowering or arithmetic semantics.
-        return dtype in (tl.float8e5, tl.float8e5b16, tl.float8e4nv, tl.float8e4b8, tl.float8e4b15)
-
-    def _apply_float_op(self, create_fn, *args: TensorTy) -> TensorTy:
-        scalar_ty = args[0].type.scalar
-        if self._is_arithmetic_fp8(scalar_ty):
-            # Scalar FP8 arithmetic has no native backend lowering; compute in fp32
-            # and cast back so promotion rules stay unchanged.
-            f32_args = [self.cast(arg, tl.float32) for arg in args]
-            res = self.make_tensor(create_fn(*(arg.handle for arg in f32_args)), f32_args[0].type)
-            return self.cast(res, scalar_ty)
-        return self.make_tensor(create_fn(*(arg.handle for arg in args)), args[0].type)
-
     def add(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number,
             sanitize_overflow: bool) -> TensorTy:
         input, other = self.binary_op_type_checking_impl(input, other, True, True)
@@ -294,7 +280,7 @@ class TritonSemantic(Generic[TensorTy]):
             return self.make_tensor(self.builder.create_addptr(input.handle, other_handle), input.type)
         # float + float
         elif input_scalar_ty.is_floating():
-            return self._apply_float_op(self.builder.create_fadd, input, other)
+            return self.make_tensor(self.builder.create_fadd(input.handle, other.handle), input.type)
         # int + int
         elif input_scalar_ty.is_int():
             if sanitize_overflow:
@@ -316,7 +302,7 @@ class TritonSemantic(Generic[TensorTy]):
             return self.add(input, self.minus(other), sanitize_overflow=False)
         # float - float
         if scalar_ty.is_floating():
-            return self._apply_float_op(self.builder.create_fsub, input, other)
+            return self.make_tensor(self.builder.create_fsub(input.handle, other.handle), input.type)
         # int - int
         elif scalar_ty.is_int():
             if sanitize_overflow:
@@ -330,7 +316,7 @@ class TritonSemantic(Generic[TensorTy]):
         scalar_ty = input.type.scalar
         # float * float
         if scalar_ty.is_floating():
-            return self._apply_float_op(self.builder.create_fmul, input, other)
+            return self.make_tensor(self.builder.create_fmul(input.handle, other.handle), input.type)
         # int * int
         elif scalar_ty.is_int():
             if sanitize_overflow:
@@ -422,9 +408,9 @@ class TritonSemantic(Generic[TensorTy]):
         dtype = x.dtype
         if dtype.is_floating():
             if propagate_nan == tl.PropagateNan.ALL:
-                return self._apply_float_op(self.builder.create_minimumf, x, y)
+                return self.make_tensor(self.builder.create_minimumf(x.handle, y.handle), x.type)
             elif propagate_nan == tl.PropagateNan.NONE:
-                return self._apply_float_op(self.builder.create_minnumf, x, y)
+                return self.make_tensor(self.builder.create_minnumf(x.handle, y.handle), x.type)
             else:
                 raise ValueError(f"Unexpected propagate_nan {propagate_nan}")
         elif dtype.is_int_signed():
@@ -439,9 +425,9 @@ class TritonSemantic(Generic[TensorTy]):
         dtype = x.dtype
         if dtype.is_floating():
             if propagate_nan == tl.PropagateNan.ALL:
-                return self._apply_float_op(self.builder.create_maximumf, x, y)
+                return self.make_tensor(self.builder.create_maximumf(x.handle, y.handle), x.type)
             elif propagate_nan == tl.PropagateNan.NONE:
-                return self._apply_float_op(self.builder.create_maxnumf, x, y)
+                return self.make_tensor(self.builder.create_maxnumf(x.handle, y.handle), x.type)
             else:
                 raise ValueError(f"Unexpected propagate_nan {propagate_nan}")
         elif dtype.is_int_signed():
@@ -457,16 +443,11 @@ class TritonSemantic(Generic[TensorTy]):
 
         dtype = x.dtype
         if dtype.is_floating():
-            return self._apply_float_op(
-                lambda x_h, min_h, max_h: self.builder.create_clampf(x_h, min_h, max_h, propagate_nan), x, min, max)
+            return self.make_tensor(self.builder.create_clampf(x.handle, min.handle, max.handle, propagate_nan), x.type)
         elif dtype.is_int():
             return self.minimum(self.maximum(x, min, propagate_nan), max, propagate_nan)
         else:
             raise TypeError(f"Unexpected dtype {dtype}")
-
-    def fma(self, x: TensorTy | numbers.Number, y: TensorTy | numbers.Number, z: TensorTy | numbers.Number) -> TensorTy:
-        x, y, z = self.ternary_op_type_checking_impl(x, y, z)
-        return self._apply_float_op(self.builder.create_fma, x, y, z)
 
 ##############
 # bitwise ops
@@ -540,14 +521,9 @@ class TritonSemantic(Generic[TensorTy]):
         if input_sca_ty.is_ptr():
             raise ValueError("wrong type argument to unary minus (" + input_sca_ty.__repr__() + ")")
         if input_sca_ty.is_floating():
-            if (not is_enabled(getattr(self.builder, "options", None), "fpsan")
-                    and input_sca_ty in (tl.float8e5, tl.float8e4nv, tl.float8e4b15)):
-                # Flip the sign bit directly for IEEE-sign-bit FP8 formats so -inf
-                # is preserved instead of being clamped by saturating f32->fp8 casts.
-                sign_mask = self.scalar_constant(0x80, tl.uint8)
-                neg_bits = self.xor_(self.bitcast(input, tl.uint8), sign_mask)
-                return self.bitcast(neg_bits, input_sca_ty)
-            return self._apply_float_op(self.builder.create_fneg, input)
+            if input_sca_ty.is_fp8() and input_sca_ty.name != "fp8e8m0fnu":
+                input = self.cast(input, tl.float16)
+            return self.make_tensor(self.builder.create_fneg(input.handle), input.type)
         _0 = self.make_tensor(self.builder.get_null_value(input_sca_ty.to_ir(self.builder)), input_sca_ty)
         return self.sub(_0, input, True)
 
@@ -565,42 +541,83 @@ class TritonSemantic(Generic[TensorTy]):
     def _bool_like(self, v: TensorTy) -> tl.block_type:
         return v.type.with_element_ty(tl.int1)
 
-    def _compare_impl(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number, fcmp_fn, signed_icmp_fn,
-                      unsigned_icmp_fn=None) -> TensorTy:
+    def greater_than(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
         input, other = self.binary_op_type_checking_impl(input, other)
         scalar_ty = input.type.scalar
+        # float > float
         if scalar_ty.is_floating():
-            if self._is_arithmetic_fp8(scalar_ty):
-                input = self.cast(input, tl.float32)
-                other = self.cast(other, tl.float32)
-            return self.make_tensor(fcmp_fn(input.handle, other.handle), self._bool_like(input))
+            return self.make_tensor(self.builder.create_fcmpOGT(input.handle, other.handle), self._bool_like(input))
+        # > int
         elif scalar_ty.is_int():
-            if unsigned_icmp_fn is None or scalar_ty.is_int_signed():
-                return self.make_tensor(signed_icmp_fn(input.handle, other.handle), self._bool_like(input))
-            return self.make_tensor(unsigned_icmp_fn(input.handle, other.handle), self._bool_like(input))
+            if scalar_ty.is_int_signed():
+                return self.make_tensor(self.builder.create_icmpSGT(input.handle, other.handle), self._bool_like(input))
+            else:
+                return self.make_tensor(self.builder.create_icmpUGT(input.handle, other.handle), self._bool_like(input))
         raise TypeError(f"unexpected type {scalar_ty}")
 
-    def greater_than(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        return self._compare_impl(input, other, self.builder.create_fcmpOGT, self.builder.create_icmpSGT,
-                                  self.builder.create_icmpUGT)
-
     def greater_equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        return self._compare_impl(input, other, self.builder.create_fcmpOGE, self.builder.create_icmpSGE,
-                                  self.builder.create_icmpUGE)
+        input, other = self.binary_op_type_checking_impl(input, other)
+        scalar_ty = input.type.scalar
+        # float >= float
+        if scalar_ty.is_floating():
+            return self.make_tensor(self.builder.create_fcmpOGE(input.handle, other.handle), self._bool_like(input))
+        # >= int
+        elif scalar_ty.is_int():
+            if scalar_ty.is_int_signed():
+                return self.make_tensor(self.builder.create_icmpSGE(input.handle, other.handle), self._bool_like(input))
+            else:
+                return self.make_tensor(self.builder.create_icmpUGE(input.handle, other.handle), self._bool_like(input))
+        raise TypeError(f"unexpected type {scalar_ty}")
 
     def less_than(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        return self._compare_impl(input, other, self.builder.create_fcmpOLT, self.builder.create_icmpSLT,
-                                  self.builder.create_icmpULT)
+        input, other = self.binary_op_type_checking_impl(input, other)
+        scalar_ty = input.type.scalar
+        # float < float
+        if scalar_ty.is_floating():
+            return self.make_tensor(self.builder.create_fcmpOLT(input.handle, other.handle), self._bool_like(input))
+        # < int
+        elif scalar_ty.is_int():
+            if scalar_ty.is_int_signed():
+                return self.make_tensor(self.builder.create_icmpSLT(input.handle, other.handle), self._bool_like(input))
+            else:
+                return self.make_tensor(self.builder.create_icmpULT(input.handle, other.handle), self._bool_like(input))
+        raise TypeError(f"unexpected type {scalar_ty}")
 
     def less_equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        return self._compare_impl(input, other, self.builder.create_fcmpOLE, self.builder.create_icmpSLE,
-                                  self.builder.create_icmpULE)
+        input, other = self.binary_op_type_checking_impl(input, other)
+        scalar_ty = input.type.scalar
+        # float < float
+        if scalar_ty.is_floating():
+            return self.make_tensor(self.builder.create_fcmpOLE(input.handle, other.handle), self._bool_like(input))
+        # < int
+        elif scalar_ty.is_int():
+            if scalar_ty.is_int_signed():
+                return self.make_tensor(self.builder.create_icmpSLE(input.handle, other.handle), self._bool_like(input))
+            else:
+                return self.make_tensor(self.builder.create_icmpULE(input.handle, other.handle), self._bool_like(input))
+        raise TypeError(f"unexpected type {scalar_ty}")
 
     def equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        return self._compare_impl(input, other, self.builder.create_fcmpOEQ, self.builder.create_icmpEQ)
+        input, other = self.binary_op_type_checking_impl(input, other)
+        scalar_ty = input.type.scalar
+        # float == float
+        if scalar_ty.is_floating():
+            return self.make_tensor(self.builder.create_fcmpOEQ(input.handle, other.handle), self._bool_like(input))
+        # == int
+        elif scalar_ty.is_int():
+            return self.make_tensor(self.builder.create_icmpEQ(input.handle, other.handle), self._bool_like(input))
+        raise TypeError(f"unexpected type {scalar_ty}")
 
     def not_equal(self, input: TensorTy | numbers.Number, other: TensorTy | numbers.Number) -> TensorTy:
-        return self._compare_impl(input, other, self.builder.create_fcmpUNE, self.builder.create_icmpNE)
+        input, other = self.binary_op_type_checking_impl(input, other)
+        scalar_ty = input.type.scalar
+        # float == float
+        if scalar_ty.is_floating():
+            return self.make_tensor(self.builder.create_fcmpUNE(input.handle, other.handle), self._bool_like(input))
+        # == int
+        elif scalar_ty.is_int():
+            return self.make_tensor(self.builder.create_icmpNE(input.handle, other.handle), self._bool_like(input))
+        raise TypeError(f"unexpected type {scalar_ty}")
 
 # ===----------------------------------------------------------------------===//
 #                               Block Creation
@@ -1766,7 +1783,7 @@ class TritonSemantic(Generic[TensorTy]):
                 f"tl.where with a non-boolean condition is deprecated and will error out in a future triton release. Got {condition.dtype}"
             )
         condition = self.cast(condition, tl.int1)
-        x, y = self.binary_op_type_checking_impl(x, y, True, True)
+        x, y = self.binary_op_type_checking_impl(x, y, True, True, preserve_fp8=True)
         # x, y are broadcasted
         if condition.type.is_block():
             condition, x = self.broadcast_impl_value(condition, x)

@@ -1794,8 +1794,8 @@ def test_fp8_div_mod_promotion():
     # `/` and `%` do not exist natively for floats narrower than fp32, so the
     # result of a division or modulo with a floating operand is promoted to
     # fp32 -- one rule covering fp8, fp16 and bfloat16, tensor and scalar
-    # operands alike. Other ops keep the existing promotions (same fp8 stays
-    # that fp8, mixed fp8 goes to float16).
+    # operands alike. Non-div/mod elementwise ops promote fp8 to float16 while
+    # `tl.where` preserves matching fp8 types.
 
     @triton.jit
     def kernel():
@@ -1809,8 +1809,11 @@ def test_fp8_div_mod_promotion():
         tl.static_assert((x / y).dtype == tl.float32)
         tl.static_assert((x / z).dtype == tl.float32)
         tl.static_assert((x % y).dtype == tl.float32)
-        tl.static_assert((x * y).dtype == tl.float8e5)
+        tl.static_assert((x * y).dtype == tl.float16)
         tl.static_assert((x * z).dtype == tl.float16)
+        cond = x == y
+        tl.static_assert(tl.where(cond, x, y).dtype == tl.float8e5)
+        tl.static_assert(tl.where(cond, x, z).dtype == tl.float16)
         # fp16 and bfloat16 division/modulo upcast through the same rule
         tl.static_assert((h / h).dtype == tl.float32)
         tl.static_assert((h % h).dtype == tl.float32)
@@ -1821,15 +1824,15 @@ def test_fp8_div_mod_promotion():
         tl.static_assert((i // i).dtype == tl.int32)
         tl.static_assert((i % i).dtype == tl.int32)
         # A scalar operand doesn't participate in promotion, so / and % against
-        # a narrow float tensor must upcast to fp32 for the same reason, while other
-        # ops keep the tensor's type.
+        # a narrow float tensor must upcast to fp32 for the same reason, while
+        # elementwise arithmetic on fp8 promotes to fp16.
         tl.static_assert((2.0 / x).dtype == tl.float32)
         tl.static_assert((x / 2.0).dtype == tl.float32)
         tl.static_assert((x % 2).dtype == tl.float32)
         tl.static_assert((h / 2.0).dtype == tl.float32)
         tl.static_assert((d / 2.0).dtype == tl.float64)
         tl.static_assert((d % 2.0).dtype == tl.float64)
-        tl.static_assert((x * 2.0).dtype == tl.float8e5)
+        tl.static_assert((x * 2.0).dtype == tl.float16)
         tl.static_assert((h * 2.0).dtype == tl.float16)
         tl.static_assert((i // 2).dtype == tl.int32)
 
@@ -2379,7 +2382,7 @@ def test_fp8_elementwise_arithmetic_ttir(dtype, target_args):
     from triton.backends.compiler import GPUTarget
 
     @triton.jit
-    def kernel(a_ptr, b_ptr, c_ptr, out_ptr, cmp_ptr, DTYPE: tl.constexpr):
+    def kernel(a_ptr, b_ptr, c_ptr, out_ptr, where_ptr, cmp_ptr, DTYPE: tl.constexpr):
         a = tl.load(a_ptr).to(DTYPE)
         b = tl.load(b_ptr).to(DTYPE)
         c = tl.load(c_ptr).to(DTYPE)
@@ -2395,17 +2398,21 @@ def test_fp8_elementwise_arithmetic_ttir(dtype, target_args):
         res = neg_res + scalar_res
         lt_res = a < b
         eq_res = a == b
-        tl.static_assert(res.dtype == DTYPE)
+        where_res = tl.where(lt_res, a, b)
+        tl.static_assert(res.dtype == tl.float16)
+        tl.static_assert(where_res.dtype == DTYPE)
         tl.static_assert(lt_res.dtype == tl.int1)
         tl.static_assert(eq_res.dtype == tl.int1)
         tl.store(out_ptr, res.to(tl.float32))
+        tl.store(where_ptr, where_res)
         tl.store(cmp_ptr, (lt_res | eq_res).to(tl.int32))
 
     args = (MockTensor(tl.float32), MockTensor(tl.float32), MockTensor(tl.float32), MockTensor(tl.float32),
-            MockTensor(tl.int32), dtype)
+            MockTensor(dtype), MockTensor(tl.int32), dtype)
     module = run_parser(kernel, args=args, target=GPUTarget(*target_args))
     assert module.verify()
     text = module.str_nodebug()
-    for op in ("arith.addf", "arith.subf", "arith.mulf", "arith.minnumf", "arith.maxnumf", "arith.cmpf", "math.fma"):
+    for op in ("arith.addf", "arith.subf", "arith.mulf", "arith.negf", "arith.minnumf", "arith.maxnumf", "arith.cmpf",
+               "math.fma"):
         assert op in text
     assert "tt.fp_to_fp" in text

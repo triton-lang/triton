@@ -14,7 +14,7 @@ The algorithm is as follows:
 
 2. **Width** If both tensors are of dtypes of the same kind, and one of them is of a higher width, the other one is promoted to this dtype: ``(float32, float16) -> float32``
 
-3. **Prefer float16** If both tensors are of the same width and signedness but different dtypes (``float16`` and ``bfloat16`` or different ``fp8`` types), they are both promoted to ``float16``. ``(float16, bfloat16) -> float16``
+3. **Prefer float16** If both tensors are of the same width and signedness (``float16`` and ``bfloat16``, or ``fp8`` types in arithmetic/comparison operations), they are both promoted to ``float16``. ``(float16, bfloat16) -> float16``, ``(float8e5, float8e5) -> float16`` (whereas ``tl.where`` preserves matching ``fp8`` types).
 
 4. **Prefer unsigned** Otherwise (same width, different signedness), they are promoted to the unsigned dtype: ``(int32, uint32) -> uint32``
 

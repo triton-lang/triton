@@ -615,18 +615,18 @@ def test_fp8_compiles_for_multiple_architectures_cuda():
 def test_fp8_elementwise_arithmetic_compiles(target, dtypes):
 
     @triton.jit
-    def kernel(a_ptr, b_ptr, c_ptr, out_ptr, cmp_ptr):
+    def kernel(a_ptr, b_ptr, c_ptr, out_ptr, out_where_ptr, cmp_ptr):
         a = tl.load(a_ptr)
         b = tl.load(b_ptr)
         c = tl.load(c_ptr)
         r = (a + b) - (a * b)
-        r = -r
-        r = tl.minimum(r, tl.maximum(a, b))
+        r = tl.minimum(-r, tl.maximum(-a, b))
         r = tl.clamp(r, a, b)
         r = tl.math.fma(a, b, c)
         r = r + 1.5
         tl.store(out_ptr, r)
         cond = (a < b) | (a <= b) | (a > b) | (a >= b) | (a == b) | (a != b)
+        tl.store(out_where_ptr, tl.where(cond, a, b))
         tl.store(cmp_ptr, tl.where(cond, 1, 0))
 
     for dtype in dtypes:
@@ -636,7 +636,8 @@ def test_fp8_elementwise_arithmetic_compiles(target, dtypes):
                 "a_ptr": f"*{dtype}",
                 "b_ptr": f"*{dtype}",
                 "c_ptr": f"*{dtype}",
-                "out_ptr": f"*{dtype}",
+                "out_ptr": "*fp16",
+                "out_where_ptr": f"*{dtype}",
                 "cmp_ptr": "*i32",
             },
             constexprs={},

@@ -8919,7 +8919,7 @@ def test_fp8_elementwise_arithmetic(dtype_str, device):
 
     @triton.jit
     def kernel(a_ptr, b_ptr, c_ptr, out_add, out_sub, out_mul, out_neg, out_min, out_max, out_clamp, out_fma, out_sadd,
-               out_lt, out_eq, N: tl.constexpr):
+               out_where, out_lt, out_eq, N: tl.constexpr):
         offs = tl.arange(0, N)
         a = tl.load(a_ptr + offs)
         b = tl.load(b_ptr + offs)
@@ -8935,6 +8935,7 @@ def test_fp8_elementwise_arithmetic(dtype_str, device):
         tl.store(out_clamp + offs, tl.clamp(c, lo, hi))
         tl.store(out_fma + offs, tl.math.fma(a, b, c))
         tl.store(out_sadd + offs, a + 1.5)
+        tl.store(out_where + offs, tl.where(a < b, a, b))
         tl.store(out_lt + offs, (a < b).to(tl.int32))
         tl.store(out_eq + offs, (a == b).to(tl.int32))
 
@@ -8947,30 +8948,35 @@ def test_fp8_elementwise_arithmetic(dtype_str, device):
     c = torch.tensor([1.5, 0.0, -3.0, 10.0, -1.0, 2.0, 0.0, -5.0, 0.5, 0.5, 1.0, -2.0, 1.0, 0.0, -4.0, 0.0],
                      dtype=torch.float32, device=device).to(torch_dtype)
     outs = {
-        k: torch.empty(N, dtype=torch_dtype, device=device)
+        k: torch.empty(N, dtype=torch.float16, device=device)
         for k in ("add", "sub", "mul", "neg", "min", "max", "clamp", "fma", "sadd")
     }
+    out_where = torch.empty(N, dtype=torch_dtype, device=device)
     out_lt = torch.empty(N, dtype=torch.int32, device=device)
     out_eq = torch.empty(N, dtype=torch.int32, device=device)
     kernel[(1, )](a, b, c, outs["add"], outs["sub"], outs["mul"], outs["neg"], outs["min"], outs["max"], outs["clamp"],
-                  outs["fma"], outs["sadd"], out_lt, out_eq, N=N)
+                  outs["fma"], outs["sadd"], out_where, out_lt, out_eq, N=N)
 
-    af, bf, cf = a.to(torch.float32), b.to(torch.float32), c.to(torch.float32)
+    af, bf, cf = a.to(torch.float16), b.to(torch.float16), c.to(torch.float16)
     refs = {
-        "add": (af + bf).to(torch_dtype),
-        "sub": (af - bf).to(torch_dtype),
-        "mul": (af * bf).to(torch_dtype),
-        "neg": (-af).to(torch_dtype),
-        "min": torch.minimum(af, bf).to(torch_dtype),
-        "max": torch.maximum(af, bf).to(torch_dtype),
-        "clamp": torch.clamp(cf, torch.minimum(af, bf), torch.maximum(af, bf)).to(torch_dtype),
-        "fma": (af * bf + cf).to(torch_dtype),
-        "sadd": (af + 1.5).to(torch_dtype),
+        "add": af + bf,
+        "sub": af - bf,
+        "mul": af * bf,
+        "neg": -af,
+        "min": torch.minimum(af, bf),
+        "max": torch.maximum(af, bf),
+        "clamp": torch.clamp(cf, torch.minimum(af, bf), torch.maximum(af, bf)),
+        "fma": af * bf + cf,
+        "sadd": af + 1.5,
     }
     for key, ref in refs.items():
-        if device not in ["cuda"] or is_interpreter():
-            torch.testing.assert_close(outs[key].to(torch.float32), ref.to(torch.float32), rtol=0, atol=0)
-        else:
-            torch.testing.assert_close(outs[key], ref, rtol=0, atol=0)
+        torch.testing.assert_close(outs[key], ref, rtol=0, atol=0)
+    if device not in ["cuda"] or is_interpreter():
+        torch.testing.assert_close(out_where.to(torch.float32),
+                                   torch.where(af < bf, a, b).to(torch.float32),
+                                   rtol=0,
+                                   atol=0)
+    else:
+        torch.testing.assert_close(out_where, torch.where(af < bf, a, b), rtol=0, atol=0)
     torch.testing.assert_close(out_lt, (af < bf).to(torch.int32))
     torch.testing.assert_close(out_eq, (af == bf).to(torch.int32))

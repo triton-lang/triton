@@ -74,7 +74,7 @@ def _packed_arith(operation, operands, dtype, semantic):
                 if not ty.scalar.is_floating() or (dtype.is_fp8() and ty.scalar.is_fp8()):
                     continue
                 dtype = semantic.computation_type_impl(dtype, False, ty.scalar, not isinstance(operand, ttgl.tensor),
-                                                       False)
+                                                       False, preserve_fp8=True)
 
     _check(isinstance(dtype, ttgl.dtype), lambda: f"expected 'dtype' to be a dtype but got {dtype}")
     normalized = []
