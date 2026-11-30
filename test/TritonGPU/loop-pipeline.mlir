@@ -1937,3 +1937,42 @@ tt.func public @pipeline_dynamic_i32_widens_predicates(
   tt.return
 }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+// CHECK-LABEL: @pipeline_dynamic_i64_predicates
+// CHECK-NOT: arith.extsi
+// CHECK: arith.cmpi slt, %[[LB:.*]], %[[UB:.*]] : i64
+// CHECK-NOT: arith.extsi
+// CHECK: arith.subi %[[UB]], %[[LB]] : i64
+// CHECK: arith.cmpi ult, %[[STEP:.*]], %{{.*}} : i64
+// CHECK: scf.for
+// CHECK-NOT: arith.extsi
+// CHECK: arith.subi %[[UB]], %{{.*}} : i64
+// CHECK: arith.cmpi ule, %[[STEP]], %{{.*}} : i64
+// CHECK: arith.cmpi ult, %{{.*}}, %{{.*}} : i64
+// CHECK: tt.return
+tt.func public @pipeline_dynamic_i64_predicates(
+    %arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+    %arg1: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+    %lb: i64, %ub: i64, %step: i64) {
+  %c1024_i32 = arith.constant 1024 : i32
+  %cst = arith.constant dense<true> : tensor<1024xi1, #blocked>
+  %range = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32, #blocked>
+  %p0 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>, #blocked>
+  %p1 = tt.splat %arg1 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>, #blocked>
+  scf.for %iv = %lb to %ub step %step : i64 {
+    %idx = arith.trunci %iv : i64 to i32
+    %off_s = arith.muli %idx, %c1024_i32 : i32
+    %off_v = tt.splat %off_s : i32 -> tensor<1024xi32, #blocked>
+    %offs = arith.addi %off_v, %range : tensor<1024xi32, #blocked>
+    %ptr0 = tt.addptr %p0, %offs : tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xi32, #blocked>
+    %val = tt.load %ptr0, %cst : tensor<1024x!tt.ptr<f32>, #blocked>
+    %ptr1 = tt.addptr %p1, %offs : tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xi32, #blocked>
+    tt.store %ptr1, %val, %cst : tensor<1024x!tt.ptr<f32>, #blocked>
+  } {tt.num_stages = 4 : i32}
+  tt.return
+}
+}
