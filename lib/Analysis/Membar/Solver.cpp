@@ -81,6 +81,9 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       return advanced && (mask & bit(SyncKind::RegionBarrier));
     };
 
+    unsigned acquire =
+        d.path == Path::ClusterThenProxy ? bit(SyncKind::ClusterBarrier) : 0;
+
     // Resume this group's BFS until the sink is reached or the queue is empty.
     unsigned sink = unseen;
     for (;;) {
@@ -98,12 +101,17 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       const Node<Facts> &from =
           cfg.nodes[state == root ? d.source : state / width];
       bool advanced = state & 1;
-      if ((state != root && covered(from.fixed.inside, advanced)) ||
-          covered(from.fixed.after, advanced))
+      // The insertion point precedes even a leading acquire. The producer
+      // starts at exit, after any internal scratch rendezvous.
+      if (state != root) {
+        advanced |= bool(from.fixed.before & acquire);
+        if (covered(from.fixed.inside, advanced))
+          continue;
+        advanced |= bool(from.fixed.inside & acquire);
+      }
+      if (covered(from.fixed.after, advanced))
         continue;
-      if (d.path == Path::ClusterThenProxy &&
-          (from.fixed.after & bit(SyncKind::ClusterBarrier)))
-        advanced = true;
+      advanced |= bool(from.fixed.after & acquire);
       for (Edge edge : from.next) {
         bool mayExitWorker = workerSource && (state == root || (state & 2));
         if (!edge.follow(mayExitWorker))

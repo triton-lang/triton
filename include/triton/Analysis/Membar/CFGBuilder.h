@@ -159,9 +159,8 @@ public:
 
   const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
 
-  /// Fill the node's effects and fixed synchronization and return whether to
-  /// keep it. The builder always keeps calls, terminators and warp launches.
-  bool describe(Node<Facts> &node);
+  /// Record the operation's effects and fixed synchronization on the node.
+  void describe(Node<Facts> &node);
 
   /// For a cf.cond_br on ttg.thread_predicate, record the true block's
   /// effects on the branch node.

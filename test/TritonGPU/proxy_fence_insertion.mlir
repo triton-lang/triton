@@ -117,7 +117,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
 
   // The worker observes completion of the default role's write before the join.
-  // The issuer's earlier fence cannot order that completion against parent TMA.
+  // The user fences the completed write after the roles rejoin.
   // CHECK-LABEL: @sibling_observes_store_before_join
   tt.func @sibling_observes_store_before_join(%value: tensor<32x32xf32, #store_blocked>, %desc: !tt.tensordesc<32x32xf32, #store_shared>) {
     %c0 = arith.constant 0 : i32
@@ -129,7 +129,6 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.warp_specialize(%bar) attributes {allocation.offset = 4112 : i32, allocation.size = 12 : i32, warpGroupStartIds = array<i32: 4>}
     default {
       ttng.async_shared_store %value, %dst, %bar : tensor<32x32xf32, #store_blocked> -> !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>, !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
-      ttng.fence_async_shared {bCluster = false}
       ttg.warp_yield
     }
     partition0(%b: !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>) num_warps(4) {
@@ -137,9 +136,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       ttng.wait_barrier %b, %phase : !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
       ttg.warp_return
     } : (!ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>) -> ()
+    // CHECK-NOT: ttng.fence_async_shared
     // CHECK: ttg.warp_return
     // CHECK: ttng.fence_async_shared {bCluster = false}
     // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+    ttng.fence_async_shared {bCluster = false}
     ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %dst : !tt.tensordesc<32x32xf32, #store_shared>, !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     ttng.inval_barrier %bar : !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
@@ -767,6 +768,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 #mma_b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 8}>
 #smem = #ttg.shared_memory
 #tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
+!copy_tile = !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>
+!copy_barrier = !ttg.memdesc<1xi64, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: missing_proxy_fence_async_copy_before_mma
   tt.func @missing_proxy_fence_async_copy_before_mma(%arg0: tensor<64x32x!tt.ptr<f8E4M3FN>, #blocked_a>,
@@ -788,6 +791,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %4 = ttg.async_commit_group tokens %2, %3
     %5 = ttg.async_wait %4 {num = 0 : i32}
     ttng.tc_gen5_mma %0, %1, %arg2, %false, %true, %arg3[%true] {is_async} : !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>, !ttg.memdesc<32x64xf8E4M3FN, #mma_b, #smem, mutable>, !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    tt.return
+  }
+
+  // The copy can finish after the first fence. Publish its write after the wait.
+  // CHECK-LABEL: @copy_mbarrier_wait_then_tma
+  // CHECK: ttng.async_copy_mbarrier_arrive
+  // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
+  // CHECK-NEXT: ttng.wait_barrier
+  // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
+  // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+  tt.func @copy_mbarrier_wait_then_tma(%ptrs: tensor<64x32x!tt.ptr<f8E4M3FN>, #blocked_a>, %desc: !tt.tensordesc<64x32xf8E4M3FN, #mma_a>) {
+    %c0 = arith.constant 0 : i32
+    %tile = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !copy_tile
+    %bar = ttg.local_alloc {allocation.offset = 2048 : i32} : () -> !copy_barrier
+    ttng.init_barrier %bar, 128 : !copy_barrier
+    ttg.barrier local
+    %copy = ttg.async_copy_global_to_local %ptrs, %tile : tensor<64x32x!tt.ptr<f8E4M3FN>, #blocked_a> -> !copy_tile
+    ttng.async_copy_mbarrier_arrive %bar {noIncrement} : !copy_barrier
+    ttng.fence_async_shared {bCluster = false}
+    ttng.wait_barrier %bar, %c0 deps %tile : !copy_barrier, !copy_tile
+    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %tile : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_tile
+    ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
 
@@ -2237,8 +2262,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
 // -----
 
 #rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#cols = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
 #replica = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32, CGALayout = [[0, 0]]}>
 !rows = tensor<32x32xf32, #rows>
+!cols = tensor<32x32xf32, #cols>
 !tile = !ttg.memdesc<32x32xf32, #replica, #ttg.shared_memory, mutable>
 !desc = !tt.tensordesc<32x32xf32, #replica>
 
@@ -2285,6 +2312,24 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
+  }
+
+  // Converting row shards to column shards acquires the peer store. The
+  // owning CTA then publishes the acquired replica to its local TMA reader.
+  // CHECK-LABEL: @peer_store_to_tma_across_conversion
+  // CHECK: ttg.local_store
+  // CHECK-NEXT: {{.*}} = ttg.convert_layout
+  // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
+  // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+  tt.func @peer_store_to_tma_across_conversion(%value: !rows, %out: !desc) -> !cols {
+    %c0 = arith.constant 0 : i32
+    %tile = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !tile
+    ttg.local_store %value, %tile : !rows -> !tile
+    %cols = ttg.convert_layout %value {allocation.offset = 4096 : i32, allocation.size = 2048 : i32} : !rows -> !cols
+    ttng.fence_async_shared {bCluster = false}
+    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
+    ttng.async_tma_store_wait {pendings = 0 : i32}
+    tt.return %cols : !cols
   }
 
   tt.func private @local_proxy_fence() {
