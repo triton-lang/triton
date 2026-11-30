@@ -602,6 +602,8 @@ def matmul_kernel_descriptor_persistent(
     M,
     N,
     K,  #
+    stride_am,  #
+    stride_bn,  #
     BLOCK_SIZE_M: tl.constexpr,  #
     BLOCK_SIZE_N: tl.constexpr,  #
     BLOCK_SIZE_K: tl.constexpr,  #
@@ -622,13 +624,13 @@ def matmul_kernel_descriptor_persistent(
     a_desc = tl.make_tensor_descriptor(
         a_ptr,
         shape=[M, K],
-        strides=[K, 1],
+        strides=[stride_am, 1],
         block_shape=[BLOCK_SIZE_M, BLOCK_SIZE_K],
     )
     b_desc = tl.make_tensor_descriptor(
         b_ptr,
         shape=[N, K],
-        strides=[K, 1],
+        strides=[stride_bn, 1],
         block_shape=[BLOCK_SIZE_N, BLOCK_SIZE_K],
     )
     c_desc = tl.make_tensor_descriptor(
@@ -677,6 +679,12 @@ def matmul_descriptor_persistent(a, b, warp_specialize: bool):
     # Check constraints.
     assert a.shape[1] == b.shape[1], "Incompatible dimensions"  # b is transposed
     assert a.dtype == b.dtype, "Incompatible dtypes"
+    # TMA allows padded rows but requires a contiguous inner dimension and 16-byte alignment.
+    for tensor, name in ((a, "a"), (b, "b")):
+        assert tensor.stride(1) == 1, f"{name} must be contiguous in its last dimension"
+        assert tensor.data_ptr() % 16 == 0, f"{name} base pointer must be 16-byte aligned"
+        row_stride_bytes = tensor.stride(0) * tensor.element_size()
+        assert row_stride_bytes % 16 == 0, f"{name} leading stride must be 16-byte aligned"
 
     M, K = a.shape
     N, K = b.shape
@@ -701,6 +709,8 @@ def matmul_descriptor_persistent(a, b, warp_specialize: bool):
         M,
         N,
         K,  #
+        a.stride(0),  #
+        b.stride(0),  #
         NUM_SMS=NUM_SMS,  #
         WARP_SPECIALIZE=warp_specialize,  #
         FLATTEN=flatten,
@@ -825,6 +835,30 @@ def validate(M, N, K, dtype):
     print()
 
 
+def validate_padded_descriptor_rows():
+    M = N = 256
+    K = 128
+    a_row_pitch = K + 8  # 272 bytes for FP16; 16-byte aligned
+    b_row_pitch = K + 16  # 288 bytes for FP16; 16-byte aligned
+    dtype = torch.float16
+    a_storage = torch.zeros((M, a_row_pitch), device="cuda", dtype=dtype)
+    b_storage = torch.zeros((N, b_row_pitch), device="cuda", dtype=dtype)
+    a = a_storage[:, :K]
+    b = b_storage[:, :K]
+
+    rows = torch.arange(M, device="cuda")
+    a[rows, rows % K] = 1
+    k_values = torch.arange(1, K + 1, device="cuda", dtype=dtype)
+    b.copy_(k_values.expand(N, K))
+
+    assert a.stride() == (a_row_pitch, 1)
+    assert b.stride() == (b_row_pitch, 1)
+    expected = torch.matmul(a, b.T)
+    actual = matmul_descriptor_persistent(a, b, warp_specialize=False)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    print("Padded-row Tensor Descriptor Persistent validation passed.")
+
+
 def show_profile(precision, profile_name):
     import triton.profiler.viewer as proton_viewer
     metric_names = ["time/ms"]
@@ -857,6 +891,8 @@ if __name__ == "__main__":
         torch.manual_seed(0)
 
         validate(32, 32, 32, dtype)
+        if HAS_TENSOR_DESC:
+            validate_padded_descriptor_rows()
         validate(8192, 8192, args.K_range[0], dtype)
 
         proton.start("matmul", hook="triton")
