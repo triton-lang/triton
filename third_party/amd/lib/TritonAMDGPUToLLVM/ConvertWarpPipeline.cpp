@@ -62,8 +62,7 @@ struct StageAccess {
 using StageAccesses = SmallVector<StageAccess, 0>;
 
 static StageAccesses getStageAccesses(Block *block, Allocation &allocation,
-                                      BufferIndexAnalysis &indices,
-                                      bool useIndex = true) {
+                                      BufferIndexAnalysis &indices) {
   using triton::membar::SMemAccess;
   StageAccesses accesses;
   // Walk recursively to include LDS effects inside nested regions.
@@ -75,7 +74,7 @@ static StageAccesses getStageAccesses(Block *block, Allocation &allocation,
         continue;
       // A stage yield can forward the slot. Subslice coordinates still
       // describe the original view.
-      auto access = SMemAccess::fromDescriptor(op, effect, indices, useIndex);
+      auto access = SMemAccess::fromDescriptor(op, effect, indices);
       for (auto id : allocation.getAllBufferIdsWithAliases(effect.value))
         if (id != Allocation::InvalidBufferId)
           accesses.push_back({access, allocation.getAllocatedInterval(id)});
@@ -868,16 +867,15 @@ static bool isCrossPipelineSafe(ArrayRef<Block *> loopBlocks,
   assert(!loopBars.empty() &&
          "expected at least one cluster in the prior loop");
 
-  // Slot expressions are local to each pipeline. Retain direct subslices.
+  // These pipelines are siblings. Any indexed source or index base common
+  // to both is defined outside the first loop and keeps its binding.
   BufferIndexAnalysis bufferIndex(
       cast<FunctionOpInterface>(allocation->getOperation()));
   SmallVector<StageAccesses> mergedInfo;
   for (auto *b : loopBlocks)
-    mergedInfo.push_back(
-        getStageAccesses(b, *allocation, bufferIndex, /*useIndex=*/false));
+    mergedInfo.push_back(getStageAccesses(b, *allocation, bufferIndex));
   for (auto *b : nextBlocks)
-    mergedInfo.push_back(
-        getStageAccesses(b, *allocation, bufferIndex, /*useIndex=*/false));
+    mergedInfo.push_back(getStageAccesses(b, *allocation, bufferIndex));
 
   SmallVector<bool> mergedBars;
   mergedBars.reserve(K + M);

@@ -73,7 +73,7 @@ public:
   ~BufferIndexAnalysis();
 
   /// Obtain direct subslice coordinates and the slot selected through views.
-  RelativeAddress getRelativeAddress(Value value, bool useIndex = true);
+  RelativeAddress getRelativeAddress(Value value);
 
   /// Returns true if `successor` may revisit definitions from `terminator`'s
   /// dynamic iteration. Uses dominance for reducible cf-form loops and

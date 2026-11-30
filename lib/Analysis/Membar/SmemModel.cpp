@@ -80,14 +80,13 @@ Conflict SMemData::conflict(const SMemData &sink, const MembarFilterFn &filter,
 }
 
 SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
-                                      BufferIndexAnalysis &indices,
-                                      bool useIndex) {
+                                      BufferIndexAnalysis &indices) {
   Kind kind = effect.isWrite ? Write : Read;
   return {.entry = kind,
           .exit = kind,
           .isMBarrier = effect.isShared(gpu::SharedKind::Barrier),
           .issuer = op,
-          .relative = indices.getRelativeAddress(effect.value, useIndex)};
+          .relative = indices.getRelativeAddress(effect.value)};
 }
 
 Conflict SMemAccess::conflict(const SMemAccess &sink,

@@ -288,10 +288,8 @@ BufferIndexAnalysis::BufferIndexAnalysis(FunctionOpInterface funcOp)
 
 BufferIndexAnalysis::~BufferIndexAnalysis() = default;
 
-RelativeAddress BufferIndexAnalysis::getRelativeAddress(Value value,
-                                                        bool useIndex) {
-  // Disabling slot analysis still preserves the direct subslice coordinates.
-  auto *index = useIndex ? getIndexExpr(value) : nullptr;
+RelativeAddress BufferIndexAnalysis::getRelativeAddress(Value value) {
+  auto *index = getIndexExpr(value);
   auto view = value.getDefiningOp<triton::gpu::MemDescSubsliceOp>();
   if (!view)
     return {index};
@@ -336,8 +334,7 @@ const BufferIndexExpr *BufferIndexAnalysis::getIndexExpr(Value value) {
   if (!hasReducibleCFG)
     return nullptr;
   auto index = extractBufferIndex(value);
-  if (!index || !isa<triton::gpu::SharedMemorySpaceAttr>(
-                    index.getSrc().getType().getMemorySpace()))
+  if (!index)
     return nullptr;
   auto expr = analyzeBufferIndex(index.getIndex());
   analyzeLoopPhase(expr, dominanceInfo);

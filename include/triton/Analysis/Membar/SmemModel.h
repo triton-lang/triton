@@ -126,8 +126,7 @@ struct SMemAccess {
 
   // The caller supplies physical storage in its own coordinate system.
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
-                                   BufferIndexAnalysis &indices,
-                                   bool useIndex = true);
+                                   BufferIndexAnalysis &indices);
   Conflict conflict(const SMemAccess &sink, const MembarFilterFn &filter,
                     Allocation &allocation) const;
   auto operator<=>(const SMemAccess &) const = default;
