@@ -1338,9 +1338,11 @@ def AsyncTDMGatherOp : TT_AMDGPU_Op<"async_tdm_gather", [
 // AsyncTDMWait
 //===----------------------------------------------------------------------===//
 
-def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpTrait]> {
+def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpInterface]> {
   let summary = "Wait until there are less than or equal to the given number of outstanding TDM operations";
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, ConfinedAttr<I32Attr, [IntNonNegative]>:$num);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken,
+                       ConfinedAttr<I32Attr, [IntNonNegative]>:$num,
+                       DefaultValuedAttr<BoolAttr, "true">:$may_complete_global_writes);
   let description = [{
     This operation waits until there are less than or equal to the given number
     of outstanding async TDM operations.
@@ -1355,9 +1357,11 @@ def AsyncTDMWait : TT_AMDGPU_Op<"async_tdm_wait", [MemWaitOpTrait]> {
   let assemblyFormat = "$asyncToken attr-dict";
 }
 
-def AsyncTDMIntrinsicWait : TT_AMDGPU_Op<"async_tdm_intrinsic_wait", [MemWaitOpTrait]> {
+def AsyncTDMIntrinsicWait : TT_AMDGPU_Op<"async_tdm_intrinsic_wait", [MemWaitOpInterface]> {
   let summary = "Wait until there are less than or equal to the given number of outstanding TDM intrinsics";
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, ConfinedAttr<I32Attr, [IntNonNegative]>:$count);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken,
+                       ConfinedAttr<I32Attr, [IntNonNegative]>:$count,
+                       DefaultValuedAttr<BoolAttr, "true">:$may_complete_global_writes);
   let description = [{
     This operation waits until there are less than or equal to the given number
     of outstanding TDM intrinsics (assembly instructions). This is necessary to
@@ -1496,7 +1500,7 @@ def UpdateTensorDescriptorOp : TT_AMDGPU_Op<"update_tensor_descriptor", [Pure,
 // AsyncWait
 //===----------------------------------------------------------------------===//
 
-def AsyncWaitOp : TT_AMDGPU_Op<"async_wait", [MemWaitOpTrait]> {
+def AsyncWaitOp : TT_AMDGPU_Op<"async_wait", [MemWaitOpInterface]> {
   let summary = "Wait until there are less than or equal to the given number of outstanding async intrinsics";
   let description = [{
     Similar to ttg.async_wait but instead of waiting on outstanding
@@ -1505,7 +1509,8 @@ def AsyncWaitOp : TT_AMDGPU_Op<"async_wait", [MemWaitOpTrait]> {
     backend.
   }];
 
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num_inst);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num_inst,
+                       DefaultValuedAttr<BoolAttr, "true">:$may_complete_global_writes);
   let results = (outs TTG_AsyncToken:$retToken);
   let assemblyFormat = "($asyncToken^)? attr-dict";
 }

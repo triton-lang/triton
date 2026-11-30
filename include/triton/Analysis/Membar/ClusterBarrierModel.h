@@ -21,8 +21,9 @@ class ClusterBarrierModel : public SharedAccessModel {
 public:
   using Facts = ClusterBarrierFacts;
   using SharedAccessModel::SharedAccessModel;
-  std::optional<Facts> describe(Operation *op, FixedSync &fixed,
-                                Block *active = nullptr);
+  bool describe(Node<Facts> &node);
+  // Distributed scratch handoffs occur outside the guarded block.
+  void describeThreadPredicate(Node<Facts> &node, Block &block) {}
   SmallVector<Demand> discoverDemands(MembarCFG<Facts> &cfg);
 };
 

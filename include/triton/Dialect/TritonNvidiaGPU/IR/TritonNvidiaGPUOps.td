@@ -843,7 +843,7 @@ def TTNG_AsyncTMAScatterOp : TTNG_Op<"async_tma_scatter", [
   let hasVerifier = 1;
 }
 
-def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [MemWaitOpTrait]> {
+def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [MemWaitOpInterface]> {
   let summary = "wait for pending bulk and TMA store operations.";
   let arguments = (ins I32Attr:$pendings, UnitAttr:$read_only, Variadic<TTG_MemDescType>:$deps);
   let description = [{
@@ -859,6 +859,9 @@ def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [MemWaitOpTrait]> {
     }]>
   ];
   let assemblyFormat = "attr-dict (`deps` $deps^ `:` type($deps))?";
+  let extraClassDeclaration = [{
+    bool getMayCompleteGlobalWrites() { return !getReadOnly(); }
+  }];
 }
 
 def TTNG_TCGen5MMAOp : TTNG_Op<"tc_gen5_mma", [

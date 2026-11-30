@@ -34,31 +34,32 @@ unsigned applyFixed(unsigned state, unsigned sync) {
 
 } // namespace
 
-std::optional<AsyncFenceFacts>
-AsyncFenceModel::describe(Operation *op, FixedSync &fixed, Block *active) {
-  Facts facts;
-  if (active) {
-    // The guard may execute these accesses. Its fences only cover the
-    // participating threads.
-    active->walk([&](Operation *nested) {
-      FixedSync ignored;
-      if (auto arm = describe(nested, ignored)) {
-        assert(arm->proxy == gpu::SharedKind::Generic &&
-               "unexpected async payload in compiler-generated thread guard");
-        llvm::append_range(facts.accesses, arm->accesses);
-      }
-    });
-    return facts;
-  }
+void AsyncFenceModel::describeThreadPredicate(Node<AsyncFenceFacts> &node,
+                                              Block &block) {
+  // The guarded accesses may execute. Fences inside the block cover only
+  // the participating threads.
+  block.walk([&](Operation *op) {
+    Node<Facts> nested{.op = op};
+    describe(nested);
+    assert(nested.effects.proxy == gpu::SharedKind::Generic &&
+           "unexpected async payload in compiler-generated thread guard");
+    llvm::append_range(node.effects.accesses, nested.effects.accesses);
+  });
+}
+
+bool AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
+  Operation *op = node.op;
+  auto &facts = node.effects;
+  auto &fixed = node.fixed;
   if (auto fence = dyn_cast<nvidia_gpu::FenceAsyncSharedOp>(op)) {
     fixed.after = coverage(fence.getBCluster() ? SyncKind::ClusterProxyFence
                                                : SyncKind::CTAProxyFence);
-    return std::nullopt;
+    return true;
   }
   if (auto barrier = dyn_cast<nvidia_gpu::ClusterBarrierOp>(op)) {
     if (!barrier.getRelaxed())
       fixed.after = bit(SyncKind::ClusterBarrier);
-    return std::nullopt;
+    return fixed != FixedSync{};
   }
   bool usesCompletionBarrier =
       isa<nvidia_gpu::AsyncSharedStoreOp, nvidia_gpu::AsyncCopyMbarrierArriveOp,
@@ -84,10 +85,8 @@ AsyncFenceModel::describe(Operation *op, FixedSync &fixed, Block *active) {
     if (hasCrossCTAScratch(op))
       facts.accesses.push_back({scratch, /*isWrite=*/false, /*crossCTA=*/true});
   }
-  if (facts.accesses.empty() && !usesCompletionBarrier &&
-      !isa<gpu::AsyncCommitGroupOp, gpu::AsyncWaitOp>(op))
-    return std::nullopt;
-  return facts;
+  return !facts.accesses.empty() || usesCompletionBarrier ||
+         isa<gpu::AsyncCommitGroupOp, gpu::AsyncWaitOp>(op);
 }
 
 static void recordCompletedWrites(FenceCFG &cfg) {
