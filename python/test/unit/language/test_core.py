@@ -6842,8 +6842,6 @@ def test_for_iv(lo, hi, iv, device):
             acc += i
         tl.store(Out, acc)
 
-    lo = 2**35
-    hi = 2**35 + 20
     out = to_triton(np.zeros((1, ), dtype=np.int64), device=device)
     kernel[(1, )](out, lo, hi, iv)
     assert out[0] == sum(range(lo, hi, iv))
