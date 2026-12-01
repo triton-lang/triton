@@ -336,6 +336,15 @@ createTmemOperand(PatternRewriter &rewriter, Location loc,
   return nvidia_gpu::TMEMAllocOp::create(rewriter, loc, desc, token, converted);
 }
 
+static Value createScaleOperand(PatternRewriter &rewriter, Location loc,
+                                TypedValue<RankedTensorType> scale,
+                                Attribute encoding, int numWarps) {
+  if (Value shared = tryCreateTmemCopyCompatibleScaleOperand(scale, rewriter))
+    return shared;
+  return createTmemOperand(rewriter, loc, scale, encoding, numWarps,
+                           /*isAccumulator=*/false);
+}
+
 SmallVector<unsigned, 3>
 getWarpsPerTile(DotOpInterface dotOp, const ArrayRef<int64_t> shape,
                 int version, int numWarps,
@@ -803,10 +812,8 @@ static LogicalResult lowerSparseDot(DotTy op, int capability) {
   if constexpr (std::is_same_v<DotTy, DotSparseScaledOp>) {
     auto enc = nv::TensorMemoryScalesEncodingAttr::get(
         ctx, cga, nv::TensorMemoryScalesBlockRepOrder::MN_THEN_K);
-    Value sa = createTmemOperand(rewriter, loc, op.getAScale(), enc, warps,
-                                 /*isAccumulator=*/false);
-    Value sb = createTmemOperand(rewriter, loc, op.getBScale(), enc, warps,
-                                 /*isAccumulator=*/false);
+    Value sa = createScaleOperand(rewriter, loc, op.getAScale(), enc, warps);
+    Value sb = createScaleOperand(rewriter, loc, op.getBScale(), enc, warps);
     auto mma = nv::TCGen5MMAScaledOp::create(
         rewriter, loc, tokenTy, a, b, acc, acc.getToken(), sa, sb,
         ScaleDotElemType::E2M1, ScaleDotElemType::E2M1, pred, pred);
@@ -1132,20 +1139,10 @@ public:
     Attribute scaleBEncoding =
         triton::nvidia_gpu::TensorMemoryScalesEncodingAttr::get(
             context, cgaLayout, bScaleBlockRepOrder);
-    Value scaleA =
-        tryCreateTmemCopyCompatibleScaleOperand(dotOp.getAScale(), rewriter);
-    if (!scaleA) {
-      scaleA =
-          createTmemOperand(rewriter, loc, dotOp.getAScale(), scaleAEncoding,
-                            numWarps, /*isAccumulator=*/false);
-    }
-    Value scaleB =
-        tryCreateTmemCopyCompatibleScaleOperand(dotOp.getBScale(), rewriter);
-    if (!scaleB) {
-      scaleB =
-          createTmemOperand(rewriter, loc, dotOp.getBScale(), scaleBEncoding,
-                            numWarps, /*isAccumulator=*/false);
-    }
+    Value scaleA = createScaleOperand(rewriter, loc, dotOp.getAScale(),
+                                      scaleAEncoding, numWarps);
+    Value scaleB = createScaleOperand(rewriter, loc, dotOp.getBScale(),
+                                      scaleBEncoding, numWarps);
 
     auto vTrue = arith::ConstantIntOp::create(rewriter, dotOp.getLoc(), 1, 1);
     auto mmaOp = triton::nvidia_gpu::TCGen5MMAScaledOp::create(

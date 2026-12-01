@@ -1953,11 +1953,21 @@ def test_dot_sparse(dtype, out_dtype, tiles, device):
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
-@pytest.mark.parametrize("n,tiles", [(16, 1), (128, 4), (256, 1)])
-def test_dot_sparse_scaled_nvfp4(n, tiles, device):
+@pytest.mark.parametrize("n,tiles,swizzled", [(16, 1, False), (128, 4, False), (256, 1, False), (128, 4, True)])
+def test_dot_sparse_scaled_nvfp4(n, tiles, swizzled, device):
 
     @triton.jit
-    def kernel(A, B, E, SA, SB, D, tiles, N: tl.constexpr):
+    def load_scales(S, i, ROWS: tl.constexpr, SWIZZLED: tl.constexpr):
+        if SWIZZLED:
+            offsets = tl.arange(0, ROWS // 128)[:, None] * 512 + tl.arange(0, 512)[None, :]
+            packed = tl.load(S + i * ROWS * 4 + offsets)
+            return packed.reshape(ROWS // 128, 1, 32, 4, 4).trans(0, 3, 2, 1, 4).reshape(ROWS, 4)
+        else:
+            row = i * ROWS + tl.arange(0, ROWS)
+            return tl.load(S + row[:, None] * 4 + tl.arange(0, 4)[None, :])
+
+    @triton.jit
+    def kernel(A, B, E, SA, SB, D, tiles, N: tl.constexpr, SWIZZLED: tl.constexpr):
         m = tl.arange(0, 128)
         n = tl.arange(0, N)
         acc = tl.full((128, N), 7., tl.float32)
@@ -1967,8 +1977,8 @@ def test_dot_sparse_scaled_nvfp4(n, tiles, device):
             a = tl.load(A + row[:, None] * 32 + tl.arange(0, 32)[None, :])
             b = tl.load(B + col[:, None] * 64 + tl.arange(0, 64)[None, :])
             e = tl.load(E + row[:, None] * 2 + tl.arange(0, 2)[None, :])
-            sa = tl.load(SA + row[:, None] * 4 + tl.arange(0, 4)[None, :])
-            sb = tl.load(SB + col[:, None] * 4 + tl.arange(0, 4)[None, :])
+            sa = load_scales(SA, i, 128, SWIZZLED)
+            sb = load_scales(SB, i, N, SWIZZLED)
             acc = tl.dot_sparse_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", e, acc)
         tl.store(D + m[:, None] * N + n[None, :], acc)
 
@@ -1984,11 +1994,18 @@ def test_dot_sparse_scaled_nvfp4(n, tiles, device):
     def pack(x):
         return (x[..., ::2] | (x[..., 1::2] << 4)).byte()
 
+    def pack_scales(x):
+        if swizzled:
+            return x.reshape(tiles, -1, 4, 32, 4).transpose(2, 3).contiguous()
+        return x
+
     out = torch.empty((128, n), device=device)
-    compiled = kernel[(1, )](pack(a), pack(b), words, sa, sb, out, tiles, n)
+    compiled = kernel[(1, )](pack(a), pack(b), words, pack_scales(sa), pack_scales(sb), out, tiles, n, swizzled)
     pos = (2 * pairs[..., None] + torch.arange(2, device=device)).flatten(-2)
     dense = torch.zeros(tiles, 128, 16, 8, device=device).scatter_(-1, pos, a.reshape(tiles, 128, 16, 4).float() * 0.5)
     lhs = dense.reshape(tiles, 128, 128) * sa.float().repeat_interleave(32, -1)
     rhs = b.float() * 0.5 * sb.float().repeat_interleave(32, -1)
     torch.testing.assert_close(out, 7 + (lhs @ rhs.transpose(1, 2)).sum(0), rtol=0, atol=0)
     assert "tcgen05.mma.sp.cta_group::1.kind::mxf4nvf4" in compiled.asm["ptx"]
+    if swizzled:
+        assert "tcgen05.cp" in compiled.asm["ptx"]

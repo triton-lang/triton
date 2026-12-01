@@ -31,6 +31,7 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -1520,6 +1521,14 @@ LogicalResult TCGen5MMAOp::verify() {
   return success();
 }
 
+static MemoryEffects::EffectInstance getMMAv5OperandRead(OpOperand &operand) {
+  auto type = cast<MemDescType>(operand.get().getType());
+  if (isa<SharedMemorySpaceAttr>(type.getMemorySpace()))
+    return makeShared<MemoryEffects::Read>(&operand, SharedKind::Async);
+  return MemoryEffects::EffectInstance(MemoryEffects::Read::get(), &operand,
+                                       TensorMemory::get());
+}
+
 template <typename MMAOp>
 static void
 getMMAv5Effects(MMAOp op,
@@ -1537,15 +1546,8 @@ getMMAv5Effects(MMAOp op,
   effects.emplace_back(MemoryEffects::Write::get(), &op.getDMutable(),
                        TensorMemory::get());
 
-  if (isa<SharedMemorySpaceAttr>(op.getA().getType().getMemorySpace())) {
-    effects.push_back(
-        makeShared<MemoryEffects::Read>(&op.getAMutable(), SharedKind::Async));
-  } else {
-    effects.emplace_back(MemoryEffects::Read::get(), &op.getAMutable(),
-                         TensorMemory::get());
-  }
-  effects.push_back(
-      makeShared<MemoryEffects::Read>(&op.getBMutable(), SharedKind::Async));
+  effects.push_back(getMMAv5OperandRead(op.getAMutable()));
+  effects.push_back(getMMAv5OperandRead(op.getBMutable()));
   for (auto &barrierMutable : op.getBarriersMutable())
     effects.push_back(
         makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
@@ -1791,11 +1793,20 @@ LogicalResult TCGen5MMAScaledOp::verify() {
       }
     }
     if (aScaleType.getShape() != ArrayRef<int64_t>({128, 4}) ||
-        bScaleType.getShape() != ArrayRef<int64_t>({getBlockN(), 4}) ||
-        !isa<TensorMemoryScalesEncodingAttr>(aScaleType.getEncoding()) ||
-        !isa<TensorMemoryScalesEncodingAttr>(bScaleType.getEncoding()))
-      return emitOpError(
-          "expected E4M3 tensor memory scales per 32 logical K values");
+        bScaleType.getShape() != ArrayRef<int64_t>({getBlockN(), 4}))
+      return emitOpError("expected one E4M3 scale per 32 logical K values");
+    for (MemDescType scale : {aScaleType, bScaleType}) {
+      if (isa<SharedMemorySpaceAttr>(scale.getMemorySpace())) {
+        // MMA lowering copies these packed scale tiles to tensor memory.
+        if (scale.getDimSize(0) % 128 != 0 ||
+            toLinearLayout(scale) != getScaleSmemLayoutForTMEMCopy(
+                                         getContext(), scale.getShape(),
+                                         getCGALayout(scale.getEncoding())))
+          return emitOpError("expected shared scales in the TMEM copy layout");
+      } else if (!isa<TensorMemoryScalesEncodingAttr>(scale.getEncoding())) {
+        return emitOpError("expected tensor memory scales encoding");
+      }
+    }
     // A 32-row block of four B scales occupies one column. A second
     // instruction narrower than 64 would start inside the same column or
     // at an odd column, neither of which is a valid scale operand address.
@@ -1862,10 +1873,8 @@ void TCGen5MMAScaledOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
   getMMAv5Effects(*this, effects);
-  effects.emplace_back(MemoryEffects::Read::get(), &getAScaleMutable(),
-                       TensorMemory::get());
-  effects.emplace_back(MemoryEffects::Read::get(), &getBScaleMutable(),
-                       TensorMemory::get());
+  effects.push_back(getMMAv5OperandRead(getAScaleMutable()));
+  effects.push_back(getMMAv5OperandRead(getBScaleMutable()));
 }
 
 bool TCGen5MMAScaledOp::verifyDims() {
