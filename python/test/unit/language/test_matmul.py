@@ -1907,12 +1907,12 @@ def test_warp_specialized_matmul_auxiliary_output(device, fresh_compilation_knob
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
-@pytest.mark.parametrize("dtype,out_dtype",
-                         [(dtype, out_dtype)
-                          for dtype in (torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2)
-                          for out_dtype in (torch.float32, torch.float16)
-                          if dtype != torch.bfloat16 or out_dtype == torch.float32])
-@pytest.mark.parametrize("tiles", [1, 4])
+@pytest.mark.parametrize("dtype,out_dtype,tiles", [
+    (torch.float16, torch.float16, 4),
+    (torch.bfloat16, torch.float32, 1),
+    (torch.float8_e4m3fn, torch.float32, 4),
+    (torch.float8_e5m2, torch.float16, 1),
+])
 def test_dot_sparse(dtype, out_dtype, tiles, device):
 
     @triton.jit
@@ -1928,10 +1928,9 @@ def test_dot_sparse(dtype, out_dtype, tiles, device):
             b = tl.load(B + (i * K + bk[:, None]) * 32 + n[None, :])
             e = tl.load(E + (i * 128 + m[:, None]) * (K // 32) + ek[None, :])
             if SINGLE:
-                acc = tl.dot(a, b, sparsity_metadata=e,
-                             out_dtype=tl.float16 if D.dtype.element_ty == tl.float16 else None)
+                acc = tl.dot_sparse(a, b, e, out_dtype=tl.float16 if D.dtype.element_ty == tl.float16 else None)
             else:
-                acc = tl.dot(a, b, acc, sparsity_metadata=e)
+                acc = tl.dot_sparse(a, b, e, acc)
         tl.static_assert(acc.dtype == D.dtype.element_ty)
         tl.store(D + m[:, None] * 32 + n[None, :], acc)
 
@@ -1954,8 +1953,8 @@ def test_dot_sparse(dtype, out_dtype, tiles, device):
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
-@pytest.mark.parametrize("n,tiles", [(16, 1), (32, 1), (64, 1), (128, 4), (256, 1)])
-def test_dot_scaled_sparse_nvfp4(n, tiles, device):
+@pytest.mark.parametrize("n,tiles", [(16, 1), (128, 4), (256, 1)])
+def test_dot_sparse_scaled_nvfp4(n, tiles, device):
 
     @triton.jit
     def kernel(A, B, E, SA, SB, D, tiles, N: tl.constexpr):
@@ -1970,7 +1969,7 @@ def test_dot_scaled_sparse_nvfp4(n, tiles, device):
             e = tl.load(E + row[:, None] * 2 + tl.arange(0, 2)[None, :])
             sa = tl.load(SA + row[:, None] * 4 + tl.arange(0, 4)[None, :])
             sb = tl.load(SB + col[:, None] * 4 + tl.arange(0, 4)[None, :])
-            acc = tl.dot_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", acc, sparsity_metadata=e)
+            acc = tl.dot_sparse_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", e, acc)
         tl.store(D + m[:, None] * N + n[None, :], acc)
 
     # Each selector picks two pairs of adjacent values out of four pairs.

@@ -813,9 +813,7 @@ class InterpreterBuilder:
     def create_trans(self, arg, perm):
         return TensorHandle(np.transpose(arg.data, perm), arg.dtype.scalar)
 
-    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc, sparsity_metadata=None):
-        if sparsity_metadata is not None:
-            raise NotImplementedError("sparse dot requires Blackwell SM100 or SM103")
+    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
         a_data = a.data
         b_data = b.data
         if (a.dtype.primitive_bitwidth == 8 and a.dtype.is_floating()) or \
@@ -1031,10 +1029,8 @@ class InterpreterBuilder:
     def create_dot_scaled(self, lhs: TensorHandle, lhs_scale_handle: Optional[TensorHandle],
                           lhs_format_enum: _ir.ScaleDotElemTypeTY, rhs: TensorHandle,
                           rhs_scale_handle: Optional[TensorHandle], rhs_format_enum: _ir.ScaleDotElemTypeTY,
-                          fast_math: bool, lhs_k_pack: bool, rhs_k_pack: bool, acc_handle: TensorHandle,
-                          sparsity_metadata=None) -> TensorHandle:
-        if sparsity_metadata is not None:
-            raise NotImplementedError("sparse dot_scaled requires Blackwell SM100 or SM103")
+                          fast_math: bool, lhs_k_pack: bool, rhs_k_pack: bool,
+                          acc_handle: TensorHandle) -> TensorHandle:
         compute_type = tl.float16 if _ir.ScaleDotElemTypeTY.FP16 in (lhs_format_enum, rhs_format_enum) else tl.bfloat16
         lhs_data = _prepare_dot_scaled_operand(lhs, lhs_scale_handle, lhs_format_enum, lhs_k_pack, compute_type,
                                                is_rhs=False)

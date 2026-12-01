@@ -1563,7 +1563,7 @@ class TritonSemantic(Generic[TensorTy]):
         return getattr(ir.INPUT_PRECISION, input_precision)
 
     def dot(self, lhs: TensorTy, rhs: TensorTy, acc: TensorTy, input_precision: Optional[str],
-            max_num_imprecise_acc: int, out_dtype: tl.dtype | None, sparsity_metadata=None) -> TensorTy:
+            max_num_imprecise_acc: int, out_dtype: tl.dtype | None) -> TensorTy:
         assert lhs.type.is_block() and rhs.type.is_block(), "dot operands must be block tensors (not scalars)"
 
         if lhs.dtype.is_fp8() and rhs.dtype.is_fp8():
@@ -1608,16 +1608,8 @@ class TritonSemantic(Generic[TensorTy]):
         lhs_rank = len(lhs.shape)
         rhs_rank = len(rhs.shape)
         assert lhs_rank == rhs_rank == 2 or lhs_rank == rhs_rank == 3, f"Both inputs must be either 2D or 3D; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
-        if sparsity_metadata is not None:
-            if lhs.dtype != rhs.dtype or lhs.dtype not in (tl.float16, tl.bfloat16, tl.float8e4nv, tl.float8e5):
-                raise NotImplementedError("sparse dot requires matching FP16, BF16 or FP8 inputs")
-            assert lhs.type.shape[1] * 2 == rhs.type.shape[0], "compressed A must store half as many K values as B"
-            self._check_sparsity_metadata(sparsity_metadata, [lhs.type.shape[0], rhs.type.shape[0] // 32])
-            assert out_dtype in (tl.float16, tl.float32), "sparse dot out_dtype must be float16 or float32"
-            assert lhs.dtype != tl.bfloat16 or out_dtype == tl.float32, "BF16 sparse dot requires float32 output"
-        else:
-            assert lhs.shape[-1].value == rhs.shape[
-                -2].value, f"First input shape ({lhs.shape}) and second input shape {rhs.shape} are not compatible for matmul (second index of first shape ({lhs.shape[-1].value}) must be equal to first index of second shape ({rhs.shape[-2].value})"
+        assert lhs.shape[-1].value == rhs.shape[
+            -2].value, f"First input shape ({lhs.shape}) and second input shape {rhs.shape} are not compatible for matmul (second index of first shape ({lhs.shape[-1].value}) must be equal to first index of second shape ({rhs.shape[-2].value})"
         assert self.builder.codegen_fns.get(
             "min_dot_size") is not None, "target doesn't provide lower shape bounds for dot."
         min_dot_size = self.builder.codegen_fns["min_dot_size"](lhs.type, rhs.type)
@@ -1671,8 +1663,7 @@ class TritonSemantic(Generic[TensorTy]):
                 raise ValueError(f"max_num_imprecise_acc ({max_num_imprecise_acc}) must be <= K ({K})")
 
         return self.make_tensor(
-            self.builder.create_dot(lhs.handle, rhs.handle, acc_handle, input_precision, max_num_imprecise_acc,
-                                    None if sparsity_metadata is None else sparsity_metadata.handle), ret_ty)
+            self.builder.create_dot(lhs.handle, rhs.handle, acc_handle, input_precision, max_num_imprecise_acc), ret_ty)
 
     def _check_sparsity_metadata(self, metadata, expected):
         if getattr(self.builder.options, "arch", None) not in ("sm100", "sm103"):
@@ -1682,6 +1673,51 @@ class TritonSemantic(Generic[TensorTy]):
         assert shape == expected, f"expected sparsity_metadata shape {expected}, got {shape}"
         assert metadata.dtype in (tl.int32,
                                   tl.uint32), f"sparsity_metadata must be int32 or uint32, got {metadata.dtype}"
+
+    def _sparse_accumulator(self, acc, shape, out_dtype):
+        if acc is None:
+            return self.full(shape, 0, out_dtype)
+        assert list(acc.type.shape) == shape, f"expected accumulator shape {shape}, got {acc.type.shape}"
+        assert acc.dtype == out_dtype, f"expected accumulator dtype {out_dtype}, got {acc.dtype}"
+        return acc
+
+    def dot_sparse(self, lhs, rhs, metadata, acc, out_dtype):
+        assert len(lhs.shape) == len(rhs.shape) == 2, "sparse dot requires two matrices"
+        if lhs.dtype != rhs.dtype or lhs.dtype not in (tl.float16, tl.bfloat16, tl.float8e4nv, tl.float8e5):
+            raise NotImplementedError("sparse dot requires matching FP16, BF16 or FP8 inputs")
+        m, stored_k = lhs.type.shape
+        k, n = rhs.type.shape
+        assert 2 * stored_k == k, "compressed A must store half as many K values as B"
+        self._check_sparsity_metadata(metadata, [m, k // 32])
+        if out_dtype is None:
+            out_dtype = tl.float32 if acc is None else acc.dtype
+        assert out_dtype in (tl.float16, tl.float32), "sparse dot out_dtype must be float16 or float32"
+        assert lhs.dtype != tl.bfloat16 or out_dtype == tl.float32, "BF16 sparse dot requires float32 output"
+        acc = self._sparse_accumulator(acc, [m, n], out_dtype)
+        return self.make_tensor(self.builder.create_dot_sparse(lhs.handle, rhs.handle, acc.handle, metadata.handle),
+                                acc.type)
+
+    def dot_sparse_scaled(self, lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, metadata, acc):
+        assert len(lhs.shape) == len(rhs.shape) == 2, "sparse dot requires two matrices"
+        if (lhs_format != "e2m1" or rhs_format != "e2m1" or lhs_scale is None or rhs_scale is None
+                or lhs_scale.dtype != tl.float8e4nv or rhs_scale.dtype != tl.float8e4nv):
+            raise NotImplementedError("dot_sparse_scaled requires K-packed NVFP4 matrices with E4M3 scales")
+        lhs = self._bitcast_to_fp_type(lhs, lhs_format)
+        rhs = self._bitcast_to_fp_type(rhs, rhs_format)
+        m, stored_a_bytes = lhs.type.shape
+        stored_b_bytes, n = rhs.type.shape
+        assert 2 * stored_a_bytes == stored_b_bytes, "compressed A must store half as many K values as B"
+        logical_k = 2 * stored_b_bytes
+        self._check_sparsity_metadata(metadata, [m, logical_k // 64])
+        scale_cols = logical_k // 32
+        assert tuple(lhs_scale.type.shape) == (m,
+                                               scale_cols), f"lhs_scale must be a tensor of shape [{m}, {scale_cols}]"
+        assert tuple(rhs_scale.type.shape) == (n,
+                                               scale_cols), f"rhs_scale must be a tensor of shape [{n}, {scale_cols}]"
+        acc = self._sparse_accumulator(acc, [m, n], tl.float32)
+        return self.make_tensor(
+            self.builder.create_dot_sparse_scaled(lhs.handle, rhs.handle, acc.handle, metadata.handle, lhs_scale.handle,
+                                                  rhs_scale.handle), acc.type)
 
     def _str_to_fp_type(self, float_format: str):
         ty_enum = getattr(ir.ScaleDotElemTypeTY, float_format.upper(), None)
@@ -1732,7 +1768,7 @@ class TritonSemantic(Generic[TensorTy]):
 
     def dot_scaled(self, lhs: TensorTy, lhs_scale: TensorTy, lhs_format: str, rhs: TensorTy,
                    rhs_scale: Optional[TensorTy], rhs_format: str, acc: TensorTy | None, fast_math: bool,
-                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype, sparsity_metadata=None) -> TensorTy:
+                   lhs_k_pack: bool, rhs_k_pack: bool, out_dtype: tl.dtype) -> TensorTy:
         assert lhs.type.is_block() and rhs.type.is_block(), "dot_scaled operands must be block tensors (not scalars)"
         #TODO: validate types.
         lhs_rank = len(lhs.shape)
@@ -1756,15 +1792,7 @@ class TritonSemantic(Generic[TensorTy]):
         PACKED_B = 2 if rhs_format == "e2m1" else 1
         PACKED_A_DIM = PACKED_A * K_LHS if lhs_k_pack else K_LHS
         PACKED_B_DIM = PACKED_B * K_RHS if rhs_k_pack else K_RHS
-        if sparsity_metadata is not None:
-            if (lhs_rank != 2 or lhs_format != "e2m1" or rhs_format != "e2m1" or not lhs_k_pack or not rhs_k_pack
-                    or lhs_scale_is_none or rhs_scale_is_none or lhs_scale.dtype != tl.float8e4nv
-                    or rhs_scale.dtype != tl.float8e4nv):
-                raise NotImplementedError("sparse dot_scaled requires K-packed NVFP4 matrices with E4M3 scales")
-            assert PACKED_B_DIM == 2 * PACKED_A_DIM, "compressed A must store half as many K values as B"
-            self._check_sparsity_metadata(sparsity_metadata, [M, PACKED_B_DIM // 64])
-        else:
-            assert PACKED_B_DIM == PACKED_A_DIM, f"Reduction dimension should pack the same number of elements; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
+        assert PACKED_B_DIM == PACKED_A_DIM, f"Reduction dimension should pack the same number of elements; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
         #assert K * PACKED_B >= 64, f"scaled_dot NYI for K < 64. Got {K=}"
         B = lhs.type.shape[0] if lhs_rank == 3 else None
         K = K_LHS
@@ -1788,20 +1816,13 @@ class TritonSemantic(Generic[TensorTy]):
         rhs_scale_handle = None if rhs_scale_is_none else rhs_scale.handle
         lhs_scale_handle = None if lhs_scale_is_none else lhs_scale.handle
 
-        if sparsity_metadata is not None:
-            # Both scales cover 32 logical K values, i.e. 16 stored A values.
-            K = PACKED_B_DIM
-            scale_factor = 32
-            assert len(lhs_scale.shape) == len(rhs_scale.shape) == 2, "sparse NVFP4 scales must be 2D"
-        else:
-            scale_factor = self.deduce_scale_factor(lhs, lhs_scale, lhs_format, lhs_k_pack, rhs, rhs_scale, rhs_format,
-                                                    rhs_k_pack)
+        scale_factor = self.deduce_scale_factor(lhs, lhs_scale, lhs_format, lhs_k_pack, rhs, rhs_scale, rhs_format,
+                                                rhs_k_pack)
         self.verify_scaled_shape(M, N, K, None if lhs_scale_is_none else lhs_scale,
                                  None if rhs_scale_is_none else rhs_scale, scale_factor)
         return self.make_tensor(
             self.builder.create_dot_scaled(lhs.handle, lhs_scale_handle, lhs_format_enum, rhs.handle, rhs_scale_handle,
-                                           rhs_format_enum, fast_math, lhs_k_pack, rhs_k_pack, acc_handle,
-                                           None if sparsity_metadata is None else sparsity_metadata.handle), ret_ty)
+                                           rhs_format_enum, fast_math, lhs_k_pack, rhs_k_pack, acc_handle), ret_ty)
 
 # ===----------------------------------------------------------------------===//
 #                               Indexing

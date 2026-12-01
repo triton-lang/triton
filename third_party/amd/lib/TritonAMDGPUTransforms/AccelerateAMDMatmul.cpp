@@ -1703,10 +1703,7 @@ struct TritonAMDGPUAccelerateMatmulPass
   void runOnOperation() override {
     if (getOperation()
             .walk([](Operation *op) {
-              auto dot = dyn_cast<tt::DotOp>(op);
-              auto scaled = dyn_cast<tt::DotScaledOp>(op);
-              if ((dot && dot.getSparsityMetadata()) ||
-                  (scaled && scaled.getSparsityMetadata())) {
+              if (isa<tt::DotSparseOp, tt::DotSparseScaledOp>(op)) {
                 op->emitOpError("sparse dot requires SM100 or SM103");
                 return WalkResult::interrupt();
               }

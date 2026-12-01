@@ -1820,36 +1820,41 @@ void init_triton_ir(py::module_ &m) {
                throw py::index_error("program_id must be in [0,3]");
              return self.create<GetNumProgramsOp>(axis);
            })
-      .def(
-          "create_dot",
-          [](TritonOpBuilder &self, mlir::Value &a, mlir::Value &b,
-             mlir::Value &c, InputPrecision inputPrecision,
-             int maxNumImpreciseAcc,
-             std::optional<Value> metadata) -> mlir::Value {
-            return self.create<DotOp>(c.getType(), a, b, c, inputPrecision,
-                                      maxNumImpreciseAcc,
-                                      metadata.value_or(Value()));
-          },
-          py::arg("a"), py::arg("b"), py::arg("c"), py::arg("input_precision"),
-          py::arg("max_num_imprecise_acc"),
-          py::arg("sparsity_metadata") = py::none())
+      .def("create_dot_sparse",
+           [](TritonOpBuilder &self, Value a, Value b, Value acc,
+              Value metadata) -> Value {
+             return self.create<DotSparseOp>(acc.getType(), a, b, acc,
+                                             metadata);
+           })
+      .def("create_dot_sparse_scaled",
+           [](TritonOpBuilder &self, Value a, Value b, Value acc,
+              Value metadata, Value aScale, Value bScale) -> Value {
+             return self.create<DotSparseScaledOp>(acc.getType(), a, b, acc,
+                                                   metadata, aScale, bScale);
+           })
+      .def("create_dot",
+           [](TritonOpBuilder &self, mlir::Value &a, mlir::Value &b,
+              mlir::Value &c, InputPrecision inputPrecision,
+              int maxNumImpreciseAcc) -> mlir::Value {
+             return self.create<DotOp>(c.getType(), a, b, c, inputPrecision,
+                                       maxNumImpreciseAcc);
+           })
       .def(
           "create_dot_scaled",
           [](TritonOpBuilder &self, mlir::Value &lhs,
              std::optional<mlir::Value> &lhs_scale, ScaleDotElemType lhs_format,
              mlir::Value &rhs, std::optional<mlir::Value> &rhs_scale,
              ScaleDotElemType rhs_format, bool fast_math, bool lhs_k_pack,
-             bool rhs_k_pack, mlir::Value &c,
-             std::optional<Value> metadata) -> mlir::Value {
+             bool rhs_k_pack, mlir::Value &c) -> mlir::Value {
             return self.create<DotScaledOp>(
                 c.getType(), lhs, rhs, c, lhs_scale.value_or(Value()),
                 rhs_scale.value_or(Value()), lhs_format, rhs_format, fast_math,
-                lhs_k_pack, rhs_k_pack, metadata.value_or(Value()));
+                lhs_k_pack, rhs_k_pack);
           },
           py::arg("lhs"), py::arg("lhs_scale").none(), py::arg("lhs_format"),
           py::arg("rhs"), py::arg("rhs_scale").none(), py::arg("rhs_format"),
           py::arg("fast_math"), py::arg("lhs_k_pack"), py::arg("rhs_k_pack"),
-          py::arg("c"), py::arg("sparsity_metadata") = py::none())
+          py::arg("c"))
       .def("create_floor",
            [](TritonOpBuilder &self, Value &val) -> Value {
              return self.create<math::FloorOp>(val);

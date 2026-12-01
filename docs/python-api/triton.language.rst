@@ -65,6 +65,8 @@ Linear Algebra Ops
 
     dot
     dot_scaled
+    dot_sparse
+    dot_sparse_scaled
 
 
 Memory/Pointer Ops

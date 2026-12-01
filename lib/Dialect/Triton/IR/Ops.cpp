@@ -344,14 +344,14 @@ DotOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
   return success();
 }
 
-bool DotOp::verifyDims() {
+bool DotSparseOp::verifyDims() {
   auto a = getA().getType().getShape();
   auto b = getB().getType().getShape();
-  return (getSparsityMetadata() ? 2 : 1) * a.back() == b[b.size() - 2];
+  return 2 * a.back() == b[b.size() - 2];
 }
 
 template <typename DotTy> static LogicalResult verifySparseDot(DotTy op) {
-  constexpr bool nvfp4 = std::is_same_v<DotTy, DotScaledOp>;
+  constexpr bool nvfp4 = std::is_same_v<DotTy, DotSparseScaledOp>;
   auto a = op.getA().getType(), b = op.getB().getType();
   auto sparsityMetadata = op.getSparsityMetadata().getType();
   if (a.getRank() != 2 || a.getDimSize(0) != 128 || b.getDimSize(1) < 16 ||
@@ -374,9 +374,27 @@ template <typename DotTy> static LogicalResult verifySparseDot(DotTy op) {
   return success();
 }
 
-LogicalResult DotOp::verify() {
-  if (getSparsityMetadata() && failed(verifySparseDot(*this)))
+LogicalResult DotSparseOp::verify() { return verifySparseDot(*this); }
+
+bool DotSparseScaledOp::verifyDims() {
+  return 2 * getA().getType().getShape().back() ==
+         getB().getType().getShape().drop_back().back();
+}
+
+LogicalResult DotSparseScaledOp::verify() {
+  if (failed(verifySparseDot(*this)))
     return failure();
+  auto checkScale = [](RankedTensorType type, int64_t rows) {
+    return isa<Float8E4M3FNType>(type.getElementType()) &&
+           type.getShape() == ArrayRef<int64_t>({rows, 4});
+  };
+  if (!checkScale(getAScale().getType(), getA().getType().getDimSize(0)) ||
+      !checkScale(getBScale().getType(), getB().getType().getDimSize(1)))
+    return emitOpError("sparse NVFP4 requires four E4M3 scales per row");
+  return success();
+}
+
+LogicalResult DotOp::verify() {
   auto aTy = getA().getType();
   auto bTy = getB().getType();
   if (aTy.getElementType().getIntOrFloatBitWidth() !=
@@ -416,7 +434,7 @@ bool DotScaledOp::verifyDims() {
       bKdim *= 2;
   }
 
-  return (getSparsityMetadata() ? 2 : 1) * aKdim == bKdim;
+  return aKdim == bKdim;
 }
 
 bool DotScaledOp::verifyOutputDims() {
@@ -441,25 +459,6 @@ bool DotScaledOp::verifyOutputDims() {
 }
 
 LogicalResult DotScaledOp::verify() {
-  if (getSparsityMetadata()) {
-    if (getAElemType() != ScaleDotElemType::E2M1 ||
-        getBElemType() != ScaleDotElemType::E2M1 || !getLhsKPack() ||
-        !getRhsKPack() || !getAScale() || !getBScale())
-      return emitOpError(
-          "sparse dot_scaled requires K-packed NVFP4 and both scales");
-    if (failed(verifySparseDot(*this)))
-      return failure();
-    for (auto operand : {getA(), getB()}) {
-      Type elem = operand.getType().getElementType();
-      if (!elem.isInteger(8) && !isa<PackedFloat4E2M1Type>(elem))
-        return emitOpError("sparse NVFP4 requires packed byte operands");
-    }
-    for (auto scale : {getAScale(), getBScale()}) {
-      if (!isa<Float8E4M3FNType>(scale.getType().getElementType()) ||
-          scale.getType().getRank() != 2)
-        return emitOpError("sparse NVFP4 requires 2D E4M3 scales");
-    }
-  }
   auto aShape = this->getA().getType().getShape();
   int64_t rank = aShape.size();
   if (rank < 2)
@@ -475,13 +474,9 @@ LogicalResult DotScaledOp::verify() {
   int64_t nDim = cShape[cShape.size() - 1];
   int32_t scaleFactor;
   std::string scaleErr;
-  if (getSparsityMetadata()) {
-    k *= 2;
-    scaleFactor = 32;
-  } else if (failed(deduceScaleFactor(getA(), getAScale(), getAElemType(),
-                                      getLhsKPack(), getB(), getBScale(),
-                                      getBElemType(), getRhsKPack(),
-                                      scaleFactor, scaleErr)))
+  if (failed(deduceScaleFactor(
+          getA(), getAScale(), getAElemType(), getLhsKPack(), getB(),
+          getBScale(), getBElemType(), getRhsKPack(), scaleFactor, scaleErr)))
     return this->emitError(scaleErr);
 
   if (getAScale()) {
@@ -596,8 +591,6 @@ LogicalResult DotScaledOp::deduceScaleFactor(
 }
 
 int32_t DotScaledOp::deduceScaleFactor() {
-  if (getSparsityMetadata())
-    return 32; // One scale per 32 logical K values in sparse NVFP4.
   int32_t scaleFactor;
   std::string errMsg;
   if (failed(deduceScaleFactor(

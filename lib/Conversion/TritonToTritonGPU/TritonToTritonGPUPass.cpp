@@ -257,8 +257,7 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
 
     addNamedAttrs(rewriter.replaceOpWithNewOp<triton::DotOp>(
                       op, retType, a, b, c, adaptor.getInputPrecision(),
-                      adaptor.getMaxNumImpreciseAcc(),
-                      adaptor.getSparsityMetadata()),
+                      adaptor.getMaxNumImpreciseAcc()),
                   adaptor.getAttributes());
     return success();
   }
@@ -496,6 +495,8 @@ void populateTritonPatterns(TritonGPUTypeConverter &typeConverter,
       GenericOpPattern<triton::DescriptorStoreOp>,
       GenericOpPattern<triton::DescriptorReduceOp>,
       // this assumes the right layout will be set later for dot scaled.
+      GenericOpPattern<triton::DotSparseOp>,
+      GenericOpPattern<triton::DotSparseScaledOp>,
       GenericOpPattern<triton::DotScaledOp>
       // clang-format on
       >(typeConverter, context);

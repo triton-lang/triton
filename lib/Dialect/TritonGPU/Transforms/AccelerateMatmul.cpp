@@ -799,7 +799,7 @@ static LogicalResult lowerSparseDot(DotTy op, int capability) {
                                /*isAccumulator=*/true);
   Value pred = arith::ConstantIntOp::create(rewriter, loc, 1, 1);
   Value token;
-  if constexpr (std::is_same_v<DotTy, DotScaledOp>) {
+  if constexpr (std::is_same_v<DotTy, DotSparseScaledOp>) {
     auto enc = nv::TensorMemoryScalesEncodingAttr::get(
         ctx, cga, nv::TensorMemoryScalesBlockRepOrder::MN_THEN_K);
     Value sa = createTmemOperand(rewriter, loc, op.getAScale(), enc, warps,
@@ -1288,9 +1288,8 @@ public:
 
     if (m.walk([&](Operation *op) {
            return TypeSwitch<Operation *, WalkResult>(op)
-               .Case<DotOp, DotScaledOp>([&](auto dot) {
-                 if (dot.getSparsityMetadata() &&
-                     failed(lowerSparseDot(dot, computeCapability)))
+               .Case<DotSparseOp, DotSparseScaledOp>([&](auto dot) {
+                 if (failed(lowerSparseDot(dot, computeCapability)))
                    return WalkResult::interrupt();
                  return WalkResult::advance();
                })

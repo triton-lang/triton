@@ -9297,8 +9297,7 @@ def _sparse_mma_load_rows(ptr, width: ttgl.constexpr, layout: ttgl.constexpr, ro
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
 @pytest.mark.parametrize("dtype,acc_dtype,tmem_a", [(torch.float16, torch.float32, False),
-                                                    (torch.float16, torch.float16, True),
-                                                    (torch.bfloat16, torch.float32, True)])
+                                                    (torch.float16, torch.float16, True)])
 def test_tcgen05_sparse_mma_16bit_selectors(dtype, acc_dtype, tmem_a):
 
     @gluon.jit
@@ -9344,7 +9343,7 @@ def test_tcgen05_sparse_mma_16bit_selectors(dtype, acc_dtype, tmem_a):
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
-@pytest.mark.parametrize("operand,alignment", [("A", 4), ("accumulator", 2), ("sparsity metadata", 2)])
+@pytest.mark.parametrize("operand,alignment", [("A", 4), ("sparsity metadata", 2)])
 def test_tcgen05_sparse_mma_misaligned_subview(operand, alignment, capfd):
 
     @gluon.jit

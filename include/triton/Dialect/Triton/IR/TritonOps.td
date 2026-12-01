@@ -827,26 +827,9 @@ def TT_GetNumProgramsOp : TT_Op<"get_num_programs", [Pure]> {
 //
 // Dot Op
 //
-// Keep the dense C++ builders source-compatible. Each forwards to the
-// corresponding generated builder with an absent sparsity metadata operand.
-// Keep metadata last so nullptr for a dense attribute stays unambiguous.
-class TT_DenseDotBuilders<dag result> {
-  string forward = "build($_builder, $_state, " # !if(!size(result), "d, ", "") #
-                   "a, b, c, precision, maxImprecise, Value());";
-  list<OpBuilder> builders = [
-    OpBuilder<!con(result, (ins "Value":$a, "Value":$b, "Value":$c,
-              "InputPrecisionAttr":$precision, CArg<"IntegerAttr", "nullptr">:$maxImprecise)),
-              forward>,
-    OpBuilder<!con(result, (ins "Value":$a, "Value":$b, "Value":$c,
-              CArg<"InputPrecision", "InputPrecision::IEEE">:$precision,
-              CArg<"uint32_t", "0">:$maxImprecise)),
-              forward>
-  ];
-}
-
 def TT_DotOp : TT_Op<"dot", [Pure,
                              DeclareOpInterfaceMethods<InferTypeOpInterface>,
-                             DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
+                             DeclareOpInterfaceMethods<DotOpInterface>,
                              TypesMatchWith<"result's type matches accumulator's type",
                                             "d", "c", "$_self">]> {
     let summary = "dot";
@@ -860,8 +843,6 @@ def TT_DotOp : TT_Op<"dot", [Pure,
         bf16x6: implement the 6xBF16 trick. For more info see the pass in F32DotTC.cpp
         ieee: don't use TC, implement dot in software.
         If the GPU does not have Tensor cores or the inputs are not f32, this flag is ignored.
-        With $sparsityMetadata, A stores half the K values. The packed selectors
-        give their positions in the logical reduction dimension of B.
     }];
 
     let arguments = (
@@ -870,22 +851,15 @@ def TT_DotOp : TT_Op<"dot", [Pure,
       TT_FpIntTensor:$b,
       TT_FpIntTensor:$c,
       DefaultValuedAttr<TT_InputPrecisionAttr, "::mlir::triton::InputPrecision::IEEE">:$inputPrecision,
-      DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
-      Optional<TT_IntTensor>:$sparsityMetadata
+      DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc
     );
-
-    let builders = !listconcat(
-      TT_DenseDotBuilders<(ins)>.builders,
-      TT_DenseDotBuilders<(ins "Type":$d)>.builders,
-      TT_DenseDotBuilders<(ins "TypeRange":$d)>.builders);
 
     let results = (outs TT_FpIntTensor:$d);
 
     // attr-dict prints enums as integers.  To get inputPrecision printed as a
     // string, we need to specify it explicitly.
     let assemblyFormat = [{
-      $a`,` $b`,` $c (`sparsity` $sparsityMetadata^ `:` type($sparsityMetadata))?
-      (`,` `inputPrecision` `=` $inputPrecision^)? attr-dict `:`
+      $a`,` $b`,` $c (`,` `inputPrecision` `=` $inputPrecision^)? attr-dict `:`
       type($a) `*` type($b) `->` type($d)
     }];
     let hasVerifier = 1;
@@ -893,21 +867,25 @@ def TT_DotOp : TT_Op<"dot", [Pure,
 
 
 //
-// DotScaled Op
+// DotSparse Op
 //
-class TT_DenseDotScaledBuilders<string resultType> {
-  string forward = "build($_builder, $_state, d, a, b, c, sa, sb, aType, bType, " #
-                   "fastMath, lhsKPack, rhsKPack, Value());";
-  list<OpBuilder> builders = [
-    OpBuilder<(ins resultType:$d, "Value":$a, "Value":$b, "Value":$c, "Value":$sa, "Value":$sb,
-              "ScaleDotElemTypeAttr":$aType, "ScaleDotElemTypeAttr":$bType, "BoolAttr":$fastMath,
-              CArg<"BoolAttr", "nullptr">:$lhsKPack, CArg<"BoolAttr", "nullptr">:$rhsKPack), forward>,
-    OpBuilder<(ins resultType:$d, "Value":$a, "Value":$b, "Value":$c, "Value":$sa, "Value":$sb,
-              "ScaleDotElemType":$aType, "ScaleDotElemType":$bType, "bool":$fastMath,
-              CArg<"bool", "true">:$lhsKPack, CArg<"bool", "true">:$rhsKPack), forward>
-  ];
+def TT_DotSparseOp : TT_Op<"dot_sparse", [Pure,
+    DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
+    AllTypesMatch<["c", "d"]>]> {
+  let summary = "structured sparse dot product with compressed A";
+  let arguments = (ins TT_Tensor:$a, TT_Tensor:$b, TT_Tensor:$c,
+                       TT_IntTensor:$sparsityMetadata);
+  let results = (outs TT_Tensor:$d);
+  let assemblyFormat = [{
+    $a `,` $b `,` $c `,` $sparsityMetadata
+    attr-dict `:` type($a) `,` type($b) `,` type($c) `,` type($sparsityMetadata)
+  }];
+  let hasVerifier = 1;
 }
 
+//
+// DotScaled Op
+//
 def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
                              AttrSizedOperandSegments,
                              DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims", "verifyOutputDims"]>,
@@ -918,8 +896,6 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
     let description = [{
         $d = matrix_multiply(scale($a, $a_scale), scale($b, $b_scale)) + $c.
         Where scale(x, s) is a function that applies the scale per block following microscaling spec.
-        With $sparsityMetadata, A stores half the K values. The packed selectors
-        give their positions in the logical reduction dimension of B.
     }];
 
     let arguments = (
@@ -934,18 +910,13 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
       TT_ScaleDotElemTypeAttr:$b_elem_type,
       BoolAttr:$fastMath,
       DefaultValuedAttr<BoolAttr, "true">:$lhs_k_pack,
-      DefaultValuedAttr<BoolAttr, "true">:$rhs_k_pack,
-      Optional<TT_IntTensor>:$sparsityMetadata
+      DefaultValuedAttr<BoolAttr, "true">:$rhs_k_pack
     );
-
-    let builders = !listconcat(TT_DenseDotScaledBuilders<"Type">.builders,
-                               TT_DenseDotScaledBuilders<"TypeRange">.builders);
 
     let results = (outs TT_FloatTensor:$d);
 
     let assemblyFormat = [{
       $a (`scale` $a_scale^)? `,` $b (`scale` $b_scale^)? `,` $c
-      (`sparsity` $sparsityMetadata^ `:` type($sparsityMetadata))?
       `lhs` `=` $a_elem_type `rhs` `=` $b_elem_type attr-dict
       `:` type($a) (`,` type($a_scale)^)? `*` type($b) (`,` type($b_scale)^)? `->` type($d)
     }];
@@ -962,6 +933,23 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
     }];
 
     let hasVerifier = 1;
+}
+
+def TT_DotSparseScaledOp : TT_Op<"dot_sparse_scaled", [Pure,
+    DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
+    AllTypesMatch<["c", "d"]>]> {
+  let summary = "structured sparse block-scaled dot product with compressed A";
+  let arguments = (ins RankedTensorOf<[I8, TT_FP4E2M1x2]>:$a,
+                       RankedTensorOf<[I8, TT_FP4E2M1x2]>:$b,
+                       TT_FloatTensor:$c, TT_IntTensor:$sparsityMetadata,
+                       TT_FloatTensor:$a_scale, TT_FloatTensor:$b_scale);
+  let results = (outs TT_FloatTensor:$d);
+  let assemblyFormat = [{
+    $a `,` $b `,` $c `,` $sparsityMetadata `scales` $a_scale `,` $b_scale
+    attr-dict `:` type($a) `,` type($b) `,` type($c) `,` type($sparsityMetadata)
+    `,` type($a_scale) `,` type($b_scale)
+  }];
+  let hasVerifier = 1;
 }
 
 //
