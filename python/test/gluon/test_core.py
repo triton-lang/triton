@@ -9343,6 +9343,46 @@ def test_tcgen05_sparse_mma_16bit_selectors(dtype, acc_dtype, tmem_a):
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
+def test_tcgen05_sparse_mma_scaled():
+
+    @gluon.jit
+    def kernel(B, E, SA, SB, Out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        a = allocate_tensor_memory(ttgl.uint8, [128, 32], TensorMemoryLayout([128, 32], 1))
+        a.store(ttgl.full((128, 32), 0x22, ttgl.uint8, layout=a.get_reg_layout()))
+        b = ttgl.allocate_shared_memory(ttgl.uint8, [64, 128], ttgl.NVMMASharedLayout(64, 8, transposed=True),
+                                        ttgl.permute(_sparse_mma_load_rows(B, 64, layout), (1, 0)))
+        e = allocate_tensor_memory(ttgl.int32, [128, 2], TensorMemoryLayout([128, 2], 1))
+        e.store(_sparse_mma_load_rows(E, 2, e.get_reg_layout()))
+        sa = allocate_tensor_memory(ttgl.float8e4nv, [128, 4], TensorMemoryScalesLayout())
+        sb = allocate_tensor_memory(ttgl.float8e4nv, [128, 4], TensorMemoryScalesLayout())
+        sa.store(_sparse_mma_load_rows(SA, 4, sa.get_reg_layout()))
+        sb.store(_sparse_mma_load_rows(SB, 4, sb.get_reg_layout()))
+        d = allocate_tensor_memory(ttgl.float32, [128, 128], TensorMemoryLayout([128, 128], 1))
+        bar = ttgl.allocate_shared_memory(ttgl.int64, [1], mbarrier.MBarrierLayout())
+        mbarrier.init(bar, count=1)
+        blackwell.fence_async_shared()
+        blackwell.tcgen05_sparse_mma_scaled(a, b, d, sa, sb, "e2m1", "e2m1", e, use_acc=False, mbarriers=[bar])
+        mbarrier.wait(bar, phase=0, deps=[a, b, e, sa, sb])
+        mbarrier.invalidate(bar)
+        rows = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, layout))
+        cols = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))
+        ttgl.store(Out + rows[:, None] * 128 + cols[None, :], ttgl.convert_layout(d.load(), layout))
+
+    # B repeats pairs of 1, 2, 3, 4. Even rows of A select pairs 0, 1 and odd rows select 1, 3.
+    b = torch.tensor([0x22, 0x44, 0x55, 0x66], dtype=torch.uint8, device="cuda").repeat(128, 16)
+    e = torch.tensor([0x44444444, 0xDDDDDDDD], device="cuda").int().repeat(64)[:, None].expand(-1, 2).contiguous()
+    sa, sb = [torch.randint(1, 5, (128, 4), device="cuda").to(torch.float8_e4m3fn) for _ in range(2)]
+    out = torch.empty((128, 128), device="cuda")
+    kernel[(1, )](b, e, sa, sb, out)
+    # Each scale covers four groups of eight, with two values per selected pair.
+    pair_sum = torch.tensor([1 + 2, 2 + 4], device="cuda").repeat(64)
+    expected = (4 * 2 * pair_sum[:, None]) * (sa.float() @ sb.float().T)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+                    reason="requires sparse MMA on SM100 or SM103")
 @pytest.mark.parametrize("operand,alignment", [("A", 4), ("sparsity metadata", 2)])
 def test_tcgen05_sparse_mma_misaligned_subview(operand, alignment, capfd):
 

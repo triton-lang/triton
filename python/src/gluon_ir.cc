@@ -1163,20 +1163,29 @@ void init_gluon_ir(py::module_ &m) {
           py::arg("pred"), py::arg("mbarriers"), py::arg("mbarrier_preds"),
           py::arg("two_ctas"), py::arg("multicast"), py::arg("a_type").none(),
           py::arg("b_type").none(), py::arg("sparsity_metadata") = py::none())
-      .def("create_tcgen05_mma_scaled",
-           [](GluonOpBuilder &self, Value a, Value b, Value acc, Value aScale,
-              Value bScale, tt::ScaleDotElemType aType,
-              tt::ScaleDotElemType bType, Value useAcc, Value pred,
-              std::vector<Value> &mbarriers, std::vector<Value> &mbarrier_preds,
-              bool two_ctas, bool multicast) {
-             Value accDep;
-             auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
-             auto mma = self.create<ttng::TCGen5MMAScaledOp>(
-                 tokType, a, b, acc, accDep, aScale, bScale, aType, bType,
-                 useAcc, pred, mbarriers, mbarrier_preds, two_ctas,
-                 /*isAsync=*/true, multicast);
-             return mma->getResult(0);
-           })
+      .def(
+          "create_tcgen05_mma_scaled",
+          [](GluonOpBuilder &self, Value a, Value b, Value acc, Value aScale,
+             Value bScale, tt::ScaleDotElemType aType,
+             tt::ScaleDotElemType bType, Value useAcc, Value pred,
+             std::vector<Value> &mbarriers, std::vector<Value> &mbarrier_preds,
+             bool two_ctas, bool multicast,
+             std::optional<Value> sparsityMetadata) {
+            Value accDep;
+            auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
+            auto mma = self.create<ttng::TCGen5MMAScaledOp>(
+                tokType, a, b, acc, accDep, aScale, bScale, aType, bType,
+                useAcc, pred, mbarriers, mbarrier_preds, two_ctas,
+                /*isAsync=*/true, multicast);
+            if (sparsityMetadata)
+              mma.getSparsityMetadataMutable().assign(*sparsityMetadata);
+            return mma->getResult(0);
+          },
+          py::arg("a"), py::arg("b"), py::arg("acc"), py::arg("a_scale"),
+          py::arg("b_scale"), py::arg("a_type"), py::arg("b_type"),
+          py::arg("useAcc"), py::arg("pred"), py::arg("mbarriers"),
+          py::arg("mbarrier_preds"), py::arg("two_ctas"), py::arg("multicast"),
+          py::arg("sparsity_metadata") = py::none())
       .def("create_tcgen05_commit",
            [](GluonOpBuilder &self, Value &barrier, Value &pred,
               std::vector<Value> &descs, bool earlyARelease) {
