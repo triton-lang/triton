@@ -1,10 +1,14 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/IRMapping.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Conversion/MLIRTypes.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
@@ -490,7 +494,7 @@ Value getLaneId(OpBuilder &rewriter, Location loc) {
 }
 
 // Helper function: applies linear layout vectorized over register indices
-static SmallVector<SmallVector<std::pair<StringAttr, Value>>>
+SmallVector<SmallVector<std::pair<StringAttr, Value>>>
 applyLinearLayoutVec(Location loc, RewriterBase &rewriter,
                      const LinearLayout &layout,
                      ArrayRef<std::pair<StringAttr, Value>> indices,
@@ -593,14 +597,12 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
   MLIRContext *ctx = memDescTy.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto sharedLayout = triton::gpu::toLinearLayoutIgnoringPadding(memDescTy);
-  auto allDims = standardOutDimNames(ctx, memDescTy.getRank());
   auto kRegister = str_attr("register");
   auto kLane = str_attr("lane");
   auto kWarp = str_attr("warp");
   auto kOffset = str_attr("offset");
   auto kBlock = str_attr("block");
-  StringAttr axisDim = allDims[axis];
-  LinearLayout orderedRegLayout = regLayout.transposeOuts(allDims);
+  StringAttr axisDim = standardOutDimNames(ctx, memDescTy.getRank())[axis];
   assert(idxValues.size() == regLayout.getInDimSize(kRegister));
 
   auto toI32 = [&](Value idx) -> Value {
@@ -619,19 +621,7 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
   SmallVector<uint32_t> registerIndices;
   for (uint32_t i = 0; i < idxValues.size(); ++i)
     registerIndices.push_back(i);
-  // Replace the statically-known coordinate along axis with an independent
-  // input carrying the runtime index.
-  SmallVector<StringAttr> nonIndexedDims = allDims;
-  nonIndexedDims.erase(nonIndexedDims.begin() + axis);
-  assert(!orderedRegLayout.hasInDim(axisDim));
-  LinearLayout indexedLayout =
-      orderedRegLayout.sublayout(
-          llvm::to_vector(orderedRegLayout.getInDimNames()), nonIndexedDims) *
-      LinearLayout::identity1D(sharedLayout.getOutDimSize(axisDim), axisDim,
-                               axisDim);
-  indexedLayout = indexedLayout.transposeOuts(allDims);
-  LinearLayout cvt =
-      invertAndComposeLocal(sharedLayout, indexedLayout, {kBlock});
+  LinearLayout cvt = getGatherScatterLayout(sharedLayout, regLayout, axisDim);
   bool crossCTA = !cvt.isIdentityOnOutDim(kBlock);
   bool blockAffectsOffset = !cvt.sublayoutIsZero({kBlock}, {kOffset});
 
@@ -1292,7 +1282,7 @@ static bool atomicResultHasOrderingBarrier(Operation *op) {
 }
 
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
-                                  RewriterBase &rewriter,
+                                  MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo) {
   // The region's entry/exit barriers already provide this ordering.
   if (op->getParentOfType<triton::gpu::ThreadScopeOp>())
@@ -1309,6 +1299,11 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
   OpBuilder::InsertionGuard guard(rewriter);
   if (stages.beforeMemoryEffects) {
     rewriter.setInsertionPoint(op);
+    // Every warp releases its own writes; the barrier then orders them all
+    // before the atomic, whichever thread issues it.
+    if (triton::gpu::lookupNumWarps(op) > 1 ||
+        triton::gpu::lookupNumCTAs(op) > 1)
+      targetInfo.releaseBeforeAtomicBarrier(op->getLoc(), rewriter, memScope);
     emitBarrier();
   }
   if (stages.afterMemoryEffects) {

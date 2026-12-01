@@ -38,12 +38,6 @@ class LocalLoadTrait
   // Optional: Add methods or verification logic here
 };
 
-template <typename ConcreteType>
-class MemWaitOpTrait
-    : public mlir::OpTrait::TraitBase<ConcreteType, MemWaitOpTrait> {
-  // Optional: Add methods or verification logic here
-};
-
 // Copies from global memory into local memory. Such copies are asynchronous
 template <typename ConcreteType>
 class GlobalToLocalCopyTrait

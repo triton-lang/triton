@@ -7,6 +7,7 @@
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 2056 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
   // Track four total arrivals and the original total bytes, not per-warp bytes.
   // CHECK-LABEL: @distributed_expect
+  // CHECK: tti.experimental_lock_acquire %{{[^ ]+}} {uncontended}
   // CHECK: ttng.init_barrier
   // CHECK: %[[COUNT:.*]] = arith.constant 4 : i32
   // CHECK-NEXT: %[[BYTES:.*]] = arith.constant 2048 : i64
@@ -231,6 +232,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
     // CHECK: call {{.*}}fill_global_tensor{{.*}}(%[[READ_TRACKING_GLOB]], %c0_i32
     // Matching register and shared ownership keeps an ordinary load local.
     // CHECK: ttng.init_barrier
+    // CHECK: tti.experimental_lock_acquire %{{[^ ]+}} : !tt.ptr<i32>
     // CHECK: %[[LOCAL_CTAS:.*]] = arith.shli {{.*}} : i32
     // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[LOCAL_CTAS]]{{.*}})
     // CHECK-NOT: publish_cluster_visibility
@@ -623,12 +625,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
 #proxy_cp_blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
 #proxy_cp_mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 32, 16]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65536 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
+  // CHECK: tt.func private @__triton_consan_fence_proxy_accesses_nw4
+  // CHECK: %[[WRITE_BIT:.*]] = arith.shrui {{.*}} : tensor<1x1x1xi32,
+  // CHECK-NEXT: {{.*}} = arith.trunci %[[WRITE_BIT]]
+  // CHECK: %[[ELIGIBLE:.*]] = arith.select
+  // CHECK-NEXT: {{.*}} = arith.andi {{.*}}, %[[ELIGIBLE]]
   // CHECK-LABEL: @proxy_fence_tracks_cp_async_and_wgmma
   tt.func public @proxy_fence_tracks_cp_async_and_wgmma(%ptr: tensor<128x128x!tt.ptr<f16>, #proxy_cp_blocked>, %acc: tensor<128x128xf16, #proxy_cp_mma>) {
     %buf = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x128xf16, #proxy_cp_shared, #proxy_cp_smem, mutable>
     // CHECK: tt.call @__triton_consan_set_proxy_access
+    // CHECK: %[[UNOBSERVED:.*]] = arith.constant 0 : i64
+    // CHECK-NEXT: tt.call @__triton_consan_publish_write_visibility{{.*}}({{[^,]+}}, {{[^,]+}}, %[[UNOBSERVED]],
     ttg.async_copy_global_to_local %ptr, %buf : tensor<128x128x!tt.ptr<f16>, #proxy_cp_blocked> -> <128x128xf16, #proxy_cp_shared, #proxy_cp_smem, mutable>
     ttg.async_commit_group
+    ttng.fence_async_shared {bCluster = false}
     ttg.async_wait {num = 0 : i32}
     // CHECK: tt.call @__triton_consan_verify_proxy_access
     // CHECK: tt.call @__triton_consan_verify_proxy_access
@@ -649,6 +659,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-NEXT: %[[SCATTER_MATCH:.*]] = arith.cmpi eq, %[[SCATTER_ACTUAL]], %arg2
   // CHECK-NEXT: tt.assert %[[SCATTER_MATCH]], "Non-atomic local scatter has conflicting values for the same destination"
   // CHECK-LABEL: @local_gather_scatter_effects
+  // CHECK: %[[TARGET_SCRATCH:.*]] = ttg.global_scratch_alloc {alignment = 4 : i32, nbytes = 16 : i32, third_party_allocation
   tt.func public @local_gather_scatter_effects(%out: !tt.tensordesc<8x32xi32, #local_gather_scatter_shared>) {
     %c0 = arith.constant 0 : i32
     %indices = arith.constant dense<0> : tensor<8x32xi32, #local_gather_scatter_blocked>
@@ -656,8 +667,15 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %src = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x32xi32, #local_gather_shared, #local_gather_scatter_smem, mutable>
     %dst = ttg.local_alloc {allocation.offset = 16 : i32} : () -> !ttg.memdesc<8x32xi32, #local_gather_scatter_shared, #local_gather_scatter_smem, mutable>
 
-    // Indexing the sharded axis can target either CTA row.
-    // CHECK: %[[GATHER_CTAS:.*]] = arith.constant 3 : i32
+    // Reduce the per-thread masks within warps, then combine their results.
+    // CHECK: %[[GATHER_LANES:.*]] = tti.experimental_gather_scatter_cta_masks
+    // CHECK: %[[GATHER_WARPS:.*]] = "tt.reduce"(%[[GATHER_LANES]]) <{axis = 1 : i32}>
+    // CHECK: tt.splat %[[TARGET_SCRATCH]] :
+    // CHECK: tt.store {{.*}}, %[[GATHER_WARPS]] {ignore_cta}
+    // CHECK-NEXT: ttg.barrier global_write
+    // CHECK: %[[GATHER_MASKS:.*]] = tt.load
+    // CHECK-NEXT: ttg.barrier global_read
+    // CHECK-NEXT: %[[GATHER_CTAS:.*]] = "tt.reduce"(%[[GATHER_MASKS]]) <{axis = 0 : i32}>
     // CHECK: arith.constant dense<[true, true, false, false]> : tensor<4xi1
     // CHECK: tt.call @__triton_consan_set_proxy_access{{.*}}({{.*}}%[[GATHER_CTAS]]{{.*}})
     // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[GATHER_CTAS]]{{.*}})
@@ -666,6 +684,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %gathered = ttg.local_gather %src[%indices] {axis = 1 : i32} : !ttg.memdesc<8x32xi32, #local_gather_shared, #local_gather_scatter_smem, mutable>, tensor<8x32xi32, #local_gather_scatter_blocked> -> tensor<8x32xi32, #local_gather_scatter_blocked>
 
     // Indexing the unsharded axis leaves the scatter local to the issuing CTA.
+    // CHECK-NOT: tti.experimental_gather_scatter_cta_masks
     // CHECK: %[[SCATTER_CTAS:.*]] = arith.shli {{.*}} : i32
     // CHECK: arith.constant dense<[false, true, true, false]> : tensor<4xi1
     // CHECK: tt.call @__triton_consan_set_proxy_access{{.*}}({{.*}}%[[SCATTER_CTAS]]{{.*}})
@@ -708,15 +727,14 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
     %dst = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x32xi32, #local_atomic_shared, #local_atomic_smem, mutable>
     %proxy = ttg.local_alloc {allocation.offset = 512 : i32} : () -> !ttg.memdesc<8x32xi32, #local_atomic_tma_shared, #local_atomic_smem, mutable>
 
-    // Runtime indices along the sharded axis can target either CTA row.
-    // CHECK: %[[ATOMIC_CTAS:.*]] = arith.constant 3 : i32
+    // CHECK: tti.experimental_gather_scatter_cta_masks
+    // CHECK: %[[ATOMIC_CTAS:.*]] = "tt.reduce"({{.*}}) <{axis = 0 : i32}>
     // CHECK: arith.constant dense<[true, false, false, false]> : tensor<4xi1
     // CHECK: tt.call @__triton_consan_set_proxy_access{{.*}}({{.*}}%[[ATOMIC_CTAS]])
     // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]]{{.*}})
     // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]]{{.*}})
     // CHECK: tt.call @__triton_consan_publish_write_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]]{{.*}})
-    // The existing destination reaches both CTAs, while independent result
-    // staging remains private to the issuer's shared-memory frame.
+    // Result staging remains private to the issuer's shared-memory frame.
     // CHECK: arith.constant dense<[false, false, true, false]> : tensor<4xi1
     // CHECK: %[[ATOMIC_SCRATCH_CTA_ID:.*]] = tti.experimental_cluster_cta_id
     // CHECK: %[[ATOMIC_SCRATCH_CTA:.*]] = arith.shli {{.*}}, %[[ATOMIC_SCRATCH_CTA_ID]] : i32
@@ -1149,10 +1167,13 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
     %mask = tt.splat %non_issuer_cta : i1 -> tensor<32x32xi1, #blocked>
     ttg.async_copy_global_to_local %ptr, %shmem mask %mask : tensor<32x32x!tt.ptr<f32>, #blocked> -> <32x32xf32, #shared, #smem, mutable>
     ttg.async_commit_group
+    ttng.fence_async_shared {bCluster = true}
     // CHECK: tt.call @__triton_consan_stage_access_for_commit
     // CHECK: ttg.async_copy_global_to_local
     // CHECK: tt.call @__triton_consan_commit_accesses
     // CHECK: ttg.async_commit_group
+    // CHECK: tt.call @__triton_consan_fence_proxy_accesses
+    // CHECK: ttng.fence_async_shared
     // CHECK: %[[RECIPIENTS:.*]] = arith.constant 3 : i32
     // CHECK: tt.call @__triton_consan_check_outstanding_commits{{.*}}({{.*}}, %[[RECIPIENTS]])
     // CHECK: ttng.async_tma_copy_global_to_local
@@ -2267,17 +2288,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
   // CHECK-LABEL: @ws_wait_barrier
   tt.func public @ws_wait_barrier() {
+    // CHECK: tti.experimental_lock_release {{.*}} {ctaLocal}
+    // CHECK-NOT: tti.experimental_lock_release
     %smem = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
     %bar = ttg.local_alloc {allocation.offset = 65536 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    // CHECK: tti.experimental_lock_acquire {{.*}} {uncontended}
     // CHECK: %[[ACTIVE_MASK:.*]] = arith.constant 5 : i32
     // CHECK: tt.call @__triton_consan_set_active_mask{{.*}}(%[[ACTIVE_MASK]],
     ttg.warp_specialize(%smem, %bar) attributes {actualRegisters = array<i32: 480, 32>, allocation.offset = 512 : i32, requestedRegisters = array<i32: 32>, warpGroupStartIds = array<i32: 4>}
     default {
-      // CHECK: tti.experimental_lock_acquire
+      // CHECK: tti.experimental_lock_acquire {{.*}} {ctaLocal}
       // CHECK: tt.call @__triton_consan_set_waiting
       // CHECK: tt.call @__triton_consan_check_all_active_waiting
-      // CHECK: tti.experimental_lock_release
+      // CHECK: tti.experimental_lock_release {{.*}} {ctaLocal}
       %c0_i32 = arith.constant 0 : i32
       %true = arith.constant true
       ttng.wait_barrier %bar, %c0_i32, %true : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
@@ -2285,15 +2309,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     }
     partition0(%arg1: !ttg.memdesc<128x128xf16, #shared, #smem, mutable>, %arg2: !ttg.memdesc<1xi64, #shared1, #smem, mutable>) num_warps(4) {
       // CHECK: partition0
-      // CHECK: tti.experimental_lock_acquire
+      // CHECK: tti.experimental_lock_acquire {{.*}} {ctaLocal}
       // CHECK: tt.call @__triton_consan_set_waiting
-      // CHECK: tt.call @__triton_consan_check_all_active_waiting
-      // CHECK: tti.experimental_lock_release
+      // CHECK-NEXT: ttg.barrier global_write
+      // CHECK-NEXT: tt.call @__triton_consan_check_all_active_waiting
+      // CHECK: tti.experimental_lock_release {{.*}} {ctaLocal}
       %c0_i32 = arith.constant 0 : i32
       %true = arith.constant true
       ttng.wait_barrier %arg2, %c0_i32, %true : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
       ttg.warp_return
     } : (!ttg.memdesc<128x128xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #shared1, #smem, mutable>) -> ()
+    // CHECK: ttg.warp_return
+    // CHECK: tti.experimental_lock_acquire {{.*}} {uncontended}
+    // CHECK: tt.call @__triton_consan_check_all_active_waiting
+    // CHECK: tti.experimental_lock_release {{.*}} {uncontended}
     tt.return
   }
 }
@@ -2756,6 +2785,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
 // physical offsets are equal.
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[1, 0]]}>
+#replicated = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[0, 0]]}>
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32, ttg.shared = 512 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32} {
@@ -2817,12 +2847,15 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-NEXT: tt.call @__triton_consan_verify_local_scatter_destinations
     // CHECK-NEXT: ttng.cluster_barrier
     ttg.local_scatter %remote[%indices], %values {axis = 1 : i32} : !ttg.memdesc<2x32xi32, #shared, #smem, mutable, 4x32>, tensor<2x32xi32, #blocked>, tensor<2x32xi32, #blocked>
+    // Only CTA 0 issues the replicated atomic, even when its result is unused.
+    %ones = arith.constant dense<1> : tensor<2x32xi32, #replicated>
+    // CHECK: %[[ISSUER:.*]] = arith.cmpi eq, {{.*}} : i32
     // CHECK: %[[ATOMIC_CTAS:.*]] = arith.constant 2 : i32
-    // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]])
-    // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]])
+    // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[ISSUER]]{{.*}}%[[ATOMIC_CTAS]])
+    // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}({{.*}}%[[ISSUER]]{{.*}}%[[ATOMIC_CTAS]])
     // CHECK-NOT: tt.call @__triton_consan_verify_local_scatter_destinations
     // CHECK: ttg.local_atomic_scatter_rmw
-    %a = ttg.local_atomic_scatter_rmw add, %remote[%indices], %values {axis = 1 : i32} : (!ttg.memdesc<2x32xi32, #shared, #smem, mutable, 4x32>, tensor<2x32xi32, #blocked>, tensor<2x32xi32, #blocked>) -> tensor<2x32xi32, #blocked>
+    %a = ttg.local_atomic_scatter_rmw add, %remote[%ones], %ones {axis = 1 : i32} : (!ttg.memdesc<2x32xi32, #shared, #smem, mutable, 4x32>, tensor<2x32xi32, #replicated>, tensor<2x32xi32, #replicated>) -> tensor<2x32xi32, #replicated>
     tt.return
   }
 }
@@ -2834,7 +2867,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // verify every overlapping barrier with one call.
 #owner_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
 #owner_barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
-#owner_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[1, 0]]}>
+#owner_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[0, 0]]}>
 #owner_smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32, ttg.shared = 512 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32} {
@@ -3449,7 +3482,12 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // The mapped destination determines the multicast group: {0,2}, then {1,3}.
     // CHECK: %[[MULTICAST_LOWER_CTAS:.*]] = arith.constant 5 : i32
     // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[MULTICAST_LOWER_CTAS]])
-    // CHECK: tt.call @__triton_consan_track_barrier_write_for_buffer{{.*}}({{.*}}%[[MULTICAST_LOWER_CTAS]])
+    // The destination selects the CTA pair and the issuer selects the
+    // completion barrier's parity within that pair.
+    // CHECK: %[[PAIR_BIT:.*]] = arith.constant dense<2> : tensor<4xi32
+    // CHECK: %[[PAIRS:.*]] = arith.andi {{.*}}, %[[PAIR_BIT]]
+    // CHECK: %[[BARRIERS:.*]] = arith.shli {{.*}}, %[[PAIRS]]
+    // CHECK: tt.call @__triton_consan_track_barrier_write_for_buffer{{.*}}({{.*}}%[[BARRIERS]], %[[MULTICAST_LOWER_CTAS]])
     // CHECK: ttng.async_tma_copy_global_to_local
     ttng.async_tma_copy_global_to_local %desc[%zero, %zero] %lower, %bar, %true {multicast} : !tt.tensordesc<128x64xf16, #subslice_multicast_shared>, !ttg.memdesc<4xi64, #subslice_multicast_barrier, #subslice_multicast_smem, mutable> -> !ttg.memdesc<128x64xf16, #subslice_multicast_shared, #subslice_multicast_smem, mutable, 256x64>
     // CHECK: %[[MULTICAST_UPPER_CTAS:.*]] = arith.constant 10 : i32
@@ -3844,6 +3882,46 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
     %copy = ttg.async_copy_global_to_local %ptrs, %shmem : tensor<64x32x!tt.ptr<f16>, #blocked> -> <64x32xf16, #shared, #smem, mutable>
     // Keep the NVIDIA dialect loaded in this standalone split module.
     ttng.cluster_barrier {relaxed = true}
+    tt.return
+  }
+}
+
+// -----
+
+#early_bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#early_shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#early_acc = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32, ttg.shared = 65552 : i32, ttg.tensor_memory_size = 128 : i32, ttg.target = "cuda:107"} {
+  // CHECK-LABEL: @early_a_release_frontiers
+  tt.func public @early_a_release_frontiers() {
+    %true = arith.constant true
+    %a = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x128xf16, #early_shared, #smem, mutable>
+    %b = ttg.local_alloc {allocation.offset = 32768 : i32} : () -> !ttg.memdesc<128x128xf16, #early_shared, #smem, mutable>
+    %early = ttg.local_alloc {allocation.offset = 65536 : i32} : () -> !ttg.memdesc<1xi64, #early_bar, #smem, mutable>
+    %full = ttg.local_alloc {allocation.offset = 65544 : i32} : () -> !ttg.memdesc<1xi64, #early_bar, #smem, mutable>
+    %acc = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf32, #early_acc, #ttng.tensor_memory, mutable>
+    ttng.init_barrier %early, 1 : !ttg.memdesc<1xi64, #early_bar, #smem, mutable>
+    ttng.init_barrier %full, 1 : !ttg.memdesc<1xi64, #early_bar, #smem, mutable>
+    // A reads have their own reader identity; B remains on the full TC frontier.
+    // CHECK: %[[A_MASK:.*]] = arith.constant 4 : i64
+    // CHECK: %[[A_PEERS:.*]] = arith.constant 4 : i64
+    // CHECK: tt.call @__triton_consan_set_read_visibility{{.*}}%[[A_MASK]], %[[A_PEERS]],
+    // CHECK: %[[B_MASK:.*]] = arith.constant 2 : i64
+    // CHECK: %[[B_PEERS:.*]] = arith.constant 2 : i64
+    // CHECK: tt.call @__triton_consan_set_read_visibility{{.*}}%[[B_MASK]], %[[B_PEERS]],
+    // CHECK: ttng.tc_gen5_mma
+    ttng.tc_gen5_mma %a, %b, %acc[], %true, %true {is_async} : !ttg.memdesc<128x128xf16, #early_shared, #smem, mutable>, !ttg.memdesc<128x128xf16, #early_shared, #smem, mutable>, !ttg.memdesc<128x128xf32, #early_acc, #ttng.tensor_memory, mutable>
+    // CHECK: tt.call @__triton_consan_set_read_visibility
+    // CHECK: %[[A_THREAD:.*]] = arith.constant 2 : i32
+    // CHECK-NEXT: tt.call @__triton_consan_track_visible_accesses{{.*}}%[[A_THREAD]],
+    // CHECK-NOT: tt.call @__triton_consan_track_visible_accesses
+    // CHECK: ttng.tc_gen5_commit {{.*}} {early_a_release}
+    ttng.tc_gen5_commit %early {early_a_release} : !ttg.memdesc<1xi64, #early_bar, #smem, mutable>
+    // Full completion also publishes the A-read frontier.
+    // CHECK-COUNT-3: tt.call @__triton_consan_track_visible_accesses
+    // CHECK: ttng.tc_gen5_commit
+    ttng.tc_gen5_commit %full : !ttg.memdesc<1xi64, #early_bar, #smem, mutable>
     tt.return
   }
 }

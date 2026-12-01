@@ -8,6 +8,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/TMAUtils.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/MathExtras.h"
@@ -18,6 +19,7 @@
 namespace tt = mlir::triton;
 namespace tti = mlir::triton::instrument;
 namespace ttg = mlir::triton::gpu;
+namespace ttng = mlir::triton::nvidia_gpu;
 
 namespace {
 
@@ -30,8 +32,14 @@ static constexpr StringLiteral kGSanLoadTensorRuntimeFn =
     "__triton_gsan_load_tensor";
 static constexpr StringLiteral kGSanStoreTensorRuntimeFn =
     "__triton_gsan_store_tensor";
+static constexpr StringLiteral kGSanStoreRangeRuntimeFn =
+    "__triton_gsan_store_range";
+static constexpr StringLiteral kGSanLoadRangeRuntimeFn =
+    "__triton_gsan_load_range";
 static constexpr StringLiteral kGSanLoadTensorDescRuntimeFn =
     "__triton_gsan_load_tensor_desc";
+static constexpr StringLiteral kGSanLoadIm2ColTensorDescRuntimeFn =
+    "__triton_gsan_load_im2col_tensor_desc";
 static constexpr StringLiteral kGSanStoreTensorDescRuntimeFn =
     "__triton_gsan_store_tensor_desc";
 static constexpr StringLiteral kGSanLoadIndexedTensorDescRuntimeFn =
@@ -101,13 +109,19 @@ getOrCreateGSanRuntimeFunction(ConversionPatternRewriter &rewriter,
     argTys = {ptr_ty(ctx), ptr_ty(ctx), i32_ty,      i32_ty,
               i32_ty,      i32_ty,      ptr_ty(ctx), i32_ty};
   } else if (funcName == kGSanLoadTensorRuntimeFn ||
-             funcName == kGSanStoreTensorRuntimeFn) {
+             funcName == kGSanStoreTensorRuntimeFn ||
+             funcName == kGSanLoadRangeRuntimeFn ||
+             funcName == kGSanStoreRangeRuntimeFn) {
     argTys = {ptr_ty(ctx), ptr_ty(ctx), i32_ty, i32_ty, ptr_ty(ctx), i32_ty};
   } else if (funcName == kGSanLoadTensorDescRuntimeFn ||
              funcName == kGSanStoreTensorDescRuntimeFn) {
     argTys = {ptr_ty(ctx), ptr_ty(ctx), ptr_ty(ctx), i32_ty,
               ptr_ty(ctx), i32_ty,      i32_ty,      i32_ty,
               i32_ty,      ptr_ty(ctx), i32_ty};
+  } else if (funcName == kGSanLoadIm2ColTensorDescRuntimeFn) {
+    argTys = {ptr_ty(ctx), ptr_ty(ctx), ptr_ty(ctx), i32_ty,
+              ptr_ty(ctx), ptr_ty(ctx), i32_ty,      i32_ty,
+              i32_ty,      i32_ty,      ptr_ty(ctx), i32_ty};
   } else if (funcName == kGSanLoadIndexedTensorDescRuntimeFn ||
              funcName == kGSanStoreIndexedTensorDescRuntimeFn) {
     argTys = {ptr_ty(ctx), ptr_ty(ctx), ptr_ty(ctx), i32_ty,      i32_ty,
@@ -439,6 +453,41 @@ public:
 };
 
 template <typename AccessOp>
+struct GSanRangeOpConversion : public ConvertOpToLLVMPattern<AccessOp> {
+  using ConvertOpToLLVMPattern<AccessOp>::ConvertOpToLLVMPattern;
+  using OpAdaptor = typename AccessOp::Adaptor;
+
+  LogicalResult
+  matchAndRewrite(AccessOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto gsanGlobalStatePtr = getGSanGlobalStateArg(op, rewriter, loc);
+    if (failed(gsanGlobalStatePtr))
+      return failure();
+
+    TritonLLVMOpBuilder b(loc, rewriter);
+    // Like a one-row TMA access, the range is distributed over one warp.
+    // The warp ID is relative to the current warp-specialized region.
+    Value warpId = getLaneAndWarpId(rewriter, loc).second;
+    Value pred = ttg::maybeAnd(rewriter, loc, adaptor.getPred(),
+                               b.icmp_eq(warpId, b.i32_val(0)));
+    auto runtimeFunc = getOrCreateGSanRuntimeFunction(
+        rewriter, std::is_same_v<AccessOp, tti::ExperimentalGSanLoadRangeOp>
+                      ? kGSanLoadRangeRuntimeFn
+                      : kGSanStoreRangeRuntimeFn);
+    auto sourceLoc = materializeSourceLocation(rewriter, loc);
+    b.call(runtimeFunc,
+           ValueRange{*gsanGlobalStatePtr,
+                      castToGenericPointer(rewriter, loc, adaptor.getPtr()),
+                      b.i32_val(op.getNumBytes()),
+                      materializeI32Bool(rewriter, b, pred), sourceLoc.file,
+                      sourceLoc.line});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+template <typename AccessOp>
 struct GSanTensorDescAccessOpConversion
     : public ConvertOpToLLVMPattern<AccessOp> {
 public:
@@ -460,10 +509,29 @@ public:
     if (failed(gsanGlobalStatePtr))
       return failure();
 
-    auto descTy = cast<tt::TensorDescType>(op.getDesc().getType());
-    ArrayRef<int64_t> blockShape = descTy.getShape();
-    if (blockShape.empty() || blockShape.size() > 5 ||
-        blockShape.size() != op.getCoords().size()) {
+    auto descTy = op.getDesc().getType();
+    SmallVector<int64_t> blockShape(descTy.getShape());
+    ttg::MemDescType resultType;
+    unsigned rank = op.getCoords().size();
+    bool isIm2Col = isa<ttng::TensorDescIm2ColType>(descTy);
+    if (isIm2Col) {
+      if constexpr (std::is_same_v<AccessOp,
+                                   tti::ExperimentalGSanTensorDescAccessOp>) {
+        auto dst = op.getResult();
+        if (!dst || op.getIsStore() || rank < 3 || rank > 5 ||
+            op.getOffsets().size() != rank - 2)
+          return rewriter.notifyMatchFailure(
+              op, "expected an im2col load with three to five coordinates and "
+                  "spatial offsets and a destination layout");
+        resultType = dst.getType();
+        blockShape = ttng::getTMABlockShape(descTy, /*packedSize=*/true,
+                                            ttg::TMAMode::Im2Col);
+      } else {
+        return rewriter.notifyMatchFailure(op,
+                                           "im2col atomics are unsupported");
+      }
+    } else if (blockShape.empty() || blockShape.size() > 5 ||
+               blockShape.size() != rank) {
       return rewriter.notifyMatchFailure(
           op, "expected one to five descriptor coordinates");
     }
@@ -481,26 +549,28 @@ public:
 
     auto *ctx = rewriter.getContext();
     TritonLLVMOpBuilder b(loc, rewriter);
-    unsigned rank = blockShape.size();
     auto coordsTy = array_ty(i32_ty, rank);
     Value coords = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), coordsTy,
                                           b.i32_val(1), /*alignment=*/0);
-    auto shapeTy = array_ty(i16_ty, rank);
+    auto shapeTy = array_ty(i16_ty, blockShape.size());
     Value shape = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), shapeTy,
                                          b.i32_val(1), /*alignment=*/0);
-    for (auto [dim, coord] : llvm::enumerate(adaptor.getCoords())) {
+    for (auto [dim, coord] : llvm::enumerate(
+             adaptor.getCoords().take_front(isIm2Col ? rank - 2 : rank))) {
       Value coordSlot = b.gep(ptr_ty(ctx), coordsTy, coords,
                               ValueRange{b.i32_val(0), b.i32_val(dim)});
       b.store(coord, coordSlot);
+    }
+    for (auto [dim, extent] : llvm::enumerate(blockShape)) {
       Value shapeSlot = b.gep(ptr_ty(ctx), shapeTy, shape,
                               ValueRange{b.i32_val(0), b.i32_val(dim)});
-      b.store(b.i16_val(blockShape[dim]), shapeSlot);
+      b.store(b.i16_val(extent), shapeSlot);
     }
 
     Value warpId = getLaneAndWarpId(rewriter, loc).second;
     int numWarps = ttg::lookupNumWarps(op);
     int numCTAs = ttg::lookupNumCTAs(op);
-    if (numCTAs > 1) {
+    if (numCTAs > 1 && !isIm2Col) {
       Value ctaRank = targetInfo->getClusterCTAId(rewriter, loc);
       warpId = b.add(b.mul(warpId, b.i32_val(numCTAs)), ctaRank);
       numWarps *= numCTAs;
@@ -514,16 +584,31 @@ public:
     } else {
       funcName = op.getIsStore() ? kGSanStoreTensorDescRuntimeFn
                                  : kGSanLoadTensorDescRuntimeFn;
+      if (isIm2Col)
+        funcName = kGSanLoadIm2ColTensorDescRuntimeFn;
     }
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, funcName);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     SmallVector<Value> args{
         *gsanGlobalStatePtr,
-        castToGenericPointer(rewriter, loc, adaptor.getDesc()),
-        coords,
-        b.i32_val(rank),
-        shape,
-        b.i32_val(elemTy.getIntOrFloatBitWidth() / 8)};
+        castToGenericPointer(rewriter, loc, adaptor.getDesc()), coords,
+        b.i32_val(rank), shape};
+    if constexpr (std::is_same_v<AccessOp,
+                                 tti::ExperimentalGSanTensorDescAccessOp>) {
+      if (isIm2Col) {
+        auto offsetsTy = array_ty(i16_ty, rank - 2);
+        Value offsets =
+            LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), offsetsTy,
+                                   b.i32_val(1), /*alignment=*/0);
+        for (auto [dim, offset] : llvm::enumerate(adaptor.getOffsets())) {
+          Value slot = b.gep(ptr_ty(ctx), offsetsTy, offsets,
+                             ValueRange{b.i32_val(0), b.i32_val(dim)});
+          b.store(offset, slot);
+        }
+        args.push_back(offsets);
+      }
+    }
+    args.push_back(b.i32_val(elemTy.getIntOrFloatBitWidth() / 8));
     if constexpr (std::is_same_v<
                       AccessOp,
                       tti::ExperimentalGSanAtomicTensorDescAccessOp>) {
@@ -533,7 +618,29 @@ public:
       args.push_back(materializeI32Bool(rewriter, b, adaptor.getPred()));
     }
     args.append({warpId, b.i32_val(numWarps), sourceLoc.file, sourceLoc.line});
-    b.call(runtimeFunc, args);
+    if (isIm2Col) {
+      // TMA adds each message's offsets to W and C before traversing the
+      // spatial box. A W offset is a coordinate displacement, not a row count.
+      auto layout = ttng::getTMAMessageLayouts(resultType, ttg::TMAMode::Im2Col)
+                        .messageToPackedOffset;
+      auto msg = rewriter.getStringAttr("msg");
+      auto block = rewriter.getStringAttr("block");
+      Value cta = numCTAs > 1 ? targetInfo->getClusterCTAId(rewriter, loc)
+                              : b.i32_val(0);
+      for (int i = 0; i < layout.getInDimSize(msg); ++i) {
+        auto offsets = applyLinearLayout(loc, rewriter, layout,
+                                         {{msg, b.i32_val(i)}, {block, cta}});
+        for (auto [dim, offset] : llvm::enumerate(offsets)) {
+          unsigned idx = rank - 2 + dim;
+          Value slot = b.gep(ptr_ty(ctx), coordsTy, coords,
+                             ValueRange{b.i32_val(0), b.i32_val(idx)});
+          b.store(b.add(adaptor.getCoords()[idx], offset.second), slot);
+        }
+        b.call(runtimeFunc, args);
+      }
+    } else {
+      b.call(runtimeFunc, args);
+    }
     rewriter.eraseOp(op);
     return success();
   }
@@ -635,7 +742,7 @@ public:
 
     auto sem = op.getSem();
     auto scope = op.getScope();
-    insertAtomicOrderingBarriers(op, sem, rewriter, *targetInfo);
+    insertAtomicOrderingBarriers(op, sem, scope, rewriter, *targetInfo);
     StringRef syncScope = targetInfo->getAtomicSyncScope(scope);
 
     TritonLLVMOpBuilder b(loc, rewriter);
@@ -718,7 +825,7 @@ public:
 
     auto sem = op.getSem();
     auto scope = op.getScope();
-    insertAtomicOrderingBarriers(op, sem, rewriter, *targetInfo);
+    insertAtomicOrderingBarriers(op, sem, scope, rewriter, *targetInfo);
     StringRef syncScope = targetInfo->getAtomicSyncScope(scope);
 
     TritonLLVMOpBuilder b(loc, rewriter);
@@ -849,7 +956,7 @@ public:
     auto rmwOp = op.getAtomicRmwOp();
     auto sem = op.getSem();
     auto scope = op.getScope();
-    insertAtomicOrderingBarriers(op, sem, rewriter, *targetInfo);
+    insertAtomicOrderingBarriers(op, sem, scope, rewriter, *targetInfo);
 
     TritonLLVMOpBuilder b(loc, rewriter);
     Value llPtr = adaptor.getPtr();
@@ -932,7 +1039,7 @@ public:
 
     auto sem = op.getSem();
     auto scope = op.getScope();
-    insertAtomicOrderingBarriers(op, sem, rewriter, *targetInfo);
+    insertAtomicOrderingBarriers(op, sem, scope, rewriter, *targetInfo);
 
     TritonLLVMOpBuilder b(loc, rewriter);
     Value llPtr = adaptor.getPtr();
@@ -1256,7 +1363,7 @@ struct GSanMBarrierArriveOpConversion
       recipientMask = b.shl(b.i32_val(1), leaderRank);
     } else {
       for (int32_t mask : op.getMulticastMasks()) {
-        Value nextMask = LLVM::NVIDIA::createTMAMulticastMask(
+        Value nextMask = LLVM::NVIDIA::createMulticastMask(
             loc, rewriter, static_cast<uint16_t>(mask), ctaRank);
         recipientMask =
             recipientMask ? b.or_(recipientMask, nextMask) : nextMask;
@@ -1350,4 +1457,7 @@ void mlir::triton::populateGSanToLLVMPatterns(
   patterns.add<GSanAtomicRMWOpConversion>(typeConverter, targetInfo);
   patterns.add<GSanTensorAccessOpConversion>(typeConverter, axisInfoAnalysis,
                                              targetInfo);
+  patterns.add<GSanRangeOpConversion<tti::ExperimentalGSanLoadRangeOp>,
+               GSanRangeOpConversion<tti::ExperimentalGSanStoreRangeOp>>(
+      typeConverter);
 }

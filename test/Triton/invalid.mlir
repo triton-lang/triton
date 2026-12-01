@@ -1,5 +1,13 @@
 // RUN: triton-opt --split-input-file %s --verify-diagnostics
 
+tt.func @fpsan_homomorphic_cast_widening(%x: f16) -> f32 {
+  // expected-error @+1 {{destination must not be wider than input}}
+  %value = tt.fpsan_homomorphic_cast %x : f16 -> f32
+  tt.return %value : f32
+}
+
+// -----
+
 tt.func @atomic_load_i1(%ptr: !tt.ptr<i1>) {
   // expected-error @+1 {{does not support sub-byte elements}}
   %value = tt.atomic_load acquire, gpu, %ptr : (!tt.ptr<i1>) -> i1
@@ -268,6 +276,19 @@ tt.func @reduce_different_input_shapes(%arg0: tensor<32x32x64xf32>, %arg1: tenso
       tt.reduce.return %1, %2 : f32, f32
     }) : (tensor<32x32x64xf32>, tensor<16x32x64xf32>) -> (tensor<32x64xf32>, tensor<16x64xf32>)
     tt.return %0#0, %0#1 : tensor<32x64xf32>, tensor<16x64xf32>
+}
+
+// -----
+
+tt.func @reduce_with_release(%addresses: tensor<32xi64>) {
+  %0 = "tt.reduce" (%addresses) ({
+  ^bb0(%lhs: i64, %rhs: i64):
+    %ptr = tt.int_to_ptr %lhs : i64 -> !tt.ptr<i64>
+    // expected-error @+1 {{'tt.atomic_store' op is not allowed in a tt.reduce callback}}
+    tt.atomic_store release, gpu, %ptr, %rhs : !tt.ptr<i64>
+    tt.reduce.return %lhs : i64
+  }) {axis = 0 : i32} : (tensor<32xi64>) -> i64
+  tt.return
 }
 
 // -----
@@ -564,7 +585,7 @@ tt.func @gather_op(%arg0: tensor<128x16xf32>, %arg1: tensor<512x4xi32>) {
 
 tt.func @invalid_desc_load(%arg0: !tt.tensordesc<16x16xf32>) {
   %c = arith.constant 0 : i32
-  // expected-error @below {{descriptor block and tensor must have the same number of elements}}
+  // expected-error @below {{descriptor block shape [16, 16] and tensor shape [16] must match up to leading unit dimensions}}
   tt.descriptor_load %arg0[%c, %c] : !tt.tensordesc<16x16xf32> -> tensor<16xf32>
   tt.return
 }
@@ -582,7 +603,7 @@ tt.func @invalid_desc_load(%arg0: !tt.tensordesc<16x16xf32>) {
 
 tt.func @invalid_desc_store(%arg0: !tt.tensordesc<16x16xf32>, %arg1: tensor<32x16xf32>) {
   %c = arith.constant 0 : i32
-  // expected-error @below {{descriptor block and tensor must have the same number of elements}}
+  // expected-error @below {{descriptor block shape [16, 16] and tensor shape [32, 16] must match up to leading unit dimensions}}
   tt.descriptor_store %arg0[%c, %c], %arg1 : !tt.tensordesc<16x16xf32>, tensor<32x16xf32>
   tt.return
 }
@@ -768,11 +789,56 @@ tt.func @map_elementwise_store(%ptr: tensor<256x!tt.ptr<i32>>) {
   %cst = arith.constant dense<0> : tensor<256xi32>
   "tt.map_elementwise" (%ptr, %cst) <{pack = 1 : i32}> ({
   ^bb0(%arg0: !tt.ptr<i32>, %arg1: i32):
-     // expected-error @below {{Stores are not supported inside map_elementwise}}
+     // expected-error @below {{'tt.store' op is not allowed in a tt.map_elementwise callback}}
      tt.store %arg0, %arg1 : !tt.ptr<i32>
      tt.map_elementwise.return %arg1 : i32
   }) : (tensor<256x!tt.ptr<i32>>, tensor<256xi32>) -> (tensor<256xi32>)
   tt.return
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+!tile = tensor<128xi32, #blocked>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  tt.func @map_with_scratch(%seed: i32) {
+    %values = tt.splat %seed : i32 -> !tile
+    %result = "tt.map_elementwise"(%values) <{pack = 1 : i32}> ({
+    ^bb0(%x: i32):
+      %v = tt.splat %x : i32 -> !tile
+      // expected-error @below {{'tt.histogram' op requires shared memory scratch in a tt.map_elementwise callback}}
+      %bins = tt.histogram %v {allocation.offset = 0 : i32, allocation.size = 512 : i32} : !tile -> !tile
+      tt.print "bins" {hex = false, isSigned = array<i32: 1>} : %bins : !tile
+      tt.map_elementwise.return %x : i32
+    }) : (!tile) -> !tile
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+!tile = tensor<128xi32, #blocked>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  tt.func private @print_histogram(%x: i32) attributes {noinline = true} {
+    %v = tt.splat %x : i32 -> !tile
+    %bins = tt.histogram %v {allocation.offset = 0 : i32, allocation.size = 512 : i32} : !tile -> !tile
+    tt.print "bins" {hex = false, isSigned = array<i32: 1>} : %bins : !tile
+    tt.return
+  }
+
+  tt.func @reduce_with_scratch_call(%seed: i32, %out: !tt.ptr<i32>) {
+    %v = tt.splat %seed : i32 -> !tile
+    %result = "tt.reduce"(%v) ({
+    ^bb0(%lhs: i32, %rhs: i32):
+      // expected-error @below {{'tt.call' op requires shared memory scratch in a tt.reduce callback}}
+      tt.call @print_histogram(%lhs) {allocation.offset = 0 : i32, allocation.size = 512 : i32} : (i32) -> ()
+      %sum = arith.addi %lhs, %rhs : i32
+      tt.reduce.return %sum : i32
+    }) {axis = 0 : i32} : (!tile) -> i32
+    tt.store %out, %result : !tt.ptr<i32>
+    tt.return
+  }
 }
 
 // -----
@@ -790,4 +856,12 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
     %result = tt.dot %a, %b, %cst, inputPrecision = ieee : tensor<16x16xf32, #dot_operand_a> * tensor<16x16xf32, #dot_operand_b> -> tensor<16x16xf32, #mma>
     tt.return
   }
+}
+
+// -----
+
+tt.func @rounded_fp8_upcast(%arg0: f8E4M3FN) -> f16 {
+  // expected-error @below {{Rounding mode is not allowed for FP upcast}}
+  %0 = tt.fp_to_fp %arg0, rounding = rtz : f8E4M3FN -> f16
+  tt.return %0 : f16
 }

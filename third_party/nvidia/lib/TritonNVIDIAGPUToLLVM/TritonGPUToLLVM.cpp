@@ -6,11 +6,15 @@
 #include "mlir/Conversion/GPUToNVVM/GPUToNVVMPass.h"
 #include "mlir/Conversion/MathToLLVM/MathToLLVM.h"
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/Transforms/Passes.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Analysis/AxisInfo.h"
@@ -142,8 +146,9 @@ struct ConvertTritonGPUToLLVM
 
   ConvertTritonGPUToLLVM(int32_t computeCapability)
       : ConvertTritonGPUToLLVMBase({computeCapability}) {}
-  ConvertTritonGPUToLLVM(int32_t computeCapability, int32_t ptxVersion)
-      : ConvertTritonGPUToLLVMBase({computeCapability, ptxVersion}) {}
+  ConvertTritonGPUToLLVM(int32_t computeCapability, int32_t ptxVersion,
+                         bool conSan)
+      : ConvertTritonGPUToLLVMBase({computeCapability, ptxVersion, conSan}) {}
   void runOnOperation() override;
 
 private:
@@ -193,9 +198,11 @@ void ConvertTritonGPUToLLVM::runOnOperation() {
   // these large struct types. The normal verifier still checks the cleaned IR.
   RewritePatternSet patterns(mod.getContext());
   LLVM::InsertValueOp::getCanonicalizationPatterns(patterns, mod.getContext());
-  (void)applyPatternsGreedily(
-      mod, std::move(patterns),
-      GreedyRewriteConfig().setUseTopDownTraversal(true));
+  GreedyRewriteConfig config;
+  config.setUseTopDownTraversal(true);
+  if (conSan)
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+  (void)applyPatternsGreedily(mod, std::move(patterns), config);
 }
 
 LogicalResult ConvertTritonGPUToLLVM::lowerFunctions(
@@ -216,8 +223,8 @@ void ConvertTritonGPUToLLVM::populateConversionPatterns(
       typeConverter, targetInfo, patterns, benefit);
   mlir::triton::NVIDIA::populateTensorMemorySubviewOpToLLVMPattern(
       typeConverter, patterns, patternBenefitNvidiaTensorCoreSubviewPattern);
-  mlir::triton::NVIDIA::populateTMAToLLVMPatterns(typeConverter, targetInfo,
-                                                  patterns, benefit);
+  mlir::triton::NVIDIA::populateTMAToLLVMPatterns(
+      typeConverter, targetInfo, axisInfoAnalysis, patterns, benefit);
   populateDotOpToLLVMPatterns(typeConverter, patterns, computeCapability,
                               benefit);
   populateElementwiseOpToLLVMPatterns(typeConverter, patterns, axisInfoAnalysis,
@@ -327,10 +334,10 @@ createConvertTritonGPUToLLVMPass(int32_t computeCapability) {
   return std::make_unique<ConvertTritonGPUToLLVM>(computeCapability);
 }
 std::unique_ptr<OperationPass<ModuleOp>>
-createConvertTritonGPUToLLVMPass(int32_t computeCapability,
-                                 int32_t ptxVersion) {
-  return std::make_unique<ConvertTritonGPUToLLVM>(computeCapability,
-                                                  ptxVersion);
+createConvertTritonGPUToLLVMPass(int32_t computeCapability, int32_t ptxVersion,
+                                 bool conSan) {
+  return std::make_unique<ConvertTritonGPUToLLVM>(computeCapability, ptxVersion,
+                                                  conSan);
 }
 
 } // namespace mlir::triton

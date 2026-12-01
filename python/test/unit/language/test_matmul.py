@@ -1,3 +1,4 @@
+from itertools import product
 import math
 import pytest
 import torch
@@ -155,8 +156,8 @@ def test_simple_matmul(dtype_src_str, dtype_dst_str, BLOCK_M, BLOCK_N, BLOCK_K, 
         pytest.skip("Skipping unsupported case")
     if "float32" == dtype_src_str and NUM_CTAS > 1:
         pytest.skip("FMA matmul not supported for multiple CTAs")
-    if (BLOCK_M < 64 or (BLOCK_M == 64 and BLOCK_N == 16)) and NUM_CTAS > 1:
-        pytest.skip("multi-CTAs is broken for mmav2")
+    if NUM_CTAS > 1 and BLOCK_N == 16 and (not is_blackwell() or dtype_src_str == "float64"):
+        pytest.skip("Multi-CTA BLOCK_N=16 coverage is limited to Blackwell TF32, FP16, and FP8 inputs")
     if EPILOGUE_SUBTILE and (is_hip() or NUM_CTAS > 1 or BLOCK_N >= 512):
         pytest.skip("creates convert layout too big to fit in smem")
     M, N, K = 1024, 512, 256
@@ -252,38 +253,83 @@ def test_tma_matmul_mixed_consumers(num_ctas, num_stages, K, warp_specialize, de
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("reset_period", [0, 2, 4])
-def test_tma_matmul_accumulator_intermediate_read(device, reset_period):
+@pytest.mark.parametrize(
+    "reset_period, reset_value, snapshot, store_after_loop",
+    [(period, value, snapshot, store_after_loop)
+     for period, value in [(0, 0), (2, 0), (2, 1), (4, 0), (4, 1)]
+     for snapshot, store_after_loop in product(["even", "last"], [False, True])] +
+    [(2, 0, snapshot, False) for snapshot in ("before_dot", "after_reset", "next_iteration")],
+)
+def test_tma_matmul_accumulator_intermediate_read(device, reset_period, reset_value, snapshot, store_after_loop):
     from triton.tools.tensor_descriptor import TensorDescriptor
 
     @triton.jit
-    def kernel(A, B, C, RESET_PERIOD: tl.constexpr):
+    def kernel(A, B, C, RESET_PERIOD: tl.constexpr, RESET_VALUE: tl.constexpr, SNAPSHOT: tl.constexpr,
+               STORE_AFTER_LOOP: tl.constexpr):
         acc = tl.zeros((256, 16), tl.float32)
-        for k in range(8):
-            a = A.load([0, k * 16])
-            b = B.load([k * 16, 0])
-            acc = tl.dot(a, b, acc)
-            # Some snapshots are followed by accumulation into the same buffer.
-            if k % 2 == 0:
-                C.store([(k // 2) * 256, 0], acc)
-            if RESET_PERIOD:
-                if k % RESET_PERIOD == 0:
-                    acc = tl.zeros((256, 16), tl.float32)
+        for k in range(6):
+            a = A.load([0, k * 128])
+            b = B.load([k * 128, 0])
+            if SNAPSHOT == "before_dot":
+                if k > 0 and k % RESET_PERIOD == 0:
+                    acc = tl.full((256, 16), RESET_VALUE, tl.float32)
+            if SNAPSHOT == "before_dot" or SNAPSHOT == "next_iteration":
+                C.store([k * 256, 0], acc)
 
-    a = torch.ones((256, 128), device=device, dtype=torch.float16)
-    b = torch.ones((128, 16), device=device, dtype=torch.float16)
-    c = torch.empty((1024, 16), device=device, dtype=torch.float32)
-    a_desc = TensorDescriptor.from_tensor(a, [256, 16])
-    b_desc = TensorDescriptor.from_tensor(b, [16, 16])
+            acc = tl.dot(a, b, acc)
+            if SNAPSHOT == "even":
+                # The reset must wait for the MMA even on iterations without a snapshot.
+                if k % 2 == 0:
+                    C.store([(k // 2) * 256, 0], acc)
+            elif SNAPSHOT == "last":
+                # Observe the last accumulation before its potential reset.
+                if k == 5:
+                    C.store([0, 0], acc)
+            if RESET_PERIOD and SNAPSHOT != "before_dot":
+                if k % RESET_PERIOD == RESET_PERIOD - 1:
+                    acc = tl.full((256, 16), RESET_VALUE, tl.float32)
+            if SNAPSHOT == "after_reset":
+                C.store([k * 256, 0], acc)
+        if STORE_AFTER_LOOP:
+            # A reset on the last iteration must also reach post-loop users.
+            C.store([(3 if SNAPSHOT == "even" else 1) * 256, 0], acc)
+
+    # Resetting between tiles gives the same input to the next dot whether
+    # the reset runs at the end of one iteration or the start of the next.
+    before_dot, after_dot, after_reset = [], [], []
+    value = 0
+    for k in range(6):
+        before_dot.append(value)
+        value += 128
+        after_dot.append(value)
+        if reset_period and (k + 1) % reset_period == 0:
+            value = reset_value
+        after_reset.append(value)
+    values = {
+        "even": after_dot[::2],
+        "last": after_dot[-1:],
+        "before_dot": before_dot,
+        "after_reset": after_reset,
+        "next_iteration": before_dot,
+    }[snapshot]
+    if store_after_loop:
+        values.append(value)
+
+    a = torch.ones((256, 768), device=device, dtype=torch.float16)
+    b = torch.ones((768, 16), device=device, dtype=torch.float16)
+    c = torch.empty((len(values) * 256, 16), device=device, dtype=torch.float32)
+    a_desc = TensorDescriptor.from_tensor(a, [256, 128])
+    b_desc = TensorDescriptor.from_tensor(b, [128, 16])
     c_desc = TensorDescriptor.from_tensor(c, [256, 16])
-    compiled = kernel[(1, )](a_desc, b_desc, c_desc, reset_period, num_stages=3, num_warps=4)
+    num_stages = 3 if snapshot in ("even", "last") else 2
+    compiled = kernel[(1, )](a_desc, b_desc, c_desc, reset_period, reset_value, snapshot, store_after_loop,
+                             num_stages=num_stages, num_warps=4)
     if is_compile_warmup():
         return
     assert "tcgen05.mma.cta_group::1" in compiled.asm["ptx"]
-
-    values = {0: [16, 48, 80, 112], 2: [16, 32, 32, 32], 4: [16, 32, 64, 32]}[reset_period]
     expected = torch.tensor(values, device=device, dtype=torch.float32)
-    torch.testing.assert_close(c.view(4, 256, 16), expected[:, None, None].expand(4, 256, 16), atol=0, rtol=0)
+    expected = expected[:, None, None].expand(len(values), 256, 16).reshape_as(c)
+    torch.testing.assert_close(c, expected, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -341,6 +387,86 @@ def test_tma_matmul_two_ctas(use_loop, num_stages, transpose_b, num_ctas, device
     assert "multicast" not in ttgir
     assert all(".multicast" not in line for line in compiled.asm["ptx"].splitlines() if "cp.async.bulk.tensor" in line)
     assert "scf.for" in ttgir
+
+
+@pytest.mark.parametrize("then_pure, else_pure", [(True, False), (False, True), (False, False)])
+def test_matmul_pipelined_if_else_side_effects(then_pure, else_pure, device):
+
+    @triton.jit(do_not_specialize=["N"])
+    def kernel(A, B, C, marker, N, THEN_PURE: tl.constexpr, ELSE_PURE: tl.constexpr):
+        rows = tl.arange(0, 64)
+        cols = tl.arange(0, 32)
+        ks = tl.arange(0, 32)
+        acc = tl.zeros((64, 32), tl.float32)
+        for k in tl.range(N, num_stages=3):
+            a = tl.load(A + rows[:, None] * 64 + k * 32 + ks[None, :])
+            b = tl.load(B + (k * 32 + ks[:, None]) * 32 + cols[None, :])
+            acc = tl.dot(a, b, acc)
+            if k % 2 == 0:
+                if not THEN_PURE:
+                    tl.store(marker, 7)
+                value = k + 1
+            else:
+                if not ELSE_PURE:
+                    tl.store(marker + 1, 9)
+                value = k + 2
+            tl.store(marker + 2, value)
+        tl.store(C + rows[:, None] * 32 + cols[None, :], acc)
+
+    a = torch.ones((64, 64), device=device, dtype=torch.float16)
+    b = torch.ones((64, 32), device=device, dtype=torch.float16)
+    c = torch.full((64, 32), -1.0, device=device)
+    marker = torch.full((3, ), -1, device=device, dtype=torch.int32)
+    kernel[(1, )](a, b, c, marker, 0, then_pure, else_pure, num_stages=3, num_warps=4)
+    if is_compile_warmup():
+        return
+    assert marker.tolist() == [-1, -1, -1]
+    assert torch.all(c == 0)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("num_ctas", [1, 2])
+def test_tma_matmul_two_ctas_lagging_peer(num_ctas, device):
+    # With operands loaded before the loop, a lagging peer must observe MMA
+    # completion before the leader reuses its completion-barrier slot.
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    @triton.jit(do_not_specialize=["iterations"])
+    def kernel(A, B, C, chain, final_index, iterations, CHAIN_SIZE: tl.constexpr, CHASE_STEPS: tl.constexpr):
+        a = A.load([0, 0])
+        b = B.load([0, 0])
+        acc = tl.zeros((256, 16), tl.float32)
+        rows = tl.arange(0, 256)
+        peer_rows = rows >= 128
+        index = rows * 1024
+        for _ in range(iterations):
+            acc = tl.dot(a, b, acc)
+            for _ in tl.static_range(CHASE_STEPS):
+                index = tl.load(chain + (index & (CHAIN_SIZE - 1)), peer_rows, other=0, cache_modifier=".cg")
+        C.store([0, 0], acc)
+        tl.store(final_index + rows, index)
+
+    iterations, steps, chain_size = 8, 8, 1 << 18
+    a = torch.ones((256, 16), device=device, dtype=torch.float16)
+    b = torch.ones((16, 16), device=device, dtype=torch.float16)
+    c = torch.full((256, 16), -1.0, device=device, dtype=torch.float32)
+    final_index = torch.full((256, ), -1, device=device, dtype=torch.int32)
+    chain = (torch.arange(chain_size, device=device, dtype=torch.int32) + 32) & (chain_size - 1)
+    a_desc = TensorDescriptor(a, a.shape, a.stride(), [256, 16])
+    b_desc = TensorDescriptor(b, b.shape, b.stride(), [16, 16])
+    c_desc = TensorDescriptor(c, c.shape, c.stride(), [256, 16])
+    compiled = kernel[(1, )](a_desc, b_desc, c_desc, chain, final_index, iterations, CHAIN_SIZE=chain_size,
+                             CHASE_STEPS=steps, num_ctas=num_ctas, num_stages=3, num_warps=4)
+    if is_compile_warmup():
+        return
+    assert (f"tcgen05.mma.cta_group::{num_ctas}" in compiled.asm["ptx"])
+    assert compiled.asm["ttgir"].count("ttng.tc_gen5_mma") > 1
+    if num_ctas == 2:
+        assert "ttng.cluster_barrier" in compiled.asm["ttgir"]
+    torch.testing.assert_close(c, torch.full_like(c, 16.0 * iterations), atol=0, rtol=0)
+    rows = torch.arange(256, device=device, dtype=torch.int32)
+    expected_index = torch.where(rows >= 128, (rows * 1024 + 32 * iterations * steps) & (chain_size - 1), 0)
+    torch.testing.assert_close(final_index, expected_index, atol=0, rtol=0)
 
 
 def test_i4_m_minor_join_bk16_matmul(device):
@@ -996,7 +1122,7 @@ def test_blocked_scale_mxfp(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, USE_
 
 
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K", [(128, 128, 64), (128, 64, 128), (64, 128, 32), (128, 256, 32),
-                                                       (256, 64, 32)])
+                                                       (256, 64, 32), (64, 512, 32)])
 @pytest.mark.parametrize("a_trans", [False, True])
 @pytest.mark.parametrize("dtype_src_str", ["float32", "float16", "float8e5"])
 @pytest.mark.skipif(is_hip() or torch.cuda.get_device_capability()[0] != 10, reason="Requires compute capability == 10")
@@ -1032,9 +1158,13 @@ def test_lhs_in_tmem(BLOCK_M, BLOCK_N, BLOCK_K, a_trans, dtype_src_str, device, 
     atol = 0.03
     rtol = 0.03
     torch.testing.assert_close(ref_out, output, atol=atol, rtol=rtol)
-    pattern = r"%\w+\s*=\s*ttng\.tmem_alloc[\s\S]*?tng\.tc_gen5_mma\s+%\w+,"
-    ttgir = k.asm["ttgir"]
-    assert re.search(pattern, ttgir)
+    lhs = re.search(r"ttng\.tc_gen5_mma [^:]*:\s*!ttg\.memdesc<([^>]*)>", k.asm["ttgir"])
+    assert lhs
+    if (BLOCK_M, BLOCK_N) == (64, 512):
+        # D switches TMEM rows between N tiles while A stays on the same rows.
+        assert "#smem" in lhs[1]
+    elif not a_trans:
+        assert "#ttng.tensor_memory" in lhs[1]
 
 
 @triton.jit
