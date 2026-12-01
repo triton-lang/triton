@@ -4538,10 +4538,11 @@ def test_padded_shared_layout_subslice(interval_pairs, shared_layout, slice_m_of
 @pytest.mark.parametrize("member", [False, True])
 @pytest.mark.parametrize("keep_dims", [False, True])
 def test_sum_in_thread_policy(policy, dtype, member, keep_dims):
+    warp_size = ttgl.constexpr(THREADS_PER_WARP)
 
     @gluon.jit
     def kernel(X, Y, POLICY: ttgl.constexpr, MEMBER: ttgl.constexpr, KEEP: ttgl.constexpr):
-        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, warp_size // 4], [4, 1], [1, 0])
         rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
         cols = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))
         x = ttgl.load(X + rows[:, None] * 128 + cols[None, :])
