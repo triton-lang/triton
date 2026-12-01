@@ -216,7 +216,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @mma_missing_barrier_predicate(%a: !shared, %b: !transposed, %d: !d, %p: i1, %bar: !bar) {
     // expected-error @below {{expected one predicate per completion barrier}}
     "ttng.tc_gen5_mma"(%a, %b, %d, %p, %p, %bar)
-        <{is_async, operandSegmentSizes = array<i32: 1, 1, 1, 0, 1, 1, 1, 0>}>
+        <{is_async, operandSegmentSizes = array<i32: 1, 1, 1, 0, 1, 1, 1, 0, 0>}>
         : (!shared, !transposed, !d, i1, i1, !bar) -> ()
     tt.return
   }
@@ -2796,7 +2796,7 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
     tt.return
   }
   tt.func @sparse_nvfp4_interleaved_tmem_a(%a: !m64, %b: !kb, %d: !d, %s: !scale, %e: !e, %p: i1) {
-    // expected-error @below {{sparse MMA requires packed 128-row TMEM storage for A}}
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
     ttng.tc_gen5_mma_scaled %a, %b, %d, %s, %s, %p, %p lhs = e2m1 rhs = e2m1 sparsity_metadata %e : !e {is_async} : !m64, !kb, !d, !scale, !scale
     tt.return
   }
