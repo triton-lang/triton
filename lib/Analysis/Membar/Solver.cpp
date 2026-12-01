@@ -17,21 +17,30 @@ template <typename Facts> struct CutSolver {
   const MembarCFG<Facts> &cfg;
   ArrayRef<SyncKind> actions;
 
-  std::optional<CutSolution> choose(ArrayRef<Demand> required,
-                                    bool reverseTies) const;
+  std::optional<CutSolution>
+  choose(ArrayRef<Demand> required, bool reverseTies,
+         SmallVectorImpl<SiteList> *rows = nullptr) const;
+
+  void refine(ArrayRef<Demand> required, CutSolution &best,
+              SmallVectorImpl<SiteList> &rows) const;
 
   std::optional<SiteList> search(const llvm::BitVector &selected,
                                  ArrayRef<Demand> &pending,
                                  SiteList *sinks = nullptr) const;
 
+  // Both cluster actions synchronize multiple warps. Only region placement
+  // can vary the cross-warp share of a fixed total cost.
+  unsigned regionCost(const Node<Facts> &node, SyncKind action) const {
+    return cfg.multiWarp && action == SyncKind::RegionBarrier
+               ? node.insertionCost
+               : 0;
+  }
+
   auto score(const CutSolution &cut) const {
     uint64_t multiWarpCost = 0;
-    // Both cluster actions synchronize multiple warps. Only region placement
-    // can vary the cross-warp share of a fixed total cost.
-    if (cfg.multiWarp && llvm::is_contained(actions, SyncKind::RegionBarrier))
-      for (unsigned site : cut.sites.set_bits())
-        if (actions[site % actions.size()] == SyncKind::RegionBarrier)
-          multiWarpCost += cfg.nodes[site / actions.size()].insertionCost;
+    for (unsigned site : cut.sites.set_bits())
+      multiWarpCost += regionCost(cfg.nodes[site / actions.size()],
+                                  actions[site % actions.size()]);
     return std::pair(cut.cost, multiWarpCost);
   }
 };
@@ -168,8 +177,9 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
 }
 
 template <typename Facts>
-std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
-                                                    bool reverseTies) const {
+std::optional<CutSolution>
+CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
+                         SmallVectorImpl<SiteList> *rows) const {
   SmallVector<unsigned> slack, order;
   for (const Node<Facts> &node : cfg.nodes)
     slack.append(actions.size(), node.insertionCost);
@@ -217,6 +227,8 @@ std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
     result.lowerBound += charge;
     if (cut->size() > 1)
       order.push_back(site);
+    if (rows)
+      rows->push_back(std::move(*cut));
   }
   if (result.cost == result.lowerBound)
     return result;
@@ -229,6 +241,119 @@ std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
       result.sites.set(site);
   }
   return result;
+}
+
+// Pack (total, multi-warp) into two 64-bit limbs. Each component of any
+// placement fits in one limb (both site count and site cost are unsigned).
+// Charging a row can borrow from the high limb when a more expensive action
+// has lower multi-warp cost. The packed residual stays nonnegative.
+using Score = std::pair<uint64_t, uint64_t>;
+
+void addScore(Score &a, Score b) {
+  a.first += b.first + (UINT64_MAX - a.second < b.second);
+  a.second += b.second;
+}
+
+void subtractScore(Score &a, Score b) {
+  a.first -= b.first + (a.second < b.second);
+  a.second -= b.second;
+}
+
+// One binary variable per site. Every uncovered path gives a valid covering
+// inequality: at least one site on the witness must be selected. For an ordered
+// handoff this splits the path at its last rendezvous: any feasible placement
+// has a wait up to that point or a rendezvous after it, even if it moves both.
+// Keep these inequalities across branches and separate only when all are met.
+template <typename Facts>
+void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
+                              SmallVectorImpl<SiteList> &rows) const {
+  Score upper = score(best);
+  if (upper == Score{best.lowerBound, 0})
+    return;
+  SmallVector<Score> costs, slack;
+  costs.reserve(best.sites.size());
+  for (const Node<Facts> &node : cfg.nodes)
+    for (SyncKind action : actions)
+      costs.emplace_back(node.insertionCost, regionCost(node, action));
+  llvm::BitVector selected(costs.size()), excluded(costs.size());
+
+  auto visit = [&](auto &&self, Score paid, ArrayRef<Demand> pending) -> void {
+    if (paid >= upper)
+      return;
+
+    // Charge each uncovered row against the remaining site scores to bound
+    // the cost of any completion.
+    Score bound = paid;
+    slack = costs;
+    // A completion choosing id must pay its uncharged cost on top of the
+    // current bound, even if it covers several of the charged rows.
+    auto canImprove = [&](unsigned id) {
+      Score lower = bound;
+      addScore(lower, slack[id]);
+      return lower < upper;
+    };
+    SiteList branch, available;
+    auto bestRank = std::tuple(true, true, std::numeric_limits<size_t>::max());
+    for (const auto &row : rows) {
+      if (llvm::any_of(row, [&](unsigned id) { return selected.test(id); }))
+        continue;
+      Score charge{UINT64_MAX, UINT64_MAX};
+      available.clear();
+      for (unsigned id : row) {
+        if (excluded.test(id))
+          continue;
+        available.push_back(id);
+        charge = std::min(charge, slack[id]);
+      }
+      if (available.empty())
+        return;
+      addScore(bound, charge);
+      if (bound >= upper)
+        return;
+      for (unsigned id : available)
+        subtractScore(slack[id], charge);
+      llvm::erase_if(available, [&](unsigned id) { return !canImprove(id); });
+      if (available.empty())
+        return;
+      // A zero charge means an earlier row already paid for a site here.
+      // Take forced sites first, then decide which sites to share.
+      auto rank = std::tuple(available.size() != 1, charge != Score{},
+                             available.size());
+      if (rank < bestRank) {
+        bestRank = rank;
+        branch.swap(available);
+      }
+    }
+
+    if (branch.empty()) {
+      auto cut = search(selected, pending);
+      if (!cut) {
+        upper = paid;
+        best.sites = selected;
+        best.cost = paid.first;
+        return;
+      }
+      for (unsigned id : *cut)
+        if (!excluded.test(id) && canImprove(id))
+          branch.push_back(id);
+      rows.push_back(std::move(*cut));
+    }
+
+    // Partition the remaining placements by their first selected site in
+    // this row. Each child fixes that site to one and earlier sites to zero.
+    for (unsigned id : branch) {
+      selected.set(id);
+      Score child = paid;
+      addScore(child, costs[id]);
+      self(self, child, pending);
+      selected.reset(id);
+      excluded.set(id);
+    }
+    for (unsigned id : branch)
+      excluded.reset(id);
+  };
+  visit(visit, {}, required);
+  best.lowerBound = best.cost;
 }
 
 } // namespace
@@ -246,13 +371,16 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
   if (!best)
     return best;
   auto bestScore = solver.score(*best);
+  // A tight total bound and zero region cost certify both objectives.
   if (best->cost == best->lowerBound && bestScore.second == 0)
     return best;
-  auto other = solver.choose(required, true);
+  SmallVector<SiteList> rows;
+  auto other = solver.choose(required, true, &rows);
   assert(other && "changing ties cannot change feasibility");
   if (solver.score(*other) < bestScore)
     best.swap(other);
   best->lowerBound = std::max(best->lowerBound, other->lowerBound);
+  solver.refine(required, *best, rows);
   return best;
 }
 
