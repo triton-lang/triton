@@ -123,7 +123,7 @@ def test_max_occupancy_launch(max_occupancy, num_warps, num_ctas, device, monkey
     original_launch = launcher.launch
 
     def launch(*args):
-        shared_sizes.append(args[7][2])
+        shared_sizes.append(args[8][2])
         return original_launch(*args)
 
     monkeypatch.setattr(launcher, "launch", launch)
