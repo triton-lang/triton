@@ -24,39 +24,11 @@ void addDemand(MembarDemands &demands, ArrivalMode mode, Demand demand) {
   demands.required.push_back(demand);
 }
 
-bool tmemConflicts(ArrayRef<TMemAccess> before, ArrayRef<TMemAccess> after) {
-  for (const TMemAccess &a : before)
-    for (const TMemAccess &b : after)
-      if ((a.isWrite || b.isWrite) && mayOverlap(a.footprint, b.footprint))
-        return true;
-  return false;
-}
-
-std::optional<Path> tmemNeed(const Node<OpModel> &producer,
-                             const Node<OpModel> &consumer, TMemModel &tmem) {
-  bool needsWait =
-      *producer.effects.tmemProducerNeed != SyncKind::RegionBarrier;
-  auto boundary = consumer.effects.boundary;
-  Path ordered = needsWait ? Path::WaitThenOrder : Path::Any;
-  // A scalar publication must observe all issuing warps' completions.
-  if (boundary == Boundary::Publication && !producer.effects.privateTMem)
-    return ordered;
-  // A completion wait orders same-warp RAW, WAR, and WAW dependencies.
-  if (tmemConflicts(producer.effects.tmemAccesses,
-                    consumer.effects.tmemAccesses))
-    return tmem.isSameWarp(producer.op, consumer.op) ? Path::Any : ordered;
-  if (needsWait &&
-      (boundary == Boundary::WaitAll || boundary == Boundary::KernelReturn))
-    return Path::Any;
-  return std::nullopt;
-}
-
 } // namespace
 
 MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
                               Allocation &allocation,
-                              const MembarFilterFn &sharedFilter,
-                              TMemModel *tmem) {
+                              const MembarFilterFn &sharedFilter) {
   // Skip thread-only producers when no operation can observe them.
   unsigned allJoins = 0;
   for (const auto &node : cfg.nodes)
@@ -102,14 +74,19 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
           });
     }
 
-    if (auto need = out.tmemProducerNeed)
+    if (auto need = out.tensor.firstAction())
       walkEdges(
           cfg, producer, 1,
           [&](unsigned sink, unsigned state, bool) {
-            const auto &consumer = cfg.nodes[sink];
-            if (auto path = tmemNeed(producer, consumer, *tmem))
-              addDemand(demands, consumer.effects.arrivalMode,
-                        {source, sink, *need, *path});
+            const auto &in = cfg.nodes[sink].effects;
+            auto scope = out.tensor.observe(in.tensor);
+            if (scope != TMemData::Scope::None) {
+              Demand demand{source, sink, *need};
+              if (scope == TMemData::Scope::Region &&
+                  *need != SyncKind::RegionBarrier)
+                demand.path = Path::WaitThenOrder;
+              addDemand(demands, in.arrivalMode, demand);
+            }
             return std::optional(state);
           },
           stopAt(*need));

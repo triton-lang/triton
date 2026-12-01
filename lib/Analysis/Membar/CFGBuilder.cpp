@@ -122,8 +122,8 @@ void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
     Node<Facts> nested{.op = op};
     describe(nested);
     node.effects.shared.merge(nested.effects.shared);
-    if (nested.effects.boundary == Boundary::Publication)
-      node.effects.boundary = Boundary::Publication;
+    if (nested.effects.tensor.boundary == TMemData::Boundary::WaitNonLocal)
+      node.effects.tensor.boundary = TMemData::Boundary::WaitNonLocal;
   });
 }
 
@@ -134,7 +134,7 @@ void MembarModel::describe(Node<Facts> &node) {
   auto function = op->getParentOfType<FunctionOpInterface>();
   if (isa<triton::ReturnOp>(op)) {
     if (isKernel(function)) {
-      effects.boundary = Boundary::KernelReturn;
+      effects.tensor.boundary = TMemData::Boundary::WaitAll;
       // A kernel return has no subsequent CTA-local consumer. Only full
       // completions need a SHMEM rendezvous at exit.
       effects.shared.threads.joins = ThreadEffects::FullCompletion;
@@ -153,7 +153,7 @@ void MembarModel::describe(Node<Facts> &node) {
       barrier && barrier.isPerWarp())
     effects.arrivalMode = ArrivalMode::PerWarp;
   if (tmem)
-    tmem->describe(op, effects, fixed, accesses);
+    effects.tensor = tmem->describe(op, fixed, accesses);
 }
 
 template <typename Model>

@@ -67,8 +67,7 @@ void coalesceDemands(SmallVectorImpl<Demand> &demands);
 
 MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
                               Allocation &allocation,
-                              const MembarFilterFn &sharedFilter,
-                              TMemModel *tmem);
+                              const MembarFilterFn &sharedFilter);
 
 } // namespace mlir::triton::membar
 

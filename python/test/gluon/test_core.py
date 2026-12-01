@@ -3725,7 +3725,7 @@ def test_tmem_store_before_scalar_atomic(device, fresh_knobs, sem, peer_offset):
     torch.testing.assert_close(out, data + int(peer_offset is not None))
     torch.testing.assert_close(flags, torch.ones_like(flags))
 
-    # The worker can observe columns 0–1. Private stores can wait at the
+    # The worker can observe columns 0–1. Region-local stores can wait at the
     # join after the guarded atomic, just before the TMEM load.
     ptx = compiled.asm["ptx"]
     atomic = ptx.index(f".{sem}.cta.global.add")

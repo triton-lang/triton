@@ -329,20 +329,21 @@ static uint8_t joinedCompletions(Operation *op) {
   auto effects = getEffectsRecursively(op);
   if (!effects)
     return ThreadEffects::Completions;
-  // Shared- and tensor-memory lifetime markers do not access payload.
-  if (llvm::all_of(*effects, [](const auto &effect) {
-        return isa<triton::gpu::SharedMemory, ttng::TensorMemory>(
-                   effect.getResource()) &&
-               isa<MemoryEffects::Allocate, MemoryEffects::Free>(
-                   effect.getEffect());
-      }))
-    return 0;
-  if (llvm::all_of(*effects, [](const auto &effect) {
-        return isa<MemoryEffects::Read>(effect.getEffect()) &&
-               isa<triton::GlobalMemory>(effect.getResource());
-      }))
-    return ThreadEffects::FullCompletion;
-  return ThreadEffects::Completions;
+  uint8_t joins = 0;
+  for (const auto &effect : *effects) {
+    auto *resource = effect.getResource();
+    // Lifetime markers do not access payload.
+    // TMEM transfers have their own completion and publication protocol.
+    if (isa<ttng::TensorMemory>(resource) ||
+        isa<MemoryEffects::Allocate, MemoryEffects::Free>(effect.getEffect()))
+      continue;
+    // A global write can overwrite the source of an asynchronous copy.
+    if (!isa<triton::GlobalMemory>(resource) ||
+        !isa<MemoryEffects::Read>(effect.getEffect()))
+      return ThreadEffects::Completions;
+    joins = ThreadEffects::FullCompletion;
+  }
+  return joins;
 }
 
 // Waits and fences leave work to publish without joining earlier completions.
