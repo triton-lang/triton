@@ -14,6 +14,8 @@ namespace ttng = mlir::triton::nvidia_gpu;
 
 bool isCrossCTALoadStore(ttg::MemDescType memDescTy, RankedTensorType regTy,
                          bool isStore) {
+  if (ttg::getNumCTAs(memDescTy.getEncoding()) == 1)
+    return false;
   auto kRegister = StringAttr::get(memDescTy.getContext(), "register");
   auto kBlock = StringAttr::get(memDescTy.getContext(), "block");
   LinearLayout regLayout =

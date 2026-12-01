@@ -45,7 +45,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   tt.func @single_warp_histogram_before_shared_load(%input: tensor<64xi32, #writer>) -> (tensor<2xi32, #writer>, tensor<64xi32, #reader>) {
     // CHECK: ttg.local_alloc
     // CHECK-NEXT: {{.*}} = tt.histogram
-    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttg.barrier warp local
     // CHECK-NEXT: {{.*}} = ttg.local_load
     %mem = ttg.local_alloc %input : (tensor<64xi32, #writer>) -> !ttg.memdesc<64xi32, #shared, #smem>
     %hist = tt.histogram %input : tensor<64xi32, #writer> -> tensor<2xi32, #writer>
@@ -1360,5 +1360,80 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
       tt.store %right_out, %value : tensor<128x!tt.ptr<i32>, #right>
     }
     tt.return
+  }
+}
+
+// -----
+
+#linear = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#lanes = #ttg.linear<{register = [], lane = [[2], [1], [4], [8], [16]], warp = [[32], [64]], block = []}>
+#warps = #ttg.linear<{register = [], lane = [[1], [2], [4], [8], [16]], warp = [[64], [32]], block = []}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!mem = !ttg.memdesc<128xi64, #shared, #ttg.shared_memory, mutable>
+!tile = tensor<128xi64, #linear>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+  // A loop backedge reuses the same bytes in each warp.
+  // CHECK-LABEL: @shared_store_loop
+  // CHECK: ttg.barrier warp local
+  // CHECK-NEXT: ttg.local_store
+  tt.func @shared_store_loop(%values: !tile, %n: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %slot = ttg.local_alloc : () -> !mem
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      ttg.local_store %values, %slot : !tile -> !mem
+    }
+    tt.return
+  }
+
+  // CHECK-LABEL: @shared_permute_lanes
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  tt.func @shared_permute_lanes(%values: !tile) -> tensor<128xi64, #lanes> {
+    %slot = ttg.local_alloc %values : (!tile) -> !mem
+    %v = ttg.local_load %slot : !mem -> tensor<128xi64, #lanes>
+    tt.return %v : tensor<128xi64, #lanes>
+  }
+
+  // The second load needs region order for the original store.
+  // CHECK-LABEL: @shared_permute_warps_after_lanes
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  tt.func @shared_permute_warps_after_lanes(%values: !tile) -> (tensor<128xi64, #lanes>, tensor<128xi64, #warps>) {
+    %slot = ttg.local_alloc %values : (!tile) -> !mem
+    %x = ttg.local_load %slot : !mem -> tensor<128xi64, #lanes>
+    %y = ttg.local_load %slot : !mem -> tensor<128xi64, #warps>
+    tt.return %x, %y : tensor<128xi64, #lanes>, tensor<128xi64, #warps>
+  }
+
+  // Warp one of the low view writes the same bytes as warp zero of the high view.
+  // CHECK-LABEL: @shared_shifted_origins
+  // CHECK: ttg.local_store
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_store
+  tt.func @shared_shifted_origins(%values: !tile) {
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable>
+    %lo = ttg.memdesc_subslice %buf [0, 0] : !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable> -> !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32>
+    %hi = ttg.memdesc_subslice %buf [1, 0] : !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable> -> !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32>
+    %first = ttg.memdesc_reinterpret %lo : !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32> -> !mem
+    %second = ttg.memdesc_reinterpret %hi : !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32> -> !mem
+    ttg.local_store %values, %first : !tile -> !mem
+    ttg.local_store %values, %second : !tile -> !mem
+    tt.return
+  }
+
+  // All four warps access the same 32 elements.
+  // CHECK-LABEL: @shared_replicated_warp
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  tt.func @shared_replicated_warp(%values: tensor<32xi64, #linear>) -> tensor<32xi64, #linear> {
+    %slot = ttg.local_alloc %values : (tensor<32xi64, #linear>) -> !ttg.memdesc<32xi64, #shared, #ttg.shared_memory, mutable>
+    %v = ttg.local_load %slot : !ttg.memdesc<32xi64, #shared, #ttg.shared_memory, mutable> -> tensor<32xi64, #linear>
+    tt.return %v : tensor<32xi64, #linear>
   }
 }

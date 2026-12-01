@@ -17,6 +17,7 @@
 //     │       ├── exit               Kind          Exposed to later ops
 //     │       │                                    None | Read | Write
 //     │       ├── isMBarrier         bool          Mbarrier protocol access
+//     │       ├── warpLayout         const SMemWarpLayout*  Warp per element
 //     │       ├── issuer             Operation*    Op that issued this access
 //     │       ├── footprint          const BufferRegionFootprint*
 //     │       │                      Possible bytes and CTAs, including padding
@@ -39,9 +40,12 @@
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferIndexAnalysis.h"
 #include "triton/Analysis/BufferRegion.h"
+#include "triton/Tools/LinearLayout.h"
 #include <compare>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <tuple>
 
 namespace mlir {
 
@@ -97,6 +101,11 @@ struct FixedSync;
 
 enum class Conflict { None, AfterRebind, Always };
 
+struct SMemWarpLayout {
+  Type descriptor;
+  LinearLayout elementToWarp;
+};
+
 struct SMemAccess {
   // A write subsumes a read of the same bytes for hazard detection.
   enum Kind : uint8_t { None, Read, Write };
@@ -108,6 +117,8 @@ struct SMemAccess {
   bool exitCrossCTA = false;
   // A transfer can signal a counter and access a separate payload.
   bool isMBarrier = false;
+  // A synchronous access can have a unique issuing warp for each element.
+  const SMemWarpLayout *warpLayout = nullptr;
   // Only the backend barrier filter should inspect this operation.
   Operation *issuer = nullptr;
   // The footprint covers every possible origin across loop iterations,
@@ -121,6 +132,7 @@ struct SMemAccess {
   // The caller supplies physical storage in its own coordinate system.
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
                                    RelativeAddress relative);
+  bool sameWarp(const SMemAccess &sink) const;
   bool hasStorageHazard(const SMemAccess &sink, AllocationOrigin origin,
                         Operation *sourceAllocation = nullptr) const;
   Conflict conflict(const SMemAccess &sink, const MembarFilterFn &filter,
@@ -142,8 +154,6 @@ struct SMemData {
   const BufferRegionFootprint *shadowCounter = nullptr;
 
   void merge(const SMemData &other);
-  Conflict conflict(const SMemData &sink, const MembarFilterFn &filter,
-                    Allocation &allocation) const;
   bool operator==(const SMemData &) const = default;
 };
 
@@ -169,6 +179,8 @@ public:
   }
 
 private:
+  const SMemWarpLayout *getWarpLayout(Operation *op,
+                                      const MemoryAccess &access);
   bool isRegionLocal(Value value);
   bool mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses);
   ThreadEffects getThreadEffects(Operation *op, bool hasScratch,
@@ -184,6 +196,8 @@ private:
   BufferIndexAnalysis bufferIndexAnalysis;
   // A counter confined to this region cannot advance a peer's phase.
   DenseMap<Value, bool> regionLocalAllocations;
+  DenseMap<std::tuple<Type, Type, RW>, std::unique_ptr<SMemWarpLayout>>
+      warpLayouts;
 };
 
 } // namespace triton::membar

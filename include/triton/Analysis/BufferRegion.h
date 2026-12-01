@@ -162,13 +162,22 @@ struct BufferRegionView {
                               uint32_t newAllocationFrame) const;
 
 private:
+  auto origin() const {
+    return std::tie(storageBase, affineOffset, affinePartitionOffset,
+                    affineCTAOffset, partitionBases);
+  }
+
   auto key() const {
-    return std::tie(allocationFrame, region, storageBase, affineOffset,
-                    affinePartitionOffset, affineCTAOffset, partitionBases,
-                    allocation);
+    return std::tuple_cat(std::tie(allocationFrame, region), origin(),
+                          std::tie(allocation));
   }
 
 public:
+  // In a common frame, equal origins apply the same translation to a layout.
+  bool hasSameOrigin(const BufferRegionView &other) const {
+    return origin() == other.origin();
+  }
+
   bool operator==(const BufferRegionView &other) const {
     if (cachedHash && other.cachedHash && cachedHash != other.cachedHash)
       return false;

@@ -52,6 +52,8 @@ constexpr static char AttrNumCTAsName[] = "ttg.num-ctas";
 constexpr static char AttrTargetName[] = "ttg.target";
 constexpr static char AttrNumThreadsPerWarp[] = "ttg.threads-per-warp";
 
+bool isCudaTarget(Operation *op);
+
 // Find the contextual number of warps on which this operation is executed.
 int lookupNumWarps(Operation *op);
 int lookupNumWarps(Region *region);
@@ -96,6 +98,15 @@ using LinearEncodingCache = Cache<CacheKey, LinearEncodingAttr>;
 #include "triton/Dialect/TritonGPU/IR/Ops.h.inc"
 
 namespace mlir::triton::gpu {
+// Synchronous transfers preserve the logical coordinates between registers
+// and the descriptor. An allocation without an initializer has no tensor.
+struct LocalLoadStore {
+  TypedValue<MemDescType> buffer;
+  TypedValue<RankedTensorType> tensor;
+  bool isStore;
+};
+std::optional<LocalLoadStore> getLocalLoadStore(Operation *op);
+
 struct SharedMemory : public SideEffects::Resource::Base<SharedMemory> {
   StringRef getName() const final { return "<SharedMemory>"; }
   SideEffects::Resource *getParent() const override { return nullptr; }

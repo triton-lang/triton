@@ -4580,6 +4580,12 @@ std::optional<int> triton::gpu::maybeLookupNumWarps(Operation *op) {
   return {};
 }
 
+bool triton::gpu::isCudaTarget(Operation *op) {
+  auto target = op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>(
+      AttrTargetName);
+  return target && target.getValue().starts_with("cuda:");
+}
+
 int triton::gpu::lookupNumWarps(Operation *op) {
   std::optional<int> numWarps = maybeLookupNumWarps(op);
   if (!numWarps) {

@@ -45,18 +45,50 @@ void SMemData::merge(const SMemData &other) {
   threads.merge(other.threads);
 }
 
-Conflict SMemData::conflict(const SMemData &sink, const MembarFilterFn &filter,
-                            Allocation &allocation) const {
-  auto result = Conflict::None;
-  for (const SMemAccess &before : accesses)
-    for (const SMemAccess &after : sink.accesses) {
-      auto pair = before.conflict(after, filter, allocation);
-      if (pair == Conflict::Always)
-        return pair;
-      if (pair == Conflict::AfterRebind)
-        result = pair;
+bool SMemAccess::sameWarp(const SMemAccess &sink) const {
+  if (!warpLayout || !sink.warpLayout ||
+      warpLayout->descriptor != sink.warpLayout->descriptor ||
+      warpLayout->elementToWarp != sink.warpLayout->elementToWarp)
+    return false;
+  if (!footprint || !sink.footprint || footprint->regionInfo.views.empty() ||
+      sink.footprint->regionInfo.views.empty())
+    return false;
+  // Equal descriptor layouts and origins map each common byte to the same
+  // logical element, even when a loop or call rebinds the descriptor.
+  for (const auto &a : footprint->regionInfo.views)
+    for (const auto &b : sink.footprint->regionInfo.views) {
+      if (!a.allocationFrame || a.allocationFrame != b.allocationFrame)
+        return false;
+      if (!a.hasSameOrigin(b) && a.region.intersects(b.region))
+        return false;
     }
-  return result;
+  return true;
+}
+
+const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op,
+                                               const MemoryAccess &access) {
+  auto transfer = gpu::getLocalLoadStore(op);
+  if (!transfer || transfer->buffer != access.value || !transfer->tensor)
+    return nullptr;
+  auto regTy = transfer->tensor.getType();
+  auto memTy = transfer->buffer.getType();
+  auto [it, inserted] = warpLayouts.try_emplace(
+      {regTy, memTy, transfer->isStore ? RW::Write : RW::Read});
+  if (!inserted)
+    return it->second.get();
+  if (!gpu::isCudaTarget(op) || !regTy.getEncoding() ||
+      getIntOrFloatOrPtrBitWidth(regTy.getElementType()) % 8 != 0 ||
+      ttng::isCrossCTALoadStore(memTy, regTy, transfer->isStore))
+    return nullptr;
+  auto offset = StringAttr::get(op->getContext(), "offset");
+  if (gpu::toLinearLayoutIgnoringPadding(memTy).getFreeVariableMasks().lookup(
+          offset))
+    return nullptr;
+  // Matrix instructions only permute within a warp.
+  auto owners = getWarpOwners(gpu::toLinearLayout(regTy));
+  if (owners)
+    it->second = std::make_unique<SMemWarpLayout>(memTy, std::move(*owners));
+  return it->second.get();
 }
 
 SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
@@ -440,6 +472,8 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
       access.exitCrossCTA = access.entryCrossCTA || paired;
       if (access.isMBarrier && !isRegionLocal(effect.value))
         data.threads.joins |= ThreadEffects::PeerInit;
+    } else {
+      access.warpLayout = getWarpLayout(op, effect);
     }
     data.accesses.push_back(access);
   }
