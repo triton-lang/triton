@@ -158,7 +158,6 @@ private:
   std::map<Operation *, SMemModel> models;
   BufferRegionAnalysis &regions;
   TMemModel *tmem;
-  bool cluster;
 };
 
 template <typename Model> class MembarCFGBuilder {

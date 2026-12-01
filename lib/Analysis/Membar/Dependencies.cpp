@@ -171,7 +171,7 @@ void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
             if (!trackWait)
               return std::nullopt;
             // An ambiguous destination can leave this allocation live.
-            if (frame && other.footprint) {
+            if (other.footprint) {
               const auto &views = other.footprint->regionInfo.views;
               if (views.size() == 1 && views.begin()->allocationFrame == frame)
                 return std::nullopt;

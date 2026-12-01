@@ -110,7 +110,7 @@ static Block *getThreadGuardThenBlock(Operation *op) {
 MembarModel::MembarModel(ModuleAllocation &allocation,
                          BufferRegionAnalysis &regions, SMemModel::Mode mode,
                          TMemModel *tmem)
-    : regions(regions), tmem(tmem), cluster(mode == SMemModel::Mode::Cluster) {
+    : regions(regions), tmem(tmem) {
   // Graph accesses borrow index expressions from the issuing function.
   for (auto function : allocation.getModuleOp().getOps<FunctionOpInterface>())
     models.try_emplace(function, *allocation.getFuncData(function), regions,
@@ -123,9 +123,6 @@ MembarModel::getIndices(FunctionOpInterface function) {
 }
 
 void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
-  // Distributed scratch handoffs occur outside the guarded block.
-  if (cluster)
-    return;
   // Join pending waits before lanes split. Synchronization inside the
   // guarded block cannot order the whole group.
   block.walk([&](Operation *op) {
@@ -160,11 +157,8 @@ void MembarModel::describe(Node<Facts> &node) {
   // Express every possible allocation origin in kernel coordinates.
   for (auto &access : effects.shared.accesses)
     access.footprint = regions.getKernelFootprint(access.footprint);
-  if (cluster) {
-    effects.shared.shadowCounter =
-        regions.getKernelFootprint(effects.shared.shadowCounter);
-    return;
-  }
+  effects.shared.shadowCounter =
+      regions.getKernelFootprint(effects.shared.shadowCounter);
   // Retain the notification mode even in synchronization-only placement.
   if (auto barrier = dyn_cast<ttg::MBarrierOpInterface>(op);
       barrier && barrier.isPerWarp())
