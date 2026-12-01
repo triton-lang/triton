@@ -156,7 +156,8 @@ class DependenciesFinder(ast.NodeVisitor):
 
     def visit_Name(self, node):
         if type(node.ctx) is ast.Store:
-            return node.id
+            self.local_names.add(node.id)
+            return None
 
         if node.id in self.local_names:
             # The global name is hidden by the local name.
@@ -232,44 +233,6 @@ class DependenciesFinder(ast.NodeVisitor):
             self.visit(node.kwarg)
 
         visit_defaults(node.defaults)
-
-    def visitAssnTarget(self, node):
-        # Target is either a single string, or a (possibly nested) list of strings if the assign target is a tuple.
-        target = self.visit(node)
-
-        def _add(t):
-            if isinstance(t, list):
-                for sub in t:
-                    _add(sub)
-            else:
-                self.local_names.add(t)
-
-        _add(target)
-
-    def visit_Assign(self, node):
-        if len(node.targets) != 1:
-            # TODO(jlebar): I don't actually know how to hit this.  You don't
-            # get it from `a, b = ...` -- in that case, node.targets is a single
-            # Tuple, and in fact we *do* need to handle that case if we want
-            # existing code to work.
-            raise TypeError("Simultaneous multiple assignment is not supported.")
-
-        self.visitAssnTarget(node.targets[0])
-
-        # This will re-visit the target, but that's OK.
-        self.generic_visit(node)
-
-    def visit_AnnAssign(self, node):
-        self.visitAssnTarget(node.target)
-
-        # This will re-visit the target, but that's OK.
-        self.generic_visit(node)
-
-    def visit_For(self, node):
-        self.visitAssnTarget(node.target)
-
-        # This will re-visit the target, but that's fine.
-        self.generic_visit(node)
 
 
 # -----------------------------------------------------------------------------
