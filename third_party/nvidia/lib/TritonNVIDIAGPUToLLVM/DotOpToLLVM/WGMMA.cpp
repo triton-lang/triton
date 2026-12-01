@@ -350,15 +350,8 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
         // If we need accumulate separately to have higher precision, insert
         // adds.
         if (requireAddAccumulator) {
-          if (d) {
-            // The scalar add reads the asynchronous MMA result.
-            NVVM::WgmmaGroupSyncAlignedOp::create(rewriter, loc);
-            partialAcc = triton::nvgpu::WGMMAWaitGroupOp::create(
-                rewriter, loc, partialAcc, /*pendings=*/0);
-            d = faddAccumulate(rewriter, loc, d, partialAcc, useInitialAcc);
-          } else {
-            d = partialAcc;
-          }
+          d = d ? faddAccumulate(rewriter, loc, d, partialAcc, useInitialAcc)
+                : partialAcc;
           useInitialAcc = Value();
           numLowPrecisionAcc = 0;
           partialAcc = Value();
