@@ -1665,6 +1665,21 @@ class TritonSemantic(Generic[TensorTy]):
         return self.make_tensor(
             self.builder.create_dot(lhs.handle, rhs.handle, acc_handle, input_precision, max_num_imprecise_acc), ret_ty)
 
+    def sparse_dot(self, a: TensorTy, b: TensorTy, sparsity_metadata: TensorTy, acc: TensorTy | None,
+                   out_dtype: tl.dtype | None) -> TensorTy:
+        assert sparsity_metadata.dtype in (tl.int32, tl.uint32), \
+            f"sparsity_metadata must be int32 or uint32, got {sparsity_metadata.dtype}"
+        if out_dtype is None:
+            out_dtype = tl.float32 if acc is None else acc.dtype
+        assert out_dtype in (tl.float16, tl.float32), "sparse_dot out_dtype must be float16 or float32"
+        assert a.dtype != tl.bfloat16 or out_dtype == tl.float32, "BF16 sparse_dot requires float32 output"
+        if acc is None:
+            acc = self.full([a.type.shape[0], b.type.shape[1]], 0, out_dtype)
+        else:
+            assert acc.dtype == out_dtype, f"expected accumulator dtype {out_dtype}, got {acc.dtype}"
+        handle = self.builder.create_sparse_dot(a.handle, b.handle, acc.handle, sparsity_metadata.handle)
+        return self.make_tensor(handle, acc.type)
+
     def _str_to_fp_type(self, float_format: str):
         ty_enum = getattr(ir.ScaleDotElemTypeTY, float_format.upper(), None)
         if ty_enum is None:

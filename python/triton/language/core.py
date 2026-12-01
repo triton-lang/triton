@@ -2364,17 +2364,16 @@ def sparse_dot(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None
     acc = _unwrap_if_constexpr(acc)
     assert len(a.shape) == len(b.shape) == 2, "sparse_dot requires two matrices"
     assert 2 * a.shape[1] == b.shape[0], "compressed A must store half as many K values as B"
-    out_dtype = _unwrap_if_constexpr(out_dtype)
-    if out_dtype is None:
-        out_dtype = float32 if acc is None else acc.dtype
-    assert out_dtype in (float16, float32), "sparse_dot out_dtype must be float16 or float32"
-    assert a.dtype != bfloat16 or out_dtype == float32, "BF16 sparse_dot requires float32 output"
-    if acc is None:
-        acc = _semantic.full([a.type.shape[0], b.type.shape[1]], 0, out_dtype)
-    else:
-        assert acc.dtype == out_dtype, f"expected accumulator dtype {out_dtype}, got {acc.dtype}"
-    handle = _semantic.builder.create_sparse_dot(a.handle, b.handle, acc.handle, sparsity_metadata.handle)
-    return tensor(handle, acc.type)
+    m = a.type.shape[0]
+    k, n = b.type.shape
+    if acc is not None:
+        acc_shape = _unwrap_shape(acc.shape)
+        assert acc_shape == [m, n], f"expected accumulator shape {[m, n]}, got {acc_shape}"
+    metadata_shape = _unwrap_shape(sparsity_metadata.shape)
+    assert len(metadata_shape) == 2, f"sparsity_metadata must be 2D, got shape {metadata_shape}"
+    expected_shape = [m, k // 32]
+    assert metadata_shape == expected_shape, f"expected sparsity_metadata shape {expected_shape}, got {metadata_shape}"
+    return _semantic.sparse_dot(a, b, sparsity_metadata, acc, _unwrap_if_constexpr(out_dtype))
 
 
 @builtin

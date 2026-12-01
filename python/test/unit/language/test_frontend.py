@@ -2180,6 +2180,32 @@ def test_sparse_dot_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
         run_parser(kernel, args=(dtype, acc_dtype, out_dtype))
 
 
+@pytest.mark.parametrize("acc_shape,metadata_shape,metadata_dtype,error", [
+    ((128, 16), (128, 1), tl.int32, "expected accumulator shape [128, 32], got [128, 16]"),
+    ((128, 32), (128, ), tl.int32, "sparsity_metadata must be 2D"),
+    ((128, 32), (64, 1), tl.int32, "expected sparsity_metadata shape [128, 1], got [64, 1]"),
+    ((128, 32), (128, 2), tl.int32, "expected sparsity_metadata shape [128, 1], got [128, 2]"),
+    ((128, 32), (128, 1), tl.float32, "sparsity_metadata must be int32 or uint32"),
+    ((128, 32), (128, 1), tl.uint32, None),
+])
+def test_sparse_dot_operands(acc_shape, metadata_shape, metadata_dtype, error):
+
+    @triton.jit
+    def kernel(ACC_SHAPE: tl.constexpr, META_SHAPE: tl.constexpr, META_DTYPE: tl.constexpr):
+        a = tl.full([128, 16], 1, tl.float16)
+        b = tl.full([32, 32], 1, tl.float16)
+        e = tl.full(META_SHAPE, 0x44444444, META_DTYPE)
+        c = tl.zeros(ACC_SHAPE, tl.float32)
+        tl.sparse_dot(a, b, e, c)
+
+    args = (acc_shape, metadata_shape, metadata_dtype)
+    if error is None:
+        assert run_parser(kernel, args=args).verify()
+    else:
+        with pytest.raises(CompilationError, match=re.escape(error)):
+            run_parser(kernel, args=args)
+
+
 # ===-----------------------------------------------------------------------===#
 # Loop-carried variable lowering
 # ===-----------------------------------------------------------------------===#
