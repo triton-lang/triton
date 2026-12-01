@@ -1667,7 +1667,7 @@ class TritonSemantic(Generic[TensorTy]):
 
     def _check_sparsity_metadata(self, metadata, expected):
         if getattr(self.builder.options, "arch", None) not in ("sm100", "sm103"):
-            raise NotImplementedError("sparse dot requires Blackwell SM100 or SM103")
+            raise NotImplementedError("sparse dot is not implemented for this target")
         shape = tl._unwrap_shape(metadata.shape)
         assert len(shape) == 2, f"sparsity_metadata must be 2D, got shape {shape}"
         assert shape == expected, f"expected sparsity_metadata shape {expected}, got {shape}"

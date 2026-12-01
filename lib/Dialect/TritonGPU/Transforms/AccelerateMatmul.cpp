@@ -776,7 +776,8 @@ static LogicalResult lowerSparseDot(DotTy op, int capability) {
   int warps = lookupNumWarps(op);
   auto cga = getCGALayout(resultTy.getEncoding());
   if (capability != 100 && capability != 103)
-    return op.emitOpError("sparse dot requires SM100 or SM103");
+    return op.emitOpError(
+        "sparse dot is not implemented for this NVIDIA target");
   unsigned elementBitWidth = op.getA().getType().getElementTypeBitWidth();
   if (getNumCTAs(resultTy.getEncoding()) != 1)
     return op.emitOpError("requires a single CTA");

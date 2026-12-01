@@ -1372,7 +1372,8 @@ static LogicalResult verifySparseTile(MMAv5OpInterface mma, int64_t expectedK) {
   if (module->hasAttr(triton::gpu::AttrTargetName)) {
     auto cc = getNVIDIAComputeCapability(module);
     if (cc != 100 && cc != 103)
-      return mma->emitOpError("sparse MMA requires SM100 or SM103");
+      return mma->emitOpError(
+          "sparse tcgen05 MMA is not implemented for this target");
   }
   auto acc = mma.getAccumulator().getType();
   auto accLayout = dyn_cast<TensorMemoryEncodingAttr>(acc.getEncoding());

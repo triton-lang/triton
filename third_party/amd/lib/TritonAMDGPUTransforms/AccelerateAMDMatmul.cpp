@@ -1704,7 +1704,8 @@ struct TritonAMDGPUAccelerateMatmulPass
     if (getOperation()
             .walk([](Operation *op) {
               if (isa<tt::DotSparseOp, tt::DotSparseScaledOp>(op)) {
-                op->emitOpError("sparse dot requires SM100 or SM103");
+                op->emitOpError(
+                    "sparse dot is not implemented on the AMD backend");
                 return WalkResult::interrupt();
               }
               return WalkResult::advance();
