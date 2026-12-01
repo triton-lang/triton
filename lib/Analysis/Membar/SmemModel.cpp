@@ -43,6 +43,7 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
 void SMemData::merge(const SMemData &other) {
   llvm::append_range(accesses, other.accesses);
   threads.merge(other.threads);
+  mayObserveTMem |= other.mayObserveTMem;
 }
 
 Conflict SMemData::conflict(const SMemData &sink, const MembarFilterFn &filter,
@@ -391,29 +392,53 @@ static void describeClusterEffects(Operation *op, SMemData &data,
   }
 }
 
+// A read can observe completion, including a wait on an mbarrier.
+// Opaque effects can hide both accesses and waits.
+static bool mayObserveTMem(Operation *op) {
+  auto memory = dyn_cast<MemoryEffectOpInterface>(op);
+  if (!memory)
+    return true;
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  memory.getEffects(effects);
+  return llvm::any_of(effects, [](const auto &effect) {
+    return isa<MemoryEffects::Read>(effect.getEffect()) ||
+           (isa<MemoryEffects::Write>(effect.getEffect()) &&
+            isa<ttng::TensorMemory, SideEffects::DefaultResource>(
+                effect.getResource()));
+  });
+}
+
 SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
+  bool cluster = mode == Mode::Cluster;
+  SMemData data;
+  if (cluster && ttng::getModuleTwoCTAs(op) && !isa<ttng::ClusterBarrierOp>(op))
+    data.mayObserveTMem = mayObserveTMem(op);
   // A verified callback has no scratch or payload accesses to publish.
   // TMEM waits order the transfers described by the TMEM model.
   if (isa<triton::MapElementwiseOp, ttng::TMEMWaitOp>(op))
-    return {};
+    return data;
   // The local-memory mask guarantees ordering of local memory accesses.
-  bool cluster = mode == Mode::Cluster;
   if (auto barrier = dyn_cast<triton::gpu::BarrierOp>(op)) {
     if (!cluster && barrier.hasLocal())
       fixed.after = barrier.isWarp() ? warpBarrier : fullBarrier;
-    return {};
+    return data;
   }
 
   bool hasScratch = allocation.getBufferId(op) != Allocation::InvalidBufferId;
-  fixed = cluster ? FixedSync::fromStages(ttng::getClusterBarrierStages(op),
-                                          coverage(SyncKind::ClusterBarrier))
-                  : FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
-                                          fullBarrier);
+  if (cluster) {
+    // Only explicit strong phases drain native TMEM transfers before joining.
+    auto kind = isa<ttng::ClusterBarrierOp>(op) ? SyncKind::ClusterTMemBarrier
+                                                : SyncKind::ClusterBarrier;
+    fixed = FixedSync::fromStages(ttng::getClusterBarrierStages(op),
+                                  coverage(kind));
+  } else {
+    fixed = FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
+                                  fullBarrier);
+  }
   if (mode == Mode::SynchronizationOnly)
     return {};
 
-  SMemData data;
   data.threads = getThreadEffects(op, hasScratch, accesses);
   // Only the lead CTA waits on a paired load. Its peer must rendezvous
   // before reusing even a CTA-local destination.

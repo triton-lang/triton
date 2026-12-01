@@ -138,6 +138,8 @@ struct SMemData {
 
   // Keep even uninitialized local_alloc nodes to detect new lifetimes.
   bool allocates = false;
+  // Can access TMEM or observe completion before paired deallocation.
+  bool mayObserveTMem = false;
   // GSan publishes the matching counter's global shadow.
   const BufferRegionFootprint *shadowCounter = nullptr;
 

@@ -22,7 +22,8 @@ enum class SyncKind {
   CTAProxyFence,
   ClusterProxyFence,
   ClusterBarrier,
-  ClusterFenceMbarInit
+  ClusterFenceMbarInit,
+  ClusterTMemBarrier, // Drain native TMEM transfers before joining the cluster.
 };
 
 constexpr unsigned bit(SyncKind kind) { return 1u << unsigned(kind); }
@@ -33,6 +34,8 @@ constexpr unsigned coverage(SyncKind action) {
     return bit(action) | bit(SyncKind::WarpBarrier);
   case SyncKind::ClusterProxyFence:
     return bit(action) | bit(SyncKind::CTAProxyFence);
+  case SyncKind::ClusterTMemBarrier:
+    return bit(action) | coverage(SyncKind::ClusterBarrier);
   case SyncKind::ClusterBarrier:
     return bit(action) | bit(SyncKind::ClusterFenceMbarInit);
   default:
