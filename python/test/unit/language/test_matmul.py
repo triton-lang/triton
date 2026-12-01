@@ -1903,3 +1903,41 @@ def test_warp_specialized_matmul_auxiliary_output(device, fresh_compilation_knob
     assert "ttg.warp_specialize" in compiled.asm["ttgir"]
     torch.testing.assert_close(c, a @ b, atol=0.01, rtol=0.01)
     torch.testing.assert_close(y, x.float().reshape(128, 16, 64).sum(1), atol=0.001, rtol=0.001)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+                    reason="requires sparse MMA on SM100 or SM103")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("tiles", [1, 4])
+def test_sparse_dot(dtype, tiles, device):
+
+    @triton.jit
+    def kernel(A, B, E, D, tiles, K: tl.constexpr, SINGLE: tl.constexpr):
+        m = tl.arange(0, 128)
+        n = tl.arange(0, 32)
+        ak = tl.arange(0, K // 2)
+        bk = tl.arange(0, K)
+        ek = tl.arange(0, K // 32)
+        acc = tl.full((128, 32), 7., tl.float32)
+        for i in range(tiles):
+            a = tl.load(A + (i * 128 + m[:, None]) * (K // 2) + ak[None, :])
+            b = tl.load(B + (i * K + bk[:, None]) * 32 + n[None, :])
+            e = tl.load(E + (i * 128 + m[:, None]) * (K // 32) + ek[None, :])
+            if SINGLE:
+                acc = tl.sparse_dot(a, b, e)
+            else:
+                acc = tl.sparse_dot(a, b, e, acc)
+        tl.store(D + m[:, None] * 32 + n[None, :], acc)
+
+    k = 32 if dtype in (torch.float16, torch.bfloat16) else 64
+    pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (tiles, 128, k // 4), device=device)]
+    selectors = pairs[..., 0] | (pairs[..., 1] << 2)
+    words = (selectors.reshape(tiles, 128, k // 32, 8) << (4 * torch.arange(8, device=device))).sum(-1).int()
+    a = torch.randint(-3, 4, (tiles, 128, k // 2), device=device).to(dtype)
+    b = torch.randint(-3, 4, (tiles, k, 32), device=device).to(dtype)
+    out = torch.empty((128, 32), device=device)
+    compiled = kernel[(1, )](a, b, words, out, tiles, k, tiles == 1)
+    dense = torch.zeros((tiles, 128, k // 4, 4), device=device).scatter_(-1, pairs, a.float().reshape(pairs.shape))
+    expected = (dense.reshape(tiles, 128, k) @ b.float()).sum(0)
+    torch.testing.assert_close(out, expected if tiles == 1 else expected + 7, rtol=0, atol=0)
+    assert "tcgen05.mma.sp." in compiled.asm["ptx"]

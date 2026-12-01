@@ -3519,10 +3519,8 @@ public:
     // require expanding A with its selectors before this emulation is valid.
     if (getOperation()
             .walk([](Operation *op) {
-              auto wgmma = dyn_cast<ttng::WarpGroupDotOp>(op);
-              auto mma = dyn_cast<ttng::MMAv5OpInterface>(op);
+              auto mma = dyn_cast<ttng::TCGen5MMAOp>(op);
               if (isa<tt::SparseDotOp>(op) ||
-                  (wgmma && wgmma.getSparsityMetadata()) ||
                   (mma && mma.getSparsityMetadata())) {
                 op->emitOpError(
                     "structured sparse MMA is unsupported by fpsan");

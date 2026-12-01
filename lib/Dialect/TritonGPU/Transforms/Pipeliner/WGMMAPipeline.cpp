@@ -329,8 +329,7 @@ std::vector<ttng::WarpGroupDotOp> splitRSDot(ttng::WarpGroupDotOp dotOp) {
   // fine-grained overlapping of the wgmma ops but empirically 2 splits gave the
   // best performance. In future this may be something we want to allow the user
   // to tune.
-  if (dotOp.getSparsityMetadata() ||
-      !isa<RankedTensorType>(dotOp.getA().getType())) {
+  if (!isa<RankedTensorType>(dotOp.getA().getType())) {
     return {dotOp};
   }
 
@@ -367,7 +366,7 @@ std::vector<ttng::WarpGroupDotOp> splitRSDot(ttng::WarpGroupDotOp dotOp) {
   std::vector<ttng::WarpGroupDotOp> dots;
   for (int i = 0; i < numSplits; i++) {
     auto dot = ttng::WarpGroupDotOp::create(
-        builder, loc, dotOp.getType(), lhss[i], rhss[i], C, useC, Value(),
+        builder, loc, dotOp.getType(), lhss[i], rhss[i], C, useC,
         dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc(),
         dotOp.getIsAsync());
     dots.push_back(dot);

@@ -200,8 +200,9 @@ public:
       namedOperands = {{mmav5Op.getA(), "A"},
                        {mmav5Op.getB(), "B"},
                        {mmav5Op.getAccumulator(), "Acc"}};
-      if (Value sparsityMetadata = mmav5Op.getSparsityMetadata())
-        namedOperands.emplace_back(sparsityMetadata, "SparsityMetadata");
+      if (auto mma = dyn_cast<ttng::TCGen5MMAOp>(op))
+        if (Value metadata = mma.getSparsityMetadata())
+          namedOperands.emplace_back(metadata, "SparsityMetadata");
       if (auto mmaScaledOp = dyn_cast<ttng::TCGen5MMAScaledOp>(op)) {
         namedOperands.emplace_back(mmaScaledOp.getAScale(), "AScale");
         namedOperands.emplace_back(mmaScaledOp.getBScale(), "BScale");

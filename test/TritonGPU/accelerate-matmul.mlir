@@ -1587,7 +1587,7 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num
 module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @sparse_fp8_on_ampere(%a: tensor<128x32xf8E4M3FN, #blocked>, %b: tensor<64x32xf8E4M3FN, #blocked>,
                                 %e: tensor<128x2xi32, #blocked>, %c: tensor<128x32xf32, #blocked>) {
-    // expected-error @below {{unsupported sparse MMA format or target}}
+    // expected-error @below {{sparse dot requires SM100 or SM103}}
     %d = tt.sparse_dot %a, %b, %e, %c : tensor<128x32xf8E4M3FN, #blocked>, tensor<64x32xf8E4M3FN, #blocked>, tensor<128x2xi32, #blocked>, tensor<128x32xf32, #blocked>
     tt.return
   }

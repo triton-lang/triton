@@ -103,7 +103,7 @@ bool isFp4Padded(MemDescType operand) {
 }
 
 static int getScaleVecSize(ttng::TCGen5MMAScaledOp op) {
-  int blockK = op.getStoredAK();
+  int blockK = op.getBlockK();
   int64_t scaleCols = op.getAScale().getType().getShape().back();
   assert(blockK % scaleCols == 0);
   return blockK / scaleCols;
@@ -255,7 +255,6 @@ static Value createScaleInstDescriptorFp8(ConversionPatternRewriter &rewriter,
   static_assert(sizeof(TCGen5InstructionDescriptor) == 4,
                 "instruction descriptor size should be 32 bits.");
   TCGen5InstructionDescriptor desc{};
-  desc.sparsity = bool(op.getSparsityMetadata());
   desc.transposeA = transposeA;
   desc.transposeB = transposeB;
   desc.M = M >> 5;
@@ -304,7 +303,6 @@ static Value createScaleInstDescriptorFp4(
   static_assert(sizeof(TCGen5InstructionDescriptor) == 4,
                 "instruction descriptor size should be 32 bits.");
   TCGen5InstructionDescriptor desc{};
-  desc.sparsity = bool(op.getSparsityMetadata());
   desc.transposeA = transposeA;
   desc.transposeB = transposeB;
   desc.M = M >> 5;
@@ -322,7 +320,7 @@ static Value createScaleInstDescriptorFp4(
     desc.kSizeLower = 1;
     return b.int_val(32, std::bit_cast<uint32_t>(desc));
   }
-  if (kSize == 128 && !op.getSparsityMetadata()) {
+  if (kSize == 128) {
     desc.kSizeUpper = 1;
   }
 
@@ -484,7 +482,6 @@ struct DotConversion {
 
   Value sparsityMetadata;
   unsigned blockK;
-  unsigned storedAK;
   int mmaSizeK;
   SmallVector<int> kOffsets;
 
@@ -493,7 +490,7 @@ struct DotConversion {
   }
 
   unsigned getACoordinate(unsigned logicalK) const {
-    return logicalK / (blockK / storedAK);
+    return sparsityMetadata ? logicalK / 2 : logicalK;
   }
 
   int getKSize(int k) const { return getKOffset(k + 1) - getKOffset(k); }
@@ -738,8 +735,7 @@ LogicalResult convertDot(const LLVMTypeConverter &typeConverter,
     llvm_unreachable("Unsupported type.");
   }
 
-  dot.blockK = bTensorTy.getDimSize(0);
-  dot.storedAK = aTensorTy.getDimSize(1);
+  dot.blockK = aTensorTy.getDimSize(1);
   dot.mmaSizeK = 256 / aTensorTy.getElementTypeBitWidth();
 
   auto tensorMemAttr =
@@ -759,6 +755,7 @@ LogicalResult convertDot(const LLVMTypeConverter &typeConverter,
   if (Value sparsityMetadata = adaptor.getSparsityMetadata()) {
     dot.sparsityMetadata =
         TritonLLVMOpBuilder(loc, rewriter).ptrtoint(i32_ty, sparsityMetadata);
+    dot.blockK = bTensorTy.getDimSize(0);
     dot.mmaSizeK = dot.blockK; // Sparse ops verify a single K tile.
   }
   dot.numBitsPerElementA = aTensorTy.getElementTypeBitWidth();
@@ -854,7 +851,6 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
   unsigned mmaSizeN = ttng::getMMAv5InstructionN(dTensorTy);
 
   dot.blockK = blockK; // K is not split across CTAs
-  dot.storedAK = op.getStoredAK();
 
   bool hasFp4PaddedOperand = isFp4Padded(aTensorTy) || isFp4Padded(bTensorTy);
 
@@ -871,11 +867,6 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     dot.mmaSizeK = opKindIsMXFP4 ? std::min(blockK, 128) : std::min(blockK, 64);
   }
 
-  if (Value sparsityMetadata = adaptor.getSparsityMetadata()) {
-    dot.sparsityMetadata =
-        TritonLLVMOpBuilder(loc, rewriter).ptrtoint(i32_ty, sparsityMetadata);
-    dot.mmaSizeK = dot.blockK;
-  }
   dot.numBitsPerElementA = getFormatBitSize(op.getAType());
   dot.numBitsPerElementB = getFormatBitSize(op.getBType());
 

@@ -111,9 +111,10 @@ void ttng::MMAv5PipelineableOperandsHelper::run() {
       }
     }
   }
-  if (Value sparsityMetadata = mmaOp.getSparsityMetadata()) {
+  if (auto mma = dyn_cast<ttng::TCGen5MMAOp>(mmaOp.getOperation());
+      mma && mma.getSparsityMetadata()) {
     Operation *foundDef = nullptr;
-    if (!isOperandPipelineable(sparsityMetadata, foundDef)) {
+    if (!isOperandPipelineable(mma.getSparsityMetadata(), foundDef)) {
       if (foundDef)
         unpipelineableOperandDefs.push_back(foundDef);
       else
