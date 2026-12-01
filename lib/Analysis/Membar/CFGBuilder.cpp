@@ -144,9 +144,9 @@ void MembarModel::describe(Node<Facts> &node) {
   if (isa<triton::ReturnOp>(op)) {
     if (isKernel(function)) {
       effects.tensor.boundary = TMemData::Boundary::WaitAll;
-      // A kernel return has no subsequent CTA-local consumer. Only full
-      // completions need a SHMEM rendezvous at exit.
-      effects.shared.threads.joins = ThreadEffects::FullCompletion;
+      // A kernel return has no subsequent CTA-local consumer. Publish any
+      // pending global completion before exit.
+      effects.shared.threads.joins = ThreadEffects::GlobalCompletion;
     }
     return;
   }

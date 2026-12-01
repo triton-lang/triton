@@ -279,8 +279,7 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
   return stages;
 }
 
-// Classify the operation's own payload. A full completion must precede
-// even an independent global read. A shared completion may overlap it.
+// Join pending completions in the memory spaces the operation can observe.
 static uint8_t joinedCompletions(Operation *op) {
   // Region children contribute their own effects. A thread handoff only
   // accesses private scratch, which is accounted for separately. Cluster
@@ -290,7 +289,7 @@ static uint8_t joinedCompletions(Operation *op) {
     return 0;
   // Bulk prefetch has opaque effects but only reads global memory.
   if (isa<ttng::PrefetchBulkOp>(op))
-    return ThreadEffects::FullCompletion;
+    return ThreadEffects::GlobalCompletion;
   auto effects = getEffectsRecursively(op);
   if (!effects)
     return ThreadEffects::Completions;
@@ -302,11 +301,16 @@ static uint8_t joinedCompletions(Operation *op) {
     if (isa<ttng::TensorMemory>(resource) ||
         isa<MemoryEffects::Allocate, MemoryEffects::Free>(effect.getEffect()))
       continue;
-    // A global write can overwrite the source of an asynchronous copy.
-    if (!isa<triton::GlobalMemory>(resource) ||
-        !isa<MemoryEffects::Read>(effect.getEffect()))
+    if (isa<gpu::SharedMemory>(resource)) {
+      joins |= ThreadEffects::SharedCompletion;
+    } else if (isa<GlobalMemory>(resource) &&
+               isa<MemoryEffects::Read>(effect.getEffect())) {
+      joins |= ThreadEffects::GlobalCompletion;
+    } else {
+      // Opaque effects can touch either space. A global write can overwrite
+      // the source of a pending global-to-shared copy.
       return ThreadEffects::Completions;
-    joins = ThreadEffects::FullCompletion;
+    }
   }
   return joins;
 }
@@ -341,8 +345,10 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
     return {};
   if (isa<ttng::FenceAsyncSharedOp>(op))
     return threads;
-  if (isa<ttng::TensormapFenceproxyAcquireOp>(op))
-    return {.pending = ThreadEffects::AnyIssuer | ThreadEffects::Completions};
+  if (isa<ttng::TensormapFenceproxyAcquireOp>(op)) {
+    threads.pending |= ThreadEffects::GlobalCompletion;
+    return threads;
+  }
 
   threads = {};
   if (auto issuer = publicationIssuer(op)) {
@@ -354,14 +360,15 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
     return threads;
   }
 
-  threads.joins =
-      hasScratch ? ThreadEffects::Completions : joinedCompletions(op);
+  threads.joins = joinedCompletions(op);
+  if (hasScratch)
+    threads.joins |= ThreadEffects::SharedCompletion;
   // Diagnostics consume completions without leaving payload to publish.
   if (!threads.joins || isa<triton::PrintOp, triton::AssertOp>(op))
     return threads;
   threads.pending = payloadIssuer(op);
   if (mayNotifyPeer(op, accesses))
-    threads.joins |= ThreadEffects::PeerWait;
+    threads.joins |= ThreadEffects::PeerWait | ThreadEffects::GlobalCompletion;
   return threads;
 }
 
