@@ -13,6 +13,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/StrUtil.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -153,14 +154,55 @@ static Value createAlloc(scf::ForOp &forOp, Operation *loadOp,
       loadOp->getLoc(), sharedEnc, distance);
 }
 
+// Match load -> [convert_layout ->] trans -> convert_layout for a dot.
+// A single-use chain lets the dot consume the pipeline buffer's only read.
+static ConvertLayoutOp
+selectTransposedDotLayout(tt::LoadOp load,
+                          SharedEncodingTrait &sharedEncoding) {
+  if (load.getOther() && !isZeroFillConst(load.getOther()))
+    return {};
+  auto singleUser = [](Operation *op) -> Operation * {
+    return op->hasOneUse() ? *op->getUsers().begin() : nullptr;
+  };
+  Operation *user = singleUser(load);
+  if (auto cvt = dyn_cast_or_null<ConvertLayoutOp>(user))
+    user = singleUser(cvt);
+  auto trans = dyn_cast_or_null<tt::TransOp>(user);
+  if (!trans || trans.getOrder() != ArrayRef<int32_t>{1, 0})
+    return {};
+  auto cvt = dyn_cast_or_null<ConvertLayoutOp>(singleUser(trans));
+  if (!cvt || cvt->getBlock() != load->getBlock() ||
+      !isa_and_nonnull<tt::DotOp>(singleUser(cvt)))
+    return {};
+  auto dotEnc = dyn_cast<DotOperandEncodingAttr>(cvt.getType().getEncoding());
+  if (!dotEnc)
+    return {};
+  // Each CTA must be able to read its dot operand from its own buffer.
+  auto srcTy = cast<RankedTensorType>(load.getType());
+  auto srcCGA = getCGALayout(srcTy.getEncoding());
+  if (transposeLinearLayout(srcCGA.getLinearLayout(), trans.getOrder()) !=
+      dotEnc.getCGALayout().getLinearLayout())
+    return {};
+  // cp.async writes in source coordinates. Only the within-CTA swizzle
+  // anticipates the transposed read from the pipeline slot.
+  auto swizzle = SwizzledSharedEncodingAttr::get(
+      load.getContext(), dotEnc, srcTy.getShape(), getOrderForMemory(srcTy),
+      srcCGA, srcTy.getElementType(), /*needTrans=*/true);
+  if (getCopyVecBytes(srcTy, swizzle) < 4)
+    return {};
+  sharedEncoding = swizzle;
+  return cvt;
+}
+
 void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp, Value alloc,
                      Value insertIdx, Value extractIdx, int contiguity,
+                     ConvertLayoutOp transposedDotUser,
                      CoarseSchedule &schedule) {
   OpBuilderForStage builder(loadOp.getLoc(), forOp, schedule);
 
   Operation *firstUse = getFirstUseOfPipelinedOp({loadOp}, forOp, schedule);
   assert(firstUse && "LoadOp has no users");
-  // Replace the load with async copy, wait and loal_load.
+  // Replace the load with async copy, wait and local_load.
   OpBuilder::InsertionGuard guard(builder);
   builder.setInsertionPoint(loadOp);
   builder.setStageCluster(schedule[loadOp]);
@@ -181,7 +223,21 @@ void createAsyncCopy(scf::ForOp forOp, tt::LoadOp loadOp, Value alloc,
   auto wait = ttg::AsyncWaitOp::create(builder, commit->getResult(0), 0);
   auto viewLoad = createSingleBufferView(builder, alloc, extractIdx);
 
-  if (!loadOp.getOther() || isZeroFillConst(loadOp.getOther())) {
+  if (transposedDotUser) {
+    auto trans = transposedDotUser.getSrc().getDefiningOp<tt::TransOp>();
+    auto transView =
+        MemDescTransOp::create(builder, viewLoad, trans.getOrder());
+    auto dotOperand = LocalLoadOp::create(builder, transposedDotUser.getType(),
+                                          transView, wait.getResult());
+    transposedDotUser.replaceAllUsesWith(dotOperand.getResult());
+    // Remove the matched register operations from the schedule.
+    for (Operation *op = transposedDotUser; op != loadOp;) {
+      Operation *src = op->getOperand(0).getDefiningOp();
+      schedule.erase(op);
+      op->erase();
+      op = src;
+    }
+  } else if (!loadOp.getOther() || isZeroFillConst(loadOp.getOther())) {
     // If masking isn't required, load directly from shared
     replaceUsesWithLocalLoad(builder, loadOp->getResult(0), viewLoad,
                              wait.getResult());
@@ -271,6 +327,7 @@ struct AsyncLoad {
   Value barrier;
   Operation *waitOp;
   SharedEncodingTrait sharedEncoding;
+  ConvertLayoutOp transposedDotUser;
 };
 struct LoadGroupInfo {
   Value insertIdx;
@@ -473,6 +530,7 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
         continue;
       }
       SharedEncodingTrait sharedEncoding;
+      ConvertLayoutOp transposedDotUser;
       bool canUseAsyncCp = false;
       int contiguity = 1;
       if (!isa<RankedTensorType>(op.getResultTypes()[0])) {
@@ -490,15 +548,12 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
         // 4 bytes)
         // TODO: Support 2CTA MMA for regular tt.load/cp.async paths. For now,
         // automatic 2CTA MMA is limited to descriptor/TMA loads.
-        canUseAsyncCp =
-            isa<tt::LoadOp>(op) &&
-            canBeConvertedToAsyncLoad(cast<tt::LoadOp>(op), axisInfoAnalysis);
-        int copyVecBytes = getCopyVecBytes(
-            cast<RankedTensorType>(op.getResultTypes()[0]), sharedEncoding);
-
-        canUseAsyncCp &= copyVecBytes >= 4;
-        if (canUseAsyncCp) {
-          auto loadOp = cast<tt::LoadOp>(op);
+        if (auto loadOp = dyn_cast<tt::LoadOp>(op);
+            loadOp && canBeConvertedToAsyncLoad(loadOp, axisInfoAnalysis)) {
+          transposedDotUser = selectTransposedDotLayout(loadOp, sharedEncoding);
+          auto ty = cast<RankedTensorType>(loadOp.getType());
+          canUseAsyncCp =
+              transposedDotUser || getCopyVecBytes(ty, sharedEncoding) >= 4;
           auto ptr = loadOp.getPtr();
           unsigned vec = axisInfoAnalysis.getContiguity(ptr);
           if (auto mask = loadOp.getMask())
@@ -517,6 +572,7 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
         asyncLoad.stageDiff = stageDiff;
         asyncLoad.contiguity = contiguity;
         asyncLoad.sharedEncoding = sharedEncoding;
+        asyncLoad.transposedDotUser = transposedDotUser;
       } else if (stageDiff > 1) {
         if (isTMALoad(&op)) {
           op.emitRemark()
@@ -607,7 +663,8 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
     auto [insertIdx, extractIdx, phase, _] = loadGroups[asyncLoad.stageDiff];
     if (auto loadOp = dyn_cast<tt::LoadOp>(op)) {
       createAsyncCopy(forOp, loadOp, asyncLoad.alloc, insertIdx, extractIdx,
-                      asyncLoad.contiguity, schedule);
+                      asyncLoad.contiguity, asyncLoad.transposedDotUser,
+                      schedule);
       hasAsyncLoads = true;
     } else if (auto loadOp = dyn_cast<tt::DescriptorLoadOp>(op)) {
       createTMAAsyncLoad(forOp, loadOp, asyncLoad.alloc, insertIdx, extractIdx,

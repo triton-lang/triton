@@ -14,63 +14,6 @@
 namespace mlir::triton::gpu {
 
 namespace {
-// Stage the dot operand in shared memory and transpose the descriptor:
-//   dot(convert_layout(trans(src))) ->
-//   dot(local_load(memdesc_trans(local_alloc(src))))
-// The local load produces the dot operand layout, so the convert_layout folds.
-class SwizzleShmemConvert : public OpRewritePattern<ConvertLayoutOp> {
-public:
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(ConvertLayoutOp cvtOp,
-                                PatternRewriter &rewriter) const override {
-    if (!cvtOp->hasOneUse() ||
-        !isa<triton::DotOp>(cvtOp->use_begin()->getOwner()))
-      return failure();
-    auto trans = cvtOp.getSrc().getDefiningOp<TransOp>();
-    if (!trans || trans.getOrder() != ArrayRef<int32_t>{1, 0})
-      return failure();
-
-    Value src = trans.getSrc();
-    if (auto srcCvt = src.getDefiningOp<ConvertLayoutOp>())
-      src = srcCvt.getSrc();
-    auto srcTy = cast<RankedTensorType>(src.getType());
-    RankedTensorType sharedLoadTy = cvtOp.getType();
-    auto cvtEncoding =
-        dyn_cast<DotOperandEncodingAttr>(sharedLoadTy.getEncoding());
-    if (!cvtEncoding)
-      return failure();
-
-    auto ctx = getContext();
-    // local_alloc stores src, so it keeps src's CGA layout. memdesc_trans
-    // permutes the CTA split when it swaps the logical axes. Set needTrans
-    // so the within-CTA swizzle accounts for the dot's transposed read.
-    auto cgaLayout = triton::gpu::getCGALayout(srcTy.getEncoding());
-    auto newInnerCvtEnc =
-        SwizzledSharedEncodingAttr::get(ctx, cvtEncoding, srcTy.getShape(),
-                                        /*order=*/getOrderForMemory(srcTy),
-                                        cgaLayout, srcTy.getElementType(),
-                                        /*needTrans=*/true);
-    if (newInnerCvtEnc == cvtEncoding)
-      return failure();
-    rewriter.setInsertionPoint(trans);
-    auto sharedMemorySpace = SharedMemorySpaceAttr::get(getContext());
-    auto alloc = LocalAllocOp::create(
-        rewriter, trans.getLoc(),
-        MemDescType::get(srcTy.getShape(), srcTy.getElementType(),
-                         newInnerCvtEnc, sharedMemorySpace),
-        src);
-    auto newTrans = MemDescTransOp::create(rewriter, trans.getLoc(), alloc,
-                                           ArrayRef<int32_t>({1, 0}));
-    auto localLoadOp =
-        LocalLoadOp::create(rewriter, trans.getLoc(), sharedLoadTy, newTrans);
-    rewriter.modifyOpInPlace(cvtOp, [&]() {
-      cvtOp.getSrcMutable().assign(localLoadOp.getResult());
-    });
-    return success();
-  }
-};
-
 // Rewrite
 //
 //   dot(alloc(trans() #shared1) ->
@@ -311,7 +254,6 @@ public:
       return signalPassFailure();
 
     mlir::RewritePatternSet patterns(context);
-    patterns.add<SwizzleShmemConvert>(context);
     patterns.add<FuseTransMMAV3Plus, ReshapeMemDesc>(context);
     patterns.add<RewriteMmaOperandViewsToMemDescForDotOp>(context);
     ConvertLayoutOp::getCanonicalizationPatterns(patterns, context);
