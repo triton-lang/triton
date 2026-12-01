@@ -4,6 +4,7 @@
 #include "TargetInfo.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 namespace mlir::triton::AMD {
@@ -134,6 +135,22 @@ void addLocalLoadNoAliasScope(LLVM::AliasAnalysisOpInterface llLoadOp) {
   // Add to different scope as ops without any scope alias with everything
   auto aliasScopes = ArrayAttr::get(ctx, getLoadCopyScope(ctx));
   llLoadOp.setAliasScopes(aliasScopes);
+}
+
+static bool isRedundantThreadPredWarpUniform(RankedTensorType ptrType) {
+  auto kLane = StringAttr::get(ptrType.getContext(), "lane");
+  return gpu::toLinearLayout(ptrType).getFreeVariableMasks().lookup(kLane) == 0;
+}
+
+bool globalLoadToLdsMasksViaLdsAddress(bool supportsDirectToLdsScatter,
+                                       RankedTensorType ptrType, bool hasMask) {
+  return supportsDirectToLdsScatter ||
+         (!hasMask && isRedundantThreadPredWarpUniform(ptrType));
+}
+
+bool bufferLoadToLdsMasksViaLdsAddress(RankedTensorType ptrType,
+                                       bool hasOther) {
+  return !hasOther && isRedundantThreadPredWarpUniform(ptrType);
 }
 
 unsigned
