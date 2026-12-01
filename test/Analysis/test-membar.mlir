@@ -1072,7 +1072,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     ttg.local_store %c, %alloc : tensor<16x16xf16> -> !ttg.memdesc<16x16xf16, #shared, #ttg.shared_memory, mutable>
     // CHECK-NEXT: ttg.convert_layout
     %cvt = ttg.convert_layout %src : tensor<32x!tt.ptr<f32>, #block0> -> tensor<32x!tt.ptr<f32>, #block1>
-    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttg.barrier warp local
     // CHECK-NEXT: ttg.local_load
     %ld = ttg.local_load %alloc : !ttg.memdesc<16x16xf16, #shared, #ttg.shared_memory, mutable> -> tensor<16x16xf16>
     tt.return

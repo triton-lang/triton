@@ -132,6 +132,16 @@ template <typename Facts> struct MembarCFG {
   // Assume multiple warps unless the count is known to be one.
   bool multiWarp = true;
 
+  // In a one-warp region a warp barrier joins every lane, including the
+  // issuer of a scalar notification. Completion waits are independent.
+  unsigned requiredMask(unsigned mask) const {
+    if (!multiWarp && (mask & bit(SyncKind::RegionBarrier)))
+      return (mask & ~bit(SyncKind::RegionBarrier)) | warpBarrier;
+    return mask;
+  }
+
+  unsigned requiredMask(SyncKind kind) const { return requiredMask(bit(kind)); }
+
   // A callee entry or loop backedge can rebind SSA values in its own body.
   bool invalidatesIteration(Edge edge, unsigned source) const {
     return edge.invalidatesIteration &&

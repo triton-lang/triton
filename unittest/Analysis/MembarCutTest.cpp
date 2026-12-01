@@ -202,12 +202,12 @@ TEST(MembarCut, EqualCostPrefersLowerRegionBarrierWeight) {
   EXPECT_TRUE(cut->sites.test(site(2, SyncKind::RegionBarrier)));
   EXPECT_TRUE(cut->sites.test(site(4, SyncKind::WarpBarrier)));
 
-  // For one warp, both scores tie. Keep the later barrier at the join.
+  // For one warp, a single warp barrier at the join covers both paths.
   cfg.multiWarp = false;
   cut = solveMembarCut(cfg, demands);
   ASSERT_TRUE(cut);
   EXPECT_EQ(cut->sites.count(), 1u);
-  EXPECT_TRUE(cut->sites.test(site(5, SyncKind::RegionBarrier)));
+  EXPECT_TRUE(cut->sites.test(site(5, SyncKind::WarpBarrier)));
 }
 
 TEST(MembarCut, MoveRegionBarrierToCheaperSite) {
@@ -359,6 +359,21 @@ TEST(MembarCut, OrderedWaitAndBarrier) {
   cfg.nodes[2].fixed.after = bit(SyncKind::WaitStore);
   checkPlacements(cfg, demand, [](const llvm::BitVector &s) {
     return s[waitM] || s[barrierU];
+  });
+}
+
+TEST(MembarCut, SingleWarpPublicationAfterWait) {
+  // A wait inserted at 1 precedes the fixed warp barrier. A wait at 2 is
+  // too late to use it for publication.
+  auto cfg = linearCFG({0, 1, 1});
+  cfg.multiWarp = false;
+  cfg.nodes[1].fixed.after = warpBarrier;
+  Demand publish{0, 2, SyncKind::WaitStore, Path::WaitThenOrder};
+  checkPlacements(cfg, publish, [](const llvm::BitVector &s) {
+    return s[site(1, SyncKind::WaitStore)] ||
+           (s[site(2, SyncKind::WaitStore)] &&
+            (s[site(2, SyncKind::WarpBarrier)] ||
+             s[site(2, SyncKind::RegionBarrier)]));
   });
 }
 
