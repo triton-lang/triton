@@ -248,6 +248,13 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
   // internal barriers even without descriptor memory effects.
   bool hasScratchBarrier = hasScratch && !scratchBufferUsesWarpSync(op);
 
+  if (auto assertion = dyn_cast<triton::AssertOp>(op)) {
+    auto mask = gpu::getAssertBarrier(assertion);
+    stages.afterMemoryEffects =
+        mask && bitEnumContainsAll(*mask, gpu::AddrSpace::Local);
+    return stages;
+  }
+
   // Atomic polls always end in a rendezvous. With scratch, the rendezvous is
   // between the scratch write and read; otherwise it follows all effects.
   if (isa<triton::AtomicPollOp>(op)) {

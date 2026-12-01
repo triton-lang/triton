@@ -235,6 +235,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 // -----
 
+#linear = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#warps = #ttg.linear<{register = [], lane = [[1], [2], [4], [8], [16]], warp = [[64], [32]], block = []}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!mem = !ttg.memdesc<128xi64, #shared, #ttg.shared_memory, mutable>
+!tile = tensor<128xi64, #linear>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+  // The tensor assertion joins all warps before the cross-warp load.
+  // CHECK-LABEL: @tensor_assert_orders_shared
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: tt.assert
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  tt.func @tensor_assert_orders_shared(%values: !tile, %ok: tensor<128xi1, #linear>) -> tensor<128xi64, #warps> {
+    %slot = ttg.local_alloc %values : (!tile) -> !mem
+    tt.assert %ok, "check" : tensor<128xi1, #linear>
+    %v = ttg.local_load %slot : !mem -> tensor<128xi64, #warps>
+    tt.return %v : tensor<128xi64, #warps>
+  }
+
+  // CUDA scalar assertions do not join the region.
+  // CHECK-LABEL: @scalar_assert_needs_shared_barrier
+  // CHECK: ttg.local_alloc
+  // CHECK: ttg.barrier local
+  // CHECK: ttg.local_load
+  tt.func @scalar_assert_needs_shared_barrier(%values: !tile, %ok: i1) -> tensor<128xi64, #warps> {
+    %slot = ttg.local_alloc %values : (!tile) -> !mem
+    tt.assert %ok, "check" : i1
+    %v = ttg.local_load %slot : !mem -> tensor<128xi64, #warps>
+    tt.return %v : tensor<128xi64, #warps>
+  }
+}
+
+// -----
+
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #store = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #load = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>

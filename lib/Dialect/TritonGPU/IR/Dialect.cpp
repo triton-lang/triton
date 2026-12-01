@@ -4580,6 +4580,12 @@ std::optional<int> triton::gpu::maybeLookupNumWarps(Operation *op) {
   return {};
 }
 
+bool triton::gpu::isCudaTarget(Operation *op) {
+  auto target = op->getParentOfType<ModuleOp>()->getAttrOfType<StringAttr>(
+      AttrTargetName);
+  return target && target.getValue().starts_with("cuda:");
+}
+
 int triton::gpu::lookupNumWarps(Operation *op) {
   std::optional<int> numWarps = maybeLookupNumWarps(op);
   if (!numWarps) {
@@ -4630,6 +4636,15 @@ int triton::gpu::lookupNumCTAs(OpBuilder &rewriter) {
       rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
   assert(op && "cannot check number of CTAs outside of module");
   return triton::gpu::TritonGPUDialect::getNumCTAs(cast<ModuleOp>(op));
+}
+
+std::optional<triton::gpu::AddrSpace>
+triton::gpu::getAssertBarrier(triton::AssertOp op) {
+  // A later tensor can have a different layout. Join all reporters before
+  // any thread traps. The CUDA barrier also orders shared memory.
+  if (!isa<RankedTensorType>(op.getCondition().getType()))
+    return std::nullopt;
+  return isCudaTarget(op) ? AddrSpace::Local : AddrSpace::None;
 }
 
 bool triton::gpu::areLayoutsEquivalent(ArrayRef<int64_t> shape,

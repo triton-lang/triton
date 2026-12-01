@@ -52,6 +52,8 @@ constexpr static char AttrNumCTAsName[] = "ttg.num-ctas";
 constexpr static char AttrTargetName[] = "ttg.target";
 constexpr static char AttrNumThreadsPerWarp[] = "ttg.threads-per-warp";
 
+bool isCudaTarget(Operation *op);
+
 // Find the contextual number of warps on which this operation is executed.
 int lookupNumWarps(Operation *op);
 int lookupNumWarps(Region *region);
@@ -65,6 +67,9 @@ std::optional<int> maybeLookupNumWarps(Operation *op);
 int lookupThreadsPerWarp(OpBuilder &rewriter);
 int lookupNumCTAs(OpBuilder &rewriter);
 int lookupNumCTAs(Operation *op);
+
+// The rendezvous after a tensor assertion and the address spaces it orders.
+std::optional<AddrSpace> getAssertBarrier(triton::AssertOp op);
 
 template <typename Key, typename Value> class Cache {
 public:
