@@ -5,7 +5,6 @@ from . import math
 from . import extra
 from . import fpsan
 from .standard import (
-    sparse_dot,
     all,
     any,
     argmax,
@@ -72,6 +71,7 @@ from .core import (
     device_print,
     dot,
     dot_scaled,
+    sparse_dot,
     dtype,
     expand_dims,
     float16,

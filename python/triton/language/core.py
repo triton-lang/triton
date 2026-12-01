@@ -2334,7 +2334,34 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
 
 
 @builtin
-def _sparse_dot(a, b, sparsity_metadata, acc, _semantic=None):
+def sparse_dot(a, b, sparsity_metadata, acc=None, _semantic=None):
+    """
+    Returns the matrix product of a 2:4 structured sparse block and a dense block.
+
+    For each group of four consecutive entries along K, :code:`a` stores
+    two values in their original order. The sparsity metadata gives their positions.
+    For example, :code:`[7, 0, 5, 0]` is stored as :code:`[7, 5]` with selector
+    :code:`0b1000` (positions 0 and 2).
+
+    Supported on NVIDIA Blackwell SM100 and SM103 with one CTA and at least four warps.
+    K is 32 for FP16 and BF16 or 64 for FP8. N is a power of two from 16 to 256.
+
+    :param a: The compressed left operand of shape :code:`[128, K // 2]`, representing a :code:`[128, K]` block.
+    :type a: 2D tensor of scalar-type in {:code:`float16`, :code:`bfloat16`, :code:`float8e4nv`, :code:`float8e5`}
+    :param b: The dense right operand of shape :code:`[K, N]`.
+    :type b: 2D tensor with the same scalar type as :code:`a`
+    :param sparsity_metadata: Packed selectors of shape :code:`[128, K // 32]`. Each word holds eight four-bit
+        selectors along K, starting with the least significant nibble. Bits 0–1 and 2–3 of each nibble give
+        the positions of the first and second stored values, respectively.
+    :type sparsity_metadata: 2D tensor of scalar-type in {:code:`int32`, :code:`uint32`}
+    :param acc: The accumulator of shape :code:`[128, N]`. If provided, the product is added to this tensor.
+    :type acc: 2D tensor of :code:`float32`, optional
+    :return: A :code:`[128, N]` tensor of :code:`float32`.
+    """
+    acc = _unwrap_if_constexpr(acc)
+    assert len(a.shape) == len(b.shape) == 2, "sparse_dot requires two matrices"
+    if acc is None:
+        acc = _semantic.full([a.type.shape[0], b.type.shape[1]], 0, float32)
     handle = _semantic.builder.create_sparse_dot(a.handle, b.handle, sparsity_metadata.handle, acc.handle)
     return tensor(handle, acc.type)
 

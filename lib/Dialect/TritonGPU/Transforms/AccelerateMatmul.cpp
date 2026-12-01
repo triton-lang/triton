@@ -757,6 +757,38 @@ static Value splitBOperand(Value b, mlir::PatternRewriter &rewriter,
   return newB;
 }
 
+// For FP16/BF16, selector zero pairs rows r and r+8 in each group of 16.
+// Pack their low halves into word r and their high halves into word r+8.
+static Value packSparseMetadata16(OpBuilder &b, Location loc, Value metadata,
+                                  unsigned warps) {
+  auto *ctx = b.getContext();
+  Value rows = ReshapeOp::create(b, loc, ArrayRef<int64_t>{8, 2, 8}, metadata);
+  Value pairs = TransOp::create(b, loc, rows, ArrayRef<int32_t>{0, 2, 1});
+  // Split requires both words of a pair in the same thread.
+  auto enc = BlockedEncodingAttr::get(ctx, {1, 1, 2}, {4, 8, 1}, {warps, 1, 1},
+                                      {2, 1, 0},
+                                      CGAEncodingAttr::get1CTALayout(ctx, 3));
+  auto pairTy = cast<RankedTensorType>(pairs.getType()).cloneWithEncoding(enc);
+  pairs = ConvertLayoutOp::create(b, loc, pairTy, pairs);
+  auto split = SplitOp::create(b, loc, pairs);
+  Value row0 = split.getResult(0), row8 = split.getResult(1);
+  auto splat = [&](int32_t value) {
+    auto type = cast<RankedTensorType>(row0.getType());
+    return arith::ConstantOp::create(
+        b, loc, DenseElementsAttr::get(type, b.getI32IntegerAttr(value)));
+  };
+  Value shift = splat(16);
+  Value low = arith::OrIOp::create(
+      b, loc, arith::AndIOp::create(b, loc, row0, splat(0xffff)),
+      arith::ShLIOp::create(b, loc, row8, shift));
+  Value high =
+      arith::OrIOp::create(b, loc, arith::ShRUIOp::create(b, loc, row0, shift),
+                           arith::AndIOp::create(b, loc, row8, splat(-65536)));
+  Value packed = JoinOp::create(b, loc, low, high);
+  packed = TransOp::create(b, loc, packed, ArrayRef<int32_t>{0, 2, 1});
+  return ReshapeOp::create(b, loc, ArrayRef<int64_t>{128, 1}, packed);
+}
+
 static LogicalResult lowerSparseDot(SparseDotOp op, int capability) {
   namespace nv = triton::nvidia_gpu;
   PatternRewriter rewriter(op.getContext());
@@ -780,8 +812,11 @@ static LogicalResult lowerSparseDot(SparseDotOp op, int capability) {
   auto metaEncoding = nv::TensorMemoryEncodingAttr::get(
       ctx, 128, op.getSparsityMetadata().getType().getDimSize(1), 1, cga);
   auto space = nv::TensorMemorySpaceAttr::get(ctx);
+  Value metadata = op.getSparsityMetadata();
+  if (elementBitWidth == 16)
+    metadata = packSparseMetadata16(rewriter, loc, metadata, warps);
   Value sparsityMetadata = createReadOnlyTmemOperand(
-      op.getSparsityMetadata(), metaEncoding, space, warps, loc, rewriter);
+      metadata, metaEncoding, space, warps, loc, rewriter);
   auto accEncoding = nv::TensorMemoryEncodingAttr::get(
       ctx, 128, resultTy.getDimSize(1), 1, cga);
   auto tokenTy = rewriter.getType<AsyncTokenType>();

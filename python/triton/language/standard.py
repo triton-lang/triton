@@ -660,32 +660,3 @@ def unsqueeze(x, dim: core.constexpr):
     :type dim: int
     """
     return core.expand_dims(x, dim)
-
-
-@jit
-def sparse_dot(a, b, sparsity_metadata, acc=None):
-    """Multiply a 2:4 compressed A tile by dense B on Blackwell SM100 or SM103.
-
-    Use [128, K/2] A, [K, N] B and an optional [128, N] FP32 accumulator.
-    K is 32 for matching FP16 or BF16 inputs and 64 for matching FP8 inputs.
-    Use one CTA with at least four warps, and N between 16 and 256.
-
-    Each group of four A values stores two values in increasing position order.
-    Pass [128, K/32] 32-bit metadata words, packing eight selectors per word,
-    low nibble first. Bits 0-1 and 2-3 give the two positions in each group.
-    """
-    if acc is None:
-        acc = core.full((a.shape[0], b.shape[1]), 0, core.float32)
-    if a.dtype == core.float16 or a.dtype == core.bfloat16:
-        core.static_assert(
-            len(sparsity_metadata.shape) == 2 and sparsity_metadata.shape[0] == 128 and sparsity_metadata.shape[1] == 1,
-            "expected one selector word per row")
-        core.static_assert(sparsity_metadata.dtype == core.int32 or sparsity_metadata.dtype == core.uint32,
-                           "expected 32-bit selector words")
-        # Selector zero pairs rows eight apart. Their low halves share one word and their high halves share another.
-        rows = core.reshape(sparsity_metadata.to(core.uint32), (8, 2, 8))
-        row0, row8 = core.split(core.permute(rows, (0, 2, 1)))
-        low = (row0 & 0xffff) | (row8 << 16)
-        high = (row0 >> 16) | (row8 & 0xffff0000)
-        sparsity_metadata = core.reshape(core.permute(core.join(low, high), (0, 2, 1)), (128, 1))
-    return core._sparse_dot(a, b, sparsity_metadata, acc)
