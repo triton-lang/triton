@@ -741,11 +741,11 @@ public:
     if (withScale)
       newDot = triton::DotScaledOp::create(
           rewriter, dotOp.getLoc(), newAcc.getType(), a, b, newAcc, Value(),
-          Value(), Value(), mlirTypeToScaledElemType(aElemType),
+          Value(), mlirTypeToScaledElemType(aElemType),
           mlirTypeToScaledElemType(bElemType), /*fastMath=*/false);
     else
       newDot = tt::DotOp::create(rewriter, dotOp.getLoc(), newAcc.getType(), a,
-                                 b, newAcc, Value(), dotOp.getInputPrecision(),
+                                 b, newAcc, dotOp.getInputPrecision(),
                                  dotOp.getMaxNumImpreciseAcc());
 
     Value dotOutput =
@@ -1095,7 +1095,7 @@ public:
 
     auto newDot = triton::DotScaledOp::create(
         rewriter, dotOp.getLoc(), newRetType, a, b, newAcc, newAScale,
-        newBScale, Value(), aElemType, bElemType, dotOp.getFastMath());
+        newBScale, aElemType, bElemType, dotOp.getFastMath());
 
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);
@@ -1285,7 +1285,7 @@ public:
 
     auto newDot = triton::DotScaledOp::create(
         rewriter, dotOp.getLoc(), newRetType, a, b, newAcc, newAScale,
-        newBScale, Value(), aElemType, bElemType, dotOp.getFastMath());
+        newBScale, aElemType, bElemType, dotOp.getFastMath());
 
     rewriter.replaceOpWithNewOp<ttg::ConvertLayoutOp>(dotOp, oldRetType,
                                                       newDot);
@@ -1423,7 +1423,7 @@ public:
     if (shouldUseUnitScaledWmma(dotOp, wmmaVersion, unsupportedFeatures)) {
       rewriter.replaceOpWithNewOp<tt::DotScaledOp>(
           dotOp, oldRetType, dotOp.getA(), dotOp.getB(), dotOp.getC(), Value(),
-          Value(), Value(),
+          Value(),
           mlirTypeToScaledElemType(dotOp.getA().getType().getElementType()),
           mlirTypeToScaledElemType(dotOp.getB().getType().getElementType()),
           /*fastMath=*/false);
@@ -1502,7 +1502,7 @@ public:
     Value castedA = convertAndCastTensor(rewriter, a, newAEncoding, aElemType);
     Value castedB = convertAndCastTensor(rewriter, b, newBEncoding, bElemType);
     auto newDot = tt::DotOp::create(
-        rewriter, dotOp.getLoc(), newRetType, castedA, castedB, newAcc, Value(),
+        rewriter, dotOp.getLoc(), newRetType, castedA, castedB, newAcc,
         dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc());
 
     Value dotOutput = convertAndCastTensor(rewriter, newDot, oldRetEncoding,
@@ -1610,10 +1610,9 @@ public:
     if (dotTypes.a.isF16() && dotTypes.b.isF16() && dotTypes.c.isF16() &&
         dotTypes.d.isF16() && k % 2 == 0) {
       auto newC = castToElTy(rewriter, dotOp.getC(), f32_ty);
-      auto newDot =
-          DotOp::create(rewriter, dotOp.getLoc(), newC.getType(), dotOp.getA(),
-                        dotOp.getB(), newC, Value(), dotOp.getInputPrecision(),
-                        dotOp.getMaxNumImpreciseAcc());
+      auto newDot = DotOp::create(
+          rewriter, dotOp.getLoc(), newC.getType(), dotOp.getA(), dotOp.getB(),
+          newC, dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc());
       auto newD = castToElTy(rewriter, newDot.getResult(), f16_ty);
       rewriter.replaceOp(dotOp, newD);
       return success();
@@ -1654,7 +1653,7 @@ public:
     auto newC = castToElTy(rewriter, dotOp.getC(), commonTy);
 
     auto newDot = DotOp::create(rewriter, dotOp.getLoc(), newC.getType(), newA,
-                                newB, newC, Value(), dotOp.getInputPrecision(),
+                                newB, newC, dotOp.getInputPrecision(),
                                 dotOp.getMaxNumImpreciseAcc());
     auto newD = castToElTy(rewriter, newDot.getResult(), dotTypes.d);
 

@@ -256,9 +256,9 @@ struct TritonDotPattern : public OpConversionPattern<triton::DotOp> {
     c = triton::gpu::ConvertLayoutOp::create(rewriter, c.getLoc(), retType, c);
 
     addNamedAttrs(rewriter.replaceOpWithNewOp<triton::DotOp>(
-                      op, retType, a, b, c, adaptor.getSparsityMetadata(),
-                      adaptor.getInputPrecision(),
-                      adaptor.getMaxNumImpreciseAcc()),
+                      op, retType, a, b, c, adaptor.getInputPrecision(),
+                      adaptor.getMaxNumImpreciseAcc(),
+                      adaptor.getSparsityMetadata()),
                   adaptor.getAttributes());
     return success();
   }

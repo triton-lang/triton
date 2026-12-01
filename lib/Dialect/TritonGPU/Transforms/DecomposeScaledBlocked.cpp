@@ -43,7 +43,7 @@ DecomposeScaledBlocked::matchAndRewrite(DotScaledOp scaledDotOp,
   auto scaledB = scaleArg(rewriter, scaledDotOp, 1, computeType);
   scaledB = cvtDotOperand(rewriter, scaledDotOp, 1, scaledB);
   auto newDot = DotOp::create(rewriter, scaledDotOp.getLoc(), scaledA, scaledB,
-                              scaledDotOp.getC(), Value());
+                              scaledDotOp.getC());
 
   rewriter.replaceOpWithNewOp<ConvertLayoutOp>(scaledDotOp,
                                                scaledDotOp.getType(), newDot);

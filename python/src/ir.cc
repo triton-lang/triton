@@ -1826,9 +1826,9 @@ void init_triton_ir(py::module_ &m) {
              mlir::Value &c, InputPrecision inputPrecision,
              int maxNumImpreciseAcc,
              std::optional<Value> metadata) -> mlir::Value {
-            return self.create<DotOp>(c.getType(), a, b, c,
-                                      metadata.value_or(Value()),
-                                      inputPrecision, maxNumImpreciseAcc);
+            return self.create<DotOp>(c.getType(), a, b, c, inputPrecision,
+                                      maxNumImpreciseAcc,
+                                      metadata.value_or(Value()));
           },
           py::arg("a"), py::arg("b"), py::arg("c"), py::arg("input_precision"),
           py::arg("max_num_imprecise_acc"),
@@ -1843,8 +1843,8 @@ void init_triton_ir(py::module_ &m) {
              std::optional<Value> metadata) -> mlir::Value {
             return self.create<DotScaledOp>(
                 c.getType(), lhs, rhs, c, lhs_scale.value_or(Value()),
-                rhs_scale.value_or(Value()), metadata.value_or(Value()),
-                lhs_format, rhs_format, fast_math, lhs_k_pack, rhs_k_pack);
+                rhs_scale.value_or(Value()), lhs_format, rhs_format, fast_math,
+                lhs_k_pack, rhs_k_pack, metadata.value_or(Value()));
           },
           py::arg("lhs"), py::arg("lhs_scale").none(), py::arg("lhs_format"),
           py::arg("rhs"), py::arg("rhs_scale").none(), py::arg("rhs_format"),

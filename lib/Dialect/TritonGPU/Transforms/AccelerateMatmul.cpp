@@ -595,10 +595,9 @@ public:
                                   rewriter);
       b = convertDotOperandForMMA(b, 1, minBitwidth, mmaResult.newRetType,
                                   rewriter);
-      newDot =
-          DotOp::create(rewriter, dotOp.getLoc(), mmaResult.newRetType, a, b,
-                        mmaResult.newAcc, Value(), dotOp.getInputPrecision(),
-                        dotOp.getMaxNumImpreciseAcc());
+      newDot = DotOp::create(rewriter, dotOp.getLoc(), mmaResult.newRetType, a,
+                             b, mmaResult.newAcc, dotOp.getInputPrecision(),
+                             dotOp.getMaxNumImpreciseAcc());
     }
 
     rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, dotOp.getType(),
@@ -988,7 +987,7 @@ public:
 
     newDot = triton::DotScaledOp::create(
         rewriter, dotOp.getLoc(), mmaResult.newRetType, newA, newB,
-        mmaResult.newAcc, aScale, bScale, Value(), dotOp.getAElemType(),
+        mmaResult.newAcc, aScale, bScale, dotOp.getAElemType(),
         dotOp.getBElemType(), dotOp.getFastMath(), dotOp.getLhsKPack(),
         dotOp.getRhsKPack());
     rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, dotOp.getType(),
@@ -1227,7 +1226,7 @@ static void transposeDotOp(DotScaledOp dotOp) {
   Value cTransposed = TransOp::create(builder, c.getLoc(), c, transOrder);
   Value result = DotScaledOp::create(
       builder, dotOp.getLoc(), cTransposed.getType(), rhsTransposed,
-      lhsTransposed, cTransposed, dotOp.getBScale(), dotOp.getAScale(), Value(),
+      lhsTransposed, cTransposed, dotOp.getBScale(), dotOp.getAScale(),
       dotOp.getBElemType(), dotOp.getAElemType(), dotOp.getFastMath(),
       /*lhs_k_pack=*/dotOp.getRhsKPack(),
       /*rhs_k_pack=*/dotOp.getLhsKPack());

@@ -827,6 +827,23 @@ def TT_GetNumProgramsOp : TT_Op<"get_num_programs", [Pure]> {
 //
 // Dot Op
 //
+// Keep the dense C++ builders source-compatible. Each forwards to the
+// corresponding generated builder with an absent sparsity metadata operand.
+// Keep metadata last so nullptr for a dense attribute stays unambiguous.
+class TT_DenseDotBuilders<dag result> {
+  string forward = "build($_builder, $_state, " # !if(!size(result), "d, ", "") #
+                   "a, b, c, precision, maxImprecise, Value());";
+  list<OpBuilder> builders = [
+    OpBuilder<!con(result, (ins "Value":$a, "Value":$b, "Value":$c,
+              "InputPrecisionAttr":$precision, CArg<"IntegerAttr", "nullptr">:$maxImprecise)),
+              forward>,
+    OpBuilder<!con(result, (ins "Value":$a, "Value":$b, "Value":$c,
+              CArg<"InputPrecision", "InputPrecision::IEEE">:$precision,
+              CArg<"uint32_t", "0">:$maxImprecise)),
+              forward>
+  ];
+}
+
 def TT_DotOp : TT_Op<"dot", [Pure,
                              DeclareOpInterfaceMethods<InferTypeOpInterface>,
                              DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
@@ -852,10 +869,15 @@ def TT_DotOp : TT_Op<"dot", [Pure,
       TT_FpIntTensor:$a,
       TT_FpIntTensor:$b,
       TT_FpIntTensor:$c,
-      Optional<TT_IntTensor>:$sparsityMetadata,
       DefaultValuedAttr<TT_InputPrecisionAttr, "::mlir::triton::InputPrecision::IEEE">:$inputPrecision,
-      DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc
+      DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
+      Optional<TT_IntTensor>:$sparsityMetadata
     );
+
+    let builders = !listconcat(
+      TT_DenseDotBuilders<(ins)>.builders,
+      TT_DenseDotBuilders<(ins "Type":$d)>.builders,
+      TT_DenseDotBuilders<(ins "TypeRange":$d)>.builders);
 
     let results = (outs TT_FpIntTensor:$d);
 
@@ -873,6 +895,19 @@ def TT_DotOp : TT_Op<"dot", [Pure,
 //
 // DotScaled Op
 //
+class TT_DenseDotScaledBuilders<string resultType> {
+  string forward = "build($_builder, $_state, d, a, b, c, sa, sb, aType, bType, " #
+                   "fastMath, lhsKPack, rhsKPack, Value());";
+  list<OpBuilder> builders = [
+    OpBuilder<(ins resultType:$d, "Value":$a, "Value":$b, "Value":$c, "Value":$sa, "Value":$sb,
+              "ScaleDotElemTypeAttr":$aType, "ScaleDotElemTypeAttr":$bType, "BoolAttr":$fastMath,
+              CArg<"BoolAttr", "nullptr">:$lhsKPack, CArg<"BoolAttr", "nullptr">:$rhsKPack), forward>,
+    OpBuilder<(ins resultType:$d, "Value":$a, "Value":$b, "Value":$c, "Value":$sa, "Value":$sb,
+              "ScaleDotElemType":$aType, "ScaleDotElemType":$bType, "bool":$fastMath,
+              CArg<"bool", "true">:$lhsKPack, CArg<"bool", "true">:$rhsKPack), forward>
+  ];
+}
+
 def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
                              AttrSizedOperandSegments,
                              DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims", "verifyOutputDims"]>,
@@ -895,13 +930,16 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
       TT_FloatTensor:$c,
       Optional<RankedTensorOf<[TT_Float, I8]>>:$a_scale,
       Optional<RankedTensorOf<[TT_Float, I8]>>:$b_scale,
-      Optional<TT_IntTensor>:$sparsityMetadata,
       TT_ScaleDotElemTypeAttr:$a_elem_type,
       TT_ScaleDotElemTypeAttr:$b_elem_type,
       BoolAttr:$fastMath,
       DefaultValuedAttr<BoolAttr, "true">:$lhs_k_pack,
-      DefaultValuedAttr<BoolAttr, "true">:$rhs_k_pack
+      DefaultValuedAttr<BoolAttr, "true">:$rhs_k_pack,
+      Optional<TT_IntTensor>:$sparsityMetadata
     );
+
+    let builders = !listconcat(TT_DenseDotScaledBuilders<"Type">.builders,
+                               TT_DenseDotScaledBuilders<"TypeRange">.builders);
 
     let results = (outs TT_FloatTensor:$d);
 
