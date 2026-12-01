@@ -1618,11 +1618,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 
 @gluon.jit
-def tcgen05_mma_scaled_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.constexpr, scale_layout: ttgl.constexpr):
+def tcgen05_mma_scaled_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.constexpr, scale_layout: ttgl.constexpr,
+                              shared_scale: ttgl.constexpr):
     a = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], nvmma_layout)
     b = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], nvmma_layout)
     scale_a = blackwell.allocate_tensor_memory(ttgl.int8, [128, 32], scale_layout)
     scale_b = blackwell.allocate_tensor_memory(ttgl.int8, [128, 32], scale_layout)
+    if shared_scale is not None:
+        scale = ttgl.allocate_shared_memory(ttgl.int8, [128, 32], ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]))
+        if shared_scale == "a":
+            scale_a = scale
+        else:
+            scale_b = scale
     acc = blackwell.allocate_tensor_memory(ttgl.float16, [128, 128], acc_layout)
     blackwell.tcgen05_mma_scaled(a, b, acc, scale_a, scale_b, "e5m2", "e5m2")
 
@@ -1656,13 +1663,19 @@ def test_tmem_scales_layout_roundtrip(target, scale_layout):
     run_parser(tmem_scales_layout_roundtrip_kernel, *make_args(scale_layout), target=target)
 
 
-def test_tcgen05_mma_scaled():
+@pytest.mark.parametrize("shared_scale", [None, "a", "b"])
+def test_tcgen05_mma_scaled(shared_scale):
     nvmma_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16, rank=2)
     scale_layout = TensorMemoryScalesLayout()
     acc_layout = TensorMemoryLayout([128, 128], col_stride=2)
 
-    mod = run_parser(tcgen05_mma_scaled_kernel, *make_args(nvmma_layout, acc_layout, scale_layout),
-                     target=BLACKWELL_TARGET)
+    args = make_args(nvmma_layout, acc_layout, scale_layout, shared_scale)
+    if shared_scale is not None:
+        with pytest.raises(CompilationError, match=f"{shared_scale}_scale must be a tensor memory descriptor"):
+            run_parser(tcgen05_mma_scaled_kernel, *args, target=BLACKWELL_TARGET)
+        return
+
+    mod = run_parser(tcgen05_mma_scaled_kernel, *args, target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
         anonymize_ir(mod.str_nodebug()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>

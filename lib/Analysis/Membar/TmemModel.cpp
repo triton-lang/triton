@@ -228,7 +228,7 @@ void TMemModel::describe(Operation *op, OpModel &model, FixedSync &fixed,
   // Footprints preserve TMEM rows and columns. Unknown footprints alias all
   // TMEM.
   for (const MemoryAccess &access : accesses)
-    if (isTensorMemory(access.value))
+    if (!access.isShared())
       model.tmemAccesses.push_back(
           {regions.getFootprint(access.value), access.isWrite});
   model.boundary = getTMemBoundary(op);
