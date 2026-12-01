@@ -870,7 +870,7 @@ tt.func @rounded_fp8_upcast(%arg0: f8E4M3FN) -> f16 {
 
 tt.func @dot_sparse_uncompressed_a(%a: tensor<128x32xbf16>, %b: tensor<32x32xbf16>, %c: tensor<128x32xf32>, %e: tensor<128x1xi32>) {
   // expected-error @below {{expected the last dimension of the first operand}}
-  %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x32xbf16>, tensor<32x32xbf16>, tensor<128x32xf32>, tensor<128x1xi32>
+  %d = tt.dot %a, %b, %c sparsity %e : tensor<128x1xi32> : tensor<128x32xbf16> * tensor<32x32xbf16> -> tensor<128x32xf32>
   tt.return
 }
 
@@ -878,6 +878,6 @@ tt.func @dot_sparse_uncompressed_a(%a: tensor<128x32xbf16>, %b: tensor<32x32xbf1
 
 tt.func @dot_sparse_wrong_accumulator(%a: tensor<128x16xbf16>, %b: tensor<32x32xbf16>, %c: tensor<128x16xf32>, %e: tensor<128x1xi32>) {
   // expected-error @below {{expected the output shape}}
-  %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x16xbf16>, tensor<32x32xbf16>, tensor<128x16xf32>, tensor<128x1xi32>
+  %d = tt.dot %a, %b, %c sparsity %e : tensor<128x1xi32> : tensor<128x16xbf16> * tensor<32x32xbf16> -> tensor<128x16xf32>
   tt.return
 }

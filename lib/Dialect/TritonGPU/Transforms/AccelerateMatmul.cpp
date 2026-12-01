@@ -596,9 +596,10 @@ public:
                                   rewriter);
       b = convertDotOperandForMMA(b, 1, minBitwidth, mmaResult.newRetType,
                                   rewriter);
-      newDot = DotOp::create(rewriter, dotOp.getLoc(), mmaResult.newRetType, a,
-                             b, mmaResult.newAcc, dotOp.getInputPrecision(),
-                             dotOp.getMaxNumImpreciseAcc());
+      newDot =
+          DotOp::create(rewriter, dotOp.getLoc(), mmaResult.newRetType, a, b,
+                        mmaResult.newAcc, Value(), dotOp.getInputPrecision(),
+                        dotOp.getMaxNumImpreciseAcc());
     }
 
     rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, dotOp.getType(),
@@ -757,7 +758,8 @@ static Value splitBOperand(Value b, mlir::PatternRewriter &rewriter,
   return newB;
 }
 
-static LogicalResult lowerDotSparse(DotSparseOp op, int capability) {
+template <typename DotTy>
+static LogicalResult lowerSparseDot(DotTy op, int capability) {
   namespace nv = triton::nvidia_gpu;
   PatternRewriter rewriter(op.getContext());
   rewriter.setInsertionPoint(op);
@@ -796,11 +798,26 @@ static LogicalResult lowerDotSparse(DotSparseOp op, int capability) {
   auto acc =
       nv::TMEMAllocOp::create(rewriter, loc, accDesc, tokenTy, initialAcc);
   Value pred = arith::ConstantIntOp::create(rewriter, loc, 1, 1);
-  auto mma = nv::TCGen5MMAOp::create(rewriter, loc, tokenTy, a, b, acc,
-                                     acc.getToken(), pred, pred);
-  mma.getSparsityMetadataMutable().assign(sparsityMetadata);
-  auto ld = nv::TMEMLoadOp::create(rewriter, loc, accType, tokenTy, acc,
-                                   mma.getToken());
+  Value token;
+  if constexpr (std::is_same_v<DotTy, DotScaledOp>) {
+    auto enc = nv::TensorMemoryScalesEncodingAttr::get(
+        ctx, cga, nv::TensorMemoryScalesBlockRepOrder::MN_THEN_K);
+    Value sa = createReadOnlyTmemOperand(op.getAScale(), enc, space, warps, loc,
+                                         rewriter);
+    Value sb = createReadOnlyTmemOperand(op.getBScale(), enc, space, warps, loc,
+                                         rewriter);
+    auto mma = nv::TCGen5MMAScaledOp::create(
+        rewriter, loc, tokenTy, a, b, acc, acc.getToken(), sa, sb,
+        ScaleDotElemType::E2M1, ScaleDotElemType::E2M1, pred, pred);
+    mma.getSparsityMetadataMutable().assign(sparsityMetadata);
+    token = mma.getToken();
+  } else {
+    auto mma = nv::TCGen5MMAOp::create(rewriter, loc, tokenTy, a, b, acc,
+                                       acc.getToken(), pred, pred);
+    mma.getSparsityMetadataMutable().assign(sparsityMetadata);
+    token = mma.getToken();
+  }
+  auto ld = nv::TMEMLoadOp::create(rewriter, loc, accType, tokenTy, acc, token);
   rewriter.replaceOpWithNewOp<ConvertLayoutOp>(op, resultTy, ld);
   return success();
 }
@@ -984,7 +1001,7 @@ public:
 
     newDot = triton::DotScaledOp::create(
         rewriter, dotOp.getLoc(), mmaResult.newRetType, newA, newB,
-        mmaResult.newAcc, aScale, bScale, dotOp.getAElemType(),
+        mmaResult.newAcc, aScale, bScale, Value(), dotOp.getAElemType(),
         dotOp.getBElemType(), dotOp.getFastMath(), dotOp.getLhsKPack(),
         dotOp.getRhsKPack());
     rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, dotOp.getType(),
@@ -1236,7 +1253,7 @@ static void transposeDotOp(DotScaledOp dotOp) {
   Value cTransposed = TransOp::create(builder, c.getLoc(), c, transOrder);
   Value result = DotScaledOp::create(
       builder, dotOp.getLoc(), cTransposed.getType(), rhsTransposed,
-      lhsTransposed, cTransposed, dotOp.getBScale(), dotOp.getAScale(),
+      lhsTransposed, cTransposed, dotOp.getBScale(), dotOp.getAScale(), Value(),
       dotOp.getBElemType(), dotOp.getAElemType(), dotOp.getFastMath(),
       /*lhs_k_pack=*/dotOp.getRhsKPack(),
       /*rhs_k_pack=*/dotOp.getLhsKPack());
@@ -1296,10 +1313,15 @@ public:
     patterns.add<ScaledBlockedToMMAv5>(context, computeCapability,
                                        benefitMMAv5);
 
-    if (m.walk([&](DotSparseOp op) {
-           return failed(lowerDotSparse(op, computeCapability))
-                      ? WalkResult::interrupt()
-                      : WalkResult::advance();
+    if (m.walk([&](Operation *op) {
+           return TypeSwitch<Operation *, WalkResult>(op)
+               .Case<DotOp, DotScaledOp>([&](auto dot) {
+                 if (dot.getSparsityMetadata() &&
+                     failed(lowerSparseDot(dot, computeCapability)))
+                   return WalkResult::interrupt();
+                 return WalkResult::advance();
+               })
+               .Default(WalkResult::advance());
          }).wasInterrupted())
       return signalPassFailure();
     if (applyPatternsGreedily(m, std::move(patterns)).failed())

@@ -829,7 +829,7 @@ def TT_GetNumProgramsOp : TT_Op<"get_num_programs", [Pure]> {
 //
 def TT_DotOp : TT_Op<"dot", [Pure,
                              DeclareOpInterfaceMethods<InferTypeOpInterface>,
-                             DeclareOpInterfaceMethods<DotOpInterface>,
+                             DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
                              TypesMatchWith<"result's type matches accumulator's type",
                                             "d", "c", "$_self">]> {
     let summary = "dot";
@@ -843,6 +843,8 @@ def TT_DotOp : TT_Op<"dot", [Pure,
         bf16x6: implement the 6xBF16 trick. For more info see the pass in F32DotTC.cpp
         ieee: don't use TC, implement dot in software.
         If the GPU does not have Tensor cores or the inputs are not f32, this flag is ignored.
+        With $sparsityMetadata, A stores half the K values. The packed selectors
+        give their positions in the logical reduction dimension of B.
     }];
 
     let arguments = (
@@ -850,6 +852,7 @@ def TT_DotOp : TT_Op<"dot", [Pure,
       TT_FpIntTensor:$a,
       TT_FpIntTensor:$b,
       TT_FpIntTensor:$c,
+      Optional<TT_IntTensor>:$sparsityMetadata,
       DefaultValuedAttr<TT_InputPrecisionAttr, "::mlir::triton::InputPrecision::IEEE">:$inputPrecision,
       DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc
     );
@@ -859,29 +862,13 @@ def TT_DotOp : TT_Op<"dot", [Pure,
     // attr-dict prints enums as integers.  To get inputPrecision printed as a
     // string, we need to specify it explicitly.
     let assemblyFormat = [{
-      $a`,` $b`,` $c (`,` `inputPrecision` `=` $inputPrecision^)? attr-dict `:`
+      $a`,` $b`,` $c (`sparsity` $sparsityMetadata^ `:` type($sparsityMetadata))?
+      (`,` `inputPrecision` `=` $inputPrecision^)? attr-dict `:`
       type($a) `*` type($b) `->` type($d)
     }];
     let hasVerifier = 1;
 }
 
-
-//
-// DotSparse Op
-//
-def TT_DotSparseOp : TT_Op<"dot_sparse", [Pure,
-    DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
-    AllTypesMatch<["c", "d"]>]> {
-  let summary = "structured sparse dot product with compressed A";
-  let arguments = (ins TT_Tensor:$a, TT_Tensor:$b, TT_Tensor:$c,
-                       TT_Tensor:$sparsityMetadata);
-  let results = (outs TT_Tensor:$d);
-  let assemblyFormat = [{
-    $a `,` $b `,` $c `,` $sparsityMetadata
-    attr-dict `:` type($a) `,` type($b) `,` type($c) `,` type($sparsityMetadata)
-  }];
-  let hasVerifier = 1;
-}
 
 //
 // DotScaled Op
@@ -896,6 +883,8 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
     let description = [{
         $d = matrix_multiply(scale($a, $a_scale), scale($b, $b_scale)) + $c.
         Where scale(x, s) is a function that applies the scale per block following microscaling spec.
+        With $sparsityMetadata, A stores half the K values. The packed selectors
+        give their positions in the logical reduction dimension of B.
     }];
 
     let arguments = (
@@ -906,6 +895,7 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
       TT_FloatTensor:$c,
       Optional<RankedTensorOf<[TT_Float, I8]>>:$a_scale,
       Optional<RankedTensorOf<[TT_Float, I8]>>:$b_scale,
+      Optional<TT_IntTensor>:$sparsityMetadata,
       TT_ScaleDotElemTypeAttr:$a_elem_type,
       TT_ScaleDotElemTypeAttr:$b_elem_type,
       BoolAttr:$fastMath,
@@ -917,6 +907,7 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
 
     let assemblyFormat = [{
       $a (`scale` $a_scale^)? `,` $b (`scale` $b_scale^)? `,` $c
+      (`sparsity` $sparsityMetadata^ `:` type($sparsityMetadata))?
       `lhs` `=` $a_elem_type `rhs` `=` $b_elem_type attr-dict
       `:` type($a) (`,` type($a_scale)^)? `*` type($b) (`,` type($b_scale)^)? `->` type($d)
     }];

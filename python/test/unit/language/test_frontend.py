@@ -2162,9 +2162,9 @@ def test_dot_acc_dtype_mismatch():
 
 
 @pytest.mark.parametrize("dtype,acc_dtype,out_dtype,message", [
-    (tl.float16, tl.float32, tl.float16, "expected accumulator dtype fp16, got fp32"),
-    (tl.bfloat16, tl.float16, tl.float16, "BF16 dot_sparse requires float32 output"),
-    (tl.float16, tl.float32, tl.bfloat16, "dot_sparse out_dtype must be float16 or float32"),
+    (tl.float16, tl.float32, tl.float16, "expected accumulator dtype fp16 for fp16 operands, got fp32"),
+    (tl.bfloat16, tl.float16, tl.float16, "BF16 sparse dot requires float32 output"),
+    (tl.float16, tl.float32, tl.bfloat16, "sparse dot out_dtype must be float16 or float32"),
 ])
 def test_dot_sparse_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
 
@@ -2174,14 +2174,14 @@ def test_dot_sparse_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
         b = tl.full([32, 32], 1, DTYPE)
         e = tl.full([128, 1], 0x44444444, tl.int32)
         c = tl.zeros([128, 32], ACC)
-        tl.dot_sparse(a, b, e, c, out_dtype=OUT)
+        tl.dot(a, b, c, sparsity_metadata=e, out_dtype=OUT)
 
     with pytest.raises(CompilationError, match=message):
         run_parser(kernel, args=(dtype, acc_dtype, out_dtype))
 
 
 @pytest.mark.parametrize("acc_shape,metadata_shape,metadata_dtype,error", [
-    ((128, 16), (128, 1), tl.int32, "expected accumulator shape [128, 32], got [128, 16]"),
+    ((128, 16), (128, 1), tl.int32, "accumulator shape is incompatible"),
     ((128, 32), (128, ), tl.int32, "sparsity_metadata must be 2D"),
     ((128, 32), (64, 1), tl.int32, "expected sparsity_metadata shape [128, 1], got [64, 1]"),
     ((128, 32), (128, 2), tl.int32, "expected sparsity_metadata shape [128, 1], got [128, 2]"),
@@ -2196,9 +2196,34 @@ def test_dot_sparse_operands(acc_shape, metadata_shape, metadata_dtype, error):
         b = tl.full([32, 32], 1, tl.float16)
         e = tl.full(META_SHAPE, 0x44444444, META_DTYPE)
         c = tl.zeros(ACC_SHAPE, tl.float32)
-        tl.dot_sparse(a, b, e, c)
+        tl.dot(a, b, c, sparsity_metadata=e)
 
     args = (acc_shape, metadata_shape, metadata_dtype)
+    if error is None:
+        assert run_parser(kernel, args=args).verify()
+    else:
+        with pytest.raises(CompilationError, match=re.escape(error)):
+            run_parser(kernel, args=args)
+
+
+@pytest.mark.parametrize("scale_cols,scale_dtype,meta_cols,error", [
+    (4, tl.float8e4nv, 2, None),
+    (8, tl.float8e4nv, 2, "rhs_scale must be a tensor of shape"),
+    (4, tl.uint8, 2, "sparse dot_scaled requires K-packed NVFP4 matrices with E4M3 scales"),
+    (4, tl.float8e4nv, 4, "expected sparsity_metadata shape [128, 2]"),
+])
+def test_dot_scaled_sparse_operands(scale_cols, scale_dtype, meta_cols, error):
+
+    @triton.jit
+    def kernel(COLS: tl.constexpr, DTYPE: tl.constexpr, META: tl.constexpr):
+        a = tl.full([128, 32], 0, tl.uint8)
+        b = tl.full([64, 128], 0, tl.uint8)
+        sa = tl.full([128, 4], 1, DTYPE)
+        sb = tl.full([128, COLS], 1, DTYPE)
+        e = tl.full([128, META], 0x44444444, tl.int32)
+        tl.dot_scaled(a, sa, "e2m1", b, sb, "e2m1", sparsity_metadata=e)
+
+    args = (scale_cols, scale_dtype, meta_cols)
     if error is None:
         assert run_parser(kernel, args=args).verify()
     else:

@@ -2259,7 +2259,7 @@ def cast(input, dtype: dtype, fp_downcast_rounding: Optional[str] = None, bitcas
 
 @builtin
 def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_imprecise_acc=None, out_dtype=None,
-        _semantic=None):
+        sparsity_metadata=None, _semantic=None):
     """
     Returns the matrix product of two blocks.
 
@@ -2290,6 +2290,17 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
     :param allow_tf32: *Deprecated.* If true, input_precision is set to "tf32".
       Only one of :code:`input_precision` and :code:`allow_tf32` can be
       specified (i.e. at least one must be :code:`None`).
+    :param sparsity_metadata: Selectors packed in Blackwell's native layout, of shape :code:`[128, K // 32]`.
+        On Blackwell SM100 and SM103, pass compressed input [128, K // 2] and dense other [K, N].
+        K is 32 for FP16/BF16 or 64 for FP8. N is a power of two from 16 to 256.
+        For each group of four, store the two selected values in increasing position order.
+        Bits 0–1 and 2–3 of each four-bit selector give the positions of the first and second stored values.
+        Pack selectors in increasing K order, starting at the least significant bits.
+        For FP8, each word holds eight selectors from one row.
+        For FP16 and BF16, pair each of the first eight rows in a group of 16 with the row eight below it.
+        For example, word 0 holds the first four selectors of row 0 in its low 16 bits and the first four
+        of row 8 in its high 16 bits. Word 8 holds their last four selectors in the same order.
+    :type sparsity_metadata: 2D tensor of scalar-type in {:code:`int32`, :code:`uint32`}
     """
     assert input_precision is None or allow_tf32 is None, "Only one of input_precision and allow_tf32 can be specified"
     if input_precision is None:
@@ -2301,13 +2312,15 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
     out_dtype = _unwrap_if_constexpr(out_dtype)
     max_num_imprecise_acc = _unwrap_if_constexpr(max_num_imprecise_acc)
     acc = _unwrap_if_constexpr(acc)
+    sparsity_metadata = _unwrap_if_constexpr(sparsity_metadata)
 
     # check shapes make sense:
     a_shape = list(input.shape)
     b_shape = list(other.shape)
     assert len(a_shape) == len(b_shape) >= 2, "input and other must have equal ranks >= 2"
     assert a_shape[:-2] == b_shape[:-2], "input and other must have equal batch shapes"
-    assert a_shape[-1] == b_shape[-2], "input and other must have equal reduction dimensions"
+    if sparsity_metadata is None:
+        assert a_shape[-1] == b_shape[-2], "input and other must have equal reduction dimensions"
 
     # compute shape of accumulator:
     c_shape = a_shape[:-1] + [b_shape[-1]]
@@ -2315,6 +2328,8 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
         assert list(acc.shape) == c_shape, "accumulator shape is incompatible"
     rank = len(c_shape)
 
+    if sparsity_metadata is not None and rank != 2:
+        raise NotImplementedError("sparse dot requires two matrices")
     if rank >= 4:
         batch_size = 1
         for i in builtins.range(rank - 2):
@@ -2324,7 +2339,7 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
         if acc is not None:
             acc = _semantic.reshape(acc, [batch_size] + c_shape[-2:])
 
-    res = _semantic.dot(input, other, acc, input_precision, max_num_imprecise_acc, out_dtype)
+    res = _semantic.dot(input, other, acc, input_precision, max_num_imprecise_acc, out_dtype, sparsity_metadata)
 
     if rank >= 4:
         res = _semantic.reshape(res, c_shape)
@@ -2334,55 +2349,8 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
 
 
 @builtin
-def dot_sparse(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None):
-    """
-    Returns the matrix product of a 2:4 structured sparse block and a dense block.
-
-    For each group of four consecutive entries along K, :code:`a` stores
-    two values in their original order. The sparsity metadata gives their positions.
-    For example, :code:`[7, 0, 5, 0]` is stored as :code:`[7, 5]` with selector
-    :code:`0b1000` (positions 0 and 2).
-
-    Supported on NVIDIA Blackwell SM100 and SM103 with one CTA and at least four warps.
-    K is 32 for FP16 and BF16 or 64 for FP8. N is a power of two from 16 to 256.
-
-    :param a: The compressed left operand of shape :code:`[128, K // 2]`, representing a :code:`[128, K]` block.
-    :type a: 2D tensor of scalar-type in {:code:`float16`, :code:`bfloat16`, :code:`float8e4nv`, :code:`float8e5`}
-    :param b: The dense right operand of shape :code:`[K, N]`.
-    :type b: 2D tensor with the same scalar type as :code:`a`
-    :param sparsity_metadata: Selectors packed in Blackwell's native layout, of shape :code:`[128, K // 32]`.
-        Bits 0–1 and 2–3 of each four-bit selector give the positions of the first and second stored values.
-        Pack selectors in increasing K order, starting at the least significant bits.
-        For FP8, each word holds eight selectors from one row.
-        For FP16 and BF16, pair each of the first eight rows in a group of 16 with the row eight below it.
-        For example, word 0 holds the first four selectors of row 0 in its low 16 bits and the first four
-        of row 8 in its high 16 bits. Word 8 holds their last four selectors in the same order.
-    :type sparsity_metadata: 2D tensor of scalar-type in {:code:`int32`, :code:`uint32`}
-    :param acc: The accumulator of shape :code:`[128, N]`. If provided, the product is added to this tensor.
-    :type acc: 2D tensor with the same scalar type as the result, optional
-    :param out_dtype: Accumulator and result type. Defaults to the type of :code:`acc` if provided,
-        otherwise :code:`float32`. BF16 inputs require :code:`float32`.
-    :type out_dtype: :code:`float16` or :code:`float32`, optional
-    :return: A :code:`[128, N]` tensor of the selected type.
-    """
-    acc = _unwrap_if_constexpr(acc)
-    assert len(a.shape) == len(b.shape) == 2, "dot_sparse requires two matrices"
-    assert 2 * a.shape[1] == b.shape[0], "compressed A must store half as many K values as B"
-    m = a.type.shape[0]
-    k, n = b.type.shape
-    if acc is not None:
-        acc_shape = _unwrap_shape(acc.shape)
-        assert acc_shape == [m, n], f"expected accumulator shape {[m, n]}, got {acc_shape}"
-    metadata_shape = _unwrap_shape(sparsity_metadata.shape)
-    assert len(metadata_shape) == 2, f"sparsity_metadata must be 2D, got shape {metadata_shape}"
-    expected_shape = [m, k // 32]
-    assert metadata_shape == expected_shape, f"expected sparsity_metadata shape {expected_shape}, got {metadata_shape}"
-    return _semantic.dot_sparse(a, b, sparsity_metadata, acc, _unwrap_if_constexpr(out_dtype))
-
-
-@builtin
 def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None, fast_math=False, lhs_k_pack=True,
-               rhs_k_pack=True, out_dtype=float32, _semantic=None):
+               rhs_k_pack=True, out_dtype=float32, sparsity_metadata=None, _semantic=None):
     """
     Returns the matrix product of two blocks in microscaling format.
 
@@ -2399,14 +2367,14 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     :param lhs: The first tensor to be multiplied.
     :type lhs: 2D tensor representing fp4, fp8 or bf16 elements. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
     :param lhs_scale: Scale factor for lhs tensor. Shape should be [M, K//group_size] when lhs is [M, K], where group_size is 32 if scales type are `e8m0`.
-    :type lhs_scale: e8m0 type represented as an uint8 tensor, or None.
+    :type lhs_scale: e8m0 represented as uint8, E4M3 for NVFP4, or None.
     :param lhs_format: format of the lhs tensor. Available formats: {:code:`e2m1`, :code:`e4m3`, :code:`e5m2`, :code:`bf16`, :code:`fp16`}.
     :type lhs_format: str
     :param rhs: The second tensor to be multiplied.
     :type rhs: 2D tensor representing fp4, fp8 or bf16 elements. Fp4 elements are packed into uint8 inputs with the first element in lower bits. Fp8 are stored as uint8 or the corresponding fp8 type.
     :param rhs_scale: Scale factor for rhs tensor. Shape should be [N, K//group_size] where rhs is [K, N].
                       Important: Do NOT transpose rhs_scale
-    :type rhs_scale: e8m0 type represented as an uint8 tensor, or None.
+    :type rhs_scale: e8m0 represented as uint8, E4M3 for NVFP4, or None.
     :param rhs_format: format of the rhs tensor. Available formats: {:code:`e2m1`, :code:`e4m3`, :code:`e5m2`, :code:`bf16`, :code:`fp16`}.
     :type rhs_format: str
     :param acc: The accumulator tensor. If not None, the result is added to this tensor.
@@ -2414,6 +2382,12 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     :type lhs_k_pack: bool, optional
     :param rhs_k_pack: If false, the rhs tensor is packed into uint8 along N dimension.
     :type rhs_k_pack: bool, optional
+    :param sparsity_metadata: Optional Blackwell SM100/SM103 sparse NVFP4 selectors.
+        For each eight logical K values, store two of the four adjacent pairs in order.
+        Each nibble gives the two pair indices, low index first. Pack eight nibbles per
+        int32 or uint32 word, least significant first. Metadata has shape [128, 2].
+        For logical K=128, pass K-packed E2M1 lhs [128, 32] and rhs [64, N] in bytes.
+        Pass E4M3 scales [128, 4] and [N, 4], one per 32 logical K values.
     """
     lhs_format = _unwrap_if_constexpr(lhs_format)
     rhs_format = _unwrap_if_constexpr(rhs_format)
@@ -2424,7 +2398,7 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
     rhs_k_pack = _unwrap_if_constexpr(rhs_k_pack)
     assert out_dtype == float32, "Only float32 is supported for out_dtype at the moment"
     return _semantic.dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc, fast_math, lhs_k_pack,
-                                rhs_k_pack, out_dtype)
+                                rhs_k_pack, out_dtype, _unwrap_if_constexpr(sparsity_metadata))
 
 
 # -----------------------

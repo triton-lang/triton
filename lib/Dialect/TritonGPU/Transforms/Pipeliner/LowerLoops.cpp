@@ -804,9 +804,8 @@ void createBarrierAndWaitOps(scf::ForOp forOp, CoarseSchedule &schedule,
   auto mmaAsDotOp = cast<DotOpInterface>(mma.getOperation());
   waitBuffers.push_back(mmaAsDotOp.getA());
   waitBuffers.push_back(mmaAsDotOp.getB());
-  if (auto unscaled = dyn_cast<ttng::TCGen5MMAOp>(mma.getOperation()))
-    if (Value metadata = unscaled.getSparsityMetadata())
-      waitBuffers.push_back(metadata);
+  if (Value sparsityMetadata = mma.getSparsityMetadata())
+    waitBuffers.push_back(sparsityMetadata);
   if (auto mmaAsScaledDotOp =
           dyn_cast<ttng::TCGen5MMAScaledOp>(mma.getOperation())) {
     waitBuffers.push_back(mmaAsScaledDotOp.getAScale());

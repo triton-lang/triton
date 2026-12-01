@@ -104,6 +104,8 @@ bool isFp4Padded(MemDescType operand) {
 
 static int getScaleVecSize(ttng::TCGen5MMAScaledOp op) {
   int blockK = op.getBlockK();
+  if (op.getSparsityMetadata())
+    blockK /= 2; // The instruction counts stored A values per scale.
   int64_t scaleCols = op.getAScale().getType().getShape().back();
   assert(blockK % scaleCols == 0);
   return blockK / scaleCols;
@@ -303,6 +305,7 @@ static Value createScaleInstDescriptorFp4(
   static_assert(sizeof(TCGen5InstructionDescriptor) == 4,
                 "instruction descriptor size should be 32 bits.");
   TCGen5InstructionDescriptor desc{};
+  desc.sparsity = bool(op.getSparsityMetadata());
   desc.transposeA = transposeA;
   desc.transposeB = transposeB;
   desc.M = M >> 5;
@@ -320,7 +323,7 @@ static Value createScaleInstDescriptorFp4(
     desc.kSizeLower = 1;
     return b.int_val(32, std::bit_cast<uint32_t>(desc));
   }
-  if (kSize == 128) {
+  if (kSize == 128 && !op.getSparsityMetadata()) {
     desc.kSizeUpper = 1;
   }
 
@@ -867,6 +870,11 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     dot.mmaSizeK = opKindIsMXFP4 ? std::min(blockK, 128) : std::min(blockK, 64);
   }
 
+  if (Value sparsityMetadata = adaptor.getSparsityMetadata()) {
+    dot.sparsityMetadata =
+        TritonLLVMOpBuilder(loc, rewriter).ptrtoint(i32_ty, sparsityMetadata);
+    dot.mmaSizeK = dot.blockK;
+  }
   dot.numBitsPerElementA = getFormatBitSize(op.getAType());
   dot.numBitsPerElementB = getFormatBitSize(op.getBType());
 

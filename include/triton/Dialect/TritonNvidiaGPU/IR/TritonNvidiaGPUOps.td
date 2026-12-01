@@ -964,6 +964,10 @@ def TTNG_TCGen5MMAScaledOp : TTNG_Op<"tc_gen5_mma_scaled", [
     This operation takes and produces an optional token to indicate TMEM read
     and write on its accumulator operand. When the tokens are present, they can
     be used to check aliasing and modref on the accumulator memory.
+
+    B's K extent defines the reduction. For sparse MMA, A stores half as
+    many values along K and $sparsityMetadata selects their logical positions.
+    Element counts include both values in each K-packed FP4 byte.
   }];
 
   let arguments = (ins
@@ -979,6 +983,7 @@ def TTNG_TCGen5MMAScaledOp : TTNG_Op<"tc_gen5_mma_scaled", [
     I1:$pred,
     Variadic<TTG_MemDescType>:$barriers,
     Variadic<I1>:$barrier_preds,
+    Optional<TTG_MemDescType>:$sparsityMetadata,
     UnitAttr:$two_ctas,
     UnitAttr:$multicast,
     UnitAttr:$is_async
@@ -1011,6 +1016,7 @@ def TTNG_TCGen5MMAScaledOp : TTNG_Op<"tc_gen5_mma_scaled", [
     $a `,` $b `,` $d `` custom<Token>($acc_dep, type($token)) `,` $a_scale `,`
     $b_scale `,` $useD `,` $pred `lhs` `=` $a_type `rhs` `=` $b_type
     `` custom<BarriersAndPreds>($barriers, $barrier_preds)
+    (`sparsity_metadata` $sparsityMetadata^ `:` qualified(type($sparsityMetadata)))?
     attr-dict `:` qualified(type($a)) `,` qualified(type($b)) `,`
     qualified(type($d)) `,` qualified(type($a_scale)) `,`
     qualified(type($b_scale)) (`,` qualified(type($barriers))^)?

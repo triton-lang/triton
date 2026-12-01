@@ -1367,14 +1367,14 @@ static bool isPackedSparseTmemTile(MemDescType type) {
   return divideLeft(toLinearLayout(type), tile).has_value();
 }
 
-static LogicalResult verifySparseTile(TCGen5MMAOp mma, int64_t expectedK) {
+static LogicalResult verifySparseTile(MMAv5OpInterface mma, int64_t expectedK) {
   auto module = mma->getParentOfType<ModuleOp>();
   if (module->hasAttr(triton::gpu::AttrTargetName)) {
     auto cc = getNVIDIAComputeCapability(module);
     if (cc != 100 && cc != 103)
       return mma->emitOpError("sparse MMA requires SM100 or SM103");
   }
-  auto acc = mma.getD().getType();
+  auto acc = mma.getAccumulator().getType();
   auto accLayout = dyn_cast<TensorMemoryEncodingAttr>(acc.getEncoding());
   if (!accLayout || acc.getDimSize(0) != 128 || accLayout.getBlockM() != 128 ||
       accLayout.getTwoCTAs() || getNumCTAs(accLayout) != 1)
@@ -1764,6 +1764,40 @@ LogicalResult TCGen5MMAScaledOp::verify() {
   auto aScaleType = cast<MemDescType>(getAScale().getType());
   auto bScaleType = cast<MemDescType>(getBScale().getType());
   int64_t k = getBlockK();
+  if (getSparsityMetadata()) {
+    if (getAType() != ScaleDotElemType::E2M1 ||
+        getBType() != ScaleDotElemType::E2M1 ||
+        !isa<Float8E4M3FNType>(aScaleType.getElementType()) ||
+        !isa<Float8E4M3FNType>(bScaleType.getElementType()))
+      return emitOpError("sparse scaled MMA requires NVFP4 operands");
+    if (!dtype.isF32())
+      return emitOpError("sparse NVFP4 requires an f32 accumulator");
+    for (MemDescType operand : {getA().getType(), getB().getType()}) {
+      Type elem = operand.getElementType();
+      if (!elem.isInteger(8) && !isa<PackedFloat4E2M1Type>(elem))
+        return emitOpError("sparse NVFP4 requires packed byte operands");
+      if (isa<SharedMemorySpaceAttr>(operand.getMemorySpace())) {
+        auto attrs = getNvmmaSmemAttrs(operand);
+        if (!attrs || attrs->fp4Padded)
+          return emitOpError("sparse NVFP4 requires unpadded shared operands");
+      }
+    }
+    if (aScaleType.getShape() != ArrayRef<int64_t>({128, 4}) ||
+        bScaleType.getShape() != ArrayRef<int64_t>({getBlockN(), 4}) ||
+        !isa<TensorMemoryScalesEncodingAttr>(aScaleType.getEncoding()) ||
+        !isa<TensorMemoryScalesEncodingAttr>(bScaleType.getEncoding()))
+      return emitOpError(
+          "expected E4M3 tensor memory scales per 32 logical K values");
+    // A 32-row block of four B scales occupies one column. A second
+    // instruction narrower than 64 would start inside the same column or
+    // at an odd column, neither of which is a valid scale operand address.
+    unsigned instrN = getMMAv5InstructionN(getD().getType());
+    if (instrN < 64 && instrN < getBlockN())
+      return emitOpError(
+          "repeated sparse NVFP4 instructions require N >= 64 for B scales");
+    if (failed(verifySparseTile(*this, /*expectedK=*/64)))
+      return failure();
+  }
   int64_t minK = 32;
   if (getAType() == ScaleDotElemType::E2M1 &&
       getBType() == ScaleDotElemType::E2M1) {
@@ -1819,6 +1853,9 @@ LogicalResult TCGen5MMAScaledOp::verify() {
 void TCGen5MMAScaledOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
+  if (getSparsityMetadata())
+    effects.emplace_back(MemoryEffects::Read::get(),
+                         &getSparsityMetadataMutable()[0], TensorMemory::get());
   // The op reads the accumulator if `useD` is not known to be false.
   APInt useD;
   if (!matchPattern(getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
@@ -1936,6 +1973,8 @@ int64_t TCGen5MMAScaledOp::getBlockK() {
   bool transA = isScaledMMATransposed(getA().getType(), /*isLhs=*/true);
   if (this->getAType() == ScaleDotElemType::E2M1 && !transA)
     blockK *= 2;
+  if (getSparsityMetadata())
+    blockK *= 2; // A stores half the logical K values.
   return blockK;
 }
 
@@ -1953,7 +1992,7 @@ void TCGen5MMAScaledOp::build(OpBuilder &builder, OperationState &state,
   build(builder, state, token, a, b, d, accDep, aScale, bScale,
         ScaleDotElemTypeAttr::get(ctx, aType),
         ScaleDotElemTypeAttr::get(ctx, bType), useD, pred, barriers,
-        barrierPreds, twoCTAs ? builder.getUnitAttr() : UnitAttr(),
+        barrierPreds, Value(), twoCTAs ? builder.getUnitAttr() : UnitAttr(),
         multicast ? builder.getUnitAttr() : UnitAttr(),
         isAsync ? builder.getUnitAttr() : UnitAttr());
 }

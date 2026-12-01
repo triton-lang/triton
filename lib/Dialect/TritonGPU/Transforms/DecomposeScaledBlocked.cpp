@@ -28,6 +28,8 @@ SmallVector<int, 2> DecomposeScaledBlocked::getTransposeOrder(int rank) {
 LogicalResult
 DecomposeScaledBlocked::matchAndRewrite(DotScaledOp scaledDotOp,
                                         PatternRewriter &rewriter) const {
+  if (scaledDotOp.getSparsityMetadata())
+    return failure();
   if (isa_and_nonnull<MmaEncodingTrait>(
           scaledDotOp.getResult().getType().getEncoding()))
     return failure();
@@ -41,7 +43,7 @@ DecomposeScaledBlocked::matchAndRewrite(DotScaledOp scaledDotOp,
   auto scaledB = scaleArg(rewriter, scaledDotOp, 1, computeType);
   scaledB = cvtDotOperand(rewriter, scaledDotOp, 1, scaledB);
   auto newDot = DotOp::create(rewriter, scaledDotOp.getLoc(), scaledA, scaledB,
-                              scaledDotOp.getC());
+                              scaledDotOp.getC(), Value());
 
   rewriter.replaceOpWithNewOp<ConvertLayoutOp>(scaledDotOp,
                                                scaledDotOp.getType(), newDot);

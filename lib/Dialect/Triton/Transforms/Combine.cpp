@@ -189,7 +189,7 @@ public:
         SplatOp::create(rewriter, op->getLoc(), newAccType,
                         arith::ConstantOp::create(rewriter, op->getLoc(),
                                                   rewriter.getF32FloatAttr(0)));
-    rewriter.replaceOpWithNewOp<DotOp>(op, lhs, rhs, newAcc,
+    rewriter.replaceOpWithNewOp<DotOp>(op, lhs, rhs, newAcc, Value(),
                                        InputPrecision::IEEE, 0);
     return success();
   }
