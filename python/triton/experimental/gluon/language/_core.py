@@ -144,7 +144,6 @@ multiple_of = builtin(tl_core.multiple_of)
 num_programs = builtin(tl_core.num_programs)
 permute = builtin(tl_core.permute)
 program_id = builtin(tl_core.program_id)
-reduce = builtin(tl_core.reduce)
 reshape = builtin(tl_core.reshape)
 split = builtin(tl_core.split)
 static_assert = builtin(tl_core.static_assert)
@@ -153,6 +152,29 @@ sub = builtin(tl_core.sub)
 to_tensor = builtin(tl_core.to_tensor)
 expect_zero = builtin(tl_core.expect_zero)
 where = builtin(tl_core.where)
+
+
+@builtin
+def reduce(input, axis, combine_fn, keep_dims=False, in_thread_reduction="tree", _semantic=None, _generator=None):
+    """Reduce a tensor or tuple of tensors with an associative, commutative combiner.
+
+    :param input: input tensor, or tuple of tensors with the same shape and layout.
+    :param axis: dimension to reduce, or None to reduce all dimensions.
+    :param combine_fn: pure function marked with ``@gluon.jit``. It may use
+        ``assume``, ``device_assert`` and ``device_print``, but no shared-memory scratch.
+    :param keep_dims: retain reduced dimensions with length one.
+    :param in_thread_reduction: how to combine register-resident values for each
+        independent result: ``"tree"`` (default) preserves the target's existing
+        tree-based lowering; ``"sequential"`` uses one accumulator chain.
+    """
+    in_thread_reduction = _unwrap_if_constexpr(in_thread_reduction)
+    if in_thread_reduction not in ("tree", "sequential"):
+        raise ValueError("in_thread_reduction must be 'tree' or 'sequential'")
+
+    def reduction_fn(inputs, axis, region_builder_fn):
+        return _semantic.reduction(inputs, axis, region_builder_fn, in_thread_reduction)
+
+    return tl_core._reduce(input, axis, combine_fn, keep_dims, reduction_fn, _semantic, _generator)
 
 
 @builtin

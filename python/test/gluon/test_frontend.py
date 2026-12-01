@@ -2,6 +2,7 @@ import expecttest
 import math
 import pytest
 import re
+import triton
 from dataclasses import replace
 
 from triton.backends.compiler import GPUTarget
@@ -2379,6 +2380,75 @@ def reduce_kernel(out):
     ttgl.store(out + ttgl.arange(0, 16, s0.type.layout), result)
 
 
+@pytest.mark.parametrize("policy", ["tree", "sequential", "invalid"])
+@pytest.mark.parametrize("op", ["sum", "sum_method", "reduce", "reduce_method", "tuple_reduce"])
+@pytest.mark.parametrize("axis,keep_dims", [(1, True), (None, False)])
+def test_reduction_in_thread_policy(policy, op, axis, keep_dims):
+
+    @gluon.jit
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def tuple_combine(a, b, c, d):
+        return a + c, b + d
+
+    @gluon.jit
+    def kernel(X, POLICY: ttgl.constexpr, AXIS: ttgl.constexpr, KEEP: ttgl.constexpr, OP: ttgl.constexpr):
+        x = ttgl.load(X + ttgl.arange(0, 128)).reshape((4, 32))
+        if OP == "sum":
+            ttgl.sum(x, AXIS, keep_dims=KEEP, in_thread_reduction=POLICY)
+        elif OP == "sum_method":
+            x.sum(AXIS, keep_dims=KEEP, in_thread_reduction=POLICY)
+        elif OP == "reduce":
+            ttgl.reduce(x, AXIS, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+        elif OP == "reduce_method":
+            x.reduce(AXIS, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+        else:
+            ttgl.reduce((x, x), AXIS, tuple_combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+
+    args = (MockTensor(ttgl.int32), policy, axis, keep_dims, op)
+    if policy == "invalid":
+        with pytest.raises(CompilationError) as exc:
+            run_parser(kernel, args=args)
+        cause = exc.value
+        while cause.__cause__ is not None:
+            cause = cause.__cause__
+        assert "in_thread_reduction must be 'tree' or 'sequential'" in str(cause)
+    else:
+        module = run_parser(kernel, args=args)
+        assert module.verify()
+        ir = module.str_nodebug()
+        if policy == "tree":
+            assert "in_thread_reduction" not in ir
+        else:
+            assert "in_thread_reduction = 1 : i32" in ir
+
+
+@pytest.mark.parametrize("policy", ["tree", "sequential"])
+@pytest.mark.parametrize("arch", [90, 107])
+@pytest.mark.parametrize("member", [False, True])
+def test_reduction_in_thread_policy_compile_only(policy, arch, member):
+
+    @gluon.jit
+    def kernel(X, Y, POLICY: ttgl.constexpr, MEMBER: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        x = ttgl.load(X + ttgl.arange(0, 2048, layout))
+        if MEMBER:
+            result = x.sum(0, dtype=ttgl.float32, in_thread_reduction=POLICY)
+        else:
+            result = ttgl.sum(x, 0, dtype=ttgl.float32, in_thread_reduction=POLICY)
+        ttgl.store(Y, result)
+
+    source = gluon.GluonASTSource(kernel, {"X": "*fp16", "Y": "*fp32", "POLICY": "constexpr", "MEMBER": "constexpr"},
+                                  {"POLICY": policy, "MEMBER": member})
+    compiled = triton.compile(source, target=GPUTarget("cuda", arch, 32))
+    if policy == "tree":
+        assert "in_thread_reduction" not in compiled.asm["ttgir"]
+    else:
+        assert "in_thread_reduction = 1 : i32" in compiled.asm["ttgir"]
+
+
 @pytest.mark.parametrize("target", ALL_TARGETS)
 def test_reduce(target):
     mod = run_parser(reduce_kernel, *make_args(MockTensor(ttgl.float32)), target=target)
@@ -2392,9 +2462,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %cst_0 = arith.constant dense<1.000000e+00> : tensor<16x16xf32, #blocked>
     %cst_1 = arith.constant 2.000000e+00 : f32
     %cst_2 = arith.constant dense<2.000000e+00> : tensor<16x16xf32, #blocked>
-    %0 = tt.call @triton.language.standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c0_cFalse_cNone_c_sq_tree_sq_(%cst_0) : (tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>>
-    %1 = tt.call @triton.language.standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c1_cFalse_cNone_c_sq_tree_sq_(%cst_0) : (tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
-    %2 = tt.call @triton.language.standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_cNone_cFalse_cNone_c_sq_tree_sq_(%cst_0) : (tensor<16x16xf32, #blocked>) -> f32
+    %0 = tt.call @triton.experimental.gluon.language._standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c0_cFalse_cNone_c_sq_tree_sq_(%cst_0) : (tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>>
+    %1 = tt.call @triton.experimental.gluon.language._standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c1_cFalse_cNone_c_sq_tree_sq_(%cst_0) : (tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %2 = tt.call @triton.experimental.gluon.language._standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_cNone_cFalse_cNone_c_sq_tree_sq_(%cst_0) : (tensor<16x16xf32, #blocked>) -> f32
     %3 = tt.call @triton.language.standard.max__fp32S16SLSL0_B1_1_1_32_4_1_1_0_BSLL_c0_cFalse_cTrue_cFalse_cPROPAGATE_NAN.NONE(%0) : (tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>>) -> f32
     %4 = ttg.convert_layout %1 : tensor<16xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>>
     %5:2 = "tt.reduce"(%cst_0, %cst_2) <{axis = 0 : i32}> ({
@@ -2412,7 +2482,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.store %12, %9 : tensor<16x!tt.ptr<f32>, #ttg.slice<{dim = 0, parent = #blocked}>>
     tt.return
   }
-  tt.func private @triton.language.standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c0_cFalse_cNone_c_sq_tree_sq_(%arg0: tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>> attributes {noinline = false} {
+  tt.func private @triton.experimental.gluon.language._standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c0_cFalse_cNone_c_sq_tree_sq_(%arg0: tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 0, parent = #blocked}>> attributes {noinline = false} {
     %0 = "tt.reduce"(%arg0) <{axis = 0 : i32}> ({
     ^bb0(%arg1: f32, %arg2: f32):
       %2 = tt.call @triton.language.standard._sum_combine__fp32_fp32(%arg1, %arg2) : (f32, f32) -> f32
@@ -2430,7 +2500,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %1 = ub.poison : f32
     tt.return %1 : f32
   }
-  tt.func private @triton.language.standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c1_cFalse_cNone_c_sq_tree_sq_(%arg0: tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #blocked}>> attributes {noinline = false} {
+  tt.func private @triton.experimental.gluon.language._standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_c1_cFalse_cNone_c_sq_tree_sq_(%arg0: tensor<16x16xf32, #blocked>) -> tensor<16xf32, #ttg.slice<{dim = 1, parent = #blocked}>> attributes {noinline = false} {
     %0 = "tt.reduce"(%arg0) <{axis = 1 : i32}> ({
     ^bb0(%arg1: f32, %arg2: f32):
       %2 = tt.call @triton.language.standard._sum_combine__fp32_fp32(%arg1, %arg2) : (f32, f32) -> f32
@@ -2441,7 +2511,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %1 = ub.poison : tensor<16xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
     tt.return %1 : tensor<16xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
   }
-  tt.func private @triton.language.standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_cNone_cFalse_cNone_c_sq_tree_sq_(%arg0: tensor<16x16xf32, #blocked>) -> f32 attributes {noinline = false} {
+  tt.func private @triton.experimental.gluon.language._standard.sum__fp32S16_16SLB1_1_1_32_4_1_1_0_BL_cNone_cFalse_cNone_c_sq_tree_sq_(%arg0: tensor<16x16xf32, #blocked>) -> f32 attributes {noinline = false} {
     %0 = tt.reshape %arg0 : tensor<16x16xf32, #blocked> -> tensor<256xf32, #linear>
     %1 = "tt.reduce"(%0) <{axis = 0 : i32}> ({
     ^bb0(%arg1: f32, %arg2: f32):

@@ -1268,7 +1268,7 @@ class tensor(base_value):
     def ceil(self) -> tensor:
         ...
 
-    def reduce(self, axis, combine_fn, keep_dims=False, in_thread_reduction="tree") -> tensor:
+    def reduce(self, axis, combine_fn, keep_dims=False) -> tensor:
         ...
 
     def associative_scan(self, axis, combine_fn, reverse=False) -> tensor:
@@ -1310,7 +1310,7 @@ class tensor(base_value):
     def argmin(self, axis, tie_break_left=True, keep_dims=False) -> tensor:
         ...
 
-    def sum(self, axis=None, keep_dims=False, dtype=None, in_thread_reduction="tree") -> tensor:
+    def sum(self, axis=None, keep_dims=False, dtype=None) -> tensor:
         ...
 
     def xor_sum(self, axis=None, keep_dims=False) -> tensor:
@@ -3003,8 +3003,8 @@ def clamp(x, min, max, propagate_nan: constexpr = PropagateNan.NONE, _semantic=N
 # -----------------------
 
 
-def _add_reduction_docstr(name: str, return_indices_arg: str = None, tie_break_arg: str = None, dtype_arg: str = None,
-                          in_thread_reduction_arg: str = None) -> Callable[[T], T]:
+def _add_reduction_docstr(name: str, return_indices_arg: str = None, tie_break_arg: str = None,
+                          dtype_arg: str = None) -> Callable[[T], T]:
 
     def _decorator(func: T) -> T:
         docstr = """
@@ -3018,12 +3018,6 @@ def _add_reduction_docstr(name: str, return_indices_arg: str = None, tie_break_a
     :type axis: int
     :param keep_dims: if true, keep the reduced dimensions with length 1
     :type keep_dims: bool"""
-        if in_thread_reduction_arg is not None:
-            docstr += f"""
-    :param {in_thread_reduction_arg}: how to combine register-resident values for each
-        independent result: ``"tree"`` (default) preserves the target's existing
-        tree-based lowering; ``"sequential"`` uses one accumulator chain.
-    :type {in_thread_reduction_arg}: str"""
         if return_indices_arg is not None:
             docstr += f"""
     :param {return_indices_arg}: if true, return index corresponding to the {name} value
@@ -3052,7 +3046,7 @@ def _insertion_guard(builder):
 
 @_tensor_member_fn
 @builtin
-def reduce(input, axis, combine_fn, keep_dims=False, in_thread_reduction="tree", _semantic=None, _generator=None):
+def reduce(input, axis, combine_fn, keep_dims=False, _semantic=None, _generator=None):
     """Applies the combine_fn to all elements in :code:`input` tensors along the provided :code:`axis`
 
     :param input: the input tensor, or tuple of tensors
@@ -3066,22 +3060,15 @@ def reduce(input, axis, combine_fn, keep_dims=False, in_thread_reduction="tree",
     :type combine_fn: Callable
     :param keep_dims: if true, keep the reduced dimensions with length 1
     :type keep_dims: bool
-    :param in_thread_reduction: how to combine register-resident values for each
-        independent result: ``"tree"`` (default) preserves the target's existing
-        tree-based lowering; ``"sequential"`` uses one accumulator chain.
-    :type in_thread_reduction: str
 
     """
+    return _reduce(input, axis, combine_fn, keep_dims, _semantic.reduction, _semantic, _generator)
+
+
+def _reduce(input, axis, combine_fn, keep_dims, reduction_fn, _semantic, _generator):
+    """Shared region construction for the TL and Gluon reduction frontends."""
     if isinstance(input, tensor):
-        return reduce(
-            (input, ),
-            axis,
-            combine_fn,
-            keep_dims=keep_dims,
-            in_thread_reduction=in_thread_reduction,
-            _semantic=_semantic,
-            _generator=_generator,
-        )[0]
+        return _reduce((input, ), axis, combine_fn, keep_dims, reduction_fn, _semantic, _generator)[0]
 
     def make_combine_region(reduce_op):
         param_types = [t.type.scalar for t in input] * 2
@@ -3107,10 +3094,7 @@ def reduce(input, axis, combine_fn, keep_dims=False, in_thread_reduction="tree",
     keep_dims = _unwrap_if_constexpr(keep_dims)
     if axis is not None:
         axis = _wrap_axis(axis, len(input[0].shape))
-    in_thread_reduction = _unwrap_if_constexpr(in_thread_reduction)
-    if in_thread_reduction not in ("tree", "sequential"):
-        raise ValueError("in_thread_reduction must be 'tree' or 'sequential'")
-    ret = _semantic.reduction(input, axis, make_combine_region, in_thread_reduction)
+    ret = reduction_fn(input, axis, make_combine_region)
     if keep_dims:
         if axis is not None:
             ret = tuple(expand_dims(t, axis, _semantic=_semantic) for t in ret)
