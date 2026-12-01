@@ -26,8 +26,6 @@ TMemModel::TMemModel(ModuleOp module, BufferRegionAnalysis &regions)
 }
 
 bool TMemModel::isRegionLocal(const BufferRegionFootprint *footprint) const {
-  if (!footprint)
-    return false;
   // Every allocation that may reuse these words must have the same owner.
   Region *region =
       footprint->regionInfo.views.begin()->allocation->getParentRegion();
@@ -59,7 +57,7 @@ bool TMemAccess::sameWarp(const TMemAccess &other) const {
       assert(!a.affineCTAOffset && !b.affineCTAOffset &&
              "TMEM views do not shift CTA coordinates");
       if (a.region.baseOffset == b.region.baseOffset &&
-          (wordToWarp == other.wordToWarp || *wordToWarp == *other.wordToWarp))
+          *wordToWarp == *other.wordToWarp)
         continue;
       for (const auto &[cta, addresses] : a.region.ctaAddresses)
         for (const auto &[otherCTA, otherAddresses] : b.region.ctaAddresses) {
@@ -79,8 +77,6 @@ bool TMemAccess::sameWarp(const TMemAccess &other) const {
 
 const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
                                              gpu::MemDescType memTy) {
-  if (!regTy.getEncoding())
-    return nullptr;
   auto [it, inserted] = warpMaps.try_emplace({regTy, memTy});
   if (!inserted)
     return it->second.get();
@@ -105,11 +101,9 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   auto padding = StringAttr::get(ctx, "padding");
   auto completion = LinearLayout::identity1D(rows, padding, row) *
                     LinearLayout::identity1D(cols, padding, col);
-  auto padded = accesses.concatIns(completion);
-  assert(padded.getTotalInDimSizeLog2() + padded.getTotalOutDimSizeLog2() <=
-             64 &&
-         "TMEM ownership inverse must fit in a 64-column matrix");
-  auto warps = padded.pseudoinvert().sublayout({row, col}, {warp});
+  auto warps = accesses.concatIns(completion)
+                   .pseudoinvert()
+                   .sublayout({row, col}, {warp});
   // A non-surjective inverse hides other warps accessing the same word.
   // TMEM waits only order accesses within their issuing warp.
   if (!warps.isSurjective())
@@ -158,13 +152,12 @@ static TMemData::Boundary getTMemBoundary(Operation *op) {
 
   auto memory = dyn_cast<MemoryEffectOpInterface>(op);
   if (!memory)
-    return isMemoryEffectFree(op) ? Boundary::None : Boundary::WaitNonLocal;
+    return Boundary::WaitNonLocal;
   SmallVector<MemoryEffects::EffectInstance> effects;
   memory.getEffects(effects);
   // Opaque effects can hide synchronization in inline assembly or externs.
   bool publishes = llvm::any_of(effects, [](const auto &effect) {
-    return !effect.getValue() &&
-           isa<SideEffects::DefaultResource>(effect.getResource());
+    return isa<SideEffects::DefaultResource>(effect.getResource());
   });
   return publishes ? Boundary::WaitNonLocal : Boundary::None;
 }
@@ -216,13 +209,14 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
     return data;
   }
   auto &access = llvm::getSingleElement(data.accesses);
-  auto memTy =
-      cast<gpu::MemDescType>(llvm::getSingleElement(accesses).value.getType());
-  if (access.footprint)
+  data.issue = TMemData::Issue::MayCrossRegions;
+  if (access.footprint) {
+    auto memTy = cast<gpu::MemDescType>(
+        llvm::getSingleElement(accesses).value.getType());
     access.wordToWarp = getWordToWarp(regTy, memTy);
-  data.issue = isRegionLocal(access.footprint)
-                   ? TMemData::Issue::RegionLocal
-                   : TMemData::Issue::MayCrossRegions;
+    if (isRegionLocal(access.footprint))
+      data.issue = TMemData::Issue::RegionLocal;
+  }
   return data;
 }
 
@@ -236,8 +230,6 @@ std::optional<SyncKind> TMemData::firstAction() const {
 }
 
 TMemData::Scope TMemData::observe(const TMemData &sink) const {
-  if (issue == Issue::None)
-    return Scope::None;
   // A scalar release needs the completion of all participating warps.
   if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
     return Scope::Region;
@@ -247,7 +239,7 @@ TMemData::Scope TMemData::observe(const TMemData &sink) const {
         // Only native transfers have warp maps and each names one descriptor.
         return a.sameWarp(b) ? Scope::Warp : Scope::Region;
       }
-  if (sink.boundary == Boundary::WaitAll && isTransfer())
+  if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
     return Scope::Warp;
   return Scope::None;
 }

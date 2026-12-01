@@ -332,11 +332,10 @@ static uint8_t joinedCompletions(Operation *op) {
   uint8_t joins = 0;
   for (const auto &effect : *effects) {
     auto *resource = effect.getResource();
-    // Shared-memory lifetime markers do not access payload.
+    // Lifetime markers do not access payload.
     // TMEM transfers have their own completion and publication protocol.
     if (isa<ttng::TensorMemory>(resource) ||
-        (isa<triton::gpu::SharedMemory>(resource) &&
-         isa<MemoryEffects::Allocate, MemoryEffects::Free>(effect.getEffect())))
+        isa<MemoryEffects::Allocate, MemoryEffects::Free>(effect.getEffect()))
       continue;
     // A global write can overwrite the source of an asynchronous copy.
     if (!isa<triton::GlobalMemory>(resource) ||

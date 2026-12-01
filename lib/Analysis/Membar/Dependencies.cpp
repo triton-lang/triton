@@ -82,7 +82,8 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
             auto scope = out.tensor.observe(in.tensor);
             if (scope != TMemData::Scope::None) {
               Demand demand{source, sink, *need};
-              if (out.tensor.isTransfer() && scope == TMemData::Scope::Region)
+              if (scope == TMemData::Scope::Region &&
+                  *need != SyncKind::RegionBarrier)
                 demand.path = Path::WaitThenOrder;
               addDemand(demands, in.arrivalMode, demand);
             }

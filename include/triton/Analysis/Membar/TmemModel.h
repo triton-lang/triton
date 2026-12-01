@@ -87,10 +87,8 @@ struct TMemData {
   // Handoffs can require ordering without touching the same words.
   Boundary boundary = Boundary::None;
 
-  bool isTransfer() const {
-    return issue == Issue::RegionLocal || issue == Issue::MayCrossRegions;
-  }
   std::optional<SyncKind> firstAction() const;
+  // Called only for a producer with a first action.
   Scope observe(const TMemData &sink) const;
   bool operator==(const TMemData &) const = default;
 };
