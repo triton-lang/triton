@@ -1,5 +1,6 @@
 #include "triton/Analysis/Membar/TmemModel.h"
 #include "triton/Analysis/Membar/CFGBuilder.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
@@ -83,7 +84,6 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   auto layout = computeTMemLdStLayout(regTy, memTy);
   assert(succeeded(layout) && "TMEM layout must have been verified");
   auto *ctx = regTy.getContext();
-  auto warp = StringAttr::get(ctx, "warp");
   auto row = StringAttr::get(ctx, "row");
   auto col = StringAttr::get(ctx, "col");
 
@@ -95,20 +95,9 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   auto toWords = LinearLayout::identity1D(rows, row, row) *
                  LinearLayout::zeros1D(elementsPerWord, col, col) *
                  LinearLayout::identity1D(cols, col, col);
-  auto accesses = layout->compose(toWords);
-
-  // Complete the image after the real inputs so the inverse prefers them.
-  auto padding = StringAttr::get(ctx, "padding");
-  auto completion = LinearLayout::identity1D(rows, padding, row) *
-                    LinearLayout::identity1D(cols, padding, col);
-  auto warps = accesses.concatIns(completion)
-                   .pseudoinvert()
-                   .sublayout({row, col}, {warp});
-  // A non-surjective inverse hides other warps accessing the same word.
-  // TMEM waits only order accesses within their issuing warp.
-  if (!warps.isSurjective())
-    return nullptr;
-  it->second = std::make_unique<LinearLayout>(std::move(warps));
+  auto owners = getWarpOwners(layout->compose(toWords));
+  if (owners)
+    it->second = std::make_unique<LinearLayout>(std::move(*owners));
   return it->second.get();
 }
 
@@ -198,7 +187,8 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
     return data;
 
   RankedTensorType regTy;
-  if (auto load = dyn_cast<TMEMLoadOp>(op))
+  auto load = dyn_cast<TMEMLoadOp>(op);
+  if (load)
     regTy = load.getType();
   else if (auto store = dyn_cast<TMEMStoreOp>(op))
     regTy = store.getSrc().getType();
@@ -210,6 +200,7 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
   }
   auto &access = llvm::getSingleElement(data.accesses);
   data.issue = TMemData::Issue::MayCrossRegions;
+  access.pipelined = !load || !load.getRedOp();
   if (access.footprint) {
     auto memTy = cast<gpu::MemDescType>(
         llvm::getSingleElement(accesses).value.getType());
@@ -233,15 +224,18 @@ TMemData::Scope TMemData::observe(const TMemData &sink) const {
   // A scalar release needs the completion of all participating warps.
   if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
     return Scope::Region;
+  Scope required = sink.boundary == Boundary::WaitAll && issue != Issue::Opaque
+                       ? Scope::Warp
+                       : Scope::None;
   for (const auto &a : accesses)
     for (const auto &b : sink.accesses)
       if ((a.isWrite || b.isWrite) && mayOverlap(a.footprint, b.footprint)) {
-        // Only native transfers have warp maps and each names one descriptor.
-        return a.sameWarp(b) ? Scope::Warp : Scope::Region;
+        if (!a.sameWarp(b))
+          return Scope::Region;
+        if (!a.pipelined || !b.pipelined)
+          required = Scope::Warp;
       }
-  if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
-    return Scope::Warp;
-  return Scope::None;
+  return required;
 }
 
 } // namespace mlir::triton::membar

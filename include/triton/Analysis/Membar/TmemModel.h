@@ -13,6 +13,7 @@
 //     │   └── [j]                    TMemAccess
 //     │       ├── footprint          const BufferRegionFootprint*
 //     │       ├── isWrite            bool                 True if the op may write
+//     │       ├── pipelined          bool                 Plain aligned load or store
 //     │       └── wordToWarp         const LinearLayout*  Issuing warp per word, if known
 //     ├── issue                      TMemData::Issue      None | RegionLocal | MayCrossRegions | Opaque
 //     └── boundary                   TMemData::Boundary   None | WaitAll | WaitNonLocal
@@ -21,8 +22,8 @@
 // For a native TMEM store followed by a load
 //
 // store.observe(load)                TMemData::Scope
-// ├── None    Disjoint words. No wait needed for this pair.
-// ├── Warp    Same warp for each overlapping word. WaitStore suffices.
+// ├── None    Disjoint words or pipelined accesses within one warp.
+// ├── Warp    Same-warp reducing load. WaitStore suffices.
 // └── Region  Warps may differ. WaitStore must precede a region barrier.
 //
 // For a MayCrossRegions store followed by an mbarrier arrival:
@@ -55,7 +56,9 @@ struct TMemAccess {
   const BufferRegionFootprint *footprint;
   // Overlapping accesses conflict when at least one writes.
   bool isWrite;
-  // A native wait suffices if each overlapping word has the same issuing warp.
+  // Conflicting pipelined accesses to the same word are ordered within a warp.
+  bool pipelined = false;
+  // Compare issuers for each overlapping word to detect cross-warp handoffs.
   // Null means that a unique warp per word could not be proven.
   const LinearLayout *wordToWarp = nullptr;
 

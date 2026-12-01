@@ -3751,22 +3751,19 @@ def test_tmem_store_before_scalar_atomic(device, fresh_knobs, sem, peer_offset):
     torch.testing.assert_close(out, data + int(peer_offset is not None))
     torch.testing.assert_close(flags, torch.ones_like(flags))
 
-    # The worker can observe columns 0–1. Region-local stores can wait at the
-    # join after the guarded atomic, just before the TMEM load.
+    # Only stores overlapping the worker's columns 0–1 need to complete
+    # before publication. The following load is pipelined with the store.
     ptx = compiled.asm["ptx"]
     atomic = ptx.index(f".{sem}.cta.global.add")
     store = ptx.rindex("tcgen05.st.sync", 0, atomic)
     load = ptx.index("tcgen05.ld.sync", atomic)
-    waits = list(re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load))
-    assert len(waits) == 1
-    wait = waits[0].start()
+    waits = [m.start() for m in re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load)]
+    assert len(waits) == int(peer_offset == 0)
     barriers = [m.start() for m in re.compile(r"\bbar(?:rier)?\.sync\b").finditer(ptx, store, load)]
     assert len(barriers) == int(sem == "release")
+    assert all(barrier < atomic for barrier in barriers)
     if peer_offset == 0:
-        assert wait < barriers[0] < atomic
-    else:
-        assert all(barrier < atomic for barrier in barriers)
-        assert atomic < wait < load
+        assert waits[0] < barriers[0]
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -3880,7 +3877,7 @@ def test_tmem_wait_predicated_store(pred, iterations):
             # Register users and disjoint stores need no load wait.
             b.store(values + 1)
             c.store(values + 2, pred=pred_value)
-            # Complete the load before overwriting its source.
+            # Overwrite the source independently of the loaded values.
             a.store(ttgl.full([128, 16], -7, ttgl.float32, layout=a.get_reg_layout()))
         ttgl.store(out + offsets, parent.load())
 
