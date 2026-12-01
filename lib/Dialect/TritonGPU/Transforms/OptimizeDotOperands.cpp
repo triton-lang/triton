@@ -52,18 +52,18 @@ public:
     // inference preserves vec and maxPhase, so set needTrans here to compute
     // those swizzle parameters for the dot's transposed read.
     auto cgaLayout = triton::gpu::getCGALayout(srcTy.getEncoding());
-    auto newInnerCvtEnc = SwizzledSharedEncodingAttr::get(
+    auto newCvtEnc = SwizzledSharedEncodingAttr::get(
         ctx, cvtEncoding, srcTy.getShape(),
         /*order=*/getOrderForMemory(srcTy), cgaLayout, srcTy.getElementType(),
         /*needTrans=*/true);
-    if (newInnerCvtEnc == cvtEncoding)
+    if (newCvtEnc == cvtEncoding)
       return failure();
     rewriter.setInsertionPoint(trans);
     auto sharedMemorySpace = SharedMemorySpaceAttr::get(getContext());
     auto alloc = LocalAllocOp::create(
         rewriter, trans.getLoc(),
-        MemDescType::get(srcTy.getShape(), srcTy.getElementType(),
-                         newInnerCvtEnc, sharedMemorySpace),
+        MemDescType::get(srcTy.getShape(), srcTy.getElementType(), newCvtEnc,
+                         sharedMemorySpace),
         src);
     auto newTrans = MemDescTransOp::create(rewriter, trans.getLoc(), alloc,
                                            ArrayRef<int32_t>({1, 0}));
