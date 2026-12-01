@@ -15,6 +15,11 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 
 @triton.jit
+def nop():
+    pass
+
+
+@triton.jit
 def nop_args(
     t1,
     t2,
@@ -56,11 +61,11 @@ def do_bench_walltime(fn):
         print("Running %d benchmarking iterations..." % n_repeat)
         # Benchmark
         torch.cuda.synchronize()
-        start_time = time.time()
+        start_time = time.perf_counter()
         for _ in range(n_repeat):
             fn()
         torch.cuda.synchronize()
-        end_time = time.time()
+        end_time = time.perf_counter()
         wall_time_ms = (end_time - start_time) * 1e3 / n_repeat
         mses.append(wall_time_ms)
 
@@ -87,15 +92,19 @@ def main(use_tensor_desc: bool):
     ncargs = [0, 1, 1024, 2**31 - 1, 2**64 - 1, False, True, None, (16, 16)]
     cargs = [32, False, True, 0, 64]
 
-    usecs = do_bench_walltime(lambda: nop_args[
-        1,
-    ](*targs, *ncargs, *cargs)) * 1000.0
+    launch = nop_args[(1, )]
+    print_bench_walltime(lambda: launch(*targs, *ncargs, *cargs))
 
+
+def print_bench_walltime(fn):
+    usecs = do_bench_walltime(fn) * 1000.0
     print(usecs)
-    print(sorted(usecs)[len(usecs) >> 1])
+    print(np.median(usecs))
 
 
 if __name__ == "__main__":
+    print("launch overhead of kernel with no arguments")
+    print_bench_walltime(nop[(1, )])
     print("launch overhead of kernel with Tensor inputs")
     main(use_tensor_desc=False)
     print("launch overhead of kernel with TensorDescriptor inputs")
