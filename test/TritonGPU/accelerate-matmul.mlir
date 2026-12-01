@@ -1600,10 +1600,9 @@ module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num
   // CHECK-LABEL: @sparse_dot_bf16
   tt.func @sparse_dot_bf16(%a: tensor<128x16xbf16, #blocked>, %b: tensor<32x32xbf16, #blocked>,
                            %e: tensor<128x1xi32, #blocked>, %c: tensor<128x32xf32, #blocked>) -> tensor<128x32xf32, #blocked> {
-    // CHECK: tt.reshape %arg2
-    // CHECK: arith.shli
-    // CHECK: arith.shrui
-    // CHECK: ttng.tc_gen5_mma {{.*}}sparsity_metadata
+    // CHECK: %[[E:.*]] = ttg.convert_layout %arg2
+    // CHECK: %[[TMEM:.*]] = ttng.tmem_alloc %[[E]]
+    // CHECK: ttng.tc_gen5_mma {{.*}}sparsity_metadata %[[TMEM]]
     %d = tt.sparse_dot %a, %b, %c, %e : tensor<128x16xbf16, #blocked>, tensor<32x32xbf16, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x1xi32, #blocked>
     tt.return %d : tensor<128x32xf32, #blocked>
   }

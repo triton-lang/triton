@@ -1937,6 +1937,9 @@ def test_sparse_dot(dtype, out_dtype, tiles, device):
     k = 32 if dtype in (torch.float16, torch.bfloat16) else 64
     pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (tiles, 128, k // 4), device=device)]
     selectors = pairs[..., 0] | (pairs[..., 1] << 2)
+    if dtype in (torch.float16, torch.bfloat16):
+        # Pair rows eight apart, with four selectors from each row per word.
+        selectors = selectors.reshape(tiles, 8, 2, 8, 2, 4).transpose(2, 4)
     words = (selectors.reshape(tiles, 128, k // 32, 8) << (4 * torch.arange(8, device=device))).sum(-1).int()
     a = torch.randint(-3, 4, (tiles, 128, k // 2), device=device).to(dtype)
     b = torch.randint(-3, 4, (tiles, k, 32), device=device).to(dtype)

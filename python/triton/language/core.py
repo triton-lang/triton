@@ -2350,9 +2350,13 @@ def sparse_dot(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None
     :type a: 2D tensor of scalar-type in {:code:`float16`, :code:`bfloat16`, :code:`float8e4nv`, :code:`float8e5`}
     :param b: The dense right operand of shape :code:`[K, N]`.
     :type b: 2D tensor with the same scalar type as :code:`a`
-    :param sparsity_metadata: Packed selectors of shape :code:`[128, K // 32]`. Each word holds eight four-bit
-        selectors along K, starting with the least significant nibble. Bits 0–1 and 2–3 of each nibble give
-        the positions of the first and second stored values, respectively.
+    :param sparsity_metadata: Selectors packed in Blackwell's native layout, of shape :code:`[128, K // 32]`.
+        Bits 0–1 and 2–3 of each four-bit selector give the positions of the first and second stored values.
+        Pack selectors in increasing K order, starting at the least significant bits.
+        For FP8, each word holds eight selectors from one row.
+        For FP16 and BF16, pair each of the first eight rows in a group of 16 with the row eight below it.
+        For example, word 0 holds the first four selectors of row 0 in its low 16 bits and the first four
+        of row 8 in its high 16 bits. Word 8 holds their last four selectors in the same order.
     :type sparsity_metadata: 2D tensor of scalar-type in {:code:`int32`, :code:`uint32`}
     :param acc: The accumulator of shape :code:`[128, N]`. If provided, the product is added to this tensor.
     :type acc: 2D tensor with the same scalar type as the result, optional
