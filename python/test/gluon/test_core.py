@@ -8133,11 +8133,13 @@ def test_clc_basic(num_ctas):
         response = clc.load_result(clc_result)
         pid = ttgl.program_id(0)
         ttgl.store(WasLaunched + pid, True)
+        ttgl.store(FirstCTAId + pid, hopper.cluster.first_ctaid(0))
         canceled = response.is_canceled()
         ttgl.store(IsCancelled + pid, canceled)
         if canceled:
-            ttgl.store(ProgramId + pid, response.program_id(0))
-            ttgl.store(FirstCTAId + pid, response.first_ctaid(0))
+            stolen = response.program_id(0)
+            ttgl.store(ProgramId + pid, stolen)
+            ttgl.store(FirstCTAId + stolen, response.first_ctaid(0))
         dummy._keep_alive()
 
     dev_props = torch.cuda.get_device_properties("cuda")
@@ -8149,9 +8151,9 @@ def test_clc_basic(num_ctas):
     was_launched = torch.zeros([grid], dtype=torch.bool, device="cuda")
     is_cancelled = torch.zeros([grid], dtype=torch.bool, device="cuda")
     program_ids = torch.zeros([grid], dtype=torch.int32, device="cuda")
-    first_cta_ids = torch.zeros_like(program_ids)
+    first_cta_ids = torch.full_like(program_ids, -1)
     clc_kernel[(grid, )](was_launched, is_cancelled, program_ids, first_cta_ids, smem_size, num_ctas=num_ctas)
-    torch.testing.assert_close(first_cta_ids, program_ids * num_ctas)
+    torch.testing.assert_close(first_cta_ids, torch.arange(grid, dtype=torch.int32, device="cuda") * num_ctas)
 
     num_launched = torch.sum(was_launched).item()
     assert num_launched < grid

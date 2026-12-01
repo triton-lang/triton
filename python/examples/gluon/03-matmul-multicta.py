@@ -15,7 +15,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     tcgen05_mma_barrier_count,
     tensor_memory_descriptor,
 )
-from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma
+from triton.experimental.gluon.language.nvidia.hopper import cluster, mbarrier, tma
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
 
@@ -187,18 +187,16 @@ class Counter:
         return Counter(index, phase, self.num_barriers)
 
 
+@gluon.jit
+def is_full_cluster():
+    return cluster.num_ctas() == gl.num_ctas()
+
+
 @gluon.aggregate
 class ClcTileSchedulerConsumer:
     has_work: gl.tensor
-    tile_id: gl.tensor
-    pid_m: gl.tensor
-    pid_n: gl.tensor
-    num_pid_m: gl.tensor
-    num_pid_n: gl.tensor
-    TILE_M: gl.constexpr
-    TILE_N: gl.constexpr
-    MINOR_DIM: gl.constexpr
-    GRID_TILE_WIDTH: gl.constexpr
+    off_m: gl.tensor
+    off_n: gl.tensor
     clc_result_buffers: gl.shared_memory_descriptor
     clc_barriers: gl.shared_memory_descriptor
     clc_planar_pid_buffers: gl.shared_memory_descriptor
@@ -208,46 +206,12 @@ class ClcTileSchedulerConsumer:
     consumed_counter: Counter
 
     @gluon.jit
-    def initialize(M, N, TILE_M: gl.constexpr, TILE_N: gl.constexpr, MINOR_DIM: gl.constexpr,
-                   GRID_TILE_WIDTH: gl.constexpr, clc_result_buffers, clc_barriers, clc_planar_pid_buffers,
-                   clc_planar_ready_bars, clc_consumed_bars):
-        tile_id = gl.program_id(axis=0)
-        num_pid_m = gl.cdiv(M, TILE_M)
-        num_pid_n = gl.cdiv(N, TILE_N)
-        pid_m, pid_n = _planar_snake(tile_id, num_pid_m, num_pid_n, MINOR_DIM, GRID_TILE_WIDTH)
-        has_work = gl.to_tensor(True)
-        counter = Counter.create(0, clc_barriers.shape[0])
-        consumed_counter = Counter.create(0, clc_barriers.shape[0])
-        return ClcTileSchedulerConsumer(
-            has_work,
-            tile_id,
-            pid_m,
-            pid_n,
-            num_pid_m,
-            num_pid_n,
-            TILE_M,
-            TILE_N,
-            MINOR_DIM,
-            GRID_TILE_WIDTH,
-            clc_result_buffers,
-            clc_barriers,
-            clc_planar_pid_buffers,
-            clc_planar_ready_bars,
-            clc_consumed_bars,
-            counter,
-            consumed_counter,
-        )
-
-    @gluon.jit
     def get_offsets(self):
-        return self.pid_m * self.TILE_M, self.pid_n * self.TILE_N
+        return self.off_m, self.off_n
 
     @gluon.jit
     def step(self, iteration):
-        # The 0-th iteration uses the program_id as the tile_id.
-        # At the end of each iteration we prefetch the next tile.
-        # As such we must signal the consumed slot at the end of
-        # each iteration skipping the first one.
+        # The launch tile doesn't consume a CLC slot.
         consumed_counter = self.consumed_counter
         if iteration > 0:
             mbarrier.arrive(self.clc_consumed_bars.index(consumed_counter.index))
@@ -261,32 +225,11 @@ class ClcTileSchedulerConsumer:
         planar_slot = self.clc_planar_pid_buffers.index(counter.index)
         planar_layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0],
                                                        [[0]] * (gl.num_ctas().bit_length() - 1))
-        packed_pid = planar_slot.load(planar_layout).reshape([])
-        pid_m = ((packed_pid >> 32) & 0xFFFFFFFF).to(gl.int32)
-        pid_n = (packed_pid & 0xFFFFFFFF).to(gl.int32)
-        has_work = clc_res.is_canceled()
-        tile_id = self.tile_id
-        if has_work:
-            tile_id = clc_res.program_id(0)
-        return ClcTileSchedulerConsumer(
-            has_work,
-            tile_id,
-            pid_m,
-            pid_n,
-            self.num_pid_m,
-            self.num_pid_n,
-            self.TILE_M,
-            self.TILE_N,
-            self.MINOR_DIM,
-            self.GRID_TILE_WIDTH,
-            self.clc_result_buffers,
-            self.clc_barriers,
-            self.clc_planar_pid_buffers,
-            self.clc_planar_ready_bars,
-            self.clc_consumed_bars,
-            counter.next(),
-            consumed_counter,
-        )
+        packed = planar_slot.load(planar_layout).reshape([])
+        off_m = (packed >> 32).to(gl.int32)
+        off_n = packed.to(gl.int32)
+        return gl.aggregate_replace(self, has_work=clc_res.is_canceled(), off_m=off_m, off_n=off_n,
+                                    counter=counter.next(), consumed_counter=consumed_counter)
 
 
 @gluon.aggregate
@@ -311,29 +254,37 @@ class PartitionArgs:
     SUBTILE_STAGES: gl.constexpr
 
     @gluon.jit
+    def tile_offsets(self, tile_id):
+        TILE_M: gl.constexpr = self.a_desc.block_shape[0]
+        TILE_N: gl.constexpr = self.b_desc.block_shape[1]
+        num_pid_m = gl.cdiv(self.c_desc.shape[0], TILE_M)
+        num_pid_n = gl.cdiv(self.c_desc.shape[1], TILE_N)
+        pid_m, pid_n = _planar_snake(tile_id, num_pid_m, num_pid_n, self.MINOR_DIM, self.GRID_TILE_WIDTH)
+        return pid_m * TILE_M, pid_n * TILE_N
+
+    @gluon.jit
     def get_clc_consumer(self):
-        return ClcTileSchedulerConsumer.initialize(
-            self.c_desc.shape[0],
-            self.c_desc.shape[1],
-            self.a_desc.block_shape[0],
-            self.b_desc.block_shape[1],
-            self.MINOR_DIM,
-            self.GRID_TILE_WIDTH,
+        off_m, off_n = self.tile_offsets(gl.program_id(0))
+        counter = Counter.create(0, self.clc_barriers.shape[0])
+        return ClcTileSchedulerConsumer(
+            gl.to_tensor(True),
+            off_m,
+            off_n,
             self.clc_result_buffers,
             self.clc_barriers,
             self.clc_planar_pid_buffers,
             self.clc_planar_ready_bars,
             self.clc_consumed_bars,
+            counter,
+            counter,
         )
 
 
 @gluon.jit
 def matmul_clc_partition(p):
-    TILE_M: gl.constexpr = p.a_desc.block_shape[0]
-    TILE_N: gl.constexpr = p.b_desc.block_shape[1]
+    layout: gl.constexpr = gl.to_linear_layout(p.c_desc.layout, p.c_desc.block_shape)
+    original = cluster.first_ctaid(0)
     has_work = gl.to_tensor(True)
-    num_pid_m = gl.cdiv(p.c_desc.shape[0], TILE_M)
-    num_pid_n = gl.cdiv(p.c_desc.shape[1], TILE_N)
     state = Counter.create(0, p.clc_barriers.shape[0])
     consumed_state = Counter.create(1, p.clc_barriers.shape[0])
     ACC_STAGES: gl.constexpr = p.clc_barriers.shape[0]
@@ -349,16 +300,21 @@ def matmul_clc_partition(p):
         mbarrier.wait(barrier, state.phase)
         clc_res = clc.load_result(result)
         has_work = clc_res.is_canceled()
-        pid_m = gl.to_tensor(0)
-        pid_n = gl.to_tensor(0)
+        off_m = gl.to_tensor(0)
+        off_n = gl.to_tensor(0)
         if has_work:
-            tile_id = clc_res.program_id(0)
-            pid_m, pid_n = _planar_snake(tile_id, num_pid_m, num_pid_n, p.MINOR_DIM, p.GRID_TILE_WIDTH)
-        packed_pid = (pid_m.to(gl.int64) << 32) | (pid_n.to(gl.int64) & 0xFFFFFFFF)
+            off_m, off_n = p.tile_offsets(clc_res.program_id(0))
+            stolen = clc_res.first_ctaid(0)
+            # Bit 0 selects a CTA within a pair. The remaining layout bits select the pair.
+            for bit in gl.static_range(1, len(layout.block_bases)):
+                change = ((stolen >> bit) & 1) - ((original >> bit) & 1)
+                off_m += change * layout.block_bases[bit][0]
+                off_n += change * layout.block_bases[bit][1]
+        packed = (off_m.to(gl.int64) << 32) | (off_n.to(gl.int64) & 0xFFFFFFFF)
         planar_slot = p.clc_planar_pid_buffers.index(state.index)
         planar_layout: gl.constexpr = gl.BlockedLayout([1], [32], [gl.num_warps()], [0],
                                                        [[0]] * (gl.num_ctas().bit_length() - 1))
-        planar_slot.store(gl.full([1], packed_pid, gl.int64, layout=planar_layout))
+        planar_slot.store(gl.full([1], packed, gl.int64, layout=planar_layout))
         mbarrier.arrive(p.clc_planar_ready_bars.index(state.index))
         state = state.next()
         consumed_state = consumed_state.next()
@@ -410,7 +366,9 @@ def matmul_mma_partition(p):
                         multicast=True, mbarriers=[p.load_empty_bars.index(load_state.index)])
             load_state = load_state.next()
             use_acc = True
-        tcgen05_commit(p.acc_ready_bars.index(acc_state.index), descs=[p.a_bufs.index(0), p.b_bufs.index(0)])
+        # load_empty already protects the multicast operands. Only the local
+        # MMA group needs to know when its accumulator is ready.
+        tcgen05_commit(p.acc_ready_bars.index(acc_state.index))
         acc_state = acc_state.next()
         scheduler = scheduler.step(i)
         i += 1
@@ -490,16 +448,20 @@ def _matmul_kernel(
         two_ctas=TWO_CTAS,
     )
     acc_bufs = allocate_tensor_memory(gl.float32, [ACC_STAGES, BLOCK_M, BLOCK_N], tmem_layout)
-    # Number of CTAs that will arrive on the barrier from a tcgen05_commit after an MMA instruction
-    mma_barrier_count: gl.constexpr = tcgen05_mma_barrier_count([a_bufs.index(0), b_bufs.index(0)], multicast=True,
-                                                                two_ctas=acc_bufs.index(0).type.layout.two_ctas)
-
+    smems: gl.constexpr = [a_bufs.index(0), b_bufs.index(0)]
+    full_count: gl.constexpr = tcgen05_mma_barrier_count(smems, multicast=True, two_ctas=TWO_CTAS)
+    pair_count: gl.constexpr = tcgen05_mma_barrier_count(smems, multicast=True, two_ctas=TWO_CTAS,
+                                                         cluster_fallback=True)
     # Equiv. consumed_barrier. Barrier TCGEN05 MMA -> Load TMA
     load_empty_bars = mbarrier.allocate_mbarrier(batch=STAGES)
     # Equiv. ab_tma_barrier. Barrier Load TMA -> TCGEN05 MMA
     load_ready_bars = mbarrier.allocate_mbarrier(batch=STAGES, two_ctas=TWO_CTAS)
     for i in gl.static_range(STAGES):
-        mbarrier.init(load_empty_bars.index(i), count=mma_barrier_count)
+        empty = load_empty_bars.index(i)
+        if is_full_cluster():
+            mbarrier.init(empty, count=full_count)
+        else:
+            mbarrier.init(empty, count=pair_count)
         mbarrier.init(load_ready_bars.index(i), count=1)
 
     # Equiv. store_done_barrier. Barrier Store TMA -> TCGEN05 MMA
@@ -508,7 +470,7 @@ def _matmul_kernel(
     acc_ready_bars = mbarrier.allocate_mbarrier(batch=ACC_STAGES)
     for i in gl.static_range(ACC_STAGES):
         mbarrier.init(acc_empty_bars.index(i), count=1)
-        mbarrier.init(acc_ready_bars.index(i), count=mma_barrier_count)
+        mbarrier.init(acc_ready_bars.index(i), count=1)
 
     clc_barriers = mbarrier.allocate_mbarrier(batch=ACC_STAGES)
     clc_planar_ready_bars = mbarrier.allocate_mbarrier(batch=ACC_STAGES)
@@ -559,6 +521,13 @@ matmul_kernel = triton.autotune(
 )(_matmul_kernel)
 
 
+def _matmul_grid(meta):
+    # Launch one logical program per output tile, regardless of the physical cluster size.
+    tile_m = meta["a_desc"].block_shape[0]
+    tile_n = meta["b_desc"].block_shape[1]
+    return (triton.cdiv(meta["M"], tile_m) * triton.cdiv(meta["N"], tile_n), )
+
+
 def matmul_with_config(
     a,
     b,
@@ -574,6 +543,7 @@ def matmul_with_config(
     cga_layout,
     epilogue_size_n,
     subtile_stages,
+    cluster_fallback=False,
 ):
     if block_size_n // get_split_dim(cga_layout, 1) > 256:
         raise ValueError(
@@ -614,13 +584,7 @@ def matmul_with_config(
         "EPILOGUE_SIZE_N": epilogue_size_n,
     })
 
-    def grid(meta):
-        tile_m = meta["BLOCK_SIZE_M"] * (2 if bool(meta["CGA_LAYOUT"]) else 1)
-        tile_n = meta["BLOCK_SIZE_N"]
-        num_tiles = triton.cdiv(M, tile_m) * triton.cdiv(N, tile_n)
-        return (num_tiles, )
-
-    _matmul_kernel[grid](
+    _matmul_kernel[_matmul_grid](
         a_desc,
         b_desc,
         c_desc,
@@ -639,11 +603,13 @@ def matmul_with_config(
         subtile_stages,
         num_warps=4,
         num_ctas=2**len(cga_layout),
+        cluster_fallback=cluster_fallback,
     )
     return c
 
 
-def matmul(a, b):
+def matmul(a, b, *, cluster_fallback=False):
+    """With cluster_fallback=True, full clusters steal tiles and fallback pairs steal slices."""
     M, K = a.shape
     K1, N = b.shape
     if K != K1:
@@ -658,13 +624,7 @@ def matmul(a, b):
     b_desc = TensorDescriptor.from_tensor(b, dummy_block, dummy_layout)
     c_desc = TensorDescriptor.from_tensor(c, dummy_block, dummy_layout)
 
-    def grid(meta):
-        tile_m = meta["BLOCK_SIZE_M"] * (2 if bool(meta["CGA_LAYOUT"]) else 1)
-        tile_n = meta["BLOCK_SIZE_N"]
-        num_tiles = triton.cdiv(M, tile_m) * triton.cdiv(N, tile_n)
-        return (num_tiles, )
-
-    matmul_kernel[grid](a_desc, b_desc, c_desc, M, N, K)
+    matmul_kernel[_matmul_grid](a_desc, b_desc, c_desc, M, N, K, cluster_fallback=cluster_fallback)
     return c
 
 
@@ -722,6 +682,47 @@ def test_matmul_matches_torch(
     except triton.OutOfResources:
         pytest.skip("Out of resources")
     torch.testing.assert_close(expected, actual, atol=1e-1, rtol=1e-2)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("force_pairs", [False, True])
+@pytest.mark.parametrize("M,N,pair_basis", [(1408, 4096, (2, 0)), (3968, 8192, (2, 0)), (4096, 2272, (0, 1))])
+def test_matmul_clc_cluster_fallback(force_pairs, monkeypatch, M, N, pair_basis):
+    # Give CLC multiple waves and a partial tile spanning both pairs.
+    K = 320
+    cga_layout = ((1, 0), pair_basis)
+    a = torch.randint(-2, 3, (M, K), device="cuda", dtype=torch.float16)
+    b = torch.randint(-2, 3, (K, N), device="cuda", dtype=torch.float16)
+    if force_pairs:
+        # Force every tile to run as two pairs, even when CUDA can place all four CTAs together.
+        run = _matmul_kernel.run
+
+        def run_in_pairs(*args, grid, warmup, **kwargs):
+            compiled = run(*args, grid=grid, warmup=True, **kwargs)
+            assert compiled.metadata.cluster_fallback
+            warps, num_ctas, shared = compiled.packed_metadata
+            monkeypatch.setattr(compiled, "packed_metadata", (warps, 2, shared))
+            return run(*args, grid=lambda meta: (grid(meta)[0] * (num_ctas // 2), ), warmup=warmup, **kwargs)
+
+        monkeypatch.setattr(_matmul_kernel, "run", run_in_pairs)
+
+    actual = matmul_with_config(
+        a,
+        b,
+        out=torch.full((M, N), float("nan"), device="cuda", dtype=torch.float16),
+        block_size_m=128,
+        block_size_n=128,
+        block_size_k=64,
+        grid_minor_dim=0,
+        grid_tile_width=8,
+        stages=2,
+        acc_stages=2,
+        cga_layout=cga_layout,
+        epilogue_size_n=get_epilogue_size_n(128, 128, cga_layout),
+        subtile_stages=4,
+        cluster_fallback=True,
+    )
+    torch.testing.assert_close(actual, a @ b, atol=0, rtol=0)
 
 
 ########################################################

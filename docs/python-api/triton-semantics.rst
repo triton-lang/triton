@@ -157,6 +157,23 @@ When deciding whether to enable fallback, check how the pairs interact.
   within the pair, including transfers used by layout conversions,
   reductions, and broadcasts of atomic results.
 
+Cluster launch control
+~~~~~~~~~~~~~~~~~~~~~~
+
+With cluster launch control (CLC), a fallback pair can cancel a pair that
+owns a different slice of a tile. ``hopper.cluster.first_ctaid(0)`` and
+``clc_result.first_ctaid(0)`` give the first CTA's X coordinate at launch
+and after a successful cancellation, respectively. Dividing the stolen
+coordinate by ``gl.num_ctas()`` gives ``clc_result.program_id(0)``.
+The remainder identifies the slice. Layouts use the launch-time CTA ranks.
+
+The :doc:`multi-CTA matmul example
+</getting-started/examples/gluon/matmul-multicta>` uses the output layout
+to adjust the stolen tile's row and column offsets. For example, if
+CTAs 2 and 3 cover the last 256 rows and steal the first pair's slice,
+the scheduler subtracts 256 from the row origin for A and C. Kernels
+must also account for masks, values, and side effects specific to a slice.
+
 Launch requirements
 ~~~~~~~~~~~~~~~~~~~
 
