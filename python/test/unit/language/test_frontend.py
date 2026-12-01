@@ -2163,10 +2163,10 @@ def test_dot_acc_dtype_mismatch():
 
 @pytest.mark.parametrize("dtype,acc_dtype,out_dtype,message", [
     (tl.float16, tl.float32, tl.float16, "expected accumulator dtype fp16, got fp32"),
-    (tl.bfloat16, tl.float16, tl.float16, "BF16 sparse_dot requires float32 output"),
-    (tl.float16, tl.float32, tl.bfloat16, "sparse_dot out_dtype must be float16 or float32"),
+    (tl.bfloat16, tl.float16, tl.float16, "BF16 dot_sparse requires float32 output"),
+    (tl.float16, tl.float32, tl.bfloat16, "dot_sparse out_dtype must be float16 or float32"),
 ])
-def test_sparse_dot_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
+def test_dot_sparse_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
 
     @triton.jit
     def kernel(DTYPE: tl.constexpr, ACC: tl.constexpr, OUT: tl.constexpr):
@@ -2174,7 +2174,7 @@ def test_sparse_dot_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
         b = tl.full([32, 32], 1, DTYPE)
         e = tl.full([128, 1], 0x44444444, tl.int32)
         c = tl.zeros([128, 32], ACC)
-        tl.sparse_dot(a, b, e, c, out_dtype=OUT)
+        tl.dot_sparse(a, b, e, c, out_dtype=OUT)
 
     with pytest.raises(CompilationError, match=message):
         run_parser(kernel, args=(dtype, acc_dtype, out_dtype))
@@ -2188,7 +2188,7 @@ def test_sparse_dot_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
     ((128, 32), (128, 1), tl.float32, "sparsity_metadata must be int32 or uint32"),
     ((128, 32), (128, 1), tl.uint32, None),
 ])
-def test_sparse_dot_operands(acc_shape, metadata_shape, metadata_dtype, error):
+def test_dot_sparse_operands(acc_shape, metadata_shape, metadata_dtype, error):
 
     @triton.jit
     def kernel(ACC_SHAPE: tl.constexpr, META_SHAPE: tl.constexpr, META_DTYPE: tl.constexpr):
@@ -2196,7 +2196,7 @@ def test_sparse_dot_operands(acc_shape, metadata_shape, metadata_dtype, error):
         b = tl.full([32, 32], 1, tl.float16)
         e = tl.full(META_SHAPE, 0x44444444, META_DTYPE)
         c = tl.zeros(ACC_SHAPE, tl.float32)
-        tl.sparse_dot(a, b, e, c)
+        tl.dot_sparse(a, b, e, c)
 
     args = (acc_shape, metadata_shape, metadata_dtype)
     if error is None:

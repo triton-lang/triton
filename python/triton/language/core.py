@@ -2334,7 +2334,7 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
 
 
 @builtin
-def sparse_dot(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None):
+def dot_sparse(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None):
     """
     Returns the matrix product of a 2:4 structured sparse block and a dense block.
 
@@ -2366,7 +2366,7 @@ def sparse_dot(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None
     :return: A :code:`[128, N]` tensor of the selected type.
     """
     acc = _unwrap_if_constexpr(acc)
-    assert len(a.shape) == len(b.shape) == 2, "sparse_dot requires two matrices"
+    assert len(a.shape) == len(b.shape) == 2, "dot_sparse requires two matrices"
     assert 2 * a.shape[1] == b.shape[0], "compressed A must store half as many K values as B"
     m = a.type.shape[0]
     k, n = b.type.shape
@@ -2377,7 +2377,7 @@ def sparse_dot(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None
     assert len(metadata_shape) == 2, f"sparsity_metadata must be 2D, got shape {metadata_shape}"
     expected_shape = [m, k // 32]
     assert metadata_shape == expected_shape, f"expected sparsity_metadata shape {expected_shape}, got {metadata_shape}"
-    return _semantic.sparse_dot(a, b, sparsity_metadata, acc, _unwrap_if_constexpr(out_dtype))
+    return _semantic.dot_sparse(a, b, sparsity_metadata, acc, _unwrap_if_constexpr(out_dtype))
 
 
 @builtin

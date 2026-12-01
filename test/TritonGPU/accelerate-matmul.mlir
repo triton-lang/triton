@@ -1561,10 +1561,10 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 1], order = [1, 0]}>
 module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @sparse_dot_too_few_warps(%a: tensor<128x32xf8E4M3FN, #blocked>, %b: tensor<64x32xf8E4M3FN, #blocked>,
+  tt.func @dot_sparse_too_few_warps(%a: tensor<128x32xf8E4M3FN, #blocked>, %b: tensor<64x32xf8E4M3FN, #blocked>,
                              %e: tensor<128x2xi32, #blocked>, %c: tensor<128x32xf32, #blocked>) -> tensor<128x32xf32, #blocked> {
     // expected-error @below {{Blackwell tensor-memory operands require at least four warps}}
-    %d = tt.sparse_dot %a, %b, %c, %e : tensor<128x32xf8E4M3FN, #blocked>, tensor<64x32xf8E4M3FN, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x2xi32, #blocked>
+    %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x32xf8E4M3FN, #blocked>, tensor<64x32xf8E4M3FN, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x2xi32, #blocked>
     tt.return %d : tensor<128x32xf32, #blocked>
   }
 }
@@ -1573,10 +1573,10 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[1, 0]]}>
 module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @sparse_dot_multiple_ctas(%a: tensor<128x32xf8E4M3FN, #blocked>, %b: tensor<64x32xf8E4M3FN, #blocked>,
+  tt.func @dot_sparse_multiple_ctas(%a: tensor<128x32xf8E4M3FN, #blocked>, %b: tensor<64x32xf8E4M3FN, #blocked>,
                              %e: tensor<128x2xi32, #blocked>, %c: tensor<128x32xf32, #blocked>) -> tensor<128x32xf32, #blocked> {
     // expected-error @below {{requires a single CTA}}
-    %d = tt.sparse_dot %a, %b, %c, %e : tensor<128x32xf8E4M3FN, #blocked>, tensor<64x32xf8E4M3FN, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x2xi32, #blocked>
+    %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x32xf8E4M3FN, #blocked>, tensor<64x32xf8E4M3FN, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x2xi32, #blocked>
     tt.return %d : tensor<128x32xf32, #blocked>
   }
 }
@@ -1588,7 +1588,7 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
   tt.func @sparse_fp8_on_ampere(%a: tensor<128x32xf8E4M3FN, #blocked>, %b: tensor<64x32xf8E4M3FN, #blocked>,
                                 %e: tensor<128x2xi32, #blocked>, %c: tensor<128x32xf32, #blocked>) {
     // expected-error @below {{sparse dot requires SM100 or SM103}}
-    %d = tt.sparse_dot %a, %b, %c, %e : tensor<128x32xf8E4M3FN, #blocked>, tensor<64x32xf8E4M3FN, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x2xi32, #blocked>
+    %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x32xf8E4M3FN, #blocked>, tensor<64x32xf8E4M3FN, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x2xi32, #blocked>
     tt.return
   }
 }
@@ -1597,13 +1597,13 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  // CHECK-LABEL: @sparse_dot_bf16
-  tt.func @sparse_dot_bf16(%a: tensor<128x16xbf16, #blocked>, %b: tensor<32x32xbf16, #blocked>,
+  // CHECK-LABEL: @dot_sparse_bf16
+  tt.func @dot_sparse_bf16(%a: tensor<128x16xbf16, #blocked>, %b: tensor<32x32xbf16, #blocked>,
                            %e: tensor<128x1xi32, #blocked>, %c: tensor<128x32xf32, #blocked>) -> tensor<128x32xf32, #blocked> {
     // CHECK: %[[E:.*]] = ttg.convert_layout %arg2
     // CHECK: %[[TMEM:.*]] = ttng.tmem_alloc %[[E]]
     // CHECK: ttng.tc_gen5_mma {{.*}}sparsity_metadata %[[TMEM]]
-    %d = tt.sparse_dot %a, %b, %c, %e : tensor<128x16xbf16, #blocked>, tensor<32x32xbf16, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x1xi32, #blocked>
+    %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x16xbf16, #blocked>, tensor<32x32xbf16, #blocked>, tensor<128x32xf32, #blocked>, tensor<128x1xi32, #blocked>
     tt.return %d : tensor<128x32xf32, #blocked>
   }
 }

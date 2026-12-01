@@ -344,13 +344,13 @@ DotOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
   return success();
 }
 
-bool SparseDotOp::verifyDims() {
+bool DotSparseOp::verifyDims() {
   auto a = getA().getType().getShape();
   auto b = getB().getType().getShape();
   return 2 * a.back() == b[b.size() - 2];
 }
 
-LogicalResult SparseDotOp::verify() {
+LogicalResult DotSparseOp::verify() {
   auto a = getA().getType(), b = getB().getType();
   auto sparsityMetadata = getSparsityMetadata().getType();
   if (a.getRank() != 2 || a.getDimSize(0) != 128 || b.getDimSize(1) < 16 ||

@@ -1913,7 +1913,7 @@ def test_warp_specialized_matmul_auxiliary_output(device, fresh_compilation_knob
                           for out_dtype in (torch.float32, torch.float16)
                           if dtype != torch.bfloat16 or out_dtype == torch.float32])
 @pytest.mark.parametrize("tiles", [1, 4])
-def test_sparse_dot(dtype, out_dtype, tiles, device):
+def test_dot_sparse(dtype, out_dtype, tiles, device):
 
     @triton.jit
     def kernel(A, B, E, D, tiles, K: tl.constexpr, SINGLE: tl.constexpr):
@@ -1928,9 +1928,9 @@ def test_sparse_dot(dtype, out_dtype, tiles, device):
             b = tl.load(B + (i * K + bk[:, None]) * 32 + n[None, :])
             e = tl.load(E + (i * 128 + m[:, None]) * (K // 32) + ek[None, :])
             if SINGLE:
-                acc = tl.sparse_dot(a, b, e, out_dtype=tl.float16 if D.dtype.element_ty == tl.float16 else None)
+                acc = tl.dot_sparse(a, b, e, out_dtype=tl.float16 if D.dtype.element_ty == tl.float16 else None)
             else:
-                acc = tl.sparse_dot(a, b, e, acc)
+                acc = tl.dot_sparse(a, b, e, acc)
         tl.static_assert(acc.dtype == D.dtype.element_ty)
         tl.store(D + m[:, None] * 32 + n[None, :], acc)
 

@@ -1820,10 +1820,10 @@ void init_triton_ir(py::module_ &m) {
                throw py::index_error("program_id must be in [0,3]");
              return self.create<GetNumProgramsOp>(axis);
            })
-      .def("create_sparse_dot",
+      .def("create_dot_sparse",
            [](TritonOpBuilder &self, Value a, Value b, Value acc,
               Value sparsityMetadata) -> Value {
-             return self.create<SparseDotOp>(acc.getType(), a, b, acc,
+             return self.create<DotSparseOp>(acc.getType(), a, b, acc,
                                              sparsityMetadata);
            })
       .def("create_dot",

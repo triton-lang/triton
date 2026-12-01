@@ -757,7 +757,7 @@ static Value splitBOperand(Value b, mlir::PatternRewriter &rewriter,
   return newB;
 }
 
-static LogicalResult lowerSparseDot(SparseDotOp op, int capability) {
+static LogicalResult lowerDotSparse(DotSparseOp op, int capability) {
   namespace nv = triton::nvidia_gpu;
   PatternRewriter rewriter(op.getContext());
   rewriter.setInsertionPoint(op);
@@ -1296,8 +1296,8 @@ public:
     patterns.add<ScaledBlockedToMMAv5>(context, computeCapability,
                                        benefitMMAv5);
 
-    if (m.walk([&](SparseDotOp op) {
-           return failed(lowerSparseDot(op, computeCapability))
+    if (m.walk([&](DotSparseOp op) {
+           return failed(lowerDotSparse(op, computeCapability))
                       ? WalkResult::interrupt()
                       : WalkResult::advance();
          }).wasInterrupted())

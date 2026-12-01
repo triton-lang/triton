@@ -867,9 +867,9 @@ def TT_DotOp : TT_Op<"dot", [Pure,
 
 
 //
-// SparseDot Op
+// DotSparse Op
 //
-def TT_SparseDotOp : TT_Op<"sparse_dot", [Pure,
+def TT_DotSparseOp : TT_Op<"dot_sparse", [Pure,
     DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
     AllTypesMatch<["c", "d"]>]> {
   let summary = "structured sparse dot product with compressed A";
