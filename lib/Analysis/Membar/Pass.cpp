@@ -92,7 +92,7 @@ LogicalResult placeAcrossRoles(const CallGraph<T> &calls, Model &model,
 } // namespace
 
 LogicalResult placeProxyFences(ModuleOp module, BufferRegionAnalysis &regions) {
-  AsyncFenceModel model(regions, gpu::TritonGPUDialect::getNumCTAs(module));
+  AsyncFenceModel model(regions);
   return placeAcrossRoles(
       CallGraph<int>(module), model,
       {SyncKind::ClusterProxyFence, SyncKind::CTAProxyFence});
@@ -123,7 +123,6 @@ LogicalResult placeClusterBarriers(ModuleAllocation &allocation,
 LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
                             BufferRegionAnalysis &regions,
                             MembarFilterFn sharedFilter, PlacementMode mode,
-                            CompletionScopeFn completionScope,
                             DenseSet<Operation *> distributable) {
   ModuleOp module = moduleAllocation.getModuleOp();
   std::optional<TMemModel> tmem;
@@ -132,17 +131,15 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
   auto *tmemModel = tmem ? &*tmem : nullptr;
 
   auto sharedMode = mode == PlacementMode::TensorMemory
-                        ? SMemModel::AccessMode::SynchronizationOnly
-                        : SMemModel::AccessMode::AllSharedAccesses;
-  // Allocation slices borrow index expressions from the issuing function's
-  // model.
+                        ? SMemModel::Mode::SynchronizationOnly
+                        : SMemModel::Mode::AllEffects;
+  // Graph accesses borrow index expressions from the issuing function.
   std::map<Operation *, SMemModel> models;
   for (auto function : module.getOps<FunctionOpInterface>())
     models.try_emplace(function, *moduleAllocation.getFuncData(function),
-                       regions, sharedMode, completionScope,
-                       /*followCalls=*/true);
+                       regions, sharedMode);
 
-  MembarModel model(models, tmemModel);
+  MembarModel model(models, regions, tmemModel);
   MembarCFGBuilder builder(model, module);
   for (auto function : moduleAllocation.getRoots()) {
     // Callee footprints are in kernel coordinates.

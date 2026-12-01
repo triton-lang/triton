@@ -37,6 +37,11 @@ def fence_async_shared(cluster=False, _semantic=None):
 
     This fence does not wait for asynchronous operations to complete.
 
+    You must add this fence explicitly to order a generic-proxy access before
+    a conflicting async-proxy access across warp-specialized partitions.
+    For ``cp.async`` and ``st.async``, the earlier access must have completed
+    and be visible to the partition issuing the fence.
+
     Args:
         cluster (bool): Whether to fence across cluster. Defaults to False.
     """

@@ -68,18 +68,21 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       next = 0;
     }
     // Only a cluster-scoped fence covers a peer access before its owner
-    // acquires it. The insertion gap at the acquire still precedes it.
-    auto needAtGap = [&](bool advanced) {
+    // acquires it. This includes fences inserted just before the acquire.
+    auto needAtInsertionPoint = [&](bool advanced) {
       return d.path == Path::ClusterThenProxy && !advanced
                  ? SyncKind::ClusterProxyFence
                  : d.first;
     };
     auto covered = [&](unsigned mask, bool &advanced) {
       if (d.path != Path::WaitThenOrder)
-        return bool(mask & bit(needAtGap(advanced)));
+        return bool(mask & bit(needAtInsertionPoint(advanced)));
       advanced |= bool(mask & bit(d.first));
       return advanced && (mask & bit(SyncKind::RegionBarrier));
     };
+
+    unsigned acquire =
+        d.path == Path::ClusterThenProxy ? bit(SyncKind::ClusterBarrier) : 0;
 
     // Resume this group's BFS until the sink is reached or the queue is empty.
     unsigned sink = unseen;
@@ -98,12 +101,17 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       const Node<Facts> &from =
           cfg.nodes[state == root ? d.source : state / width];
       bool advanced = state & 1;
-      if ((state != root && covered(from.fixed.inside, advanced)) ||
-          covered(from.fixed.after, advanced))
+      // The insertion point precedes even a leading acquire. The producer
+      // starts at exit, after any internal scratch rendezvous.
+      if (state != root) {
+        advanced |= bool(from.fixed.before & acquire);
+        if (covered(from.fixed.inside, advanced))
+          continue;
+        advanced |= bool(from.fixed.inside & acquire);
+      }
+      if (covered(from.fixed.after, advanced))
         continue;
-      if (d.path == Path::ClusterThenProxy &&
-          (from.fixed.after & bit(SyncKind::ClusterBarrier)))
-        advanced = true;
+      advanced |= bool(from.fixed.after & acquire);
       for (Edge edge : from.next) {
         bool mayExitWorker = workerSource && (state == root || (state & 2));
         if (!edge.follow(mayExitWorker))
@@ -111,7 +119,8 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
         bool after = advanced || (d.path == Path::LoopCarried &&
                                   cfg.invalidatesIteration(edge, d.source));
         const auto &to = cfg.nodes[edge.to];
-        if (covered(credits[to.gap], after) || covered(to.fixed.before, after))
+        if (covered(credits[to.insertionPointId], after) ||
+            covered(to.fixed.before, after))
           continue;
         unsigned child = width * edge.to + 2 * mayExitWorker + after;
         if (parent[child] == unseen) {
@@ -131,22 +140,23 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       pending = demands.drop_front(i);
 
     // A violated handoff needs a wait up to its last rendezvous or another
-    // rendezvous after it. At a shared gap, the wait executes first.
+    // rendezvous after it. At the same insertion point, the wait executes
+    // first.
     labels.clear();
     bool needsBarrier = d.path == Path::WaitThenOrder;
     for (unsigned state = sink; state != root; state = parent[state]) {
       const Node<Facts> &node = cfg.nodes[state / width];
-      unsigned mask = credits[node.gap] | node.fixed.before;
+      unsigned mask = credits[node.insertionPointId] | node.fixed.before;
       if (state != sink)
         mask |= node.fixed.inside | node.fixed.after;
       needsBarrier &= !(mask & bit(SyncKind::RegionBarrier));
       if (!node.insertionCost)
         continue;
-      SyncKind need =
-          needsBarrier ? SyncKind::RegionBarrier : needAtGap(state & 1);
+      SyncKind need = needsBarrier ? SyncKind::RegionBarrier
+                                   : needAtInsertionPoint(state & 1);
       for (unsigned i = actions.size(); i-- > 0;)
         if (coverage(actions[i]) & bit(need))
-          labels.insert(node.gap * actions.size() + i);
+          labels.insert(node.insertionPointId * actions.size() + i);
       if (best && labels.size() >= best->size())
         break;
     }
@@ -178,7 +188,7 @@ std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
     unsigned site = reverseTies ? *llvm::min_element(llvm::reverse(*cut), less)
                                 : *llvm::min_element(*cut, less);
     unsigned charge = slack[site];
-    // Reverse the choice of gap, preserving action preference at that gap.
+    // Break ties in reverse insertion point order, keeping action preference.
     if (reverseTies)
       site = *llvm::find_if(*cut, [&](unsigned id) {
         return id / actions.size() == site / actions.size() &&

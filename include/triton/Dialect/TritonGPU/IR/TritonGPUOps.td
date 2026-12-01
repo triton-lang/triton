@@ -131,18 +131,21 @@ def TTG_ConvertLayoutOp : TTG_Op<"convert_layout",
   let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
 }
 
-def TTG_AsyncWaitOp : TTG_Op<"async_wait", [MemWaitOpTrait]> {
+def TTG_AsyncWaitOp : TTG_Op<"async_wait", [MemWaitOpInterface]> {
   let summary = "Ensure all specified async_copy_* operations are complete.";
   let description = [{
     The `async_wait` op waits until at most "num" async copy groups are outstanding without synchronising CTA execution.
     It takes zero or more `asyncToken` plus an integer `num` that specifies how many async copy groups can remain
     outstanding after the `async_wait` op is completed. `num = 0` waits until all groups of async copies are complete.
+    Backends that use the same queue for async stores set `may_complete_global_writes`
+    when this wait may also complete a store.
 
     This operation does not provide any synchronization in the CTA, if synchronization is needed use `ttg.local_barrier`
     in addition to this operation.
   }];
 
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num,
+                       DefaultValuedAttr<BoolAttr, "false">:$may_complete_global_writes);
 
   let results = (outs TTG_AsyncToken:$retToken);
 

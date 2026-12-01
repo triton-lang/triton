@@ -36,7 +36,6 @@ LogicalResult placeClusterBarriers(ModuleAllocation &allocation,
 LogicalResult placeBarriers(ModuleAllocation &allocation,
                             BufferRegionAnalysis &regions,
                             MembarFilterFn sharedFilter, PlacementMode mode,
-                            CompletionScopeFn completionScope = nullptr,
                             DenseSet<Operation *> distributable = {});
 
 } // namespace mlir::triton::membar

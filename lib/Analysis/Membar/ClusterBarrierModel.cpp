@@ -11,6 +11,7 @@ namespace {
 
 using ClusterNode = Node<ClusterBarrierFacts>;
 using ClusterCFG = MembarCFG<ClusterBarrierFacts>;
+using Wait = ClusterBarrierFacts::Wait;
 using instrument::ExperimentalGSanMBarrierArriveOp;
 constexpr unsigned cluster = coverage(SyncKind::ClusterBarrier);
 constexpr unsigned live = 1, reallocated = 2, carried = 4;
@@ -58,13 +59,11 @@ Completion getCompletion(const ClusterNode &issuer, const ClusterNode &node) {
       (node.body && isa<WaitBarrierOp>(op)))
     return Completion::Possible;
   if (isa<AsyncStoreOpInterface>(issuer.op)) {
-    if (auto wait = dyn_cast<TMAStoreWaitOp>(op))
-      return wait.getPendings() ? Completion::Possible : Completion::Complete;
+    if (node.effects.wait == Wait::TMAStore)
+      return node.effects.waitAll ? Completion::Complete : Completion::Possible;
   } else if (isa<WarpGroupDotOp>(issuer.op)) {
-    if (auto wait = dyn_cast<WarpGroupDotWaitOp>(op))
-      return wait.getPendings() ? Completion::Possible : Completion::Complete;
-    if (auto dot = dyn_cast<WarpGroupDotOp>(op); dot && !dot.getIsAsync())
-      return Completion::Complete;
+    if (node.effects.wait == Wait::WarpGroup)
+      return node.effects.waitAll ? Completion::Complete : Completion::Possible;
   } else if (isa<WaitBarrierOp>(op)) {
     // Bulk loads, CLC and st.async name the counter on the payload write.
     // Copies and tcgen05 operations can signal a later commit's counter.
@@ -75,17 +74,17 @@ Completion getCompletion(const ClusterNode &issuer, const ClusterNode &node) {
                                           access);
         }))
       return Completion::Possible;
-  } else if (isa<gpu::AsyncWaitOp>(op) &&
+  } else if (node.effects.wait == Wait::Copy &&
              isa<gpu::AsyncCopyGlobalToLocalOp>(issuer.op))
     return Completion::Possible;
   return Completion::None;
 }
 
-unsigned advanceLifetime(unsigned state, Operation *op,
+unsigned advanceLifetime(unsigned state, Operation *allocation,
                          const SharedAccess &access) {
-  if (access.footprint)
+  if (allocation && access.footprint)
     for (const auto &view : access.footprint->regionInfo.views)
-      if (view.allocation == op)
+      if (view.allocation == allocation)
         return state | reallocated;
   return state;
 }
@@ -118,7 +117,7 @@ void recordCompletions(ClusterCFG &cfg) {
               node.effects.sources.push_back(effect);
             if (completion == Completion::Complete && sameIssuer)
               return std::nullopt;
-            return advanceLifetime(state, node.op, access);
+            return advanceLifetime(state, node.effects.allocation, access);
           },
           {},
           [](Edge edge, unsigned state) {
@@ -129,12 +128,12 @@ void recordCompletions(ClusterCFG &cfg) {
 
 } // namespace
 
-std::optional<ClusterBarrierFacts>
-ClusterBarrierModel::describe(Operation *op, FixedSync &fixed, Block *) {
+void ClusterBarrierModel::describe(Node<Facts> &node) {
   using namespace nvidia_gpu;
-  // Physical guards keep their distributed scratch handoffs outside the arms.
+  Operation *op = node.op;
+  auto &facts = node.effects;
+  auto &fixed = node.fixed;
   fixed = FixedSync::fromStages(getClusterBarrierStages(op), cluster);
-  Facts facts;
   if (isa<gpu::WarpSpecializeOp, ClusterBarrierOp>(op) || hasOpaqueSync(op))
     facts.initDeadline = SyncKind::ClusterFenceMbarInit;
   // Peer arrivals need the owner's shadow counter published in global memory.
@@ -156,8 +155,23 @@ ClusterBarrierModel::describe(Operation *op, FixedSync &fixed, Block *) {
   facts.async |=
       isa<gpu::AsyncCopyGlobalToLocalOp, AsyncSharedStoreOp, TCGen5CommitOp>(
           op);
-  if (auto dot = dyn_cast<WarpGroupDotOp>(op))
+  if (isa<gpu::LocalAllocOp>(op))
+    facts.allocation = op;
+  if (isa<gpu::AsyncWaitOp>(op)) {
+    facts.wait = Wait::Copy;
+  } else if (auto wait = dyn_cast<TMAStoreWaitOp>(op)) {
+    facts.wait = Wait::TMAStore;
+    facts.waitAll = wait.getPendings() == 0;
+  } else if (auto wait = dyn_cast<WarpGroupDotWaitOp>(op)) {
+    facts.wait = Wait::WarpGroup;
+    facts.waitAll = wait.getPendings() == 0;
+  } else if (auto dot = dyn_cast<WarpGroupDotOp>(op)) {
     facts.async = dot.getIsAsync();
+    if (!facts.async) {
+      facts.wait = Wait::WarpGroup;
+      facts.waitAll = true;
+    }
+  }
   const auto *scratch = getScratchFootprint(op);
   if (scratch)
     facts.accesses.push_back({scratch, /*isWrite=*/true});
@@ -178,11 +192,6 @@ ClusterBarrierModel::describe(Operation *op, FixedSync &fixed, Block *) {
       facts.sources.emplace_back(access, live);
     }
   }
-  if (facts.accesses.empty() && !facts.initDeadline &&
-      !isa<gpu::LocalAllocOp, gpu::AsyncWaitOp, TMAStoreWaitOp,
-           WarpGroupDotWaitOp>(op))
-    return std::nullopt;
-  return facts;
 }
 
 SmallVector<Demand>
@@ -224,7 +233,8 @@ ClusterBarrierModel::discoverDemands(MembarCFG<Facts> &cfg) {
           [&](Edge edge, unsigned state) {
             if (cfg.invalidatesIteration(edge, source))
               state |= carried;
-            return advanceLifetime(state, cfg.nodes[edge.to].op, access);
+            return advanceLifetime(state, cfg.nodes[edge.to].effects.allocation,
+                                   access);
           });
     }
   }

@@ -537,7 +537,9 @@ void Fp4ToFpOp::build(OpBuilder &builder, OperationState &state,
 
 OpFoldResult MemDescTransOp::fold(FoldAdaptor adaptor) {
   // transpose(x, order=[0, 1, ...]) -> x
-  if (isIota(getOrder())) {
+  // The result layout only needs to be equivalent to the source layout, so
+  // fold only when the types are identical.
+  if (isIota(getOrder()) && getSrc().getType() == getType()) {
     return getSrc();
   }
 

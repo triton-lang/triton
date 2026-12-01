@@ -6,23 +6,37 @@
 namespace mlir::triton::membar {
 
 struct AsyncFenceFacts {
-  gpu::SharedKind proxy = gpu::SharedKind::Generic;
-  SmallVector<SharedAccess, 1> accesses;
+  // Track where generic-proxy writes become observable.
+  enum class Event {
+    None,          // No completion event.
+    Copy,          // Issues a cp.async write.
+    Store,         // Issues st.async with a named mbarrier.
+    CommitGroup,   // Commits outstanding copies.
+    WaitGroup,     // May leave copy groups pending (ttg.async_wait num > 0).
+    WaitAllGroups, // Waits for all committed groups (ttg.async_wait num = 0).
+    CopyArrival,   // cp.async.arrive may signal writes via this mbarrier.
+    WaitBarrier    // mbarrier.wait may observe writes via this mbarrier.
+  };
+
+  // Generic accesses, including writes observed to complete here, may
+  // need publication to later users of the async proxy.
+  SmallVector<SharedAccess, 0> generic;
+  SmallVector<SharedAccess, 0> async;
+  Event event = Event::None;
+  // A null footprint on a counter event can alias any counter.
   const BufferRegionFootprint *completionBarrier = nullptr;
+
+  bool operator==(const AsyncFenceFacts &) const = default;
 };
 
 class AsyncFenceModel : public SharedAccessModel {
 public:
   using Facts = AsyncFenceFacts;
-  AsyncFenceModel(BufferRegionAnalysis &regions, int numCTAs)
-      : SharedAccessModel(regions), numCTAs(numCTAs) {}
+  using SharedAccessModel::SharedAccessModel;
 
-  std::optional<Facts> describe(Operation *op, FixedSync &fixed,
-                                Block *active = nullptr);
+  void describe(Node<AsyncFenceFacts> &node);
+  void describeThreadPredicate(Node<AsyncFenceFacts> &node, Block &block);
   SmallVector<Demand> discoverDemands(MembarCFG<Facts> &cfg);
-
-private:
-  int numCTAs;
 };
 
 } // namespace mlir::triton::membar

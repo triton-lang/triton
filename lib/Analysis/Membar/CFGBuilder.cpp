@@ -101,7 +101,7 @@ template <typename Model> void MembarCFGBuilder<Model>::normalizeCosts() {
     cost = int64_t(ceil(blockWeights.at(block).cost / unit));
 }
 
-static Block *getGuardArm(Operation *op) {
+static Block *getThreadGuardThenBlock(Operation *op) {
   auto split = dyn_cast<cf::CondBranchOp>(op);
   if (split && split.getCondition().getDefiningOp<ttg::ThreadPredicateOp>())
     return split.getTrueDest();
@@ -113,39 +113,47 @@ MembarModel::getIndices(FunctionOpInterface function) {
   return models.at(function).getBufferIndexAnalysis();
 }
 
-std::optional<OpModel> MembarModel::describe(Operation *op, FixedSync &fixed,
-                                             Block *active) {
-  OpModel effects;
-  if (active) {
-    // Join pending waits before lanes split. Synchronization in the active arm
-    // cannot order the whole group.
-    active->walk([&](Operation *inner) {
-      if (isa<ttg::ThreadScopeOp>(inner))
-        return;
-      FixedSync armFixed;
-      if (auto arm = describe(inner, armFixed)) {
-        effects.sharedIn.join(arm->sharedIn);
-        effects.sharedOut.join(arm->sharedOut);
-        if (arm->boundary == Boundary::Publication)
-          effects.boundary = Boundary::Publication;
-      }
-    });
-    return effects;
-  }
+void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
+  // Join pending waits before lanes split. Synchronization inside the
+  // guarded block cannot order the whole group.
+  block.walk([&](Operation *op) {
+    if (isa<ttg::ThreadScopeOp>(op))
+      return;
+    Node<Facts> nested{.op = op};
+    describe(nested);
+    node.effects.shared.merge(nested.effects.shared);
+    if (nested.effects.boundary == Boundary::Publication)
+      node.effects.boundary = Boundary::Publication;
+  });
+}
+
+void MembarModel::describe(Node<Facts> &node) {
+  Operation *op = node.op;
+  auto &effects = node.effects;
+  auto &fixed = node.fixed;
   auto function = op->getParentOfType<FunctionOpInterface>();
   if (isa<triton::ReturnOp>(op)) {
-    if (isKernel(function))
+    if (isKernel(function)) {
       effects.boundary = Boundary::KernelReturn;
-    return effects;
+      // A kernel return has no subsequent CTA-local consumer. Only full
+      // completions need a SHMEM rendezvous at exit.
+      effects.shared.threads.joins = ThreadEffects::FullCompletion;
+    }
+    return;
   }
 
   auto accesses = getMemoryAccesses(op);
-  models.at(function).describe(op, effects, fixed, accesses);
+  effects.shared = models.at(function).describe(op, fixed, accesses);
+  // A role graph compares accesses across calls, including callee scratch.
+  // Express every possible allocation origin in kernel coordinates.
+  for (auto &access : effects.shared.accesses)
+    access.footprint = regions.getKernelFootprint(access.footprint);
+  // Retain the notification mode even in synchronization-only placement.
+  if (auto barrier = dyn_cast<ttg::MBarrierOpInterface>(op);
+      barrier && barrier.isPerWarp())
+    effects.arrivalMode = ArrivalMode::PerWarp;
   if (tmem)
     tmem->describe(op, effects, fixed, accesses);
-  if (effects == OpModel{})
-    return std::nullopt;
-  return effects;
 }
 
 template <typename Model>
@@ -165,8 +173,8 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
     // A merged guard arm can precede its branch in IR order. The guard's
     // incoming edge restricts the arm, but leaves the common join unrestricted.
     bool arm = llvm::any_of(block.getUsers(), [&](Operation *branch) {
-      Block *active = getGuardArm(branch);
-      return active && active->getSuccessor(0) != &block;
+      Block *thenBlock = getThreadGuardThenBlock(branch);
+      return thenBlock && thenBlock->getSuccessor(0) != &block;
     });
     if (arm && block.getSinglePredecessor())
       continue;
@@ -177,31 +185,26 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
       insertionCosts.try_emplace(&block);
     }
     Operation *term = block.getTerminator();
-    Block *active = getGuardArm(term);
+    Block *thenBlock = getThreadGuardThenBlock(term);
     for (Operation &op : block) {
       // A disabled wait only keeps its dependent allocations live.
       if (auto wait = dyn_cast<nvidia_gpu::WaitBarrierOp>(&op);
           wait && wait.getPred() && matchPattern(wait.getPred(), m_Zero()))
         continue;
-      FixedSync fixed;
-      // A call links to the callee's effects, including its scratch.
-      auto effects =
-          isa<CallOpInterface>(&op)
-              ? Facts{}
-              : model.describe(&op, fixed, &op == term ? active : nullptr);
-      if (&op != term && !effects && fixed == FixedSync{} &&
-          !isa<ttg::WarpSpecializeOp>(&op))
-        continue;
+      Node<Facts> node{.op = &op, .loopDepth = depth, .body = body};
+      if (&op == term && thenBlock) {
+        model.describeThreadPredicate(node, *thenBlock);
+      } else if (!isa<CallOpInterface>(&op)) {
+        // Calls link to the callee's effects, including its scratch.
+        model.describe(node);
+        if (&op != term && !isa<ttg::WarpSpecializeOp>(&op) &&
+            node.fixed == FixedSync{} && node.effects == Facts{})
+          continue;
+      }
       unsigned id = cfg.nodes.size();
-      cfg.nodes.push_back({&op,
-                           0,
-                           depth,
-                           body,
-                           fixed,
-                           effects ? std::move(*effects) : Facts{},
-                           {}});
+      cfg.nodes.push_back(std::move(node));
       if (&op == term)
-        exits.emplace_back(id, active ? active->getTerminator() : term);
+        exits.emplace_back(id, thenBlock ? thenBlock->getTerminator() : term);
       else
         cfg.nodes.back().next.push_back({id + 1});
     }
@@ -281,10 +284,11 @@ auto MembarCFGBuilder<Model>::build(Region &root, bool expandWarpRoles)
   }
 
   normalizeCosts();
-  DenseMap<Operation *, unsigned> gapIds;
+  DenseMap<Operation *, unsigned> insertionPointIds;
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
     node.insertionCost = insertionCosts.lookup(node.op->getBlock());
-    node.gap = gapIds.try_emplace(node.op, id).first->second;
+    node.insertionPointId =
+        insertionPointIds.try_emplace(node.op, id).first->second;
   }
   return cfg;
 }
