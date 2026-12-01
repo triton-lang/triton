@@ -38,14 +38,14 @@ Depending on the changes available in Triton and their validation results, we ma
 
 Each Triton target date is one week before the corresponding PyTorch release date. Dates are tentative and follow the [PyTorch release cadence](https://github.com/pytorch/pytorch/blob/main/RELEASE.md#release-cadence).
 
-| PyTorch version | PyTorch target release date | Planned Triton version | Triton target release date |
+| PyTorch version | Triton release options | Release decision date | Target release date |
 | --- | --- | --- | --- |
-| 2.17 | Feb 24, 2027 | 3.10.0 | Feb 17, 2027 |
-| 2.18 | Apr 21, 2027 | 3.10.1 (optional) | Apr 14, 2027 |
-| 2.19 | Jun 16, 2027 | 3.11.0 | Jun 9, 2027 |
-| 2.20 | Aug 11, 2027 | 3.11.1 (optional) | Aug 4, 2027 |
-| 2.21 | Oct 6, 2027 | 3.12.0 | Sep 29, 2027 |
-| 2.22 | Dec 8, 2027 | 3.12.1 (optional) | Dec 1, 2027 |
+| 2.17 | 3.10.0 | --- | Feb 17, 2027 |
+| 2.18 | 3.10.1 | Mar 24, 2027 | Apr 14, 2027 |
+| 2.19 | 3.11.0 | --- | Jun 9, 2027 |
+| 2.20 | 3.11.1 | Jul 14, 2027 | Aug 4, 2027 |
+| 2.21 | 3.12.0 | --- | Sep 29, 2027 |
+| 2.22 | 3.12.1 | Nov 10, 2027 | Dec 1, 2027 |
 
 ### Release History
 
