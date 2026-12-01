@@ -3062,13 +3062,8 @@ def reduce(input, axis, combine_fn, keep_dims=False, _semantic=None, _generator=
     :type keep_dims: bool
 
     """
-    return _reduce(input, axis, combine_fn, keep_dims, _semantic.reduction, _semantic, _generator)
-
-
-def _reduce(input, axis, combine_fn, keep_dims, reduction_fn, _semantic, _generator):
-    """Shared region construction for the TL and Gluon reduction frontends."""
     if isinstance(input, tensor):
-        return _reduce((input, ), axis, combine_fn, keep_dims, reduction_fn, _semantic, _generator)[0]
+        return reduce((input, ), axis, combine_fn, keep_dims=keep_dims, _semantic=_semantic, _generator=_generator)[0]
 
     def make_combine_region(reduce_op):
         param_types = [t.type.scalar for t in input] * 2
@@ -3094,7 +3089,7 @@ def _reduce(input, axis, combine_fn, keep_dims, reduction_fn, _semantic, _genera
     keep_dims = _unwrap_if_constexpr(keep_dims)
     if axis is not None:
         axis = _wrap_axis(axis, len(input[0].shape))
-    ret = reduction_fn(input, axis, make_combine_region)
+    ret = _semantic.reduction(input, axis, make_combine_region)
     if keep_dims:
         if axis is not None:
             ret = tuple(expand_dims(t, axis, _semantic=_semantic) for t in ret)

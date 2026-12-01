@@ -171,10 +171,37 @@ def reduce(input, axis, combine_fn, keep_dims=False, in_thread_reduction="tree",
     if in_thread_reduction not in ("tree", "sequential"):
         raise ValueError("in_thread_reduction must be 'tree' or 'sequential'")
 
-    def reduction_fn(inputs, axis, region_builder_fn):
-        return _semantic.reduction(inputs, axis, region_builder_fn, in_thread_reduction)
+    if isinstance(input, tensor):
+        return reduce((input, ), axis, combine_fn, keep_dims=keep_dims, in_thread_reduction=in_thread_reduction,
+                      _semantic=_semantic, _generator=_generator)[0]
 
-    return tl_core._reduce(input, axis, combine_fn, keep_dims, reduction_fn, _semantic, _generator)
+    def make_combine_region(reduce_op):
+        param_types = [t.type.scalar for t in input] * 2
+        region = reduce_op.get_region(0)
+        builder = _semantic.builder
+        with tl_core._insertion_guard(builder):
+            block = builder.create_block_with_parent(region, [ty.to_ir(builder) for ty in param_types])
+            args = [tensor(block.arg(i), ty) for i, ty in enumerate(param_types)]
+            results = _generator.call_JitFunction(combine_fn, args, kwargs={})
+            handles = [results.handle] if isinstance(results, tensor) else [r.handle for r in results]
+            builder.create_reduce_ret(*handles)
+
+    def expand_ndims(t, ndims):
+        for _ in range(ndims):
+            t = expand_dims(t, 0, _semantic=_semantic)
+        return t
+
+    axis = _unwrap_if_constexpr(axis)
+    keep_dims = _unwrap_if_constexpr(keep_dims)
+    if axis is not None:
+        axis = tl_core._wrap_axis(axis, len(input[0].shape))
+    ret = _semantic.reduction(input, axis, make_combine_region, in_thread_reduction)
+    if keep_dims:
+        if axis is not None:
+            ret = tuple(expand_dims(t, axis, _semantic=_semantic) for t in ret)
+        else:
+            ret = tuple(expand_ndims(t, len(input[0].shape)) for t in ret)
+    return ret
 
 
 @builtin
