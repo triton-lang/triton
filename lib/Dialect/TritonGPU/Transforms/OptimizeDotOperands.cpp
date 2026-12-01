@@ -14,10 +14,13 @@
 namespace mlir::triton::gpu {
 
 namespace {
-// Stage the dot operand in shared memory and transpose the descriptor:
+// Expose the dot operand's shared layout for a later async copy.
 //   dot(convert_layout(trans(src))) ->
 //   dot(local_load(memdesc_trans(local_alloc(src))))
-// The local load produces the dot operand layout, so the convert_layout folds.
+// If the pipeliner converts the load producing src to cp.async, it can use
+// local_alloc's layout for the pipeline buffer. The copy writes the original
+// tile, and local_load reads the transposed view directly in the dot operand
+// layout, avoiding a separate shared-memory round trip for convert_layout.
 class SwizzleShmemConvert : public OpRewritePattern<ConvertLayoutOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
