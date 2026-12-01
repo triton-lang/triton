@@ -57,9 +57,9 @@ FailureOr<triton::LinearLayout> inferScaledUpcastFp4ScaleLayout(
     int64_t axis, function_ref<InFlightDiagnostic()> emitError = nullptr);
 
 /// Number of elements of `elementType` in one 256-byte TDM prefetch.
-int getTDMPrefetchElems(Type elementType);
+int getTDMPrefetchWidthInElem(Type elementType);
 
-/// Block shape of a TDM prefetch.
+/// Scales last dimension by prefetch width
 SmallVector<int64_t> getTDMPrefetchShape(triton::TensorDescType descType);
 
 /// Encoding that maps (register, lane, warp, block) to the prefetch chunk each

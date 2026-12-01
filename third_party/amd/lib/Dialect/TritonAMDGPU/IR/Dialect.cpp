@@ -2233,7 +2233,7 @@ TypedValue<gpu::MemDescType> ArriveBarrierOp::getBarrier() {
   return getAlloc();
 }
 
-int getTDMPrefetchElems(Type elementType) {
+int getTDMPrefetchWidthInElem(Type elementType) {
   // Prefetches 256 bytes into L2
   const int bytesPerPrefetch = 256;
   return (bytesPerPrefetch * 8) / getIntOrFloatOrPtrBitWidth(elementType);
@@ -2241,16 +2241,15 @@ int getTDMPrefetchElems(Type elementType) {
 
 SmallVector<int64_t> getTDMPrefetchShape(triton::TensorDescType descType) {
   SmallVector<int64_t> shape(descType.getShape());
-  shape.back() = ceil<int64_t>(shape.back(),
-                               getTDMPrefetchElems(descType.getElementType()));
+  shape.back() = ceil<int64_t>(
+      shape.back(), getTDMPrefetchWidthInElem(descType.getElementType()));
   return shape;
 }
 
 namespace {
 
-// CGA layout over `numCTAs` CTAs for a TDM prefetch of `descType`. Without a
-// shared layout or a CGA layout, every CTA prefetches the whole tile, so all
-// CTAs are peers.
+// Return descType's shared cga layout if available; otherwise returns
+// broadcasting cga layout
 LinearLayout getTDMPrefetchCGALayout(triton::TensorDescType descType,
                                      int numCTAs) {
   MLIRContext *ctx = descType.getContext();
@@ -2280,20 +2279,20 @@ LinearLayout getCooperativePrefetchLayout(MLIRContext *ctx,
   auto kPeer = StringAttr::get(ctx, "peer");
   LinearLayout cga = getTDMPrefetchCGALayout(descType, numCTAs);
 
-  // The panel of one CTA in prefetch chunks. CTAs that split one chunk get
+  // The shape per CTA in prefetch chunks. CTAs that split one chunk get
   // zero CGA bases, so they become peers.
   SmallVector<int64_t> shape = getTDMPrefetchShape(descType);
   int rank = shape.size();
   SmallVector<StringAttr> outDims = standardOutDimNames(ctx, rank);
   cga = ensureLayoutNotLargerThan(cga, outDims, shape);
   SmallVector<unsigned> split(cga.getOutDimSizes());
-  SmallVector<int64_t> panel = triton::gpu::getShapePerCTA(split, shape);
+  SmallVector<int64_t> shapePerCTA = triton::gpu::getShapePerCTA(split, shape);
 
-  // Spread the chunks of one panel over lanes, warps and registers, and give
+  // Spread the chunks of one CTA over lanes, warps and registers, and give
   // each peer a contiguous part. With fewer chunks than threads, lanes repeat
   // rather than warps.
   LinearLayout flat = LinearLayout::empty();
-  for (auto [size, dim] : llvm::reverse(llvm::zip(panel, outDims)))
+  for (auto [size, dim] : llvm::reverse(llvm::zip(shapePerCTA, outDims)))
     flat *= LinearLayout::identity1D(size, kRegister, dim);
   auto isZero = [](ArrayRef<int32_t> basis) {
     return llvm::all_of(basis, [](int32_t v) { return v == 0; });

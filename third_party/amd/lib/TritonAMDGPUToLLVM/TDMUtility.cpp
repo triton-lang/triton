@@ -1697,10 +1697,8 @@ emitTDMPrefetch(RewriterBase &rewriter, Location loc, ArrayRef<Value> desc,
   Value maxInBoundsLocalOffset =
       b.sub(dot64(lastIndex, tensorStride), tileOffset);
 
-  int elemPerPrefetch = triton::amdgpu::getTDMPrefetchElems(elementType);
+  int elemPerPrefetch = triton::amdgpu::getTDMPrefetchWidthInElem(elementType);
 
-  // The issue encoding unrolls the TDM tile over registers, lanes, warps and
-  // CTAs.
   auto ll = triton::gpu::toLinearLayout(prefetchShape, issueEncoding);
 
   auto kRegister = rewriter.getStringAttr("register");

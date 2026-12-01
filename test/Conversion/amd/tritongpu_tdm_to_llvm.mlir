@@ -221,18 +221,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-// Prefetch with descriptor CGA. Peers split their panel. The verifier checks
-// each result type against inferReturnTypes.
+
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0], [0, 0]]}>
 #shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 0], [1, 0]]}>
 #shared3 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 0], [0, 0]]}>
 #shared4 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1], [0, 2]]}>
 #shared5 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#issue1 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [0, 0], [0, 0], [0, 0]], warp = [[4, 0], [8, 0]], block = [[32, 0], [16, 0]]}>  // 64 lines; CTA bit 0 selects the row half
-#issue2 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [0, 0], [0, 0], [0, 0]], warp = [[4, 0], [8, 0]], block = [[16, 0], [32, 0]]}>  // 64 lines; 16 per CTA in CTA order
-#issue3 = #ttg.linear<{register = [], lane = [[1, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[2, 0], [4, 0]], block = [[8, 0], [16, 0]]}>  // 32 lines; 8 per CTA
-#issue4 = #ttg.linear<{register = [], lane = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[0, 0], [0, 0]], block = [[1, 0], [2, 0]]}>  // 4 lines; 1 per CTA
-#issue5 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [4, 0], [0, 0], [0, 0]], warp = [[8, 0], [16, 0]], block = [[0, 1], [32, 0]]}>  // 64x2 lines; CTA bit 0 takes a column
+#issue1 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [0, 0], [0, 0], [0, 0]], warp = [[4, 0], [8, 0]], block = [[32, 0], [16, 0]]}>
+#issue2 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [0, 0], [0, 0], [0, 0]], warp = [[4, 0], [8, 0]], block = [[16, 0], [32, 0]]}>
+#issue3 = #ttg.linear<{register = [], lane = [[1, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[2, 0], [4, 0]], block = [[8, 0], [16, 0]]}>
+#issue4 = #ttg.linear<{register = [], lane = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[0, 0], [0, 0]], block = [[1, 0], [2, 0]]}>
+#issue5 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [4, 0], [0, 0], [0, 0]], warp = [[8, 0], [16, 0]], block = [[0, 1], [32, 0]]}>
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_prefetch_cga
   tt.func public @tdm_prefetch_cga(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
