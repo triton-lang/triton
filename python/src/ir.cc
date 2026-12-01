@@ -1821,10 +1821,10 @@ void init_triton_ir(py::module_ &m) {
              return self.create<GetNumProgramsOp>(axis);
            })
       .def("create_sparse_dot",
-           [](TritonOpBuilder &self, Value a, Value b, Value sparsityMetadata,
-              Value acc) -> Value {
-             return self.create<SparseDotOp>(acc.getType(), a, b,
-                                             sparsityMetadata, acc);
+           [](TritonOpBuilder &self, Value a, Value b, Value acc,
+              Value sparsityMetadata) -> Value {
+             return self.create<SparseDotOp>(acc.getType(), a, b, acc,
+                                             sparsityMetadata);
            })
       .def("create_dot",
            [](TritonOpBuilder &self, mlir::Value &a, mlir::Value &b,

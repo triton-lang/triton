@@ -344,13 +344,17 @@ DotOp::inferReturnTypes(MLIRContext *context, std::optional<Location> location,
   return success();
 }
 
+bool SparseDotOp::verifyDims() {
+  auto a = getA().getType().getShape();
+  auto b = getB().getType().getShape();
+  return 2 * a.back() == b[b.size() - 2];
+}
+
 LogicalResult SparseDotOp::verify() {
-  auto a = getA().getType(), b = getB().getType(), acc = getAcc().getType();
+  auto a = getA().getType(), b = getB().getType();
   auto sparsityMetadata = getSparsityMetadata().getType();
-  if (a.getRank() != 2 || b.getRank() != 2 || acc.getRank() != 2 ||
-      a.getDimSize(0) != 128 || b.getDimSize(1) < 16 || b.getDimSize(1) > 256 ||
-      acc.getDimSize(0) != 128 || acc.getDimSize(1) != b.getDimSize(1) ||
-      !acc.getElementType().isF32())
+  if (a.getRank() != 2 || a.getDimSize(0) != 128 || b.getDimSize(1) < 16 ||
+      b.getDimSize(1) > 256 || !getC().getType().getElementType().isF32())
     return emitOpError(
         "requires a 128-row tile and a matching FP32 accumulator");
   Type elem = a.getElementType();
@@ -358,8 +362,7 @@ LogicalResult SparseDotOp::verify() {
   if (b.getElementType() != elem ||
       (!is16Bit && !isa<Float8E4M3FNType, Float8E5M2Type>(elem)))
     return emitOpError("expected matching FP16, BF16 or FP8 inputs");
-  if (a.getDimSize(1) != (is16Bit ? 16 : 32) ||
-      b.getDimSize(0) != (is16Bit ? 32 : 64) ||
+  if (b.getDimSize(0) != (is16Bit ? 32 : 64) ||
       !sparsityMetadata.getElementType().isInteger(32) ||
       sparsityMetadata.getShape() != ArrayRef<int64_t>({128, is16Bit ? 1 : 2}))
     return emitOpError(

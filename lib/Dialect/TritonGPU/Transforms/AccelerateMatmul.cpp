@@ -826,7 +826,7 @@ static LogicalResult lowerSparseDot(SparseDotOp op, int capability) {
   auto accType = resultTy.cloneWithEncoding(
       nv::getDefaultLayoutForTmemLdSt(accDesc, warps));
   Value initialAcc =
-      ConvertLayoutOp::create(rewriter, loc, accType, op.getAcc());
+      ConvertLayoutOp::create(rewriter, loc, accType, op.getC());
   auto acc =
       nv::TMEMAllocOp::create(rewriter, loc, accDesc, tokenTy, initialAcc);
   Value pred = arith::ConstantIntOp::create(rewriter, loc, 1, 1);

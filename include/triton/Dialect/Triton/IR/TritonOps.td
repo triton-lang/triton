@@ -870,14 +870,15 @@ def TT_DotOp : TT_Op<"dot", [Pure,
 // SparseDot Op
 //
 def TT_SparseDotOp : TT_Op<"sparse_dot", [Pure,
-    AllTypesMatch<["acc", "result"]>]> {
+    DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
+    AllTypesMatch<["c", "d"]>]> {
   let summary = "structured sparse dot product with compressed A";
-  let arguments = (ins TT_Tensor:$a, TT_Tensor:$b, TT_Tensor:$sparsityMetadata,
-                       TT_Tensor:$acc);
-  let results = (outs TT_Tensor:$result);
+  let arguments = (ins TT_Tensor:$a, TT_Tensor:$b, TT_Tensor:$c,
+                       TT_Tensor:$sparsityMetadata);
+  let results = (outs TT_Tensor:$d);
   let assemblyFormat = [{
-    $a `,` $b `,` $sparsityMetadata `,` $acc
-    attr-dict `:` type($a) `,` type($b) `,` type($sparsityMetadata) `,` type($acc)
+    $a `,` $b `,` $c `,` $sparsityMetadata
+    attr-dict `:` type($a) `,` type($b) `,` type($c) `,` type($sparsityMetadata)
   }];
   let hasVerifier = 1;
 }

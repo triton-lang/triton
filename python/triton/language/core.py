@@ -2360,9 +2360,10 @@ def sparse_dot(a, b, sparsity_metadata, acc=None, _semantic=None):
     """
     acc = _unwrap_if_constexpr(acc)
     assert len(a.shape) == len(b.shape) == 2, "sparse_dot requires two matrices"
+    assert 2 * a.shape[1] == b.shape[0], "compressed A must store half as many K values as B"
     if acc is None:
         acc = _semantic.full([a.type.shape[0], b.type.shape[1]], 0, float32)
-    handle = _semantic.builder.create_sparse_dot(a.handle, b.handle, sparsity_metadata.handle, acc.handle)
+    handle = _semantic.builder.create_sparse_dot(a.handle, b.handle, acc.handle, sparsity_metadata.handle)
     return tensor(handle, acc.type)
 
 
