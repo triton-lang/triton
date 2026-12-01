@@ -585,7 +585,7 @@ tt.func @gather_op(%arg0: tensor<128x16xf32>, %arg1: tensor<512x4xi32>) {
 
 tt.func @invalid_desc_load(%arg0: !tt.tensordesc<16x16xf32>) {
   %c = arith.constant 0 : i32
-  // expected-error @below {{descriptor block and tensor must have the same number of elements}}
+  // expected-error @below {{descriptor block shape [16, 16] and tensor shape [16] must match up to leading unit dimensions}}
   tt.descriptor_load %arg0[%c, %c] : !tt.tensordesc<16x16xf32> -> tensor<16xf32>
   tt.return
 }
@@ -603,7 +603,7 @@ tt.func @invalid_desc_load(%arg0: !tt.tensordesc<16x16xf32>) {
 
 tt.func @invalid_desc_store(%arg0: !tt.tensordesc<16x16xf32>, %arg1: tensor<32x16xf32>) {
   %c = arith.constant 0 : i32
-  // expected-error @below {{descriptor block and tensor must have the same number of elements}}
+  // expected-error @below {{descriptor block shape [16, 16] and tensor shape [32, 16] must match up to leading unit dimensions}}
   tt.descriptor_store %arg0[%c, %c], %arg1 : !tt.tensordesc<16x16xf32>, tensor<32x16xf32>
   tt.return
 }
@@ -856,4 +856,12 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32,
     %result = tt.dot %a, %b, %cst, inputPrecision = ieee : tensor<16x16xf32, #dot_operand_a> * tensor<16x16xf32, #dot_operand_b> -> tensor<16x16xf32, #mma>
     tt.return
   }
+}
+
+// -----
+
+tt.func @rounded_fp8_upcast(%arg0: f8E4M3FN) -> f16 {
+  // expected-error @below {{Rounding mode is not allowed for FP upcast}}
+  %0 = tt.fp_to_fp %arg0, rounding = rtz : f8E4M3FN -> f16
+  tt.return %0 : f16
 }

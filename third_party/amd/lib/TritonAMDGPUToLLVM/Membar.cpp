@@ -5,10 +5,10 @@
 #include "TargetInfo.h"
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "third_party/amd/include/Analysis/AMDGPUAllocation.h"
+#include "third_party/amd/include/Analysis/Membar.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferRegion.h"
-#include "triton/Analysis/Membar.h"
 #include "triton/Analysis/Membar/Pass.h"
 #include "triton/Analysis/Utility.h"
 
@@ -19,29 +19,6 @@ namespace mlir::triton {
 
 namespace mlir::triton {
 namespace {
-
-class AMDMembarAnalysis : public MembarAnalysis {
-public:
-  AMDMembarAnalysis(Allocation &allocation, MembarFilterFn filter,
-                    BufferRegionAnalysis &regions)
-      : MembarAnalysis(allocation, std::move(filter), regions,
-                       getCompletionSync) {}
-
-  // Consume the earlier wait-count pass's scope proof before merging state.
-  static CompletionSync getCompletionSync(Operation *op,
-                                          CompletionSync fallback) {
-    if (isa<gpu::AsyncWaitOp, amdgpu::AsyncWaitOp, amdgpu::AsyncTDMWait,
-            amdgpu::AsyncTDMIntrinsicWait>(op)) {
-      if (auto scope = op->getAttrOfType<StringAttr>(
-              amdgpu::kAsyncCompletionScopeAttrName))
-        return scope.getValue() == "shared" ? CompletionSync::Shared
-                                            : CompletionSync::All;
-    }
-    // Preserve the default classification for IR that has not gone through
-    // UpdateAsyncWaitCount, including standalone Membar analysis tests.
-    return fallback;
-  }
-};
 
 struct TritonAMDGPUMembar
     : public impl::TritonAMDGPUMembarBase<TritonAMDGPUMembar> {
@@ -74,12 +51,10 @@ struct TritonAMDGPUMembar
     // Phase-shifted waves rendezvous at different static pipeline stages.
     if (mod.walk([](amdgpu::CondBarrierOp) { return WalkResult::interrupt(); })
             .wasInterrupted()) {
-      ModuleMembarAnalysis(allocation, AMD::membarFilter)
-          .runAnalysis<AMDMembarAnalysis>(*regions);
-    } else if (failed(membar::placeBarriers(
-                   allocation, *regions, AMD::membarFilter,
-                   membar::PlacementMode::Shared,
-                   AMDMembarAnalysis::getCompletionSync))) {
+      AMD::ModuleMembarAnalysis(allocation, AMD::membarFilter).run(*regions);
+    } else if (failed(membar::placeBarriers(allocation, *regions,
+                                            AMD::membarFilter,
+                                            membar::PlacementMode::Shared))) {
       return signalPassFailure();
     }
     // Reschedule local rendezvous while waits and memory effects are explicit,

@@ -1,6 +1,7 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "TritonAMDGPUTransforms/Passes.h"
+#include "amd/lib/TritonAMDGPUToLLVM/AsyncUtility.h"
 #include "amd/lib/TritonAMDGPUToLLVM/TDMUtility.h"
 #include "amd/lib/TritonAMDGPUToLLVM/Utility.h"
 #include "amd/lib/TritonAMDGPUTransforms/Utility.h"
@@ -49,9 +50,12 @@ static bool hasAsyncToken(TypeRange types) {
                       [](Type type) { return isa<ttg::AsyncTokenType>(type); });
 }
 
-static bool isAsyncWait(Operation *op) {
-  return isa<ttg::AsyncWaitOp, amdgpu::AsyncWaitOp, amdgpu::AsyncTDMWait,
-             amdgpu::AsyncTDMIntrinsicWait>(op);
+static void setMayCompleteGlobalWrites(ttg::MemWaitOpInterface wait,
+                                       bool mayWrite) {
+  llvm::TypeSwitch<Operation *>(wait.getOperation())
+      .Case<ttg::AsyncWaitOp, amdgpu::AsyncWaitOp, amdgpu::AsyncTDMWait,
+            amdgpu::AsyncTDMIntrinsicWait>(
+          [&](auto op) { op.setMayCompleteGlobalWrites(mayWrite); });
 }
 
 // One global-write bit per queue is the cheapest model for load/store phases:
@@ -139,7 +143,7 @@ class AsyncCompletionAnalysis {
   // entries. Accumulate wait scope before a full wait clears its queue's bit.
   void scan(Operation *op, unsigned pendingGlobalWrites) {
     for (; op; op = op->getNextNode()) {
-      if (isAsyncWait(op)) {
+      if (isa<ttg::MemWaitOpInterface>(op)) {
         waitScopes[op] |= pendingGlobalWrites;
         pendingGlobalWrites &= ~getDrainedQueue(op);
         continue;
@@ -180,8 +184,7 @@ class AsyncCompletionAnalysis {
 public:
   // Finish the forward fixed point before annotating waits. Unvisited waits,
   // unsupported regions and unknown entry state retain All scope.
-  void annotate(FunctionOpInterface function, bool unknownEntry,
-                StringAttr name, StringAttr shared, StringAttr all) {
+  void annotate(FunctionOpInterface function, bool unknownEntry) {
     if (!unknownEntry) {
       for (Region &region : function->getRegions())
         if (!region.empty())
@@ -193,18 +196,16 @@ public:
         scan(op, entry.pendingGlobalWrites);
       }
     }
-    function.walk([&](Operation *op) {
-      if (!isAsyncWait(op))
-        return;
+    function.walk([&](ttg::MemWaitOpInterface wait) {
+      Operation *op = wait.getOperation();
       auto found = waitScopes.find(op);
       unsigned mask =
           isa<amdgpu::AsyncTDMWait, amdgpu::AsyncTDMIntrinsicWait>(op)
               ? TDMGlobalWrite
               : CopyGlobalWrite;
-      // An empty queue also permits Shared; no shared producer is required.
-      bool sharedOnly = !unsupported && !unknownEntry &&
-                        found != waitScopes.end() && !(found->second & mask);
-      op->setAttr(name, sharedOnly ? shared : all);
+      bool mayWrite = unsupported || unknownEntry ||
+                      found == waitScopes.end() || (found->second & mask);
+      setMayCompleteGlobalWrites(wait, mayWrite);
     });
   }
 };
@@ -213,16 +214,12 @@ public:
 // retain All scope module-wide: callees can wait on work issued by callers.
 static void annotateCompletionScopes(ModuleOp module,
                                      const TargetFeatures &targetFeatures) {
-  auto *ctx = module.getContext();
-  auto name = StringAttr::get(ctx, amdgpu::kAsyncCompletionScopeAttrName);
-  auto shared = StringAttr::get(ctx, "shared");
   // Without ordinary or TDM async stores, even unknown producers cannot write
   // global memory. Skip dataflow and its conservative fallbacks.
   if (!targetFeatures.supportsDirectFromLdsStoreBitWidth(32) &&
       !targetFeatures.supportsTDM()) {
-    module.walk([&](Operation *op) {
-      if (isAsyncWait(op))
-        op->setAttr(name, shared);
+    module.walk([](ttg::MemWaitOpInterface wait) {
+      setMayCompleteGlobalWrites(wait, false);
     });
     return;
   }
@@ -230,19 +227,15 @@ static void annotateCompletionScopes(ModuleOp module,
   bool hasCalls =
       module.walk([](CallOpInterface) { return WalkResult::interrupt(); })
           .wasInterrupted();
-  auto all = StringAttr::get(ctx, "all");
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (auto function = dyn_cast<FunctionOpInterface>(op)) {
       AsyncCompletionAnalysis analysis;
       analysis.annotate(function,
-                        hasCalls || hasAsyncToken(function.getArgumentTypes()),
-                        name, shared, all);
+                        hasCalls || hasAsyncToken(function.getArgumentTypes()));
       return WalkResult::skip();
     }
-    if (isAsyncWait(op)) {
-      op->setAttr(name, all);
-      return WalkResult::skip();
-    }
+    if (auto wait = dyn_cast<ttg::MemWaitOpInterface>(op))
+      setMayCompleteGlobalWrites(wait, true);
     return WalkResult::advance();
   });
 }
@@ -250,25 +243,30 @@ static void annotateCompletionScopes(ModuleOp module,
 // Returns the number of async copy instructions for global↔shared transfers.
 // Works for both load (global→shared) and store (shared→global) operations.
 // The calculation is based on data contiguity, mask alignment, and the layout
-// mapping between global and shared memory addresses.
+// mapping between global and shared memory addresses. `redundantWarpsIssue`
+// tells whether the lowering still issues the copy in warps that hold only
+// redundant data.
 int getNumberOfAsyncCopyInstructions(RankedTensorType globalType,
                                      ttg::MemDescType sharedType, Value mask,
                                      int ptrContig, int contigHint,
                                      ModuleAxisInfoAnalysis &axisInfo,
                                      const TargetFeatures &targetFeatures,
-                                     bool isStore) {
+                                     bool isStore, bool redundantWarpsIssue) {
   LinearLayout globalLayout = tt::gpu::toLinearLayout(globalType);
   triton::LinearLayout sharedLayout =
       triton::gpu::toLinearLayoutIgnoringPadding(sharedType);
   LinearLayout globalToSharedLayout =
       globalLayout.invertAndCompose(sharedLayout);
 
-  // If the warp dimension has free variables, not all warps execute this async
-  // copy — the lowering will predicate execution to canonical warps only (via
-  // emitRedundantThreadPredicate + emitBranch). Non-canonical warps branch over
-  // the buffer_load instructions entirely, so their vmcnt is not incremented.
+  // If the warp dimension has free variables and the lowering predicates the
+  // redundant warps with a branch (emitRedundantThreadPredicate + emitBranch),
+  // those warps skip the copy entirely and their counter is not incremented.
+  // The count then differs between warps, so only zero is safe. When the
+  // lowering instead masks them through an out-of-range LDS address, every
+  // warp issues the same instructions and the count below holds for all.
   auto kWarp = StringAttr::get(globalType.getContext(), "warp");
-  if (globalToSharedLayout.getFreeVariableMasks().lookup(kWarp) != 0) {
+  if (!redundantWarpsIssue &&
+      globalToSharedLayout.getFreeVariableMasks().lookup(kWarp) != 0) {
     return 0;
   }
 
@@ -324,25 +322,31 @@ int getOpNumberOfAsyncCopyInstructions(Operation *op,
                                        bool emitRemarkOnNonAsyncOp) {
   if (auto copyOp = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(op)) {
     int contig = LLVM::AMD::getVectorSize(copyOp.getSrc(), axisInfo);
+    bool redundantWarpsIssue = triton::AMD::globalLoadToLdsMasksViaLdsAddress(
+        targetFeatures.supportsDirectToLdsScatter(), copyOp.getSrc().getType(),
+        /*hasMask=*/static_cast<bool>(copyOp.getMask()));
     return getNumberOfAsyncCopyInstructions(
         copyOp.getSrc().getType(), copyOp.getResult().getType(),
         copyOp.getMask(), contig, copyOp.getContiguity(), axisInfo,
-        targetFeatures, /*isStore=*/false);
+        targetFeatures, /*isStore=*/false, redundantWarpsIssue);
   } else if (auto bufferOp = dyn_cast<amdgpu::BufferLoadToLocalOp>(op)) {
     auto ptrType = cast<RankedTensorType>(LLVM::AMD::getPointerTypeWithShape(
         bufferOp.getPtr(), bufferOp.getOffsets()));
     int contig = LLVM::AMD::getVectorSize(bufferOp.getPtr(),
                                           bufferOp.getOffsets(), axisInfo);
+    bool redundantWarpsIssue = triton::AMD::bufferLoadToLdsMasksViaLdsAddress(
+        ptrType, /*hasOther=*/static_cast<bool>(bufferOp.getOther()));
     return getNumberOfAsyncCopyInstructions(
         ptrType, bufferOp.getDest().getType(), bufferOp.getMask(), contig,
         bufferOp.getContiguity(), axisInfo, targetFeatures,
-        /*isStore=*/false);
+        /*isStore=*/false, redundantWarpsIssue);
   } else if (auto copyOp = dyn_cast<amdgpu::AsyncCopyLocalToGlobalOp>(op)) {
     int contig = LLVM::AMD::getVectorSize(copyOp.getDst(), axisInfo);
+    // Async stores always branch around redundant warps.
     return getNumberOfAsyncCopyInstructions(
         copyOp.getDst().getType(), copyOp.getSrc().getType(), copyOp.getMask(),
         contig, copyOp.getContiguity(), axisInfo, targetFeatures,
-        /*isStore=*/true);
+        /*isStore=*/true, /*redundantWarpsIssue=*/false);
   } else if (emitRemarkOnNonAsyncOp) {
     SmallVector<mlir::MemoryEffects::EffectInstance> effects;
     if (auto memEffectIface = dyn_cast<MemoryEffectOpInterface>(op))

@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=87' --triton-nvidia-gpu-optimize-mbarrier-arrivals | FileCheck %s --check-prefixes=CHECK,WAIT,TMEM
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=87' | FileCheck %s --check-prefixes=CHECK,WAIT,TMEM
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --triton-nvidia-gpu-tmem-barrier-insertion | FileCheck %s --check-prefix=TMEM
 // RUN: triton-opt %s -split-input-file --tritongpu-optimize-thread-regions --convert-scf-to-cf --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=87' | FileCheck %s --check-prefix=GUARD
 
@@ -89,6 +89,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %0 = ttng.tmem_alloc %arg0 {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked>) -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
     ttng.tc_gen5_mma %arg1, %arg2, %0, %false, %true :
       !ttg.memdesc<128x128xf16, #shared_a, #ttg.shared_memory>,
+      !ttg.memdesc<128x128xf16, #shared_b, #ttg.shared_memory>,
+      !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+
+  // One rendezvous before the MMA covers the shared copy and the TMEM store.
+  // CHECK-LABEL: @shared_copy_and_accumulator_before_mma
+  // CHECK: ttg.async_wait
+  // CHECK-NEXT: ttng.fence_async_shared
+  // CHECK-NEXT: {{.*}} = ttng.tmem_alloc
+  // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_mma
+  tt.func @shared_copy_and_accumulator_before_mma(%src: tensor<128x128x!tt.ptr<f16>, #blocked>,
+                                                 %b: !ttg.memdesc<128x128xf16, #shared_b, #ttg.shared_memory>,
+                                                 %init: tensor<128x128xf32, #blocked>) {
+    %true = arith.constant true
+    %a = ttg.local_alloc : () -> !ttg.memdesc<128x128xf16, #shared_a, #ttg.shared_memory, mutable>
+    ttg.async_copy_global_to_local %src, %a {contiguity = 8 : i32} : tensor<128x128x!tt.ptr<f16>, #blocked> -> !ttg.memdesc<128x128xf16, #shared_a, #ttg.shared_memory, mutable>
+    ttg.async_commit_group
+    ttg.async_wait {num = 0 : i32}
+    ttng.fence_async_shared {bCluster = false}
+    %acc = ttng.tmem_alloc %init {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked>) -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
+    ttng.tc_gen5_mma %a, %b, %acc, %true, %true :
+      !ttg.memdesc<128x128xf16, #shared_a, #ttg.shared_memory, mutable>,
       !ttg.memdesc<128x128xf16, #shared_b, #ttg.shared_memory>,
       !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
     tt.return
@@ -186,7 +211,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %mem = ttng.tmem_alloc %zero {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x1xf32, #blocked_broadcast_warps>) -> !ttg.memdesc<128x1xf32, #tmem128, #ttng.tensor_memory, mutable>
     ttg.barrier local
     %loaded = ttng.tmem_load %mem : !ttg.memdesc<128x1xf32, #tmem128, #ttng.tensor_memory, mutable> -> tensor<128x1xf32, #blocked_broadcast_warps>
-    ttg.barrier warp local
     ttng.tmem_store %data, %mem, %true : tensor<128x1xf32, #blocked_broadcast_warps> -> !ttg.memdesc<128x1xf32, #tmem128, #ttng.tensor_memory, mutable>
     tt.return %loaded : tensor<128x1xf32, #blocked_broadcast_warps>
   }
@@ -1021,6 +1045,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // Global effects leave stores pending; opaque synchronization needs publication.
   // WAIT-LABEL: @wait_global_effects
   // WAIT: ttng.tmem_store
+  // WAIT-NEXT: ttng.prefetch_bulk
   // WAIT-NEXT: %{{.*}} = tt.load
   // WAIT-NEXT: tt.print
   // WAIT-NEXT: ttng.tmem_wait store
@@ -1029,26 +1054,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: tt.return
   tt.func @wait_global_effects(%ptr: !tt.ptr<i32>, %value: f32) {
     %true = arith.constant true
+    %c64 = arith.constant 64 : i32
     %data = tt.splat %value : f32 -> tensor<128x128xf32, #blocked>
     %mem = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %mem, %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
+    ttng.prefetch_bulk %ptr, %c64, %true : !tt.ptr<i32>, i32, i1
     %loaded = tt.load %ptr {isVolatile = true} : !tt.ptr<i32>
     tt.print "loaded" {hex = false, isSigned = array<i32: 1>} : %loaded : i32
     %opaque = tt.elementwise_inline_asm "bar.sync 0; mov.u32 $0, 0;" {constraints = "=r", packed_element = 1 : i32, pure = false} -> i32
     tt.return
   }
 
-  // The descriptor acquire and the TMEM store each have a synchronization
-  // requirement before the same-warp load.
+  // The load waits for the TMEM store. The descriptor acquire can defer
+  // its rendezvous to the first shared-memory access.
   // WAIT-LABEL: @wait_tensormap_acquire_barrier
   // WAIT: ttng.tmem_store
   // WAIT-NEXT: %{{.*}} = ttg.global_scratch_alloc
   // WAIT-NEXT: ttng.tensormap_create
   // WAIT-NEXT: ttng.tensormap_fenceproxy_acquire
   // WAIT-NEXT: %{{.*}} = ttng.reinterpret_tensor_descriptor
-  // CHECK-DAG: ttg.barrier local
-  // WAIT-DAG: ttng.tmem_wait store
-  // WAIT: %{{.*}} = ttng.tmem_load
+  // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: %{{.*}} = ttng.tmem_load
+  // CHECK-NEXT: ttg.barrier local
   // WAIT-NEXT: %{{.*}} = ttg.local_alloc
   // WAIT-NEXT: ttng.fence_async_shared
   // CHECK-NEXT: ttg.barrier local
@@ -1086,9 +1113,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: ttg.async_commit_group
   // WAIT-NEXT: ttg.async_wait
   // WAIT-NEXT: ttng.async_tma_store_wait
-  // CHECK-DAG: ttg.barrier local
-  // WAIT-DAG: ttng.tmem_wait store
-  // WAIT: %{{.*}} = ttng.tmem_load
+  // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: %{{.*}} = ttng.tmem_load
+  // WAIT-NEXT: ttng.tmem_wait load
+  // WAIT-NEXT: tt.return
   tt.func @tmem_wait_after_shared_synchronization(%data: tensor<128x128xf32, #blocked>) {
     %mem = ttng.tmem_alloc %data {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked>) -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
     ttng.fence_async_shared {bCluster = false}
@@ -1180,24 +1208,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %loaded : tensor<128x128xf32, #blocked>
   }
 
-  // Complete the load in each warp before publishing its arrival.
-  // CHECK-LABEL: @tmem_load_distributed_arrive
-  // CHECK: ttng.init_barrier {{.*}}, 4 :
-  // CHECK: ttng.tmem_load
-  // CHECK-NEXT: ttng.tmem_wait load
-  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
-  tt.func @tmem_load_distributed_arrive(%data: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
-    %phase = arith.constant 0 : i32
-    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
-    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
-    %mem = ttng.tmem_alloc %data {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked>) -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
-    ttg.barrier local
-    %loaded = ttng.tmem_load %mem : !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
-    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
-    ttng.wait_barrier %bar, %phase : !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
-    tt.return %loaded : tensor<128x128xf32, #blocked>
-  }
-
   // TMEM completion converges the issuing lanes. The shared store still
   // needs a memory-ordering barrier before the peer can observe its arrival.
   // CHECK-LABEL: @shared_and_tmem_publication
@@ -1230,24 +1240,51 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %out : !publish_data
   }
 
-  // The full barrier precedes completion. Each warp must still report its
-  // own completion to the counter.
+  // Each warp reports its own completion when the full barrier precedes the
+  // wait. A full barrier after the wait lets one thread signal for all warps.
   // CHECK-LABEL: @tmem_wait_after_cta_stays_distributed
-  // CHECK: ttng.init_barrier {{.*}}, 4 :
+  // CHECK: ttng.init_barrier {{.*}}, 8 :
+  // CHECK-NEXT: ttng.init_barrier {{.*}}, 4 :
+  // CHECK: default
   // CHECK: ttng.tmem_store
   // CHECK-NEXT: ttg.barrier all
   // CHECK-NEXT: ttng.tmem_wait store
   // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
+  // CHECK-NEXT: ttg.barrier all
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 :
+  // CHECK: partition0
+  // CHECK: ttng.tmem_load
+  // CHECK-NEXT: ttng.tmem_wait load
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
   tt.func @tmem_wait_after_cta_stays_distributed(%value: !publish_data) -> !publish_data {
     %phase = arith.constant 0 : i32
     %true = arith.constant true
-    %bar = ttg.local_alloc : () -> !publish_bar
+    %ready = ttg.local_alloc : () -> !publish_bar
+    %done = ttg.local_alloc : () -> !publish_bar
     %mem = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !publish_tmem
-    ttng.init_barrier %bar, 1 : !publish_bar
-    ttng.tmem_store %value, %mem, %true : !publish_data -> !publish_tmem
-    ttg.barrier all
-    ttng.arrive_barrier %bar, 1 : !publish_bar
-    ttng.wait_barrier %bar, %phase : !publish_bar
+    ttng.init_barrier %ready, 2 : !publish_bar
+    ttng.init_barrier %done, 1 : !publish_bar
+    ttg.warp_specialize(%mem, %ready, %done)
+    default {
+      ttng.tmem_store %value, %mem, %true : !publish_data -> !publish_tmem
+      ttg.barrier all
+      ttng.arrive_barrier %ready, 1 : !publish_bar
+      ttg.barrier all
+      ttng.arrive_barrier %ready, 1 : !publish_bar
+      ttng.wait_barrier %done, %phase : !publish_bar
+      %next = arith.addi %value, %value : !publish_data
+      ttng.tmem_store %next, %mem, %true : !publish_data -> !publish_tmem
+      ttg.warp_yield
+    }
+    partition0(%tile: !publish_tmem, %full: !publish_bar, %empty: !publish_bar) num_warps(4) {
+      %zero = arith.constant 0 : i32
+      ttng.wait_barrier %full, %zero : !publish_bar
+      ttg.barrier all
+      %v = ttng.tmem_load %tile : !publish_tmem -> !publish_data
+      ttng.arrive_barrier %empty, 1 : !publish_bar
+      tt.print "tile" {hex = false, isSigned = array<i32: 1>} : %v : !publish_data
+      ttg.warp_return
+    } : (!publish_tmem, !publish_bar, !publish_bar) -> ()
     %loaded = ttng.tmem_load %mem : !publish_tmem -> !publish_data
     tt.return %loaded : !publish_data
   }
@@ -1409,9 +1446,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return
   }
 
-  // A distinct worker-visible allocation reuses the pool's first two columns.
+  // A separate allocation used by a worker reuses the pool's first two columns.
   // Only the overlapping store must complete before the release atomic.
-  // The two private loads can share a wait across the call to @publish.
+  // The two region-local loads can share a wait across the call to @publish.
   // GUARD-LABEL: @reused_storage
   // GUARD: ttng.tmem_store
   // GUARD-NEXT: ttng.tmem_wait store
@@ -1560,15 +1597,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 !tile = !ttg.memdesc<128x1xi32, #tmem, #ttng.tensor_memory, mutable>
 !bar = !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
-  // Passing the counter to a noinline helper keeps its arrival undistributed.
-  tt.func private @wait_ready(%bar: !bar) attributes {noinline = true} {
-    %phase = arith.constant 0 : i32
-    ttng.wait_barrier %bar, %phase : !bar
-    tt.return
+  // Both loads can share one wait across a warp barrier and the
+  // initialization and invalidation of an unrelated mbarrier.
+  // TMEM-LABEL: @batch_loads_across_barriers
+  // TMEM: ttng.tmem_load
+  // TMEM-NOT: ttng.tmem_wait load
+  // TMEM: ttng.tmem_load
+  // TMEM: ttng.tmem_wait load
+  // TMEM-NOT: ttng.tmem_wait load
+  // TMEM: tt.return
+  tt.func public @batch_loads_across_barriers(%value: !data) -> !data {
+    %bar = ttg.local_alloc : () -> !bar
+    // Keep these words disjoint from both tiles in @batch_private_accesses.
+    %tile = ttng.tmem_alloc %value {tensor_memory_col_offset = 8 : i32, tensor_memory_row_offset = 0 : i32} : (!data) -> !tile
+    %a = ttng.tmem_load %tile : !tile -> !data
+    ttng.init_barrier %bar, 1 : !bar
+    ttg.barrier warp local
+    ttng.inval_barrier %bar : !bar
+    %b = ttng.tmem_load %tile : !tile -> !data
+    %sum = arith.addi %a, %b : !data
+    tt.return %sum : !data
   }
 
-  // The release and unrelated mbarrier arrival leave the private store pending.
-  // The loads on both sides of the relaxed atomic also share a wait.
+  // Region-local transfers of the same kind can share a wait across
+  // notifications on an unrelated counter.
   // GUARD-LABEL: @batch_private_accesses
   // GUARD: ttng.tmem_store
   // GUARD-NOT: ttng.tmem_wait store
@@ -1582,6 +1634,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // GUARD-NOT: ttng.tmem_wait
   // GUARD: tt.return
   tt.func public @batch_private_accesses(%flags: !tt.ptr<i32>, %counter: !tt.ptr<i32>) {
+    %phase = arith.constant 0 : i32
     %one = arith.constant 1 : i32
     %true = arith.constant true
     %ones = arith.constant dense<1> : !data
@@ -1590,7 +1643,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %base = tt.splat %flags : !tt.ptr<i32> -> !ptrs
     %addresses = tt.addptr %base, %offsets : !ptrs, !data
     %bar = ttg.local_alloc : () -> !bar
-    ttng.init_barrier %bar, 1 : !bar
+    ttng.init_barrier %bar, 2 : !bar
     %a = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tile
     %b = ttng.tmem_alloc {tensor_memory_col_offset = 4 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tile
     ttng.tmem_store %ones, %a, %true : !data -> !tile
@@ -1599,10 +1652,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.tmem_store %old, %b, %true : !data -> !tile
     %left = ttng.tmem_load %a : !tile -> !data
     %count = tt.atomic_rmw add, relaxed, cta, %counter, %one : (!tt.ptr<i32>, i32) -> i32
+    ttng.arrive_barrier %bar, 1 : !bar
     %right = ttng.tmem_load %b : !tile -> !data
     %sum = arith.addi %left, %right : !data
     tt.print "tiles" {hex = false, isSigned = array<i32: 1>} : %sum : !data
-    tt.call @wait_ready(%bar) : (!bar) -> ()
+    ttng.wait_barrier %bar, %phase : !bar
     tt.return
   }
 }
