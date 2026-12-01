@@ -32,13 +32,20 @@ The following compatibility matrix reflects the CPython wheels published on PyPI
 
 ## Release Cadence
 
-Starting with PyTorch 2.14, Triton feature releases (`X.Y.0`) follow the PyTorch minor release cadence, typically coinciding with every one or two PyTorch minor releases depending on the scope of new features.
+Starting with PyTorch 2.17, Triton targets a new feature release (`X.Y.0`) for each odd-numbered PyTorch minor version and a patch release (`X.Y.1`) for each even-numbered PyTorch minor version. This cadence sets a minimum of one Triton feature release every two PyTorch minor releases.
 
-At the release decision date, validation results determine whether to publish a patch or the next feature release.
+Depending on the changes available in Triton and their validation results, we may skip a patch release if no fixes are needed or aim to ship the next feature release in that window. An additional feature release shifts the subsequent Triton version numbers.
 
 Each Triton target date is one week before the corresponding PyTorch release date. Dates are tentative and follow the [PyTorch release cadence](https://github.com/pytorch/pytorch/blob/main/RELEASE.md#release-cadence).
 
-Patch releases (`X.Y.1`) are optional and are only published if major regressions are found in the corresponding minor release.
+| PyTorch version | PyTorch target release date | Planned Triton version | Triton target release date |
+| --- | --- | --- | --- |
+| 2.17 | Feb 24, 2027 | 3.10.0 | Feb 17, 2027 |
+| 2.18 | Apr 21, 2027 | 3.10.1 (optional) | Apr 14, 2027 |
+| 2.19 | Jun 16, 2027 | 3.11.0 | Jun 9, 2027 |
+| 2.20 | Aug 11, 2027 | 3.11.1 (optional) | Aug 4, 2027 |
+| 2.21 | Oct 6, 2027 | 3.12.0 | Sep 29, 2027 |
+| 2.22 | Dec 8, 2027 | 3.12.1 (optional) | Dec 1, 2027 |
 
 ### Release History
 
