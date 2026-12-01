@@ -1,5 +1,6 @@
 from __future__ import annotations  # remove after python 3.11
 import builtins
+import itertools
 import warnings
 
 from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
@@ -215,15 +216,21 @@ class TritonSemantic(Generic[TensorTy]):
         args = (a, b, c)
         # Combine the tensor and scalar types separately so every scalar is
         # compared with the actual tensor kind, independently of operand order.
-        tensor_dtype = scalar_dtype = None
+        tensor_dtypes = []
+        scalar_dtype = None
         for arg in args:
             if isinstance(arg, numbers.Number):
                 arg_dtype = self.to_tensor_type(arg)
                 scalar_dtype = arg_dtype if scalar_dtype is None else self.computation_type_impl(
                     scalar_dtype, True, arg_dtype, True, False)
             else:
-                tensor_dtype = arg.dtype if tensor_dtype is None else self.computation_type_impl(
-                    tensor_dtype, False, arg.dtype, False, False)
+                tensor_dtypes.append(arg.dtype)
+        # Promotion is not associative, so consider every original tensor pair.
+        tensor_dtype = tensor_dtypes[0] if len(tensor_dtypes) == 1 else None
+        for lhs, rhs in itertools.combinations(tensor_dtypes, 2):
+            pair_dtype = self.computation_type_impl(lhs, False, rhs, False, False)
+            tensor_dtype = pair_dtype if tensor_dtype is None else self.computation_type_impl(
+                tensor_dtype, False, pair_dtype, False, False)
         if tensor_dtype is None:
             dtype = scalar_dtype
         elif scalar_dtype is None:
