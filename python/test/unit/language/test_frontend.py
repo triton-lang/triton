@@ -170,7 +170,7 @@ def test_function_argument_hints_scalar_and_pointer():
     module = run_parser(kernel, args=(MockTensor(tl.int32), 40))
     assert module.verify()
     assert module.str_nodebug().count("tt.annotate") == 2
-    run_filecheck("kernel", module.str_nodebug(), inspect.getsource(kernel.fn))
+    run_filecheck(module.str_nodebug(), inspect.getsource(kernel.fn))
 
 
 def test_function_argument_hints_tensor():
@@ -194,7 +194,7 @@ def test_function_argument_hints_tensor():
 
     module = run_parser(kernel, args=(MockTensor(tl.int32), ))
     assert module.verify()
-    run_filecheck("helper", module.str_nodebug(), inspect.getsource(helper.fn))
+    run_filecheck(module.str_nodebug(), inspect.getsource(helper.fn))
 
 
 @pytest.mark.parametrize("op", ["min", "max"])
