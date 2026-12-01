@@ -770,7 +770,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
 
         # Kernel is not cached; we have to compile.
         if kernel is None:
-            options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization,
+            options, signature, constexprs, attrs = self._pack_args(backend, options, bound_args, specialization,
                                                                     options)
 
             kernel = self._do_compile(key, signature, device, constexprs, options, attrs, warmup)
