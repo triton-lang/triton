@@ -14,11 +14,10 @@
 namespace mlir::triton::gpu {
 
 namespace {
-// Given
-//   dot(convert(trans(src)) #dot_operand) ->
-//   dot(convert(local_load(trans(alloc(src)))))
-// change the encoding of the inner convert to a special, swizzled shared
-// encoding.
+// Stage the dot operand in shared memory and transpose the descriptor:
+//   dot(convert_layout(trans(src))) ->
+//   dot(local_load(memdesc_trans(local_alloc(src))))
+// The local load produces the dot operand layout, so the convert_layout folds.
 class SwizzleShmemConvert : public OpRewritePattern<ConvertLayoutOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -28,7 +27,6 @@ public:
     if (!cvtOp->hasOneUse() ||
         !isa<triton::DotOp>(cvtOp->use_begin()->getOwner()))
       return failure();
-    // Match outerCvt(trans(innerCvt(x))).
     auto trans = cvtOp.getSrc().getDefiningOp<TransOp>();
     if (!trans || trans.getOrder() != ArrayRef<int32_t>{1, 0})
       return failure();
@@ -43,15 +41,10 @@ public:
     if (!cvtEncoding)
       return failure();
 
-    // Set needTrans to true here. newInnerCvtEnc is computed based on
-    // argEncoding which is before the transpose. Without needTrans we will
-    // compute vec and maxPhase based on incorrect m, n and k size of mma. The
-    // type inference of MemDescTransOp simply swap the order but doesn't fix
-    // the vec and maxPhase for the YType, hence it would causing incorrect
-    // swizzling code.
     auto ctx = getContext();
-    // The allocation precedes the transpose. MemDescTransOp permutes its CGA
-    // layout along with its logical dimensions.
+    // local_alloc stores src, so it keeps src's CGA layout. memdesc_trans
+    // permutes the CTA split when it swaps the logical axes. Set needTrans
+    // so the within-CTA swizzle accounts for the dot's transposed read.
     auto cgaLayout = triton::gpu::getCGALayout(srcTy.getEncoding());
     auto newInnerCvtEnc =
         SwizzledSharedEncodingAttr::get(ctx, cvtEncoding, srcTy.getShape(),
