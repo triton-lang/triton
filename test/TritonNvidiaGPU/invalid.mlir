@@ -2644,14 +2644,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 #s = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
 #t = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#interleaved = #ttng.tensor_memory_encoding<blockM = 64, blockN = 2, colStride = 1>
 !a = !ttg.memdesc<128x32xf8E4M3FN, #s, #ttg.shared_memory>
 !b = !ttg.memdesc<64x128xf8E4M3FN, #s, #ttg.shared_memory>
 !d = !ttg.memdesc<128x128xf32, #t, #ttng.tensor_memory, mutable>
 !e = !ttg.memdesc<128x1xi32, #t, #ttng.tensor_memory, 128x2>
+!interleaved = !ttg.memdesc<128x2xi32, #interleaved, #ttng.tensor_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @short_sparsity_metadata_subview(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
     // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !a, !b, !d
+    tt.return
+  }
+  tt.func @interleaved_sparsity_metadata(%a: !a, %b: !b, %d: !d, %e: !interleaved, %pred: i1) {
+    // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !interleaved {is_async} : !a, !b, !d
     tt.return
   }
 }
@@ -2666,7 +2673,7 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 !e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @sparse_mma_requires_compressed_a(%a: !full_a, %b: !b, %d: !d, %e: !e, %pred: i1) {
-    // expected-error @below {{expected the last dimension of the first operand}}
+    // expected-error @below {{sparse MMA requires compressed A with K = 32 and B with K = 64, got 64 and 64}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !full_a, !b, !d
     tt.return
   }
@@ -2702,7 +2709,7 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 !af16 = !ttg.memdesc<128x16xf16, #s, #ttg.shared_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @sparse_fp16_wrong_k(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
-    // expected-error @below {{expected the last dimension of the first operand}}
+    // expected-error @below {{sparse MMA requires compressed A with K = 16 and B with K = 32, got 32 and 64}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !a, !b, !d
     tt.return
   }

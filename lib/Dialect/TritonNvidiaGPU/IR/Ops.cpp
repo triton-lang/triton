@@ -1346,14 +1346,9 @@ static LogicalResult verifyMMAOperandPacking(Operation *op, MemDescType mem,
 }
 
 bool TCGen5MMAOp::verifyDims() {
-  int64_t storedK = getA().getType().getDimSize(1);
-  int64_t logicalK = getB().getType().getDimSize(0);
-  if (getSparsityMetadata()) {
-    auto elem = getAElementType();
-    int64_t k = elem.isF16() || elem.isBF16() ? 32 : 64;
-    return storedK == k / 2 && logicalK == k;
-  }
-  return storedK == logicalK;
+  // Check sparse K in verifySparseTile so the diagnostic describes compressed A.
+  return getSparsityMetadata() ||
+         getA().getType().getDimSize(1) == getB().getType().getDimSize(0);
 }
 
 // The instruction consumes one packed tile, including when the descriptor is a
@@ -1372,7 +1367,7 @@ static bool isPackedSparseTmemTile(MemDescType type) {
   return divideLeft(toLinearLayout(type), tile).has_value();
 }
 
-static LogicalResult verifySparseTile(TCGen5MMAOp mma, int64_t wordsPerRow) {
+static LogicalResult verifySparseTile(TCGen5MMAOp mma, int64_t expectedK) {
   auto module = mma->getParentOfType<ModuleOp>();
   if (module->hasAttr(triton::gpu::AttrTargetName)) {
     auto cc = getNVIDIAComputeCapability(module);
@@ -1387,11 +1382,19 @@ static LogicalResult verifySparseTile(TCGen5MMAOp mma, int64_t wordsPerRow) {
         "sparse MMA requires one 128-row, single-CTA accumulator tile");
 
   auto a = mma.getA().getType();
+  int64_t storedK = a.getDimSize(1);
+  int64_t logicalK = mma.getB().getType().getDimSize(0);
+  if (storedK != expectedK / 2 || logicalK != expectedK)
+    return mma->emitOpError("sparse MMA requires compressed A with K = ")
+           << expectedK / 2 << " and B with K = " << expectedK << ", got "
+           << storedK << " and " << logicalK;
+
   if (isa<TensorMemorySpaceAttr>(a.getMemorySpace()) &&
       !isPackedSparseTmemTile(a))
     return mma->emitOpError(
         "sparse MMA requires packed 128-row TMEM storage for A");
 
+  int64_t wordsPerRow = logicalK / 32;
   auto sparsityMetadata = mma.getSparsityMetadata().getType();
   if (!isa<TensorMemorySpaceAttr>(sparsityMetadata.getMemorySpace()) ||
       !sparsityMetadata.getElementType().isInteger(32) ||
@@ -1434,7 +1437,7 @@ LogicalResult TCGen5MMAOp::verify() {
     if (!(fp16 && atype == btype) && !fp8)
       return emitOpError(
           "sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs");
-    if (failed(verifySparseTile(*this, fp16 ? 1 : 2)))
+    if (failed(verifySparseTile(*this, fp16 ? 32 : 64)))
       return failure();
   }
   auto kind = getMMAv5DTypeKindAndAcc(atype)->first;
