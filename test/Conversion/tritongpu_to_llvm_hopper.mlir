@@ -71,10 +71,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
     // CHECK: nvg.wgmma
     // CHECK-NOT: llvm.fadd
     // CHECK: nvg.wgmma
+    // CHECK: nvvm.wgmma.commit.group.sync.aligned
+    // CHECK: nvg.wgmma_wait_group
     // CHECK-COUNT-128: llvm.fadd
     // CHECK: nvg.wgmma
     // CHECK-NOT: llvm.fadd
     // CHECK: nvg.wgmma
+    // CHECK: nvvm.wgmma.commit.group.sync.aligned
+    // CHECK: nvg.wgmma_wait_group
     // CHECK-COUNT-128: llvm.fadd
     // CHECK: llvm.return
     %m = ttng.warp_group_dot %a, %b, %c
