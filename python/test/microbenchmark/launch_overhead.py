@@ -100,12 +100,16 @@ def main(use_tensor_desc: bool):
     print(sorted(usecs)[len(usecs) >> 1])
 
 
-if __name__ == "__main__":
-    print("launch overhead of kernel with a single scalar argument")
+def bench_single_arg():
     launch = nop_arg[(1, )]
     usecs = do_bench_walltime(lambda: launch(6)) * 1000.0
     print(usecs)
     print(sorted(usecs)[len(usecs) >> 1])
+
+
+if __name__ == "__main__":
+    print("launch overhead of kernel with a single scalar argument")
+    bench_single_arg()
     print("launch overhead of kernel with Tensor inputs")
     main(use_tensor_desc=False)
     print("launch overhead of kernel with TensorDescriptor inputs")
