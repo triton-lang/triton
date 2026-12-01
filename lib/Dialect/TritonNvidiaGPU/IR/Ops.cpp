@@ -719,20 +719,6 @@ static LogicalResult verifyTMAEncoding(Operation *op, TensorDescInterface desc,
   return success();
 }
 
-bool hasCrossCTAAsyncSharedAccess(Operation *op) {
-  if (auto bulk = dyn_cast<AsyncBulkCopyGlobalToLocalOp>(op))
-    return bulk.getMulticast();
-  if (auto tma = dyn_cast<TMALoadLikeOpInterface>(op))
-    return tma.getMulticast() ||
-           getSharedSubviewMasks(cast<MemDescType>(tma.getResult().getType()))
-               .block;
-  if (auto mma = dyn_cast<MMAv5OpInterface>(op))
-    return mma.getTwoCtas();
-  if (isa<TMEMCopyOp>(op))
-    return getModuleTwoCTAs(op);
-  return isa<CLCTryCancelOp>(op) && gpu::lookupNumCTAs(op) > 1;
-}
-
 static LogicalResult verifyAsyncTMALoadOp(Operation *op,
                                           TensorDescInterface desc,
                                           TypedValue<MemDescType> barrier,
