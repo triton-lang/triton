@@ -1532,6 +1532,151 @@ bool LayoutRematerialization::hoistConvertIntoConditionals(
   return true;
 }
 
+// Rematerialization can produce the same computation twice in two encodings
+// that are spelled differently but place every element in the same registers
+// (e.g. `slice<dim = 0, parent = A>` and `slice<dim = 1, parent = B>`). CSE
+// cannot merge such copies because their types differ, so a load feeding two
+// such users is executed twice. Merge such loads here: the later copy becomes
+// a conversion of the earlier one, which moves no data. Other operations are
+// only matched, not rewritten, so the operands of two loads can be compared.
+class EquivalentLayoutMerger {
+public:
+  bool run(FuncOp funcOp) {
+    bool changed = false;
+    for (Block &block : funcOp.getBody())
+      changed |= runOnBlock(block);
+    return changed;
+  }
+
+private:
+  struct Key {
+    OperationName name;
+    Attribute attrs;
+    SmallVector<Value> operands;
+    SmallVector<int64_t> shape;
+    Type elementType;
+    unsigned epoch;
+    bool operator==(const Key &o) const {
+      return name == o.name && attrs == o.attrs && operands == o.operands &&
+             shape == o.shape && elementType == o.elementType &&
+             epoch == o.epoch;
+    }
+    llvm::hash_code hash() const {
+      return llvm::hash_combine(
+          name.getAsOpaquePointer(), attrs.getAsOpaquePointer(),
+          llvm::hash_combine_range(operands.begin(), operands.end()),
+          llvm::hash_combine_range(shape.begin(), shape.end()),
+          elementType.getAsOpaquePointer(), epoch);
+    }
+  };
+
+  Value canonical(Value v) const {
+    auto it = canon.find(v);
+    return it == canon.end() ? v : it->second;
+  }
+
+  static LayoutEncodingTrait getLayout(Type type) {
+    auto tensorType = dyn_cast<RankedTensorType>(type);
+    if (!tensorType || !tensorType.getEncoding())
+      return {};
+    return dyn_cast<LayoutEncodingTrait>(tensorType.getEncoding());
+  }
+
+  bool runOnBlock(Block &block) {
+    bool changed = false;
+    // Loads are only merged when no operation that may write memory sits
+    // between them; the epoch counts such operations.
+    unsigned epoch = 0;
+    DenseMap<llvm::hash_code, SmallVector<std::pair<Key, Value>>> seen;
+    for (Operation &opRef : llvm::make_early_inc_range(block)) {
+      Operation *op = &opRef;
+      if (op->getNumRegions() != 0) {
+        for (Region &region : op->getRegions())
+          for (Block &nested : region)
+            changed |= runOnBlock(nested);
+        if (!isMemoryEffectFree(op))
+          ++epoch;
+        continue;
+      }
+      if (auto cvt = dyn_cast<ConvertLayoutOp>(op)) {
+        auto srcLayout = getLayout(cvt.getSrc().getType());
+        auto dstLayout = getLayout(cvt.getType());
+        if (srcLayout && dstLayout &&
+            areLayoutsEquivalent(cvt.getType().getShape(), srcLayout,
+                                 dstLayout))
+          canon[cvt.getResult()] = canonical(cvt.getSrc());
+        continue;
+      }
+      bool isLoad = isa<LoadOp>(op);
+      if (!isLoad && !isMemoryEffectFree(op)) {
+        ++epoch;
+        continue;
+      }
+      if (op->getNumResults() != 1)
+        continue;
+      Value result = op->getResult(0);
+      auto layout = getLayout(result.getType());
+      if (!layout)
+        continue;
+      auto type = cast<RankedTensorType>(result.getType());
+
+      Key key{op->getName(),         op->getAttrDictionary(), {}, {},
+              type.getElementType(), isLoad ? epoch + 1 : 0};
+      // The value of a splat constant carries its encoding in its type: key
+      // on the scalar instead.
+      if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+        auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
+        if (!dense || !dense.isSplat())
+          continue;
+        key.attrs = dense.getSplatValue<Attribute>();
+      }
+      for (Value operand : op->getOperands())
+        key.operands.push_back(canonical(operand));
+      key.shape.assign(type.getShape().begin(), type.getShape().end());
+
+      auto &bucket = seen[key.hash()];
+      Value match;
+      for (auto &[otherKey, otherValue] : bucket) {
+        if (!(otherKey == key) || otherValue.getType() == result.getType())
+          continue;
+        if (areLayoutsEquivalent(type.getShape(),
+                                 getLayout(otherValue.getType()), layout)) {
+          match = otherValue;
+          break;
+        }
+      }
+      if (!match) {
+        bucket.push_back({std::move(key), result});
+        continue;
+      }
+      if (!isLoad) {
+        // Cheap to recompute: leave it in place and only record that it
+        // computes the same elements, so loads fed by it can be matched.
+        canon[result] = canonical(match);
+        continue;
+      }
+      OpBuilder builder(op);
+      Value converted =
+          ConvertLayoutOp::create(builder, op->getLoc(), type, match)
+              .getResult();
+      canon[converted] = canonical(match);
+      result.replaceAllUsesWith(converted);
+      op->erase();
+      changed = true;
+    }
+    return changed;
+  }
+
+  DenseMap<Value, Value> canon;
+};
+
+static bool mergeEquivalentLayoutDuplicates(ModuleOp module) {
+  bool changed = false;
+  module.walk(
+      [&](FuncOp funcOp) { changed |= EquivalentLayoutMerger().run(funcOp); });
+  return changed;
+}
+
 bool backwardRematerialization(ModuleOp module, bool disableRematSplitting) {
   bool changed = false;
   module.walk([&](FuncOp funcOp) {
@@ -1619,6 +1764,14 @@ public:
     hoistConvert(m, disableRematSplitting);
     LLVM_DEBUG({
       DBGS() << "Module after hoisting converts:\n";
+      m.dump();
+    });
+
+    // Merge computations that rematerialization duplicated in equivalent
+    // encodings.
+    mergeEquivalentLayoutDuplicates(m);
+    LLVM_DEBUG({
+      DBGS() << "Module after merging equivalent-layout duplicates:\n";
       m.dump();
     });
 
