@@ -409,10 +409,15 @@ public:
   AxisInfo
   getAxisInfo(OpTy op,
               ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
-    if (isa<RankedTensorType>(op.getSrc().getType()))
-      return AxisInfo::getPessimisticValueState(op.getResult());
-    // Scalar pointer casts preserve byte alignment.
     const AxisInfo &info = operands[0]->getValue();
+    if (isa<RankedTensorType>(op.getSrc().getType())) {
+      // A group base may be more aligned than the other addresses in its group.
+      AxisInfo::DimVectorT contiguity(info.getRank(), 1);
+      AxisInfo::DimVectorT divisibility(info.getRank(),
+                                        info.getGlobalDivisibility());
+      return AxisInfo(contiguity, divisibility, info.getConstancy());
+    }
+    // Scalar pointer casts preserve byte alignment.
     return AxisInfo(/*contiguity=*/{1}, info.getDivisibility(),
                     /*constancy=*/{1});
   }

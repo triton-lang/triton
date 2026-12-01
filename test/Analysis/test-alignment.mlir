@@ -78,6 +78,22 @@ tt.func @ptr_to_int_alignment(
 
 // -----
 
+tt.func @tensor_pointer_casts(%rows: tensor<2x1xi64> {tt.divisibility = dense<16> : tensor<2xi32>}) {
+  %addresses = tt.broadcast %rows : tensor<2x1xi64> -> tensor<2x4xi64>
+  // expected-remark @below {{contiguity = [1, 1], divisibility = [16, 16], constancy = [1, 4]}}
+  %bases = tt.int_to_ptr %addresses : tensor<2x4xi64> -> tensor<2x4x!tt.ptr<f32>>
+  %range = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32>
+  %offsets = tt.reshape %range : tensor<8xi32> -> tensor<2x4xi32>
+  // expected-remark @below {{contiguity = [1, 4], divisibility = [4, 16], constancy = [1, 1]}}
+  %ptrs = tt.addptr %bases, %offsets : tensor<2x4x!tt.ptr<f32>>, tensor<2x4xi32>
+  // Each row starts on a 16-byte boundary and advances four bytes per column.
+  // expected-remark @below {{contiguity = [1, 1], divisibility = [4, 4], constancy = [1, 1]}}
+  %ints = tt.ptr_to_int %ptrs : tensor<2x4x!tt.ptr<f32>> -> tensor<2x4xi64>
+  tt.return
+}
+
+// -----
+
 tt.func @integer_cast_constants() {
   %minus_one = arith.constant -1 : i8
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = 255}}
