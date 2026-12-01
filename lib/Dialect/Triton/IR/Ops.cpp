@@ -354,14 +354,17 @@ LogicalResult SparseDotOp::verify() {
   auto a = getA().getType(), b = getB().getType();
   auto sparsityMetadata = getSparsityMetadata().getType();
   if (a.getRank() != 2 || a.getDimSize(0) != 128 || b.getDimSize(1) < 16 ||
-      b.getDimSize(1) > 256 || !getC().getType().getElementType().isF32())
-    return emitOpError(
-        "requires a 128-row tile and a matching FP32 accumulator");
+      b.getDimSize(1) > 256)
+    return emitOpError("requires a 128-row tile with N between 16 and 256");
   Type elem = a.getElementType();
   bool is16Bit = elem.isF16() || elem.isBF16();
   if (b.getElementType() != elem ||
       (!is16Bit && !isa<Float8E4M3FNType, Float8E5M2Type>(elem)))
     return emitOpError("expected matching FP16, BF16 or FP8 inputs");
+  Type acc = getC().getType().getElementType();
+  if (!acc.isF32() && !(acc.isF16() && !elem.isBF16()))
+    return emitOpError(
+        "requires an FP32 accumulator, or FP16 for FP16 or FP8 inputs");
   if (b.getDimSize(0) != (is16Bit ? 32 : 64) ||
       !sparsityMetadata.getElementType().isInteger(32) ||
       sparsityMetadata.getShape() != ArrayRef<int64_t>({128, is16Bit ? 1 : 2}))

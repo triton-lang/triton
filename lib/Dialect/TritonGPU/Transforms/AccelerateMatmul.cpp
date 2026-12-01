@@ -817,8 +817,9 @@ static LogicalResult lowerSparseDot(SparseDotOp op, int capability) {
     metadata = packSparseMetadata16(rewriter, loc, metadata, warps);
   Value sparsityMetadata = createReadOnlyTmemOperand(
       metadata, metaEncoding, space, warps, loc, rewriter);
+  unsigned colStride = 32 / resultTy.getElementTypeBitWidth();
   auto accEncoding = nv::TensorMemoryEncodingAttr::get(
-      ctx, 128, resultTy.getDimSize(1), 1, cga);
+      ctx, 128, resultTy.getDimSize(1), colStride, cga);
   auto tokenTy = rewriter.getType<AsyncTokenType>();
   auto accDesc =
       MemDescType::get(resultTy.getShape(), resultTy.getElementType(),

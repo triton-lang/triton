@@ -2161,6 +2161,25 @@ def test_dot_acc_dtype_mismatch():
         run_parser(kernel)
 
 
+@pytest.mark.parametrize("dtype,acc_dtype,out_dtype,message", [
+    (tl.float16, tl.float32, tl.float16, "expected accumulator dtype fp16, got fp32"),
+    (tl.bfloat16, tl.float16, tl.float16, "BF16 sparse_dot requires float32 output"),
+    (tl.float16, tl.float32, tl.bfloat16, "sparse_dot out_dtype must be float16 or float32"),
+])
+def test_sparse_dot_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
+
+    @triton.jit
+    def kernel(DTYPE: tl.constexpr, ACC: tl.constexpr, OUT: tl.constexpr):
+        a = tl.full([128, 16], 1, DTYPE)
+        b = tl.full([32, 32], 1, DTYPE)
+        e = tl.full([128, 1], 0x44444444, tl.int32)
+        c = tl.zeros([128, 32], ACC)
+        tl.sparse_dot(a, b, e, c, out_dtype=OUT)
+
+    with pytest.raises(CompilationError, match=message):
+        run_parser(kernel, args=(dtype, acc_dtype, out_dtype))
+
+
 # ===-----------------------------------------------------------------------===#
 # Loop-carried variable lowering
 # ===-----------------------------------------------------------------------===#

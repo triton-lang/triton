@@ -2334,7 +2334,7 @@ def dot(input, other, acc=None, input_precision=None, allow_tf32=None, max_num_i
 
 
 @builtin
-def sparse_dot(a, b, sparsity_metadata, acc=None, _semantic=None):
+def sparse_dot(a, b, sparsity_metadata, acc=None, out_dtype=None, _semantic=None):
     """
     Returns the matrix product of a 2:4 structured sparse block and a dense block.
 
@@ -2355,14 +2355,24 @@ def sparse_dot(a, b, sparsity_metadata, acc=None, _semantic=None):
         the positions of the first and second stored values, respectively.
     :type sparsity_metadata: 2D tensor of scalar-type in {:code:`int32`, :code:`uint32`}
     :param acc: The accumulator of shape :code:`[128, N]`. If provided, the product is added to this tensor.
-    :type acc: 2D tensor of :code:`float32`, optional
-    :return: A :code:`[128, N]` tensor of :code:`float32`.
+    :type acc: 2D tensor with the same scalar type as the result, optional
+    :param out_dtype: Accumulator and result type. Defaults to the type of :code:`acc` if provided,
+        otherwise :code:`float32`. BF16 inputs require :code:`float32`.
+    :type out_dtype: :code:`float16` or :code:`float32`, optional
+    :return: A :code:`[128, N]` tensor of the selected type.
     """
     acc = _unwrap_if_constexpr(acc)
     assert len(a.shape) == len(b.shape) == 2, "sparse_dot requires two matrices"
     assert 2 * a.shape[1] == b.shape[0], "compressed A must store half as many K values as B"
+    out_dtype = _unwrap_if_constexpr(out_dtype)
+    if out_dtype is None:
+        out_dtype = float32 if acc is None else acc.dtype
+    assert out_dtype in (float16, float32), "sparse_dot out_dtype must be float16 or float32"
+    assert a.dtype != bfloat16 or out_dtype == float32, "BF16 sparse_dot requires float32 output"
     if acc is None:
-        acc = _semantic.full([a.type.shape[0], b.type.shape[1]], 0, float32)
+        acc = _semantic.full([a.type.shape[0], b.type.shape[1]], 0, out_dtype)
+    else:
+        assert acc.dtype == out_dtype, f"expected accumulator dtype {out_dtype}, got {acc.dtype}"
     handle = _semantic.builder.create_sparse_dot(a.handle, b.handle, acc.handle, sparsity_metadata.handle)
     return tensor(handle, acc.type)
 
