@@ -865,3 +865,21 @@ tt.func @rounded_fp8_upcast(%arg0: f8E4M3FN) -> f16 {
   %0 = tt.fp_to_fp %arg0, rounding = rtz : f8E4M3FN -> f16
   tt.return %0 : f16
 }
+
+// -----
+
+tt.func @expand_dims_axis_too_large(%arg0: tensor<4xf32>) {
+  // expected-error @+2 {{expand_dims axis 5 is out of range for input of rank 1}}
+  // expected-error @+1 {{op failed to infer returned types}}
+  %0 = tt.expand_dims %arg0 {axis = 5 : i32} : tensor<4xf32> -> tensor<4x1xf32>
+  tt.return
+}
+
+// -----
+
+tt.func @expand_dims_axis_negative(%arg0: tensor<4xf32>) {
+  // expected-error @+2 {{expand_dims axis -1 is out of range for input of rank 1}}
+  // expected-error @+1 {{op failed to infer returned types}}
+  %0 = tt.expand_dims %arg0 {axis = -1 : i32} : tensor<4xf32> -> tensor<1x4xf32>
+  tt.return
+}
