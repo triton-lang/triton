@@ -490,15 +490,12 @@ scf::ForOp lowerLoads(scf::ForOp forOp, CoarseSchedule &schedule,
         // 4 bytes)
         // TODO: Support 2CTA MMA for regular tt.load/cp.async paths. For now,
         // automatic 2CTA MMA is limited to descriptor/TMA loads.
+        auto loadOp = dyn_cast<tt::LoadOp>(op);
         canUseAsyncCp =
-            isa<tt::LoadOp>(op) &&
-            canBeConvertedToAsyncLoad(cast<tt::LoadOp>(op), axisInfoAnalysis);
-        int copyVecBytes = getCopyVecBytes(
-            cast<RankedTensorType>(op.getResultTypes()[0]), sharedEncoding);
-
-        canUseAsyncCp &= copyVecBytes >= 4;
+            loadOp && canBeConvertedToAsyncLoad(loadOp, axisInfoAnalysis) &&
+            getCopyVecBytes(cast<RankedTensorType>(loadOp.getType()),
+                            sharedEncoding) >= 4;
         if (canUseAsyncCp) {
-          auto loadOp = cast<tt::LoadOp>(op);
           auto ptr = loadOp.getPtr();
           unsigned vec = axisInfoAnalysis.getContiguity(ptr);
           if (auto mask = loadOp.getMask())

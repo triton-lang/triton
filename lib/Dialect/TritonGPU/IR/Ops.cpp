@@ -1179,8 +1179,25 @@ LogicalResult LocalAtomicScatterRMWOp::verify() {
 
 // AsyncCopyGlobalToLocalOp
 LogicalResult AsyncCopyGlobalToLocalOp::verify() {
-  if (!getResult().getType().getMutableMemory())
+  auto srcTy = getSrc().getType();
+  auto dstTy = getResult().getType();
+  if (!isa<SharedMemorySpaceAttr>(dstTy.getMemorySpace()))
+    return emitOpError("destination must be in shared memory");
+  if (!dstTy.getMutableMemory())
     return emitOpError("Cannot store into immutable memory");
+  if (srcTy.getShape() != dstTy.getShape())
+    return emitOpError("source and destination shapes must match");
+  if (failed(verifySharedMemoryRank(*this, srcTy, dstTy, "source")))
+    return failure();
+  // Gluon may still be inferring the source layout.
+  if (lookupNumCTAs(*this) > 1 &&
+      isa_and_present<DistributedEncodingTrait>(srcTy.getEncoding())) {
+    auto cvt = toLinearLayout(srcTy).invertAndCompose(
+        toLinearLayoutIgnoringPadding(dstTy));
+    if (!cvt.isTrivialOver(StringAttr::get(getContext(), "block")))
+      return emitOpError(
+          "source and destination layouts must allow a CTA-local copy");
+  }
   return success();
 }
 
