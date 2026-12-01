@@ -39,6 +39,35 @@ def test_metadata() -> None:
     assert used_hook
 
 
+def test_launch_metadata_exit_only(monkeypatch):
+    runtime = triton.knobs.runtime
+    monkeypatch.setattr(runtime, "launch_enter_hook", triton.knobs.HookChain())
+    monkeypatch.setattr(runtime, "launch_exit_hook", triton.knobs.HookChain(reversed=True))
+
+    def launch_metadata(grid, kernel, args):
+        return {"value": args["x"]}
+
+    @triton.jit(launch_metadata=launch_metadata)
+    def kernel(x):
+        pass
+
+    grid = (1, )
+    launch = kernel[grid]
+    compiled = launch(6)
+    driver = triton.runtime.driver.active
+    stream = driver.get_current_stream(driver.get_current_device())
+    assert compiled.launch_metadata(grid, stream, 6) is None
+
+    values = []
+
+    def exit_hook(metadata):
+        values.append(metadata.get()["value"])
+
+    runtime.launch_exit_hook.add(exit_hook)
+    launch(6)
+    assert values == [6]
+
+
 @pytest.mark.skipif(not is_cuda(), reason="max_occupancy requires CUDA")
 @pytest.mark.parametrize("max_occupancy", [None, *range(1, 33), 1024])
 @pytest.mark.parametrize("num_warps", [1, 4])
