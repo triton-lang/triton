@@ -83,10 +83,12 @@ module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num
 #smem = #ttg.shared_memory
 module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
 // CHECK-LABEL: mmav2_reorder_transpose
-// CHECK: %[[TRANS:.+]] = tt.trans
-// CHECK: %[[A:.+]] = ttg.convert_layout %[[TRANS]]
-// CHECK: tt.dot %[[A]],
-// CHECK: arith.extf %[[TRANS]]
+// CHECK: ttg.local_alloc
+// CHECK: ttg.memdesc_trans
+// CHECK: %[[T0:.+]] = ttg.local_load
+// CHECK: %[[T1:.*]] = tt.trans
+// CHECK: tt.dot %[[T0]]
+// CHECK: arith.extf %[[T1]]
   tt.func @mmav2_reorder_transpose(%t: tensor<32x128xf16, #blocked1>, %dotb: tensor<32x64xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>, %dotc: tensor<128x64xf32, #mma>) -> (tensor<128x64xf32, #mma>, tensor<128x32xf32, #blocked>){
     %a = tt.trans %t {order = array<i32: 1, 0>} : tensor<32x128xf16, #blocked1> -> tensor<128x32xf16, #blocked>
     %cv = ttg.convert_layout %a : tensor<128x32xf16, #blocked> -> tensor<128x32xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
@@ -371,11 +373,12 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 #acc = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
 #a = #ttg.dot_op<{opIdx = 0, parent = #acc}>
 #b = #ttg.dot_op<{opIdx = 1, parent = #acc}>
+// CHECK-DAG: #[[$ROWS:[a-zA-Z0-9_]+]] = #ttg.swizzled_shared<{{.*}}CGALayout = {{\[\[1, 0\]\]}}}>
+// CHECK-DAG: #[[$COLS:[a-zA-Z0-9_]+]] = #ttg.swizzled_shared<{{.*}}CGALayout = {{\[\[0, 1\]\]}}}>
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
   // CHECK-LABEL: @transpose_dot_rhs_two_ctas
-  // CHECK: %[[KT:.+]] = tt.trans
-  // CHECK: %[[RHS:.+]] = ttg.convert_layout %[[KT]]
-  // CHECK: tt.dot {{.*}}, %[[RHS]],
+  // CHECK: %[[ALLOC:.*]] = ttg.local_alloc {{.*}} -> !ttg.memdesc<16x16xf32, #[[$ROWS]],
+  // CHECK: ttg.memdesc_trans %[[ALLOC]] {{.*}} -> !ttg.memdesc<16x16xf32, #[[$COLS]],
   tt.func @transpose_dot_rhs_two_ctas(%q: tensor<64x16xf32, #a>, %k: tensor<16x16xf32, #rows>, %c: tensor<64x16xf32, #acc>) -> tensor<64x16xf32, #acc> {
     %kt = tt.trans %k {order = array<i32: 1, 0>} : tensor<16x16xf32, #rows> -> tensor<16x16xf32, #cols>
     %rhs = ttg.convert_layout %kt : tensor<16x16xf32, #cols> -> tensor<16x16xf32, #b>
