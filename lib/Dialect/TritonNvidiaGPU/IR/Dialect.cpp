@@ -570,6 +570,13 @@ bool areTMemRowsAligned(MemDescType lhs, MemDescType acc) {
          aAlloc.getBasis(row, 6)[1] == 0;
 }
 
+static LogicalResult verifyMMAv5RHSLayout(Operation *op, MemDescType bType,
+                                          unsigned n, int64_t nPerCTA,
+                                          unsigned ctaGroupSize);
+static LogicalResult
+verifyMMAv5AccumulatorLayout(Operation *op, MemDescType dType,
+                             TensorMemoryEncodingAttr encoding, unsigned n);
+
 LogicalResult impl::verifyMMAv5Op(Operation *op) {
   auto itf = cast<MMAv5OpInterface>(op);
   auto aType = itf.getA().getType();
@@ -613,8 +620,6 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
   if (encoding.getTwoCTAs() != itf.getTwoCtas())
     return op->emitOpError("accumulator layout must match the MMA CTA group");
 
-  auto *ctx = op->getContext();
-  auto dims = standardOutDimNames(ctx, 2);
   unsigned ctaGroupSize = itf.getTwoCtas() ? 2 : 1;
   unsigned n = getMMAv5InstructionN(dType);
   if (n < 8 * ctaGroupSize || n > 256)
@@ -622,9 +627,19 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
            << 8 * ctaGroupSize << " and 256; got " << n;
 
   int64_t nPerCTA = getShapePerCTA(dType)[1];
+  if (failed(verifyMMAv5RHSLayout(op, bType, n, nPerCTA, ctaGroupSize)))
+    return failure();
+  return verifyMMAv5AccumulatorLayout(op, dType, encoding, n);
+}
+
+static LogicalResult verifyMMAv5RHSLayout(Operation *op, MemDescType bType,
+                                          unsigned n, int64_t nPerCTA,
+                                          unsigned ctaGroupSize) {
+  auto *ctx = op->getContext();
+  auto dims = standardOutDimNames(ctx, 2);
   auto scaled = dyn_cast<TCGen5MMAScaledOp>(op);
   bool bIsFp4 = scaled && scaled.getBType() == ScaleDotElemType::E2M1;
-  if (itf.getTwoCtas()) {
+  if (ctaGroupSize == 2) {
     // [Note: numRepN > 1 and two_ctas]
     // Consider, just as an example, num_ctas=16, and a huge tile of shape
     // MNK = 512x64x2048
@@ -708,11 +723,19 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
              << n;
   }
 
+  return success();
+}
+
+static LogicalResult
+verifyMMAv5AccumulatorLayout(Operation *op, MemDescType dType,
+                             TensorMemoryEncodingAttr encoding, unsigned n) {
   // Complete allocations already have the declared instruction layout.
   auto allocShape = dropPipeliningDim(dType.getAllocShape(), encoding);
   if (dType.getShape() == allocShape)
     return success();
 
+  auto *ctx = op->getContext();
+  auto dims = standardOutDimNames(ctx, 2);
   auto instrEncoding = TensorMemoryEncodingAttr::get(
       ctx, encoding.getBlockM(), n, encoding.getColStride(),
       encoding.getCGALayout(), encoding.getTwoCTAs());

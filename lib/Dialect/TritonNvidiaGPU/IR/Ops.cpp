@@ -1659,6 +1659,37 @@ static LogicalResult verifyScaleEncoding(TCGen5MMAScaledOp op,
   return success();
 }
 
+static LogicalResult verifyPaddedBScaleLayout(TCGen5MMAScaledOp op,
+                                              MemDescType bScaleType) {
+  auto dType = op.getD().getType();
+  unsigned mmaSizeN = getMMAv5InstructionN(dType);
+  // A padded accumulator has no CGA split along N.
+  if (!isa<TensorMemorySpaceAttr>(bScaleType.getMemorySpace()) ||
+      mmaSizeN <= dType.getDimSize(1) || mmaSizeN <= bScaleType.getDimSize(0))
+    return success();
+  if (bScaleType.getRank() != 2)
+    return op.emitOpError("expected rank-2 B scales for MMA with padded N");
+  if (bScaleType.getDimSize(0) != bScaleType.getAllocShape()[0])
+    return op.emitOpError(
+        "cannot expand the row dimension of a B scale subview");
+  auto dims = standardOutDimNames(op.getContext(), 2);
+  auto scaleEncoding = bScaleType.getEncoding();
+  auto allocShape =
+      dropPipeliningDim(bScaleType.getAllocShape(), scaleEncoding);
+  auto expectedType =
+      MemDescType::get({mmaSizeN, allocShape[1]}, bScaleType.getElementType(),
+                       scaleEncoding, bScaleType.getMemorySpace());
+  if (getTmemAllocSizes(bScaleType).numRows <
+          getTmemAllocSizes(expectedType).numRows ||
+      ensureLayoutNotLargerThan(toLinearLayout(expectedType), dims,
+                                allocShape) !=
+          toLinearLayout(allocShape, scaleEncoding))
+    return op.emitOpError(
+        "B scale layout does not reserve the rows required by "
+        "the MMA instruction");
+  return success();
+}
+
 LogicalResult TCGen5MMAScaledOp::verify() {
   if (failed(verifyTcgen05Target(getOperation())))
     return failure();
@@ -1715,32 +1746,7 @@ LogicalResult TCGen5MMAScaledOp::verify() {
       failed(verifyScaleEncoding(*this, bScaleType, /*isA=*/false)))
     return failure();
 
-  unsigned mmaSizeN = getMMAv5InstructionN(getD().getType());
-  // A padded accumulator has no CGA split along N.
-  if (isa<TensorMemorySpaceAttr>(bScaleType.getMemorySpace()) &&
-      mmaSizeN > getD().getType().getDimSize(1) &&
-      mmaSizeN > bScaleType.getDimSize(0)) {
-    if (bScaleType.getRank() != 2)
-      return emitOpError("expected rank-2 B scales for MMA with padded N");
-    if (bScaleType.getDimSize(0) != bScaleType.getAllocShape()[0])
-      return emitOpError(
-          "cannot expand the row dimension of a B scale subview");
-    auto dims = standardOutDimNames(getContext(), 2);
-    auto scaleEncoding = bScaleType.getEncoding();
-    auto allocShape =
-        dropPipeliningDim(bScaleType.getAllocShape(), scaleEncoding);
-    auto expectedType =
-        MemDescType::get({mmaSizeN, allocShape[1]}, bScaleType.getElementType(),
-                         scaleEncoding, bScaleType.getMemorySpace());
-    if (getTmemAllocSizes(bScaleType).numRows <
-            getTmemAllocSizes(expectedType).numRows ||
-        ensureLayoutNotLargerThan(toLinearLayout(expectedType), dims,
-                                  allocShape) !=
-            toLinearLayout(allocShape, scaleEncoding))
-      return emitOpError("B scale layout does not reserve the rows required by "
-                         "the MMA instruction");
-  }
-  return success();
+  return verifyPaddedBScaleLayout(*this, bScaleType);
 }
 
 void TCGen5MMAScaledOp::getEffects(
