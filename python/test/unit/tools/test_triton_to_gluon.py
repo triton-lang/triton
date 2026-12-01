@@ -1,9 +1,11 @@
 import sys
 import importlib.util
+import math
 import torch
 import triton
 import triton.language as tl
 import pytest
+from triton.backends.compiler import GPUTarget
 from triton.tools.tensor_descriptor import TensorDescriptor
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 
@@ -621,6 +623,38 @@ def test_split(tmp_path):
     kernel[grid](x, out)
     ref = torch.empty_like(x[:n])
     split_kernel[grid](x, ref)
+    torch.testing.assert_close(out, ref, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("shape", [(16, 2), (4, 4, 2), (1, 2), (64, 2), (256, 2)])
+@pytest.mark.parametrize("target", [GPUTarget("cuda", 80, 32), GPUTarget("hip", "gfx942", 64)])
+def test_split_src_layout_small_leading_dims(shape, target):
+    from triton.tools.triton_to_gluon_translator.common_helpers import get_split_src_layout
+    layout = get_split_src_layout.fn(list(shape), 4, target)
+    assert math.prod(layout.threads_per_warp) == target.warp_size
+    assert layout.size_per_thread[-1] == 2
+    assert layout.threads_per_warp[-1] == 1
+    assert layout.warps_per_cta[-1] == 1
+
+
+@triton.jit
+def split_small_kernel(x_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr):
+    m = tl.arange(0, M)[:, None, None]
+    n = tl.arange(0, N)[None, :, None]
+    k = tl.arange(0, 2)[None, None, :]
+    a, b = tl.split(tl.load(x_ptr + (m * N + n) * 2 + k))
+    o = tl.arange(0, M)[:, None] * N + tl.arange(0, N)[None, :]
+    tl.store(out_ptr + o, a - b)
+
+
+@pytest.mark.parametrize("M, N", [(16, 1), (4, 4), (1, 1)])
+def test_split_small_leading_dims(tmp_path, M, N):
+    kernel = convert_kernel(split_small_kernel, "split_small_kernel", tmp_path)
+    x = torch.randn(M * N * 2, device="cuda", dtype=torch.float32)
+    out = torch.empty(M * N, device="cuda", dtype=torch.float32)
+    kernel[(1, )](x, out, M, N)
+    ref = torch.empty_like(out)
+    split_small_kernel[(1, )](x, ref, M, N)
     torch.testing.assert_close(out, ref, atol=0, rtol=0)
 
 
