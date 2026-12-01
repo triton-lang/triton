@@ -1519,34 +1519,41 @@ LogicalResult TCGen5MMAOp::verify() {
   return success();
 }
 
-void TCGen5MMAOp::getEffects(
-    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
-        &effects) {
-  if (getSparsityMetadata())
+template <typename MMAOp>
+static void
+getMMAv5Effects(MMAOp op,
+                SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  if (op.getSparsityMetadata())
     effects.emplace_back(MemoryEffects::Read::get(),
-                         &getSparsityMetadataMutable()[0], TensorMemory::get());
+                         &op.getSparsityMetadataMutable()[0],
+                         TensorMemory::get());
   // The op reads the accumulator if `useD` is not known to be false.
   APInt useD;
-  if (!matchPattern(getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
-    effects.emplace_back(MemoryEffects::Read::get(), &getDMutable(),
+  if (!matchPattern(op.getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
+    effects.emplace_back(MemoryEffects::Read::get(), &op.getDMutable(),
                          TensorMemory::get());
   }
-  effects.emplace_back(MemoryEffects::Write::get(), &getDMutable(),
+  effects.emplace_back(MemoryEffects::Write::get(), &op.getDMutable(),
                        TensorMemory::get());
 
-  if (isa<SharedMemorySpaceAttr>(getA().getType().getMemorySpace())) {
+  if (isa<SharedMemorySpaceAttr>(op.getA().getType().getMemorySpace())) {
     effects.push_back(
-        makeShared<MemoryEffects::Read>(&getAMutable(), SharedKind::Async));
-
+        makeShared<MemoryEffects::Read>(&op.getAMutable(), SharedKind::Async));
   } else {
-    effects.emplace_back(MemoryEffects::Read::get(), &getAMutable(),
+    effects.emplace_back(MemoryEffects::Read::get(), &op.getAMutable(),
                          TensorMemory::get());
   }
   effects.push_back(
-      makeShared<MemoryEffects::Read>(&getBMutable(), SharedKind::Async));
-  for (auto &barrierMutable : getBarriersMutable())
+      makeShared<MemoryEffects::Read>(&op.getBMutable(), SharedKind::Async));
+  for (auto &barrierMutable : op.getBarriersMutable())
     effects.push_back(
         makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
+}
+
+void TCGen5MMAOp::getEffects(
+    SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
+        &effects) {
+  getMMAv5Effects(*this, effects);
 }
 
 Value TCGen5MMAOp::useAccumulator() { return getUseD(); }
@@ -1853,35 +1860,11 @@ LogicalResult TCGen5MMAScaledOp::verify() {
 void TCGen5MMAScaledOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
-  if (getSparsityMetadata())
-    effects.emplace_back(MemoryEffects::Read::get(),
-                         &getSparsityMetadataMutable()[0], TensorMemory::get());
-  // The op reads the accumulator if `useD` is not known to be false.
-  APInt useD;
-  if (!matchPattern(getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
-    effects.emplace_back(MemoryEffects::Read::get(), &getDMutable(),
-                         TensorMemory::get());
-  }
-  effects.emplace_back(MemoryEffects::Write::get(), &getDMutable(),
-                       TensorMemory::get());
-
-  if (isa<SharedMemorySpaceAttr>(getA().getType().getMemorySpace())) {
-    effects.push_back(
-        makeShared<MemoryEffects::Read>(&getAMutable(), SharedKind::Async));
-
-  } else {
-    effects.emplace_back(MemoryEffects::Read::get(), &getAMutable(),
-                         TensorMemory::get());
-  }
-  effects.push_back(
-      makeShared<MemoryEffects::Read>(&getBMutable(), SharedKind::Async));
+  getMMAv5Effects(*this, effects);
   effects.emplace_back(MemoryEffects::Read::get(), &getAScaleMutable(),
                        TensorMemory::get());
   effects.emplace_back(MemoryEffects::Read::get(), &getBScaleMutable(),
                        TensorMemory::get());
-  for (auto &barrierMutable : getBarriersMutable())
-    effects.push_back(
-        makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
 }
 
 bool TCGen5MMAScaledOp::verifyDims() {

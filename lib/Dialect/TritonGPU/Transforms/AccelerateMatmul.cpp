@@ -321,20 +321,19 @@ tryCreateTmemCopyCompatibleScaleOperand(Value scale,
                               reshape2D.getResult());
 }
 
-static Value createReadOnlyTmemOperand(Value tensor, Attribute tmemEncoding,
-                                       Attribute tensorMemorySpace,
-                                       int numWarps, Location loc,
-                                       PatternRewriter &rewriter) {
-  auto tensorType = cast<RankedTensorType>(tensor.getType());
-  auto tmemType =
-      MemDescType::get(tensorType.getShape(), tensorType.getElementType(),
-                       tmemEncoding, tensorMemorySpace,
-                       /*mutableMemory=*/false);
-  auto tmemLayout = nvidia_gpu::getDefaultLayoutForTmemLdSt(tmemType, numWarps);
-  auto stagedType = tensorType.cloneWithEncoding(tmemLayout);
-  Value converted = ConvertLayoutOp::create(rewriter, loc, stagedType, tensor);
-  return triton::nvidia_gpu::TMEMAllocOp::create(rewriter, loc, tmemType,
-                                                 /*token=*/Type(), converted);
+static nvidia_gpu::TMEMAllocOp
+createTmemOperand(PatternRewriter &rewriter, Location loc,
+                  TypedValue<RankedTensorType> init, Attribute encoding,
+                  int numWarps, bool isAccumulator) {
+  auto type = init.getType();
+  auto space = nvidia_gpu::TensorMemorySpaceAttr::get(rewriter.getContext());
+  auto desc = MemDescType::get(type.getShape(), type.getElementType(), encoding,
+                               space, /*mutableMemory=*/isAccumulator);
+  auto layout = nvidia_gpu::getDefaultLayoutForTmemLdSt(desc, numWarps);
+  Value converted = ConvertLayoutOp::create(
+      rewriter, loc, type.cloneWithEncoding(layout), init);
+  Type token = isAccumulator ? rewriter.getType<AsyncTokenType>() : Type();
+  return nvidia_gpu::TMEMAllocOp::create(rewriter, loc, desc, token, converted);
 }
 
 SmallVector<unsigned, 3>
@@ -758,6 +757,15 @@ static Value splitBOperand(Value b, mlir::PatternRewriter &rewriter,
   return newB;
 }
 
+static void replaceDotWithTmemLoad(PatternRewriter &rewriter,
+                                   DotOpInterface dot,
+                                   nvidia_gpu::TMEMAllocOp acc, Value token) {
+  auto ld = nvidia_gpu::TMEMLoadOp::create(rewriter, dot.getLoc(),
+                                           acc.getSrc().getType(),
+                                           token.getType(), acc, token);
+  rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dot, dot.getD().getType(), ld);
+}
+
 template <typename DotTy>
 static LogicalResult lowerSparseDot(DotTy op, int capability) {
   namespace nv = triton::nvidia_gpu;
@@ -781,31 +789,24 @@ static LogicalResult lowerSparseDot(DotTy op, int capability) {
   Value b = getSharedMemoryMMAOperand(op.getB(), rewriter, 1, allowTranspose);
   auto metaEncoding = nv::TensorMemoryEncodingAttr::get(
       ctx, 128, op.getSparsityMetadata().getType().getDimSize(1), 1, cga);
-  auto space = nv::TensorMemorySpaceAttr::get(ctx);
-  Value sparsityMetadata = createReadOnlyTmemOperand(
-      op.getSparsityMetadata(), metaEncoding, space, warps, loc, rewriter);
+  Value sparsityMetadata =
+      createTmemOperand(rewriter, loc, op.getSparsityMetadata(), metaEncoding,
+                        warps, /*isAccumulator=*/false);
   unsigned colStride = 32 / resultTy.getElementTypeBitWidth();
   auto accEncoding = nv::TensorMemoryEncodingAttr::get(
       ctx, 128, resultTy.getDimSize(1), colStride, cga);
   auto tokenTy = rewriter.getType<AsyncTokenType>();
-  auto accDesc =
-      MemDescType::get(resultTy.getShape(), resultTy.getElementType(),
-                       accEncoding, space, /*mutableMemory=*/true);
-  auto accType = resultTy.cloneWithEncoding(
-      nv::getDefaultLayoutForTmemLdSt(accDesc, warps));
-  Value initialAcc =
-      ConvertLayoutOp::create(rewriter, loc, accType, op.getC());
-  auto acc =
-      nv::TMEMAllocOp::create(rewriter, loc, accDesc, tokenTy, initialAcc);
+  auto acc = createTmemOperand(rewriter, loc, op.getC(), accEncoding, warps,
+                               /*isAccumulator=*/true);
   Value pred = arith::ConstantIntOp::create(rewriter, loc, 1, 1);
   Value token;
   if constexpr (std::is_same_v<DotTy, DotScaledOp>) {
     auto enc = nv::TensorMemoryScalesEncodingAttr::get(
         ctx, cga, nv::TensorMemoryScalesBlockRepOrder::MN_THEN_K);
-    Value sa = createReadOnlyTmemOperand(op.getAScale(), enc, space, warps, loc,
-                                         rewriter);
-    Value sb = createReadOnlyTmemOperand(op.getBScale(), enc, space, warps, loc,
-                                         rewriter);
+    Value sa = createTmemOperand(rewriter, loc, op.getAScale(), enc, warps,
+                                 /*isAccumulator=*/false);
+    Value sb = createTmemOperand(rewriter, loc, op.getBScale(), enc, warps,
+                                 /*isAccumulator=*/false);
     auto mma = nv::TCGen5MMAScaledOp::create(
         rewriter, loc, tokenTy, a, b, acc, acc.getToken(), sa, sb,
         ScaleDotElemType::E2M1, ScaleDotElemType::E2M1, pred, pred);
@@ -817,8 +818,7 @@ static LogicalResult lowerSparseDot(DotTy op, int capability) {
     mma.getSparsityMetadataMutable().assign(sparsityMetadata);
     token = mma.getToken();
   }
-  auto ld = nv::TMEMLoadOp::create(rewriter, loc, accType, tokenTy, acc, token);
-  rewriter.replaceOpWithNewOp<ConvertLayoutOp>(op, resultTy, ld);
+  replaceDotWithTmemLoad(rewriter, op, acc, token);
   return success();
 }
 
@@ -878,29 +878,16 @@ public:
     Attribute accEncoding = triton::nvidia_gpu::TensorMemoryEncodingAttr::get(
         context, instrShape[0], instrShape[1], colStride, cgaLayout,
         useTwoCTAs);
-    Attribute tensorMemorySpace =
-        triton::nvidia_gpu::TensorMemorySpaceAttr::get(context);
-    MemDescType accMemDescType =
-        MemDescType::get(oldRetType.getShape(), oldRetType.getElementType(),
-                         accEncoding, tensorMemorySpace,
-                         /*mutableMemory=*/true);
-    auto newDistributedEncoding =
-        nvidia_gpu::getDefaultLayoutForTmemLdSt(accMemDescType, numWarps);
-    auto newAccType = oldRetType.cloneWithEncoding(newDistributedEncoding);
-    Value cvtAcc =
-        ConvertLayoutOp::create(rewriter, loc, newAccType, dotOp.getOperand(2));
+    auto acc = createTmemOperand(rewriter, loc, dotOp.getC(), accEncoding,
+                                 numWarps, /*isAccumulator=*/true);
     auto tokType = rewriter.getType<AsyncTokenType>();
-    auto acc = triton::nvidia_gpu::TMEMAllocOp::create(
-        rewriter, loc, accMemDescType, tokType, cvtAcc);
     auto vTrue = arith::ConstantIntOp::create(rewriter, dotOp.getLoc(), 1, 1);
     auto mma = triton::nvidia_gpu::TCGen5MMAOp::create(
         rewriter, loc, tokType, a, b, acc, acc.getToken(), /*useD=*/vTrue,
         /*pred=*/vTrue);
     mma.setTwoCtas(useTwoCTAs);
 
-    auto ld = triton::nvidia_gpu::TMEMLoadOp::create(
-        rewriter, loc, newAccType, tokType, acc, /*dep=*/mma.getToken());
-    rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, oldRetType, ld);
+    replaceDotWithTmemLoad(rewriter, dotOp, acc, mma.getToken());
     return success();
   }
 };
@@ -1124,20 +1111,9 @@ public:
     unsigned colStride = 32 / bitwidth;
     Attribute accEncoding = triton::nvidia_gpu::TensorMemoryEncodingAttr::get(
         context, m, n, colStride, cgaLayout);
-    Attribute tensorMemorySpace =
-        triton::nvidia_gpu::TensorMemorySpaceAttr::get(context);
-    MemDescType accMemDescType =
-        MemDescType::get(oldRetType.getShape(), oldRetType.getElementType(),
-                         accEncoding, tensorMemorySpace,
-                         /*mutableMemory=*/true);
-    auto newDistributedEncoding =
-        nvidia_gpu::getDefaultLayoutForTmemLdSt(accMemDescType, numWarps);
-    auto newAccType = oldRetType.cloneWithEncoding(newDistributedEncoding);
-    Value cvtAcc =
-        ConvertLayoutOp::create(rewriter, loc, newAccType, dotOp.getOperand(2));
+    auto acc = createTmemOperand(rewriter, loc, dotOp.getC(), accEncoding,
+                                 numWarps, /*isAccumulator=*/true);
     auto tokType = rewriter.getType<AsyncTokenType>();
-    auto acc = triton::nvidia_gpu::TMEMAllocOp::create(
-        rewriter, loc, accMemDescType, tokType, cvtAcc);
 
     RankedTensorType oldScaleAType = dotOp.getAScale().getType();
     RankedTensorType oldScaleBType = dotOp.getBScale().getType();
@@ -1160,15 +1136,15 @@ public:
         tryCreateTmemCopyCompatibleScaleOperand(dotOp.getAScale(), rewriter);
     if (!scaleA) {
       scaleA =
-          createReadOnlyTmemOperand(dotOp.getAScale(), scaleAEncoding,
-                                    tensorMemorySpace, numWarps, loc, rewriter);
+          createTmemOperand(rewriter, loc, dotOp.getAScale(), scaleAEncoding,
+                            numWarps, /*isAccumulator=*/false);
     }
     Value scaleB =
         tryCreateTmemCopyCompatibleScaleOperand(dotOp.getBScale(), rewriter);
     if (!scaleB) {
       scaleB =
-          createReadOnlyTmemOperand(dotOp.getBScale(), scaleBEncoding,
-                                    tensorMemorySpace, numWarps, loc, rewriter);
+          createTmemOperand(rewriter, loc, dotOp.getBScale(), scaleBEncoding,
+                            numWarps, /*isAccumulator=*/false);
     }
 
     auto vTrue = arith::ConstantIntOp::create(rewriter, dotOp.getLoc(), 1, 1);
@@ -1177,9 +1153,7 @@ public:
         scaleB, dotOp.getAElemType(), dotOp.getBElemType(),
         /*useD=*/vTrue, /*pred=*/vTrue);
 
-    auto ld = triton::nvidia_gpu::TMEMLoadOp::create(
-        rewriter, loc, newAccType, tokType, acc, mmaOp.getToken());
-    rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dotOp, oldRetType, ld);
+    replaceDotWithTmemLoad(rewriter, dotOp, acc, mmaOp.getToken());
     return success();
   }
 };
