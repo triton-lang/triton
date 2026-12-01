@@ -1559,9 +1559,12 @@ def test_abs(dtype_x, device):
 
 
 @pytest.mark.interpreter
-@pytest.mark.parametrize("in_dtype", [tl.float8e4b15, tl.float8e4nv, tl.float8e5, tl.float8e4b8, tl.float8e5b16])
+@pytest.mark.parametrize("in_dtype",
+                         [tl.float8e4b15, tl.float8e4nv, tl.float8e5, tl.float8e4b8, tl.float8e5b16, tl.float8e8m0fnu])
 def test_abs_fp8(in_dtype, device):
-    if is_hip() and in_dtype == tl.float8e4b15:
+    if is_interpreter() and in_dtype == tl.float8e8m0fnu:
+        pytest.skip("float8e8m0fnu not supported in the interpreter")
+    elif is_hip() and in_dtype == tl.float8e4b15:
         pytest.skip('float8e4b15 not supported on HIP.')
     elif is_cuda():
         cc = torch.cuda.get_device_capability()
@@ -1585,7 +1588,7 @@ def test_abs_fp8(in_dtype, device):
     out_f8 = torch.empty_like(f8_tensor)
     abs_kernel[(1, )](f8, triton.reinterpret(out_f8, in_dtype), n_elements)
 
-    expected = f8_tensor & 0x7f
+    expected = f8_tensor if in_dtype == tl.float8e8m0fnu else f8_tensor & 0x7f
     if in_dtype in (tl.float8e4b8, tl.float8e5b16):
         # The FNUZ encoding for NaN is 0x80 (-128 as int8).
         expected[f8_tensor == -128] = -128

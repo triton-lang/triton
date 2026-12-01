@@ -249,6 +249,17 @@ def test_fp16_bf16_cast(scalar, src_dtype, dst_dtype):
     run_filecheck_test(kernel, args=(MockTensor(src_dtype), scalar, dst_dtype))
 
 
+@pytest.mark.parametrize("dst_dtype", [tl.float4e2m1x2, tl.float8e8m0fnu])
+def test_fp8e4b15_unsupported_cast(dst_dtype):
+
+    @triton.jit
+    def kernel(X, DTYPE: tl.constexpr):
+        tl.load(X + tl.arange(0, 32)).to(DTYPE)
+
+    with pytest.raises(CompilationError, match=f"Cannot cast fp8e4b15 to {dst_dtype}"):
+        run_parser(kernel, args=(MockTensor(tl.float8e4b15), dst_dtype))
+
+
 @pytest.mark.parametrize("dtype, ir_type", [(tl.float4e2m1x2, "!tt.fp4e2m1x2"), (tl.float8e8m0fnu, "f8E8M0FNU")])
 def test_native_float_types(dtype, ir_type):
     assert dtype.primitive_bitwidth == 8 and dtype.itemsize == 1 and dtype != tl.uint8
