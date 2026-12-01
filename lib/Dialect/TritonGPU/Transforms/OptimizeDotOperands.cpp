@@ -18,9 +18,11 @@ namespace {
 //   dot(convert_layout(trans(src))) ->
 //   dot(local_load(memdesc_trans(local_alloc(src))))
 // If the pipeliner converts the load producing src to cp.async, it can use
-// local_alloc's layout for the pipeline buffer. The copy writes the original
-// tile, and local_load reads the transposed view directly in the dot operand
-// layout, avoiding a separate shared-memory round trip for convert_layout.
+// local_alloc's layout for the pipeline buffer. Once the copy completes,
+// the dot operand is read directly from the slot:
+//   dot(local_load(memdesc_trans(ready_pipeline_slot)))
+// This avoids the extra local_store and local_load that convert_layout would
+// need if it went through shared memory.
 class SwizzleShmemConvert : public OpRewritePattern<ConvertLayoutOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -46,14 +48,14 @@ public:
 
     auto ctx = getContext();
     // local_alloc stores src, so it keeps src's CGA layout. memdesc_trans
-    // permutes the CTA split when it swaps the logical axes. Set needTrans
-    // so the within-CTA swizzle accounts for the dot's transposed read.
+    // permutes the CTA split when it swaps the logical axes. Its type
+    // inference preserves vec and maxPhase, so set needTrans here to compute
+    // those swizzle parameters for the dot's transposed read.
     auto cgaLayout = triton::gpu::getCGALayout(srcTy.getEncoding());
-    auto newInnerCvtEnc =
-        SwizzledSharedEncodingAttr::get(ctx, cvtEncoding, srcTy.getShape(),
-                                        /*order=*/getOrderForMemory(srcTy),
-                                        cgaLayout, srcTy.getElementType(),
-                                        /*needTrans=*/true);
+    auto newInnerCvtEnc = SwizzledSharedEncodingAttr::get(
+        ctx, cvtEncoding, srcTy.getShape(),
+        /*order=*/getOrderForMemory(srcTy), cgaLayout, srcTy.getElementType(),
+        /*needTrans=*/true);
     if (newInnerCvtEnc == cvtEncoding)
       return failure();
     rewriter.setInsertionPoint(trans);
