@@ -2973,6 +2973,8 @@ struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
 
   LogicalResult matchAndRewrite(ttng::TCGen5MMAOp op,
                                 PatternRewriter &rewriter) const override {
+    if (op.getSparsityMetadata())
+      return emitFpSanUnsupported(op.getOperation());
     auto aMemTy = cast<ttg::MemDescType>(op.getA().getType());
     auto bMemTy = cast<ttg::MemDescType>(op.getB().getType());
     auto dMemTy = cast<ttg::MemDescType>(op.getD().getType());
@@ -3102,6 +3104,8 @@ struct TCGen5MMAScaledPattern
 
   LogicalResult matchAndRewrite(ttng::TCGen5MMAScaledOp op,
                                 PatternRewriter &rewriter) const override {
+    if (op.getSparsityMetadata())
+      return emitFpSanUnsupported(op.getOperation());
     auto aMemTy = cast<ttg::MemDescType>(op.getA().getType());
     auto bMemTy = cast<ttg::MemDescType>(op.getB().getType());
     auto dMemTy = cast<ttg::MemDescType>(op.getD().getType());
@@ -3515,24 +3519,6 @@ public:
       FpSanitizerPass>::TritonInstrumentFpSanitizerBase;
 
   void runOnOperation() override {
-    // The dense MMA emulation indexes A with logical K. Sparse operands
-    // require expanding A with its selectors before this emulation is valid.
-    if (getOperation()
-            .walk([](Operation *op) {
-              auto mma = dyn_cast<ttng::MMAv5OpInterface>(op);
-              if (isa<tt::DotSparseOp, tt::DotSparseScaledOp>(op) ||
-                  (mma && mma.getSparsityMetadata())) {
-                op->emitOpError(
-                    "structured sparse MMA is unsupported by fpsan");
-                return WalkResult::interrupt();
-              }
-              return WalkResult::advance();
-            })
-            .wasInterrupted()) {
-      signalPassFailure();
-      return;
-    }
-
     auto calls = getFpSanCallsRequiringInlining(getOperation());
     for (auto [call, requirement] : calls) {
       auto diagnostic = call.emitOpError("must be inlined before FPSan");
@@ -3576,6 +3562,12 @@ public:
              ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern,
              ExtFOpPattern, TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern,
              PackedArithPattern, DotPattern, DotScaledPattern>(&getContext());
+    patterns.add(+[](tt::DotSparseOp op, PatternRewriter &) {
+      return emitFpSanUnsupported(op);
+    });
+    patterns.add(+[](tt::DotSparseScaledOp op, PatternRewriter &) {
+      return emitFpSanUnsupported(op);
+    });
     patterns.add<UnaryPattern<math::LogOp>>(&getContext(), UnaryOpId::Log);
     patterns.add<UnaryPattern<math::Log2Op>>(&getContext(), UnaryOpId::Log2);
     patterns.add<UnaryPattern<math::SqrtOp>>(&getContext(), UnaryOpId::Sqrt);
