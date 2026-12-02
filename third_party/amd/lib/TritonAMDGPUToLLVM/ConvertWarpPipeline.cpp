@@ -74,7 +74,8 @@ static StageAccesses getStageAccesses(Block *block, Allocation &allocation,
         continue;
       // A stage yield can forward the slot. Subslice coordinates still
       // describe the original view.
-      auto access = SMemAccess::fromDescriptor(op, effect, indices);
+      auto access = SMemAccess::fromDescriptor(
+          op, effect, indices.getRelativeAddress(effect.value));
       for (auto id : allocation.getAllBufferIdsWithAliases(effect.value))
         if (id != Allocation::InvalidBufferId)
           accesses.push_back({access, allocation.getAllocatedInterval(id)});

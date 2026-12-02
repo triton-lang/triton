@@ -2283,6 +2283,32 @@ def test_warpgroup_mma(ASYNC):
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-1)
 
 
+@pytest.mark.skipif(not is_hopper(), reason="Requires Hopper")
+def test_warpgroup_mma_partial_accumulation():
+
+    @gluon.jit
+    def kernel(out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        mma: ttgl.constexpr = ttgl.NVMMADistributedLayout([3, 0], [4, 1], [16, 32, 32])
+        a = ttgl.full([64, 128], 1., ttgl.float32, layout).to(ttgl.float8e4nv)
+        b = ttgl.full([128, 32], 1., ttgl.float32, layout).to(ttgl.float8e4nv)
+        sa = ttgl.allocate_shared_memory(a.dtype, a.shape, ttgl.NVMMASharedLayout(128, 8), a)
+        sb = ttgl.allocate_shared_memory(b.dtype, b.shape, ttgl.NVMMASharedLayout(128, 8, transposed=True), b)
+        hopper.fence_async_shared()
+        acc = ttgl.full([64, 32], 7., ttgl.float32, mma)
+        pid = ttgl.program_id(0)
+        result = hopper.warpgroup_mma(sa, sb, acc, use_acc=pid == 1, max_num_imprecise_acc=64)
+        m = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, mma))
+        n = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, mma))
+        ttgl.store(out + pid * 64 * 32 + m[:, None] * 32 + n[None, :], result)
+
+    out = torch.empty((2, 64, 32), device="cuda", dtype=torch.float32)
+    kernel[(2, )](out, num_warps=4)
+    # Both programs sum two partials of 64. Only the second includes the initial 7.
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 128))
+    torch.testing.assert_close(out[1], torch.full_like(out[1], 135))
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("M", [64, 128])
 @pytest.mark.parametrize("N", [64, 128, 256])
@@ -3725,7 +3751,7 @@ def test_tmem_store_before_scalar_atomic(device, fresh_knobs, sem, peer_offset):
     torch.testing.assert_close(out, data + int(peer_offset is not None))
     torch.testing.assert_close(flags, torch.ones_like(flags))
 
-    # The worker can observe columns 0–1. Private stores can wait at the
+    # The worker can observe columns 0–1. Region-local stores can wait at the
     # join after the guarded atomic, just before the TMEM load.
     ptx = compiled.asm["ptx"]
     atomic = ptx.index(f".{sem}.cta.global.add")

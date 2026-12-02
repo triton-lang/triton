@@ -43,24 +43,13 @@ constexpr unsigned coverage(SyncKind action) {
 constexpr unsigned warpBarrier = coverage(SyncKind::WarpBarrier);
 constexpr unsigned fullBarrier = coverage(SyncKind::RegionBarrier);
 
-enum class Boundary {
-  None,
-  WaitAll,      // Complete issued TMEM accesses.
-  Publication,  // Order peer-visible TMEM effects.
-  KernelReturn, // Complete issued TMEM accesses at kernel exit.
-};
-
 enum class ArrivalMode { Scalar, PerWarp, Either };
 
 // Observe the input before the operation and start new producers at its output.
 // A scratch rendezvous lies between those two sets of effects.
 struct OpModel {
   SMemData shared;
-  SmallVector<TMemAccess, 1> tmemAccesses;
-  // Native transfers need a completion wait; descriptor asm needs region order.
-  std::optional<SyncKind> tmemProducerNeed;
-  Boundary boundary = Boundary::None;
-  bool privateTMem = false;
+  TMemData tensor;
   ArrivalMode arrivalMode = ArrivalMode::Scalar;
 
   bool operator==(const OpModel &) const = default;
@@ -117,7 +106,7 @@ struct FixedSync {
 // │   └── after                     unsigned    0 | warpBarrier | fullBarrier
 // │
 // │   # Dependencies Info
-// └── effects                       OpModel     See the tree in SmemModel.h
+// └── effects                       OpModel     See SmemModel.h and TmemModel.h
 //
 // Arrival observes incoming effects. Departure starts outgoing dependencies.
 // A fixed internal rendezvous orders paths passing through the operation.
@@ -153,9 +142,8 @@ template <typename Facts> struct MembarCFG {
 class MembarModel {
 public:
   using Facts = OpModel;
-  MembarModel(std::map<Operation *, SMemModel> &models,
-              BufferRegionAnalysis &regions, TMemModel *tmem)
-      : models(models), regions(regions), tmem(tmem) {}
+  MembarModel(ModuleAllocation &allocation, BufferRegionAnalysis &regions,
+              SMemModel::Mode mode, TMemModel *tmem = nullptr);
 
   const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
 
@@ -167,7 +155,7 @@ public:
   void describeThreadPredicate(Node<Facts> &node, Block &block);
 
 private:
-  std::map<Operation *, SMemModel> &models;
+  std::map<Operation *, SMemModel> models;
   BufferRegionAnalysis &regions;
   TMemModel *tmem;
 };

@@ -17,13 +17,12 @@
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/TypeSwitch.h"
-#include <optional>
 
 namespace ttng = mlir::triton::nvidia_gpu;
 
 namespace mlir::triton::membar {
 
-static bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
+bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
   using namespace nvidia_gpu;
   // Init, inval and wait execute on the CTA that owns the mbarrier.
   if (gpu::lookupNumCTAs(op) == 1 ||
@@ -39,25 +38,6 @@ static bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
     return isCrossCTALoadStore(store.getDst().getType(),
                                store.getSrc().getType());
   return hasCrossCTASharedAccess(op).value_or(true);
-}
-
-const BufferIndexAnalysis &
-SharedAccessModel::getIndices(FunctionOpInterface function) {
-  return indices.try_emplace(function, function).first->second;
-}
-
-const BufferRegionFootprint *SharedAccessModel::getFootprint(Value value) {
-  return regions.getKernelFootprint(regions.getFootprint(value));
-}
-
-const BufferRegionFootprint *
-SharedAccessModel::getScratchFootprint(Operation *op) {
-  return regions.getKernelFootprint(regions.getScratchFootprint(op));
-}
-
-SharedAccess SharedAccessModel::getSharedAccess(Operation *op,
-                                                const MemoryAccess &access) {
-  return {getFootprint(access.value), access.isWrite, mayCrossCTA(op, access)};
 }
 
 void SMemData::merge(const SMemData &other) {
@@ -80,24 +60,26 @@ Conflict SMemData::conflict(const SMemData &sink, const MembarFilterFn &filter,
 }
 
 SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
-                                      BufferIndexAnalysis &indices) {
+                                      RelativeAddress relative) {
   Kind kind = effect.isWrite ? Write : Read;
   return {.entry = kind,
           .exit = kind,
           .isMBarrier = effect.isShared(gpu::SharedKind::Barrier),
           .issuer = op,
-          .relative = indices.getRelativeAddress(effect.value)};
+          .relative = relative};
+}
+
+bool SMemAccess::hasStorageHazard(const SMemAccess &sink,
+                                  AllocationOrigin origin,
+                                  Operation *sourceAllocation) const {
+  return exit != None && (exit == Write || sink.entry == Write) &&
+         mayOverlap(footprint, sink.footprint, origin, sourceAllocation);
 }
 
 Conflict SMemAccess::conflict(const SMemAccess &sink,
                               const MembarFilterFn &filter,
                               Allocation &allocation) const {
-  // Check RAW, WAR and WAW between this operation's exit and the
-  // later operation's entry.
-  if (exit == None || sink.entry == None ||
-      (exit == Read && sink.entry == Read))
-    return Conflict::None;
-  if (!mayOverlap(footprint, sink.footprint) ||
+  if (!hasStorageHazard(sink, AllocationOrigin::Any) ||
       (filter && issuer && sink.issuer && filter(*this, sink, allocation)))
     return Conflict::None;
   // Only relative disjointness can expire on a backedge or call entry.
@@ -188,16 +170,9 @@ usesStayLocal(Value root,
             ttng::hasCGABroadcast(
                 cast<triton::gpu::MemDescType>(value.getType())))
           return false;
-        if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(user))
-          continue;
-        for (const auto &access : triton::getMemoryAccesses(user))
-          if (access.value == value &&
-              access.sharedKind != triton::gpu::SharedKind::Barrier)
-            return false;
         continue;
       }
-      auto crossCTA = ttng::hasCrossCTASharedAccess(user);
-      if (!crossCTA || *crossCTA)
+      if (ttng::hasCrossCTASharedAccess(user).value_or(true))
         return false;
     }
   }
@@ -234,19 +209,18 @@ bool SMemModel::mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses) {
       // Atomic loads and polls model a write to prevent elimination.
       .Case<tt::AtomicLoadOp, tt::AtomicPollOp,
             tti::ExperimentalGSanAtomicLoadOp>([](auto) { return false; })
-      .Case<tt::AtomicOpInterface, tt::GridDependencyLaunchDependentsOp>(
-          [](auto) { return true; })
+      // Pure inline assembly and extern calls have no payload to publish.
+      .Case<tt::AtomicOpInterface, tt::GridDependencyLaunchDependentsOp,
+            tt::ElementwiseInlineAsmOp, ttg::InlineAsmOp,
+            tt::ExternElementwiseOp>([](auto) { return true; })
       .Case<ttg::LocalAtomicScatterRMWOp>(
           [&](auto atomic) { return !isRegionLocal(atomic.getDst()); })
       .Case<ttg::MBarrierOpInterface>([&](auto) {
         return llvm::any_of(accesses, [&](const MemoryAccess &access) {
-          return access.isWrite && access.isShared(ttg::SharedKind::Barrier) &&
+          return access.isShared(ttg::SharedKind::Barrier) &&
                  !isRegionLocal(access.value);
         });
       })
-      .Case<tt::ElementwiseInlineAsmOp, ttg::InlineAsmOp,
-            tt::ExternElementwiseOp>(
-          [](auto opaque) { return !opaque.getPure(); })
       .Default(false);
 }
 
@@ -268,13 +242,8 @@ static bool scratchBufferUsesWarpSync(Operation *op) {
 static triton::BarrierStages getLocalBarrierStages(Operation *op,
                                                    bool hasScratch) {
   triton::BarrierStages stages;
-  // Explicit barriers have no accesses between their leading and trailing
-  // stages. A relaxed cluster rendezvous does not order memory accesses.
-  if (auto barrier = dyn_cast<ttng::ClusterBarrierOp>(op)) {
-    stages.beforeMemoryEffects = stages.afterMemoryEffects =
-        !barrier.getRelaxed();
-    return stages;
-  }
+  if (isa<ttng::ClusterBarrierOp>(op))
+    return ttng::getClusterBarrierStages(op);
   // Pure layout conversions and reductions can still use shared scratch and
   // internal barriers even without descriptor memory effects.
   bool hasScratchBarrier = hasScratch && !scratchBufferUsesWarpSync(op);
@@ -305,10 +274,8 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
 
   // The first launch rendezvous publishes captures. The second finishes their
   // reads before any partition starts its body and reuses capture storage.
-  if (isa<triton::gpu::WarpSpecializeOp>(op)) {
-    stages.beforeMemoryEffects = !hasScratchBarrier;
+  if (isa<triton::gpu::WarpSpecializeOp>(op))
     stages.afterMemoryEffects = true;
-  }
   return stages;
 }
 
@@ -318,10 +285,8 @@ static uint8_t joinedCompletions(Operation *op) {
   // Region children contribute their own effects. A thread handoff only
   // accesses private scratch, which is accounted for separately. Cluster
   // barriers provide fixed synchronization. Assumptions access no memory.
-  if (isa<BranchOpInterface, RegionBranchOpInterface,
-          RegionBranchTerminatorOpInterface, ttng::ClusterBarrierOp,
-          triton::gpu::ThreadHandoffOp, LLVM::AssumeOp>(op) ||
-      op->hasTrait<OpTrait::ReturnLike>())
+  if (isa<RegionBranchOpInterface, ttng::ClusterBarrierOp,
+          triton::gpu::ThreadHandoffOp, LLVM::AssumeOp>(op))
     return 0;
   // Bulk prefetch has opaque effects but only reads global memory.
   if (isa<ttng::PrefetchBulkOp>(op))
@@ -329,28 +294,30 @@ static uint8_t joinedCompletions(Operation *op) {
   auto effects = getEffectsRecursively(op);
   if (!effects)
     return ThreadEffects::Completions;
-  // Shared- and tensor-memory lifetime markers do not access payload.
-  if (llvm::all_of(*effects, [](const auto &effect) {
-        return isa<triton::gpu::SharedMemory, ttng::TensorMemory>(
-                   effect.getResource()) &&
-               isa<MemoryEffects::Allocate, MemoryEffects::Free>(
-                   effect.getEffect());
-      }))
-    return 0;
-  if (llvm::all_of(*effects, [](const auto &effect) {
-        return isa<MemoryEffects::Read>(effect.getEffect()) &&
-               isa<triton::GlobalMemory>(effect.getResource());
-      }))
-    return ThreadEffects::FullCompletion;
-  return ThreadEffects::Completions;
+  uint8_t joins = 0;
+  for (const auto &effect : *effects) {
+    auto *resource = effect.getResource();
+    // Lifetime markers do not access payload.
+    // TMEM transfers have their own completion and publication protocol.
+    if (isa<ttng::TensorMemory>(resource) ||
+        isa<MemoryEffects::Allocate, MemoryEffects::Free>(effect.getEffect()))
+      continue;
+    // A global write can overwrite the source of an asynchronous copy.
+    if (!isa<triton::GlobalMemory>(resource) ||
+        !isa<MemoryEffects::Read>(effect.getEffect()))
+      return ThreadEffects::Completions;
+    joins = ThreadEffects::FullCompletion;
+  }
+  return joins;
 }
 
-// Waits and fences leave work to publish without joining earlier completions.
-// Wait dependencies only keep allocations live.
-std::optional<ThreadEffects> SMemModel::getCompletion(Operation *op) {
+ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
+                                          ArrayRef<MemoryAccess> accesses) {
+  // Wait dependencies only keep allocations live. Even a wait local to one
+  // warp group or CTA can complete accesses before peer reuse.
   ThreadEffects threads{.pending = ThreadEffects::AnyIssuer};
-  if (isa<ttng::FenceAsyncSharedOp>(op))
-    return threads;
+  if (mode == Mode::Cluster)
+    threads.pending |= ThreadEffects::SharedCompletion;
   if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op)) {
     // Finish waiting before a notification lets a peer advance the phase.
     // Storage hazards already order updates to private counters.
@@ -364,25 +331,20 @@ std::optional<ThreadEffects> SMemModel::getCompletion(Operation *op) {
                            : ThreadEffects::SharedCompletion;
     return threads;
   }
-  if (isa<ttng::TensormapFenceproxyAcquireOp>(op)) {
-    threads.pending |= ThreadEffects::Completions;
-    return threads;
-  }
   if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(op)) {
     // WGMMA waits only synchronize the issuing warp group.
     if (!wait.getWarpGroupLocal() && gpu::lookupNumWarps(op) > 4)
       threads.pending |= ThreadEffects::Completions;
     return threads;
   }
-  return std::nullopt;
-}
+  if (mode == Mode::Cluster)
+    return {};
+  if (isa<ttng::FenceAsyncSharedOp>(op))
+    return threads;
+  if (isa<ttng::TensormapFenceproxyAcquireOp>(op))
+    return {.pending = ThreadEffects::AnyIssuer | ThreadEffects::Completions};
 
-ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
-                                          ArrayRef<MemoryAccess> accesses) {
-  if (auto effects = getCompletion(op))
-    return *effects;
-
-  ThreadEffects threads;
+  threads = {};
   if (auto issuer = publicationIssuer(op)) {
     threads.pending = issuer;
     // Routed signals have no guaranteed participant. Direct signals join
@@ -403,6 +365,32 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   return threads;
 }
 
+static void describeClusterEffects(Operation *op, SMemData &data,
+                                   BufferRegionAnalysis &regions) {
+  using namespace nvidia_gpu;
+  data.allocates = isa<gpu::LocalAllocOp>(op);
+  auto dot = dyn_cast<WarpGroupDotOp>(op);
+  if ((dot && !dot.getIsAsync()) ||
+      isa<gpu::WarpYieldOp, gpu::WarpReturnOp>(op)) {
+    data.threads.pending |= ThreadEffects::SharedCompletion;
+  } else if (isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
+             !isMemoryEffectFree(op)) {
+    // Impure assembly may wait for a transfer or signal a peer.
+    data.threads.pending |= ThreadEffects::SharedCompletion;
+    data.threads.joins |= ThreadEffects::PeerInit;
+  } else if (isa<InitBarrierOp>(op)) {
+    data.threads.pending = ThreadEffects::PeerInit | ThreadEffects::ShadowInit;
+  } else if (isa<gpu::WarpSpecializeOp, ClusterBarrierOp>(op)) {
+    data.threads.joins |= ThreadEffects::PeerInit;
+  } else if (auto arrive =
+                 dyn_cast<instrument::ExperimentalGSanMBarrierArriveOp>(op);
+             arrive && (arrive.getMulticast() ||
+                        hasCGABroadcast(arrive.getBarrier().getType()))) {
+    data.threads.joins |= ThreadEffects::ShadowInit;
+    data.shadowCounter = regions.getFootprint(arrive.getBarrier());
+  }
+}
+
 SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
   // A verified callback has no scratch or payload accesses to publish.
@@ -410,24 +398,36 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   if (isa<triton::MapElementwiseOp, ttng::TMEMWaitOp>(op))
     return {};
   // The local-memory mask guarantees ordering of local memory accesses.
+  bool cluster = mode == Mode::Cluster;
   if (auto barrier = dyn_cast<triton::gpu::BarrierOp>(op)) {
-    if (barrier.hasLocal())
+    if (!cluster && barrier.hasLocal())
       fixed.after = barrier.isWarp() ? warpBarrier : fullBarrier;
     return {};
   }
 
   bool hasScratch = allocation.getBufferId(op) != Allocation::InvalidBufferId;
-  fixed =
-      FixedSync::fromStages(getLocalBarrierStages(op, hasScratch), fullBarrier);
+  fixed = cluster ? FixedSync::fromStages(ttng::getClusterBarrierStages(op),
+                                          coverage(SyncKind::ClusterBarrier))
+                  : FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
+                                          fullBarrier);
   if (mode == Mode::SynchronizationOnly)
     return {};
 
   SMemData data;
   data.threads = getThreadEffects(op, hasScratch, accesses);
+  // Only the lead CTA waits on a paired load. Its peer must rendezvous
+  // before reusing even a CTA-local destination.
+  auto tma = dyn_cast<ttng::AsyncLoadOpInterface>(op);
+  bool paired =
+      cluster && tma &&
+      ttng::hasCGABroadcast(cast<gpu::MemDescType>(tma.getBarrier().getType()));
   for (const auto &effect : accesses) {
     if (!effect.isShared())
       continue;
-    auto access = SMemAccess::fromDescriptor(op, effect, bufferIndexAnalysis);
+    auto relative = cluster
+                        ? RelativeAddress{}
+                        : bufferIndexAnalysis.getRelativeAddress(effect.value);
+    auto access = SMemAccess::fromDescriptor(op, effect, relative);
     // Use every lattice origin. Function-local alias analysis can miss
     // roots returned through calls or joined with descriptor arguments.
     access.footprint = regions.getFootprint(effect.value);
@@ -435,6 +435,12 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
     // after it can conflict with subsequent operations.
     if (fixed.inside)
       access.exit = SMemAccess::None;
+    if (cluster) {
+      access.entryCrossCTA = mayCrossCTA(op, effect);
+      access.exitCrossCTA = access.entryCrossCTA || paired;
+      if (access.isMBarrier && !isRegionLocal(effect.value))
+        data.threads.joins |= ThreadEffects::PeerInit;
+    }
     data.accesses.push_back(access);
   }
 
@@ -445,7 +451,10 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
     data.accesses.push_back(
         {.entry = SMemAccess::Write,
          .exit = fixed.inside ? SMemAccess::Read : SMemAccess::Write,
+         .exitCrossCTA = bool(fixed.inside & bit(SyncKind::ClusterBarrier)),
          .footprint = regions.getScratchFootprint(op)});
+  if (cluster)
+    describeClusterEffects(op, data, regions);
   return data;
 }
 
