@@ -850,8 +850,13 @@ public:
         elemType == ScaleDotElemType::FP16)
       return v;
 
-    // 2) If it's non-scaled F8F4, we reuse the common path
-    if (!scale) {
+    bool isFp4 = (elemType == ScaleDotElemType::E2M1);
+    bool kPack = opIdx == 0 ? dotOp.getLhsKPack() : dotOp.getRhsKPack();
+
+    // 2) If it's non-scaled F8F4, or FP4 packed along a non-K dimension, we
+    // reuse the common path. ScaledUpcastFp4Op applies one scale to each group
+    // of 8 unpacked values, so it requires them to be packed along K.
+    if (!scale || (isFp4 && !kPack)) {
       return ttg::DecomposeScaledBlocked::scaleArg(rewriter, dotOp, opIdx,
                                                    computeType);
     }
@@ -860,7 +865,6 @@ public:
     unsigned rank = vType.getRank();
     int32_t kDim = opIdx == 0 ? rank - 1 : rank - 2;
     auto loc = dotOp.getLoc();
-    bool isFp4 = (elemType == ScaleDotElemType::E2M1);
 
     RankedTensorType resultType =
         getScaledUpcastResultType(vType, computeType, kDim, isFp4, loc);

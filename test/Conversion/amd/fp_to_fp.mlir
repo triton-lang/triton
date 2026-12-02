@@ -282,3 +282,20 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
     tt.return %rn, %rz : bf16, bf16
   }
 }
+
+// -----
+
+// Each thread holds 2 packed bytes, fewer than the 4 upcast at once. The last
+// group is padded with zeros and only the 4 real values are kept.
+// COMMON-LABEL: fp4_to_bf16_two_bytes_per_thread
+#packed = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+#unpacked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @fp4_to_bf16_two_bytes_per_thread(%arg0: tensor<128xi8, #packed>) -> tensor<256xbf16, #unpacked> {
+    // COMMON: %[[ZERO:.*]] = llvm.mlir.constant(0 : i8) : i8
+    // COMMON: llvm.insertelement %[[ZERO]], %{{.*}} : vector<4xi8>
+    // COMMON: llvm.return %{{.*}} : !llvm.struct<(bf16, bf16, bf16, bf16)>
+    %0 = ttg.fp4_to_fp %arg0 {axis = 0 : i32} : tensor<128xi8, #packed> -> tensor<256xbf16, #unpacked>
+    tt.return %0 : tensor<256xbf16, #unpacked>
+  }
+}
