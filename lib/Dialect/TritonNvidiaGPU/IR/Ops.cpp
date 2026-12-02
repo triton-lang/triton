@@ -1432,9 +1432,9 @@ LogicalResult TCGen5MMAOp::verify() {
   int64_t minK = kind == MMADTypeKind::tf32  ? 8
                  : kind == MMADTypeKind::f16 ? 16
                                              : 32;
-  int64_t k = getA().getType().getDimSize(1);
+  int64_t logicalK = getB().getType().getDimSize(0);
+
   if (getSparsityMetadata()) {
-    int64_t logicalK = getB().getType().getDimSize(0);
     bool matching16Bit = kind == MMADTypeKind::f16 && atype == btype;
     bool bothFp8 = isSparseFp8(atype) && isSparseFp8(btype);
 
@@ -1445,9 +1445,9 @@ LogicalResult TCGen5MMAOp::verify() {
       return emitOpError("sparse MMA requires logical K = ") << 2 * minK;
     if (failed(verifySparseTile(*this, logicalK / 32)))
       return failure();
-  } else if (k < minK)
+  } else if (logicalK < minK)
     return emitOpError("K dimension must be at least ")
-           << minK << " for " << atype << " operands, but got " << k;
+           << minK << " for " << atype << " operands, but got " << logicalK;
 
   auto aEnc = getA().getType().getEncoding();
   if (!isa<NVMMASharedEncodingAttr, SharedLinearEncodingAttr,
@@ -1790,14 +1790,15 @@ LogicalResult TCGen5MMAScaledOp::verify() {
   }
   auto aScaleType = cast<MemDescType>(getAScale().getType());
   auto bScaleType = cast<MemDescType>(getBScale().getType());
-  int64_t k = getBlockK();
+  int64_t logicalK = getBlockK();
+
   if (getSparsityMetadata()) {
     bool nvfp4 = fp4A && fp4B;
     int64_t expectedK = nvfp4 ? 128 : 64;
 
     if (!dtype.isF32())
       return emitOpError("sparse scaled MMA requires an f32 accumulator");
-    if (k != expectedK)
+    if (logicalK != expectedK)
       return emitOpError("sparse scaled MMA requires logical K = ")
              << expectedK;
     if (failed(verifySparseTile(*this, 2, /*fp4Padded=*/fp4A && !fp4B)))
@@ -1830,15 +1831,15 @@ LogicalResult TCGen5MMAScaledOp::verify() {
                    isa<Float8E4M3FNType>(bScaleType.getElementType());
     bool isUE5M3 = aScaleType.getElementType().isInteger(8) &&
                    bScaleType.getElementType().isInteger(8) &&
-                   aScaleType.getShape().back() * 16 == k &&
-                   bScaleType.getShape().back() * 16 == k;
+                   aScaleType.getShape().back() * 16 == logicalK &&
+                   bScaleType.getShape().back() * 16 == logicalK;
     if (transposed && (isUE4M3 || isUE5M3))
       return emitOpError("mxf4nvf4 does not support transposed operands");
     minK = transposed ? 32 : 64;
   }
-  if (k < minK)
+  if (logicalK < minK)
     return emitOpError("K dimension must be at least ")
-           << minK << " for this scaled MMA, but got " << k;
+           << minK << " for this scaled MMA, but got " << logicalK;
 
   if (failed(verifyScaleEncoding(*this, aScaleType, /*isA=*/true)) ||
       failed(verifyScaleEncoding(*this, bScaleType, /*isA=*/false)))

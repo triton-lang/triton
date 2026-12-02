@@ -739,7 +739,7 @@ LogicalResult convertDot(const LLVMTypeConverter &typeConverter,
     llvm_unreachable("Unsupported type.");
   }
 
-  dot.blockK = aTensorTy.getDimSize(1);
+  dot.blockK = bTensorTy.getDimSize(0); // B is dense even when A is sparse.
   dot.mmaSizeK = 256 / aTensorTy.getElementTypeBitWidth();
 
   auto tensorMemAttr =
@@ -759,7 +759,6 @@ LogicalResult convertDot(const LLVMTypeConverter &typeConverter,
   if (Value sparsityMetadata = adaptor.getSparsityMetadata()) {
     dot.sparsityMetadata =
         TritonLLVMOpBuilder(loc, rewriter).ptrtoint(i32_ty, sparsityMetadata);
-    dot.blockK = bTensorTy.getDimSize(0);
     dot.mmaSizeK = dot.blockK; // Sparse ops verify a single K tile.
   }
   dot.numBitsPerElementA = aTensorTy.getElementTypeBitWidth();
