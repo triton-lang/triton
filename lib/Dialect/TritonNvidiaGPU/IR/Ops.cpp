@@ -31,7 +31,6 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -54,11 +53,19 @@ namespace mlir {
 namespace triton {
 namespace nvidia_gpu {
 
-static LogicalResult verifyTcgen05Target(Operation *op) {
-  auto targetInfo =
-      TargetInfoBase::fromModuleOp(op->getParentOfType<ModuleOp>());
+static LogicalResult verifyTcgen05Target(Operation *op, bool sparse = false) {
+  auto module = op->getParentOfType<ModuleOp>();
+  auto targetInfo = TargetInfoBase::fromModuleOp(module);
+
   if (targetInfo && !targetInfo->supportsTcgen05())
     return op->emitOpError("requires tcgen05 support");
+  if (sparse && module && module->hasAttr(triton::gpu::AttrTargetName)) {
+    auto cc = getNVIDIAComputeCapability(module);
+
+    if (cc != 100 && cc != 103)
+      return op->emitOpError(
+          "sparse tcgen05 MMA is not implemented for this target");
+  }
   return success();
 }
 
@@ -1353,58 +1360,12 @@ bool TCGen5MMAOp::verifyDims() {
   return getSparsityMetadata() ? 2 * aK == bK : aK == bK;
 }
 
-static bool isPackedTMemTile(MemDescType type, bool fp4Padded = false) {
-  auto enc = dyn_cast<TensorMemoryEncodingAttr>(type.getEncoding());
-
-  if (!enc || enc.getFp4Padded() != fp4Padded || getNumCTAs(enc) != 1)
-    return false;
-
-  auto packed = TensorMemoryEncodingAttr::get(
-      type.getContext(), 128, type.getDimSize(1), /*colStride=*/1,
-      enc.getCGALayout(), /*twoCTAs=*/false, fp4Padded);
-  return matchesTMemInstructionLayout(type, packed);
-}
-
-static LogicalResult verifySparseTile(MMAv5OpInterface mma, int64_t wordsPerRow,
-                                      bool fp4Padded = false) {
-  auto module = mma->getParentOfType<ModuleOp>();
-  auto acc = mma.getAccumulator().getType();
-  auto accLayout = cast<TensorMemoryEncodingAttr>(acc.getEncoding());
-  auto a = mma.getA().getType();
-  auto metadata = mma.getSparsityMetadata().getType();
-
-  if (module->hasAttr(triton::gpu::AttrTargetName)) {
-    auto cc = getNVIDIAComputeCapability(module);
-
-    if (cc != 100 && cc != 103)
-      return mma->emitOpError(
-          "sparse tcgen05 MMA is not implemented for this target");
-  }
-
-  if (acc.getDimSize(0) != 128 || accLayout.getBlockM() != 128 ||
-      getNumCTAs(accLayout) != 1)
-    return mma->emitOpError(
-        "sparse MMA requires one 128-row, single-CTA accumulator tile");
-
-  if (isa<TensorMemorySpaceAttr>(a.getMemorySpace()) &&
-      !isPackedTMemTile(a, fp4Padded))
-    return mma->emitOpError(
-        "sparse MMA requires packed 128-row TMEM storage for A");
-
-  if (!metadata.getElementType().isInteger(32) ||
-      metadata.getShape() != ArrayRef<int64_t>({128, wordsPerRow}) ||
-      !isPackedTMemTile(metadata))
-    return mma->emitOpError("sparsity metadata must be a packed 128x")
-           << wordsPerRow << " i32 TMEM tile";
-  return success();
-}
-
 static bool isSparseFp8(Type type) {
   return isa<Float8E4M3FNType, Float8E5M2Type>(type);
 }
 
 LogicalResult TCGen5MMAOp::verify() {
-  if (failed(verifyTcgen05Target(getOperation())))
+  if (failed(verifyTcgen05Target(getOperation(), bool(getSparsityMetadata()))))
     return failure();
   for (auto barrier : getBarriers()) {
     if (failed(verifyCompletionBarrierLayout(getOperation(), barrier)))
@@ -1443,8 +1404,6 @@ LogicalResult TCGen5MMAOp::verify() {
           "sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs");
     if (logicalK != 2 * minK)
       return emitOpError("sparse MMA requires logical K = ") << 2 * minK;
-    if (failed(verifySparseTile(*this, logicalK / 32)))
-      return failure();
   } else if (logicalK < minK)
     return emitOpError("K dimension must be at least ")
            << minK << " for " << atype << " operands, but got " << logicalK;
@@ -1733,7 +1692,7 @@ static LogicalResult verifyScaleEncoding(TCGen5MMAScaledOp op,
 }
 
 LogicalResult TCGen5MMAScaledOp::verify() {
-  if (failed(verifyTcgen05Target(getOperation())))
+  if (failed(verifyTcgen05Target(getOperation(), bool(getSparsityMetadata()))))
     return failure();
   for (auto barrier : getBarriers()) {
     if (failed(verifyCompletionBarrierLayout(getOperation(), barrier)))
@@ -1801,8 +1760,6 @@ LogicalResult TCGen5MMAScaledOp::verify() {
     if (logicalK != expectedK)
       return emitOpError("sparse scaled MMA requires logical K = ")
              << expectedK;
-    if (failed(verifySparseTile(*this, 2, /*fp4Padded=*/fp4A && !fp4B)))
-      return failure();
 
     for (auto [scale, rows] : {std::pair{aScaleType, getBlockM()},
                                std::pair{bScaleType, getBlockN()}}) {

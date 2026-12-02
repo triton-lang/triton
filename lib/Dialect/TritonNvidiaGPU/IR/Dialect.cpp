@@ -536,8 +536,9 @@ unsigned getMMAv5InstructionN(MemDescType type) {
   return n;
 }
 
-bool matchesTMemInstructionLayout(MemDescType type,
-                                  TensorMemoryEncodingAttr instrEncoding) {
+static bool
+matchesTMemInstructionLayout(MemDescType type,
+                             TensorMemoryEncodingAttr instrEncoding) {
   auto *ctx = type.getContext();
   auto encoding = type.getEncoding();
   auto allocShape = dropPipeliningDim(type.getAllocShape(), encoding);
@@ -555,6 +556,18 @@ bool matchesTMemInstructionLayout(MemDescType type,
   auto col = StringAttr::get(ctx, "col");
   return expected.getInDimSize(col) <= actual.getInDimSize(col) &&
          expected.resizeInDim(col, actual.getInDimSize(col)) == actual;
+}
+
+static bool isPackedTMemTile(MemDescType type, bool fp4Padded = false) {
+  auto enc = dyn_cast<TensorMemoryEncodingAttr>(type.getEncoding());
+
+  if (!enc || enc.getFp4Padded() != fp4Padded || getNumCTAs(enc) != 1)
+    return false;
+
+  auto packed = TensorMemoryEncodingAttr::get(
+      type.getContext(), 128, type.getDimSize(1), /*colStride=*/1,
+      enc.getCGALayout(), /*twoCTAs=*/false, fp4Padded);
+  return matchesTMemInstructionLayout(type, packed);
 }
 
 bool areTMemRowsAligned(MemDescType lhs, MemDescType acc) {
@@ -645,6 +658,27 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
   int64_t nPerCTA = getShapePerCTA(dType)[1];
   auto scaled = dyn_cast<TCGen5MMAScaledOp>(op);
   bool bIsFp4 = scaled && scaled.getBType() == ScaleDotElemType::E2M1;
+  if (auto metadata = itf.getSparsityMetadata()) {
+    auto metaType = metadata.getType();
+    bool padA =
+        scaled && scaled.getAType() == ScaleDotElemType::E2M1 && !bIsFp4;
+    int64_t wordsPerRow = aType.getElementTypeBitWidth() == 16 ? 1 : 2;
+
+    if (dType.getDimSize(0) != 128 || encoding.getBlockM() != 128 ||
+        getNumCTAs(encoding) != 1)
+      return op->emitOpError("sparse MMA is currently implemented only for M = "
+                             "blockM = 128 and one CTA");
+    if (isa<TensorMemorySpaceAttr>(aType.getMemorySpace()) &&
+        !isPackedTMemTile(aType, padA))
+      return op->emitOpError(
+          "sparse MMA requires packed 128-row TMEM storage for A");
+    if (!metaType.getElementType().isInteger(32) ||
+        metaType.getShape() != ArrayRef<int64_t>({128, wordsPerRow}) ||
+        !isPackedTMemTile(metaType))
+      return op->emitOpError("sparsity metadata must be a packed 128x")
+             << wordsPerRow << " i32 TMEM tile";
+  }
+
   if (itf.getTwoCtas()) {
     // [Note: numRepN > 1 and two_ctas]
     // Consider, just as an example, num_ctas=16, and a huge tile of shape
