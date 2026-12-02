@@ -2656,7 +2656,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !bbf16 = !ttg.memdesc<32x128xbf16, #s16, #ttg.shared_memory>
 !bfp6 = !ttg.memdesc<64x128xi8, #fp6, #ttg.shared_memory>
 !e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
-!wide = !ttg.memdesc<128x64xf8E4M3FN, #s, #ttg.shared_memory>
+!wide_a = !ttg.memdesc<128x64xf8E4M3FN, #s, #ttg.shared_memory>
+!wide_b = !ttg.memdesc<128x128xf8E4M3FN, #s, #ttg.shared_memory>
 #linear = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 !scale = !ttg.memdesc<128x1xi8, #linear, #ttg.shared_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
@@ -2676,9 +2677,9 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !interleaved {is_async} : !a, !b, !d
     tt.return
   }
-  tt.func @sparse_fp8_wrong_k(%a: !wide, %b: !b, %d: !d, %e: !e, %pred: i1) {
+  tt.func @sparse_fp8_wrong_k(%a: !wide_a, %b: !wide_b, %d: !d, %e: !e, %pred: i1) {
     // expected-error @below {{sparse MMA requires compressed A with K = 32 and B with K = 64}}
-    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !wide, !b, !d
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !wide_a, !wide_b, !d
     tt.return
   }
   tt.func @sparse_mixed_f16_bf16(%a: !af16, %b: !bbf16, %d: !d, %e: !one_word, %pred: i1) {
