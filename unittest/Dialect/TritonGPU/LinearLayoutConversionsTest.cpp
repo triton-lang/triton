@@ -9,6 +9,7 @@
 #include "triton/Tools/StrUtil.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/Support/Signals.h"
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 namespace mlir {
@@ -19,6 +20,8 @@ std::ostream &operator<<(std::ostream &os, StringAttr str) {
 } // namespace mlir
 
 using namespace mlir::triton::nvidia_gpu;
+using ::testing::Pair;
+using ::testing::UnorderedElementsAre;
 namespace mlir::triton::gpu {
 namespace {
 
@@ -146,6 +149,34 @@ public:
 
   StringAttr S(StringRef str) { return StringAttr::get(&ctx, str); }
 
+  void expectPartitionedTDMSharedOffsets(const LinearLayout &tdm,
+                                         CGAEncodingAttr cgaLayout) {
+    auto inner =
+        SwizzledSharedEncodingAttr::get(&ctx, 1, 1, 1, {1, 0}, cgaLayout);
+    auto partitioned = PartitionedSharedEncodingAttr::get(
+        &ctx, /*numPartitions=*/2, /*numGroups=*/4, /*partitionDim=*/0, inner);
+    LinearLayout tdmToShared = tdm.invertAndCompose(
+        toLinearLayoutIgnoringPadding({256, 64}, partitioned));
+    auto at = [&](int warp, int instr, int block) {
+      return tdmToShared.apply({{S("message"), 0},
+                                {S("warp"), warp},
+                                {S("instr"), instr},
+                                {S("block"), block}});
+    };
+    EXPECT_THAT(at(0, 1, 0), UnorderedElementsAre(Pair(S("offset"), 2048),
+                                                  Pair(S("partition"), 0),
+                                                  Pair(S("block"), 0)));
+    EXPECT_THAT(at(1, 0, 0), UnorderedElementsAre(Pair(S("offset"), 0),
+                                                  Pair(S("partition"), 1),
+                                                  Pair(S("block"), 0)));
+    EXPECT_THAT(at(2, 0, 0), UnorderedElementsAre(Pair(S("offset"), 1024),
+                                                  Pair(S("partition"), 0),
+                                                  Pair(S("block"), 0)));
+    EXPECT_THAT(at(0, 0, 1), UnorderedElementsAre(Pair(S("offset"), 0),
+                                                  Pair(S("partition"), 0),
+                                                  Pair(S("block"), 1)));
+  }
+
 protected:
   MLIRContext ctx;
 };
@@ -237,6 +268,58 @@ TEST_F(LinearLayoutConversionsTest, CanonicalScaleSmemLayout) {
                                        {{S("dim0"), 256}, {S("dim1"), 16}},
                                        /*requireSurjective=*/true);
   EXPECT_EQ(layout, expected);
+}
+
+TEST_F(LinearLayoutConversionsTest, TDMPartitionedMultiInstrCTARows) {
+  // 256x64 rows split across 2 CTAs: each CTA holds 8 pieces of 16 rows, so 4
+  // warps need 2 instructions of 64 rows.
+  auto cgaLayout = CGAEncodingAttr::get(
+      &ctx, LinearLayout({{S("block"), {{1, 0}}}}, {S("dim0"), S("dim1")}));
+  LinearLayout tdm = getTDMLinearLayout(
+      /*blockShape=*/{64, 64}, /*warpsPerCTA=*/{4, 1}, /*instrsPerCTA=*/{2, 1},
+      cgaLayout.getLinearLayout(), /*totalWarps=*/4);
+  EXPECT_EQ(tdm, LinearLayout({{S("message"),
+                                {{1, 0},
+                                 {2, 0},
+                                 {4, 0},
+                                 {8, 0},
+                                 {0, 1},
+                                 {0, 2},
+                                 {0, 4},
+                                 {0, 8},
+                                 {0, 16},
+                                 {0, 32}}},
+                               {S("warp"), {{16, 0}, {32, 0}}},
+                               {S("instr"), {{64, 0}}},
+                               {S("block"), {{128, 0}}}},
+                              {S("dim0"), S("dim1")}));
+  expectPartitionedTDMSharedOffsets(tdm, cgaLayout);
+}
+
+TEST_F(LinearLayoutConversionsTest, TDMPartitionedMultiInstrCTACols) {
+  // 256x64 columns split across 2 CTAs: each CTA holds 8 pieces of 32x32, so
+  // 4 warps need 2 instructions of 128 rows.
+  auto cgaLayout = CGAEncodingAttr::get(
+      &ctx, LinearLayout({{S("block"), {{0, 1}}}}, {S("dim0"), S("dim1")}));
+  LinearLayout tdm = getTDMLinearLayout(
+      /*blockShape=*/{128, 32}, /*warpsPerCTA=*/{4, 1}, /*instrsPerCTA=*/{2, 1},
+      cgaLayout.getLinearLayout(), /*totalWarps=*/4);
+  EXPECT_EQ(tdm, LinearLayout({{S("message"),
+                                {{1, 0},
+                                 {2, 0},
+                                 {4, 0},
+                                 {8, 0},
+                                 {16, 0},
+                                 {0, 1},
+                                 {0, 2},
+                                 {0, 4},
+                                 {0, 8},
+                                 {0, 16}}},
+                               {S("warp"), {{32, 0}, {64, 0}}},
+                               {S("instr"), {{128, 0}}},
+                               {S("block"), {{0, 32}}}},
+                              {S("dim0"), S("dim1")}));
+  expectPartitionedTDMSharedOffsets(tdm, cgaLayout);
 }
 
 TEST_F(LinearLayoutConversionsTest, ShapeSmallerThanLayout) {

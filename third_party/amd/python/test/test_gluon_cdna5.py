@@ -2369,7 +2369,8 @@ def partitioned_tdm_multi_cta_copy_kernel(a_ptr, b_ptr, M, N,  #
 @pytest.mark.parametrize("NUM_GROUPS", [1, 4])
 @pytest.mark.parametrize("PARTITION_DIM", [0, 1])
 @pytest.mark.parametrize("CGALayout", [[[0, 0]], [[1, 0]], [[0, 1]]])
-def test_runtime_partitioned_tdm_load_and_store_multi_cta(CGALayout, PARTITION_DIM, NUM_GROUPS, USE_TDM_LOAD):
+@pytest.mark.parametrize("INNER", ["swizzled", "padded"])
+def test_runtime_partitioned_tdm_load_and_store_multi_cta(INNER, CGALayout, PARTITION_DIM, NUM_GROUPS, USE_TDM_LOAD):
     M, N = 256, 256
     BLOCK_M, BLOCK_N = 128, 128
     torch.manual_seed(42)
@@ -2379,7 +2380,14 @@ def test_runtime_partitioned_tdm_load_and_store_multi_cta(CGALayout, PARTITION_D
     a_device = a.cuda()
     out_device = out.cuda()
 
-    inner_layout = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0], CGALayout)
+    if INNER == "padded":
+        piece = [BLOCK_M, BLOCK_N]
+        piece[PARTITION_DIM] //= 2 * NUM_GROUPS
+        cta_split_n = 2**sum(basis[1] != 0 for basis in CGALayout)
+        inner_layout = ttgl.PaddedSharedLayout.with_identity_for([[piece[1] // cta_split_n, 8]], piece, [1, 0],
+                                                                 CGALayout)
+    else:
+        inner_layout = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0], CGALayout)
     smem_layout = PartitionedSharedLayout(2, NUM_GROUPS, PARTITION_DIM, inner_layout)
     block_layout = ttgl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0], CGALayout)
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(N, BLOCK_N))

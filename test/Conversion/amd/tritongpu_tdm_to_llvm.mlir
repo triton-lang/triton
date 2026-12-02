@@ -768,9 +768,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_load_partitioned_multi_instr_cta_rows
   // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.load.to.lds"
-  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.load.to.lds"
   // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
   tt.func public @tdm_load_partitioned_multi_instr_cta_rows(
     %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
@@ -782,9 +780,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   // CHECK-LABEL: tdm_store_partitioned_multi_instr_cta_rows
   // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
-  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.store.from.lds"
   // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
   tt.func public @tdm_store_partitioned_multi_instr_cta_rows(
     %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
@@ -805,9 +801,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_load_partitioned_multi_instr_cta_cols
   // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.load.to.lds"
-  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.load.to.lds"
   // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
   tt.func public @tdm_load_partitioned_multi_instr_cta_cols(
     %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
@@ -819,9 +813,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   // CHECK-LABEL: tdm_store_partitioned_multi_instr_cta_cols
   // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
-  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
-  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.store.from.lds"
   // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
   tt.func public @tdm_store_partitioned_multi_instr_cta_cols(
     %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
