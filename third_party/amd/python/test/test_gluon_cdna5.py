@@ -4396,6 +4396,8 @@ def test_compile_cluster_barrier_wait():
 @gluon.jit(noinline=True)
 def ws_noinline_barrier_helper(smem, layout: ttgl.constexpr):
     smem.store(ttgl.arange(0, 128, layout))
+    # Exercise the partition's named barrier even when the accesses are warp-local.
+    ttgl.barrier()
     smem.store(smem.load(layout) + 1)
 
 
