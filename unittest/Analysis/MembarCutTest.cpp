@@ -38,6 +38,7 @@ TEST(MembarCut, EmptyAndUncuttableDemands) {
   auto cfg = linearCFG({0, 0});
   auto solution = solveMembarCut(cfg, {});
   ASSERT_TRUE(solution);
+  EXPECT_EQ(solution->sites.size(), cfg.nodes.size() * ACTIONS.size());
   EXPECT_TRUE(solution->sites.none());
   EXPECT_EQ(solution->cost, 0u);
   EXPECT_EQ(solution->lowerBound, 0u);
