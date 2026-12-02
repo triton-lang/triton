@@ -1347,37 +1347,27 @@ static LogicalResult verifyMMAOperandPacking(Operation *op, MemDescType mem,
 }
 
 bool TCGen5MMAOp::verifyDims() {
-  // Let verifySparseTile report K mismatches in terms of compressed A.
+  // The generic dot diagnostic assumes equal K. Report compressed sizes in
+  // verify().
   return getSparsityMetadata() ||
          getA().getType().getDimSize(1) == getB().getType().getDimSize(0);
 }
 
-// The instruction consumes one packed tile, including when the descriptor is a
-// subview of a larger TMEM allocation. Extra allocation padding after the tile
-// is legal, but an interleaved tile or padding between columns is not.
-static bool isPackedSparseTmemTile(MemDescType type,
-                                   bool allowFp4Padding = false) {
+// A subview can have extra allocation padding after the instruction tile.
+static bool isPackedSparseTmemTile(MemDescType type, bool fp4Padded = false) {
   auto enc = dyn_cast<TensorMemoryEncodingAttr>(type.getEncoding());
-  if (!enc || enc.getTwoCTAs() || getNumCTAs(enc) != 1)
+  if (!enc || enc.getFp4Padded() != fp4Padded || getNumCTAs(enc) != 1)
     return false;
-  auto *ctx = type.getContext();
-  auto dims = standardOutDimNames(ctx, 2);
-  auto col = StringAttr::get(ctx, "col");
-  auto tile =
-      LinearLayout::identity1D(128, StringAttr::get(ctx, "row"), dims[0]);
-  if (enc.getFp4Padded()) {
-    if (!allowFp4Padding)
-      return false;
-    tile *= LinearLayout::zeros1D(2, col, dims[1]);
-  }
-  tile *= LinearLayout::identity1D(type.getDimSize(1), col, dims[1]);
-  return divideLeft(toLinearLayout(type), tile).has_value();
+  auto packed = TensorMemoryEncodingAttr::get(
+      type.getContext(), 128, type.getDimSize(1), /*colStride=*/1,
+      enc.getCGALayout(), /*twoCTAs=*/false, fp4Padded);
+  return divideLeft(toLinearLayout(type),
+                    toLinearLayout(type.getShape(), packed))
+      .has_value();
 }
 
-static LogicalResult verifySparseTile(MMAv5OpInterface mma,
-                                      int64_t expectedACols,
-                                      int64_t expectedBRows,
-                                      int64_t wordsPerRow) {
+static LogicalResult verifySparseTile(MMAv5OpInterface mma, int64_t wordsPerRow,
+                                      bool fp4Padded = false) {
   auto module = mma->getParentOfType<ModuleOp>();
   if (module->hasAttr(triton::gpu::AttrTargetName)) {
     auto cc = getNVIDIAComputeCapability(module);
@@ -1393,15 +1383,8 @@ static LogicalResult verifySparseTile(MMAv5OpInterface mma,
         "sparse MMA requires one 128-row, single-CTA accumulator tile");
 
   auto a = mma.getA().getType();
-  int64_t aCols = a.getDimSize(1);
-  int64_t bRows = mma.getB().getType().getDimSize(0);
-  if (aCols != expectedACols || bRows != expectedBRows)
-    return mma->emitOpError("sparse MMA requires compressed A with K = ")
-           << expectedACols << " and B with K = " << expectedBRows << ", got "
-           << aCols << " and " << bRows;
-
   if (isa<TensorMemorySpaceAttr>(a.getMemorySpace()) &&
-      !isPackedSparseTmemTile(a, /*allowFp4Padding=*/true))
+      !isPackedSparseTmemTile(a, fp4Padded))
     return mma->emitOpError(
         "sparse MMA requires packed 128-row TMEM storage for A");
 
@@ -1447,8 +1430,12 @@ LogicalResult TCGen5MMAOp::verify() {
     if (!(fp16 && atype == btype) && !fp8)
       return emitOpError(
           "sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs");
-    if (failed(verifySparseTile(*this, fp16 ? 16 : 32, fp16 ? 32 : 64,
-                                fp16 ? 1 : 2)))
+    int64_t k = fp16 ? 32 : 64;
+    if (getA().getType().getDimSize(1) != k / 2 ||
+        getB().getType().getDimSize(0) != k)
+      return emitOpError("sparse MMA requires compressed A with K = ")
+             << k / 2 << " and B with K = " << k;
+    if (failed(verifySparseTile(*this, fp16 ? 1 : 2)))
       return failure();
   }
   auto kind = getMMAv5DTypeKindAndAcc(atype)->first;
@@ -1543,9 +1530,7 @@ static void
 getMMAv5Effects(MMAOp op,
                 SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
   if (op.getSparsityMetadata())
-    effects.emplace_back(MemoryEffects::Read::get(),
-                         &op.getSparsityMetadataMutable()[0],
-                         TensorMemory::get());
+    effects.push_back(getMMAv5OperandRead(op.getSparsityMetadataMutable()[0]));
   // The op reads the accumulator if `useD` is not known to be false.
   APInt useD;
   if (!matchPattern(op.getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
@@ -1710,8 +1695,20 @@ static LogicalResult verifyScaledLHSOperand(Operation *op, Type elementType,
 
 static LogicalResult verifyScaleEncoding(TCGen5MMAScaledOp op,
                                          MemDescType scaleType, bool isA) {
-  if (!isa<TensorMemorySpaceAttr>(scaleType.getMemorySpace()))
+  if (!isa<TensorMemorySpaceAttr>(scaleType.getMemorySpace())) {
+    if (!op.getSparsityMetadata())
+      return success();
+    // Shared scales are copied to TMEM in complete 128 x 4 tiles.
+    auto shape = scaleType.getShape();
+    if (!isa<SharedMemorySpaceAttr>(scaleType.getMemorySpace()) ||
+        shape[0] % 128 || shape[1] % 4 ||
+        toLinearLayout(scaleType) !=
+            getScaleSmemLayoutForTMEMCopy(
+                op.getContext(), shape, getCGALayout(scaleType.getEncoding())))
+      return op.emitOpError(
+          "expected shared scales in the 128x4 TMEM copy layout");
     return success();
+  }
   auto shapePerCTA = getShapePerCTA(scaleType);
   assert(shapePerCTA.size() >= 2);
   int64_t rowsPerCTA = shapePerCTA[shapePerCTA.size() - 2];
@@ -1722,7 +1719,7 @@ static LogicalResult verifyScaleEncoding(TCGen5MMAScaledOp op,
   auto encoding =
       dyn_cast<TensorMemoryScalesEncodingAttr>(scaleType.getEncoding());
   if (!encoding) {
-    if (!isOrderRelevant)
+    if (!isOrderRelevant && !op.getSparsityMetadata())
       return success();
     return op.emitOpError() << (isA ? "A" : "B")
                             << " scales in tensor memory must use "
@@ -1762,10 +1759,33 @@ LogicalResult TCGen5MMAScaledOp::verify() {
       getScaledMMAOperandType(getA().getType().getElementType(), getAType());
   Type btype =
       getScaledMMAOperandType(getB().getType().getElementType(), getBType());
-  for (auto [mem, type] : {std::pair{getA().getType(), atype},
-                           std::pair{getB().getType(), btype}}) {
+  bool fp4A = getAType() == ScaleDotElemType::E2M1;
+  bool fp4B = getBType() == ScaleDotElemType::E2M1;
+  for (auto [mem, type, format, isA] :
+       {std::tuple{getA().getType(), atype, getAType(), true},
+        std::tuple{getB().getType(), btype, getBType(), false}}) {
     if (failed(verifyMMAOperandPacking(*this, mem, type)))
       return failure();
+    if (!getSparsityMetadata())
+      continue;
+    bool fp4 = format == ScaleDotElemType::E2M1;
+    if (!fp4 && format != ScaleDotElemType::E4M3 &&
+        format != ScaleDotElemType::E5M2)
+      return emitOpError("sparse scaled MMA supports only E2M1, E4M3 and E5M2");
+    Type elem = mem.getElementType();
+    if (!elem.isInteger(8) &&
+        !(fp4 ? isa<PackedFloat4E2M1Type>(elem)
+              : elem == getMMAFormatType(getContext(), format)))
+      return emitOpError(
+          "sparse MMA operand storage does not match its format");
+    if (isa<SharedMemorySpaceAttr>(mem.getMemorySpace())) {
+      auto shared = getNvmmaSmemAttrs(mem);
+      if (!shared || shared->fp4Padded != (fp4 && fp4A != fp4B))
+        return emitOpError(
+            "sparse mixed MX requires padding only on the FP4 operand");
+      if (fp4 && isScaledMMATransposed(mem, isA))
+        return emitOpError("sparse FP4 operands must be packed along K");
+    }
   }
   Type dtype = getD().getType().getElementType();
   if (failed(verifyMMADType(*this, atype, btype, dtype)))
@@ -1784,80 +1804,29 @@ LogicalResult TCGen5MMAScaledOp::verify() {
   auto bScaleType = cast<MemDescType>(getBScale().getType());
   int64_t k = getBlockK();
   if (getSparsityMetadata()) {
-    auto isFp8 = [](ScaleDotElemType type) {
-      return type == ScaleDotElemType::E4M3 || type == ScaleDotElemType::E5M2;
-    };
-    bool fp4A = getAType() == ScaleDotElemType::E2M1;
-    bool fp4B = getBType() == ScaleDotElemType::E2M1;
     bool nvfp4 = fp4A && fp4B;
-    if ((!fp4A && !isFp8(getAType())) || (!fp4B && !isFp8(getBType())))
-      return emitOpError("sparse scaled MMA supports NVFP4 or MXFP4/FP8 with "
-                         "at least one FP8 operand");
     if (!dtype.isF32())
       return emitOpError("sparse scaled MMA requires an f32 accumulator");
-    for (auto [operand, format, isA] :
-         {std::tuple{getA().getType(), getAType(), true},
-          std::tuple{getB().getType(), getBType(), false}}) {
-      bool fp4 = format == ScaleDotElemType::E2M1;
-      Type elem = operand.getElementType();
-      if (!elem.isInteger(8) &&
-          !(fp4 ? isa<PackedFloat4E2M1Type>(elem)
-                : elem == getMMAFormatType(getContext(), format)))
-        return emitOpError(
-            "sparse MMA operand storage does not match its format");
-      if (isa<SharedMemorySpaceAttr>(operand.getMemorySpace())) {
-        auto shared = getNvmmaSmemAttrs(operand);
-        if (!shared || shared->fp4Padded != (fp4 && !nvfp4))
-          return emitOpError(
-              "sparse mixed MX requires padding only on the FP4 operand");
-        if (fp4 && isScaledMMATransposed(operand, isA))
-          return emitOpError("sparse FP4 operands must be packed along K");
-      } else {
-        auto tmem = dyn_cast<TensorMemoryEncodingAttr>(operand.getEncoding());
-        if (!tmem || tmem.getFp4Padded() != (fp4 && !nvfp4))
-          return emitOpError("invalid sparse MMA tensor memory padding");
-      }
-    }
-    int64_t scaleCols = nvfp4 ? 4 : 1;
-    auto validScale = [nvfp4, scaleCols](MemDescType scale, int64_t rows) {
-      Type elem = scale.getElementType();
-      bool validType =
-          nvfp4 ? isa<Float8E4M3FNType>(elem)
-                : (elem.isInteger(8) || isa<Float8E8M0FNUType>(elem));
-      return validType &&
-             scale.getShape() == ArrayRef<int64_t>({rows, scaleCols});
-    };
-    if (!validScale(aScaleType, 128) || !validScale(bScaleType, getBlockN()))
-      return emitOpError(
-          nvfp4 ? "expected one E4M3 scale per 32 logical K values"
-                : "expected one E8M0 scale per 64 logical K values");
-    for (MemDescType scale : {aScaleType, bScaleType}) {
-      if (isa<SharedMemorySpaceAttr>(scale.getMemorySpace())) {
-        // MMA lowering copies these packed scale tiles to tensor memory.
-        if (scale.getDimSize(0) % 128 != 0 ||
-            toLinearLayout(scale) != getScaleSmemLayoutForTMEMCopy(
-                                         getContext(), scale.getShape(),
-                                         getCGALayout(scale.getEncoding())))
-          return emitOpError("expected shared scales in the TMEM copy layout");
-      } else if (!isa<TensorMemoryScalesEncodingAttr>(scale.getEncoding())) {
-        return emitOpError("expected tensor memory scales encoding");
-      }
-    }
-    // A 32-row block of four B scales occupies one column. A second
-    // instruction narrower than 64 would start inside the same column or
-    // at an odd column, neither of which is a valid scale operand address.
-    unsigned instrN = getMMAv5InstructionN(getD().getType());
-    if (instrN < 64 && instrN < getBlockN())
-      return emitOpError(
-          "repeated sparse scaled instructions require N >= 64 for B scales");
-    int64_t logicalK = nvfp4 ? 128 : 64;
-    if (failed(verifySparseTile(*this, logicalK / (fp4A ? 4 : 2),
-                                logicalK / (fp4B ? 2 : 1), 2)))
+    if (k != (nvfp4 ? 128 : 64))
+      return emitOpError("sparse scaled MMA requires logical K = ")
+             << (nvfp4 ? 128 : 64);
+    if (failed(verifySparseTile(*this, 2, /*fp4Padded=*/fp4A && !fp4B)))
       return failure();
+    for (auto [scale, rows] : {std::pair{aScaleType, getBlockM()},
+                               std::pair{bScaleType, getBlockN()}}) {
+      Type elem = scale.getElementType();
+      bool validType = nvfp4
+                           ? isa<Float8E4M3FNType>(elem)
+                           : elem.isInteger(8) || isa<Float8E8M0FNUType>(elem);
+      if (!validType ||
+          scale.getShape() != ArrayRef<int64_t>({rows, nvfp4 ? 4 : 1}))
+        return emitOpError(
+            nvfp4 ? "expected one E4M3 scale per 32 logical K values"
+                  : "expected one E8M0 scale per 64 logical K values");
+    }
   }
   int64_t minK = 32;
-  if (getAType() == ScaleDotElemType::E2M1 &&
-      getBType() == ScaleDotElemType::E2M1) {
+  if (fp4A && fp4B) {
     // Match getMXFPKind in MMAv5.cpp: only mxf8f6f4 supports transpose.
     bool transposed = isScaledMMATransposed(getA().getType(), /*isLhs=*/true) ||
                       isScaledMMATransposed(getB().getType(), /*isLhs=*/false);
@@ -1880,6 +1849,10 @@ LogicalResult TCGen5MMAScaledOp::verify() {
     return failure();
 
   unsigned mmaSizeN = getMMAv5InstructionN(getD().getType());
+  // Each repeated B scale tile must start on an even TMEM column.
+  if (getSparsityMetadata() && mmaSizeN < 64 && mmaSizeN < getBlockN())
+    return emitOpError(
+        "repeated sparse scaled instructions require N >= 64 for B scales");
   // A padded accumulator has no CGA split along N.
   if (isa<TensorMemorySpaceAttr>(bScaleType.getMemorySpace()) &&
       mmaSizeN > getD().getType().getDimSize(1) &&
