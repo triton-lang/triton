@@ -1519,43 +1519,34 @@ LogicalResult TCGen5MMAOp::verify() {
   return success();
 }
 
-template <typename MMAOp>
-static void
-getMMAv5Effects(MMAOp op,
-                SmallVectorImpl<MemoryEffects::EffectInstance> &effects,
-                ArrayRef<OpOperand *> scales = {}) {
-  auto readTmem = [&](OpOperand &operand) {
-    effects.emplace_back(MemoryEffects::Read::get(), &operand,
-                         TensorMemory::get());
-  };
-
-  // The op reads the accumulator if `useD` is not known to be false.
-  APInt useD;
-  if (!matchPattern(op.getUseD(), m_ConstantInt(&useD)) || !useD.isZero())
-    readTmem(op.getDMutable());
-  effects.emplace_back(MemoryEffects::Write::get(), &op.getDMutable(),
-                       TensorMemory::get());
-
-  if (isa<SharedMemorySpaceAttr>(op.getA().getType().getMemorySpace()))
-    effects.push_back(
-        makeShared<MemoryEffects::Read>(&op.getAMutable(), SharedKind::Async));
-  else
-    readTmem(op.getAMutable());
-  effects.push_back(
-      makeShared<MemoryEffects::Read>(&op.getBMutable(), SharedKind::Async));
-  if (op.getSparsityMetadata())
-    readTmem(op.getSparsityMetadataMutable()[0]);
-  for (OpOperand *scale : scales)
-    readTmem(*scale);
-  for (auto &barrierMutable : op.getBarriersMutable())
-    effects.push_back(
-        makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
-}
-
 void TCGen5MMAOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
-  getMMAv5Effects(*this, effects);
+  // The op reads the accumulator if `useD` is not known to be false.
+  APInt useD;
+  if (!matchPattern(getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
+    effects.emplace_back(MemoryEffects::Read::get(), &getDMutable(),
+                         TensorMemory::get());
+  }
+  effects.emplace_back(MemoryEffects::Write::get(), &getDMutable(),
+                       TensorMemory::get());
+
+  if (isa<SharedMemorySpaceAttr>(getA().getType().getMemorySpace())) {
+    effects.push_back(
+        makeShared<MemoryEffects::Read>(&getAMutable(), SharedKind::Async));
+
+  } else {
+    effects.emplace_back(MemoryEffects::Read::get(), &getAMutable(),
+                         TensorMemory::get());
+  }
+  effects.push_back(
+      makeShared<MemoryEffects::Read>(&getBMutable(), SharedKind::Async));
+  if (getSparsityMetadata())
+    effects.emplace_back(MemoryEffects::Read::get(),
+                         &getSparsityMetadataMutable()[0], TensorMemory::get());
+  for (auto &barrierMutable : getBarriersMutable())
+    effects.push_back(
+        makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
 }
 
 Value TCGen5MMAOp::useAccumulator() { return getUseD(); }
@@ -1896,7 +1887,35 @@ LogicalResult TCGen5MMAScaledOp::verify() {
 void TCGen5MMAScaledOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
-  getMMAv5Effects(*this, effects, {&getAScaleMutable(), &getBScaleMutable()});
+  // The op reads the accumulator if `useD` is not known to be false.
+  APInt useD;
+  if (!matchPattern(getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
+    effects.emplace_back(MemoryEffects::Read::get(), &getDMutable(),
+                         TensorMemory::get());
+  }
+  effects.emplace_back(MemoryEffects::Write::get(), &getDMutable(),
+                       TensorMemory::get());
+
+  if (isa<SharedMemorySpaceAttr>(getA().getType().getMemorySpace())) {
+    effects.push_back(
+        makeShared<MemoryEffects::Read>(&getAMutable(), SharedKind::Async));
+
+  } else {
+    effects.emplace_back(MemoryEffects::Read::get(), &getAMutable(),
+                         TensorMemory::get());
+  }
+  effects.push_back(
+      makeShared<MemoryEffects::Read>(&getBMutable(), SharedKind::Async));
+  if (getSparsityMetadata())
+    effects.emplace_back(MemoryEffects::Read::get(),
+                         &getSparsityMetadataMutable()[0], TensorMemory::get());
+  effects.emplace_back(MemoryEffects::Read::get(), &getAScaleMutable(),
+                       TensorMemory::get());
+  effects.emplace_back(MemoryEffects::Read::get(), &getBScaleMutable(),
+                       TensorMemory::get());
+  for (auto &barrierMutable : getBarriersMutable())
+    effects.push_back(
+        makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
 }
 
 bool TCGen5MMAScaledOp::verifyDims() {
