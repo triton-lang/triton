@@ -653,11 +653,11 @@ def tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, *, use_acc=T
     acc = (a * a_scale) * (b * b_scale) + (acc if use_acc else 0)
 
     Args:
-        a (shared_memory_descriptor): Left hand side operand in shared memory.
-        b (shared_memory_descriptor or tensor_memory_descriptor): Right hand side operand in shared or tensor memory.
+        a (shared_memory_descriptor or tensor_memory_descriptor): Left hand side operand in shared or tensor memory.
+        b (shared_memory_descriptor): Right hand side operand in shared memory.
         acc (tensor_memory_descriptor): Accumulator value in tensor memory (mutated).
-        a_scale (tensor): Scale factor for operand A.
-        b_scale (tensor): Scale factor for operand B.
+        a_scale (tensor_memory_descriptor): Scale factor for operand A in tensor memory.
+        b_scale (tensor_memory_descriptor): Scale factor for operand B in tensor memory.
         a_type (str): Type of operand A. One of {"e2m1", "e2m3", "e3m2", "e4m3", "e5m2", "fpsan_probability"}.
         b_type (str): Type of operand B. One of {"e2m1", "e2m3", "e3m2", "e4m3", "e5m2", "fpsan_probability"}.
         use_acc (bool): Whether to use the initial value of the accumulator. Defaults to True.
@@ -668,6 +668,8 @@ def tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, *, use_acc=T
     """
     use_acc = _semantic.to_tensor(use_acc)
     pred = _semantic.to_tensor(pred)
+    assert isinstance(a_scale, tensor_memory_descriptor), "a_scale must be a tensor memory descriptor"
+    assert isinstance(b_scale, tensor_memory_descriptor), "b_scale must be a tensor memory descriptor"
     assert acc.type.layout.block[0] != 64, "tcgen05_mma_scaled does not support blockM=64"
 
     if mbarriers is None:

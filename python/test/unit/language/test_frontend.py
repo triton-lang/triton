@@ -249,6 +249,17 @@ def test_fp16_bf16_cast(scalar, src_dtype, dst_dtype):
     run_filecheck_test(kernel, args=(MockTensor(src_dtype), scalar, dst_dtype))
 
 
+@pytest.mark.parametrize("dst_dtype", [tl.float4e2m1x2, tl.float8e8m0fnu])
+def test_fp8e4b15_unsupported_cast(dst_dtype):
+
+    @triton.jit
+    def kernel(X, DTYPE: tl.constexpr):
+        tl.load(X + tl.arange(0, 32)).to(DTYPE)
+
+    with pytest.raises(CompilationError, match=f"Cannot cast fp8e4b15 to {dst_dtype}"):
+        run_parser(kernel, args=(MockTensor(tl.float8e4b15), dst_dtype))
+
+
 @pytest.mark.parametrize("dtype, ir_type", [(tl.float4e2m1x2, "!tt.fp4e2m1x2"), (tl.float8e8m0fnu, "f8E8M0FNU")])
 def test_native_float_types(dtype, ir_type):
     assert dtype.primitive_bitwidth == 8 and dtype.itemsize == 1 and dtype != tl.uint8
@@ -674,6 +685,31 @@ def test_ternary_math_mixed_scalar_kinds(op, order):
     run_parser(kernel, args=(MockTensor(tl.int16), op, order))
 
 
+@pytest.mark.parametrize("op", [tl.fma, tl.clamp])
+@pytest.mark.parametrize("dtypes", [(tl.float16, tl.bfloat16, tl.int32), (tl.float16, tl.bfloat16, tl.float8e5),
+                                    (tl.float16, tl.float8e5, tl.int32)])
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_ternary_math_tensor_promotion(op, dtypes, order):
+
+    @triton.jit
+    def kernel(X, Y, Z, op: tl.constexpr):
+        offsets = tl.arange(0, 8)
+        x = tl.load(X + offsets[:, None])
+        y = tl.load(Y + offsets[None, :])
+        z = tl.load(Z)
+        result = op(x, y, z)
+        tl.static_assert(result.dtype == tl.float32)
+        tl.static_assert(result.shape == [8, 8])
+        anchor(result)
+
+    args = tuple(MockTensor(dtypes[i]) for i in order) + (op, )
+    if tl.float8e5 in dtypes and tl.int32 in dtypes:
+        with pytest.raises(CompilationError, match="unexpected type"):
+            run_parser(kernel, args=args)
+    else:
+        run_parser(kernel, args=args)
+
+
 @pytest.mark.parametrize("op", ["minimum", "maximum", "clamp", "cumsum", "cumprod"])
 @pytest.mark.parametrize("dtype", [tl.bfloat16, tl.float16, tl.float32], ids=str)
 def test_bfloat16_promotion_elementwise_and_scan(op, dtype):
@@ -930,6 +966,23 @@ def test_starred_varargs():
     # CHECK: call @{{.*}}consume_varargs
     dims: tl.constexpr = (1, 0)
     consume_varargs(*dims)
+
+
+@filecheck_test
+@triton.jit
+def test_static_range_for_else():
+    # The else clause of a static_range loop runs once, after the loop.
+    # CHECK-LABEL: test_static_range_for_else
+    # CHECK-COUNT-3: call @{{.*}}anchor{{.*}}(tensor<4xi32>) -> ()
+    # CHECK-NOT: call
+    # CHECK: call @{{.*}}anchor{{.*}}(tensor<8xi32>) -> ()
+    # CHECK-NOT: call
+    # CHECK: tt.return
+    for i in tl.static_range(3):
+        anchor(tl.arange(0, 4))
+    else:
+        x = tl.arange(0, 8)
+        anchor(x)
 
 
 @triton.jit

@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory --triton-tensor-memory-allocation --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=80' | FileCheck --dump-input=fail --dump-input-context=30 %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-insert-remote-shared-store-barriers | FileCheck %s --check-prefix=REMOTE
 
 // -----
 
@@ -11,6 +12,10 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-LABEL: @tma_payload_generic_store
   // CHECK: ttng.wait_barrier
   // CHECK-NEXT: ttg.local_store
+  // REMOTE-LABEL: @tma_payload_generic_store
+  // REMOTE-NOT: ttng.cluster_barrier
+  // REMOTE-NOT: ttng.fence_async_shared
+  // REMOTE: tt.return
   tt.func @tma_payload_generic_store(%desc: !tt.tensordesc<16x64xf16, #shared>, %value: tensor<16x64xf16, #blocked>) -> tensor<16x64xf16, #blocked> {
     %c0 = arith.constant 0 : i32
     %true = arith.constant true
@@ -425,6 +430,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NEXT: ttg.local_alloc
   // CHECK-NEXT: ttng.cluster_barrier
   // CHECK-NEXT: ttg.local_load
+  // REMOTE-LABEL: @cluster_barrier_for_remote_local_store(
+  // REMOTE: ttng.cluster_barrier{{$}}
+  // REMOTE-NEXT: ttg.local_store
+  // REMOTE-NEXT: ttng.fence_async_shared {bCluster = true}
+  // REMOTE-NEXT: ttng.cluster_barrier{{$}}
   tt.func @cluster_barrier_for_remote_local_store(
       %values: tensor<2x32xi32, #subviewBlocked>) -> tensor<4x32xi32, #subviewOwnerBlocked> {
     %parent = ttg.local_alloc : () -> !ttg.memdesc<4x32xi32, #subviewShared, #smem, mutable>
@@ -442,6 +452,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NEXT: ttg.local_alloc
   // CHECK-NEXT: ttng.cluster_barrier
   // CHECK-NEXT: ttg.local_load
+  // REMOTE-LABEL: @cluster_barrier_for_remote_source_alloc(
+  // REMOTE: ttng.cluster_barrier{{$}}
+  // REMOTE-NEXT: ttg.local_alloc %
+  // REMOTE-NEXT: ttng.fence_async_shared {bCluster = true}
+  // REMOTE-NEXT: ttng.cluster_barrier{{$}}
   tt.func @cluster_barrier_for_remote_source_alloc(
       %values: tensor<4x32xi32, #subviewBlocked>) -> tensor<4x32xi32, #subviewOwnerBlocked> {
     %remote = ttg.local_alloc %values : (tensor<4x32xi32, #subviewBlocked>) -> !ttg.memdesc<4x32xi32, #subviewShared, #smem, mutable>
@@ -489,6 +504,33 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %result : tensor<2x32xi32, #axisBlocked>
   }
 
+  // Reallocating the tile leaves the persistent origin of the selected
+  // descriptor live. The wait must not turn the scatter into allocator reuse.
+  // CHECK-LABEL: @cluster_reallocation_of_selected_origin
+  // CHECK: ttg.async_wait
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: ttg.local_scatter
+  tt.func @cluster_reallocation_of_selected_origin(
+      %length: i32, %indices: tensor<2x32xi32, #axisBlocked>,
+      %initial: tensor<2x32xi32, #axisBlocked>) -> tensor<2x32xi32, #axisBlocked> {
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %persistent = ttg.local_alloc %initial : (tensor<2x32xi32, #axisBlocked>) -> !ttg.memdesc<2x32xi32, #axisShared, #smem, mutable>
+    scf.for %iv = %zero to %length step %one : i32 {
+      %values = tt.splat %iv : i32 -> tensor<2x32xi32, #axisBlocked>
+      %tile = ttg.local_alloc %values : (tensor<2x32xi32, #axisBlocked>) -> !ttg.memdesc<2x32xi32, #axisShared, #smem, mutable>
+      %first = arith.cmpi eq, %iv, %zero : i32
+      %src = arith.select %first, %persistent, %tile : !ttg.memdesc<2x32xi32, #axisShared, #smem, mutable>
+      %v = ttg.local_load %src : !ttg.memdesc<2x32xi32, #axisShared, #smem, mutable> -> tensor<2x32xi32, #axisBlocked>
+      ttng.cluster_barrier
+      ttg.async_wait {num = 0 : i32}
+      ttg.local_scatter %persistent[%indices], %v {axis = 1 : i32} : !ttg.memdesc<2x32xi32, #axisShared, #smem, mutable>, tensor<2x32xi32, #axisBlocked>, tensor<2x32xi32, #axisBlocked>
+      ttng.cluster_barrier
+    }
+    %result = ttg.local_load %persistent : !ttg.memdesc<2x32xi32, #axisShared, #smem, mutable> -> tensor<2x32xi32, #axisBlocked>
+    tt.return %result : tensor<2x32xi32, #axisBlocked>
+  }
+
   // The indexed axis and ordinary ownership mapping are both CTA-local.
   // CHECK-LABEL: @no_cluster_barrier_for_local_gather
   // CHECK: ttg.local_gather
@@ -531,6 +573,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NEXT: ttg.local_alloc
   // CHECK-NEXT: ttng.cluster_barrier
   // CHECK-NEXT: ttg.local_atomic_scatter_rmw
+  // CHECK-NEXT: ttng.cluster_barrier{{$}}
+  // CHECK-NEXT: tt.return
   tt.func @cluster_barrier_before_sharded_axis_atomic(
       %indices: tensor<2x32xi32, #axisBlocked>,
       %values: tensor<2x32xi32, #axisBlocked>) -> tensor<2x32xi32, #axisBlocked> {
@@ -633,7 +677,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NOT: ttng.cluster_barrier
   // CHECK: ttg.barrier local
   // CHECK: "tt.reduce"{{.*}}axis = 1
-  // CHECK: ttng.cluster_barrier
+  // CHECK: ttng.cluster_barrier{{$}}
   // CHECK: "tt.reduce"{{.*}}axis = 0
   tt.func @reduce_nocross_then_cross(%t1: tensor<256x128xf16, #blocked>, %t2: tensor<256x128xf16, #blocked>) -> (tensor<128xf16, #slice0>, tensor<256xf16, #slice1>, tensor<128xf16, #slice0>) {
     %red_nc = "tt.reduce"(%t1) ({
@@ -989,6 +1033,32 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
     }
     ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
     ttg.local_dealloc %tile : !tile
+    %new = ttg.local_alloc %values : (!input) -> !replacement
+    ttng.cluster_barrier
+    %read = ttg.local_load %new : !replacement -> !input
+    tt.return %read : !input
+  }
+
+  // Only the branch that issued the TMA needs to order its read before reuse.
+  // The other branch drains an empty group.
+  // CHECK-LABEL: @tma_wait_on_sibling_branch
+  // CHECK: ttg.local_alloc {{.*}}allocation.offset = [[OLD:[0-9]+]]
+  // CHECK: ttng.async_tma_store_wait
+  // CHECK: ttng.cluster_barrier{{$}}
+  // CHECK: ttng.async_tma_store_wait
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: ttg.local_alloc {{.*}}allocation.offset = [[OLD]]
+  tt.func @tma_wait_on_sibling_branch(%desc: !desc, %values: !input, %issue: i1) -> !input {
+    %zero = arith.constant 0 : i32
+    scf.if %issue {
+      %tile = ttg.local_alloc %values : (!input) -> !tile
+      ttng.fence_async_shared {bCluster = false}
+      ttng.async_tma_copy_local_to_global %desc[%zero, %zero] %tile : !desc, !tile
+      ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
+      ttng.cluster_barrier
+    } else {
+      ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
+    }
     %new = ttg.local_alloc %values : (!input) -> !replacement
     ttng.cluster_barrier
     %read = ttg.local_load %new : !replacement -> !input
@@ -1371,8 +1441,38 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 #barrierFromCTA = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
 #smem = #ttg.shared_memory
+!counter = !ttg.memdesc<2xi64, #barrierFromCTA, #smem, mutable>
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // Only this role in each CTA uses %local. Both peer initializations can
+  // share a release before the first routed arrival.
+  // CHECK-LABEL: @publish_inits_across_local_counter
+  // CHECK: ttng.init_barrier
+  // CHECK: ttng.init_barrier
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: ttng.init_barrier
+  // CHECK: ttng.fence_mbarrier_init_release_cluster
+  // CHECK-NEXT: ttng.cluster_barrier {relaxed = true}
+  // CHECK: ttng.arrive_barrier {{.*}}fromCTA
+  // CHECK-NOT: ttng.fence_mbarrier_init_release_cluster
+  // CHECK: tt.return
+  tt.func @publish_inits_across_local_counter() {
+    %c0 = arith.constant 0 : i32
+    %local = ttg.local_alloc : () -> !counter
+    %first = ttg.local_alloc : () -> !counter
+    %second = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %local, 1 : !counter
+    ttng.init_barrier %first, 1 : !counter
+    ttng.arrive_barrier %local, 1 : !counter
+    ttng.init_barrier %second, 1 : !counter
+    ttng.wait_barrier %local, %c0 : !counter
+    ttng.arrive_barrier %first, 1 {fromCTA = 0 : i32} : !counter
+    ttng.arrive_barrier %second, 1 {fromCTA = 0 : i32} : !counter
+    ttng.wait_barrier %first, %c0 : !counter
+    ttng.wait_barrier %second, %c0 : !counter
+    tt.return
+  }
+
   // A remote arrival can signal a per-CTA barrier before its peer has
   // completed initialization, so initialization requires cluster sync.
   // CHECK-LABEL: @cluster_fromCTA_with_per_cta_barrier
@@ -1466,34 +1566,33 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttng.tw
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
-  // NB. Testing only. Note that in this program async_tma_copy_global
-  //     and local_store are racing!
-  // Even though we have a wait_barrier, we should still emit a cluster
-  // barrier at the end of the kernel, as a in that wait just one CTA is waiting
-  // for both the CTAs. It could be that CTA1 exits the kernel before CTA0,
-  // otherwise!
+  // Each CTA waits for its multicast replica before reading a view of it.
   // CHECK-LABEL: @no_cluster_when_same_allocation
   // CHECK: ttng.init_barrier
   // CHECK-NEXT: ttng.fence_mbarrier_init_release_cluster
   // CHECK-NEXT: ttng.cluster_barrier {relaxed = true}
+  // CHECK: ttng.async_tma_copy_global_to_local
+  // CHECK-NOT: ttng.cluster_barrier
   // CHECK: ttng.wait_barrier
-  // CHECK: ttng.cluster_barrier
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: ttg.local_load
+  // CHECK: ttng.cluster_barrier{{$}}
   // CHECK-NEXT: tt.return
-  tt.func @no_cluster_when_same_allocation(%desc: !tt.tensordesc<64x128xf16, #nvmma>) -> tensor<64x128xf16, #blocked> {
+  tt.func @no_cluster_when_same_allocation(%desc: !tt.tensordesc<64x128xf16, #nvmma>) -> tensor<32x128xf16, #blocked> {
     %c0 = arith.constant 0 : i32
     %true = arith.constant true
-    %cst = arith.constant dense<0.000000e+00> : tensor<64x128xf16, #blocked>
     %buf = ttg.local_alloc : () -> !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
     %barrier = ttg.local_alloc : () -> !ttg.memdesc<2xi64, #barrierEnc, #smem, mutable>
     ttng.init_barrier %barrier, 1 : !ttg.memdesc<2xi64, #barrierEnc, #smem, mutable>
+    ttng.barrier_expect %barrier, 16384, %true : !ttg.memdesc<2xi64, #barrierEnc, #smem, mutable>
     ttng.async_tma_copy_global_to_local %desc[%c0, %c0] %buf, %barrier, %true {multicast} :
       !tt.tensordesc<64x128xf16, #nvmma>, !ttg.memdesc<2xi64, #barrierEnc, #smem, mutable> -> !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
     ttng.wait_barrier %barrier, %c0 deps %buf :
       !ttg.memdesc<2xi64, #barrierEnc, #smem, mutable>,
       !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
-    ttg.local_store %cst, %buf : tensor<64x128xf16, #blocked> -> !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable>
-    %ld = ttg.local_load %buf : !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable> -> tensor<64x128xf16, #blocked>
-    tt.return %ld : tensor<64x128xf16, #blocked>
+    %view = ttg.memdesc_subslice %buf [32, 0] : !ttg.memdesc<64x128xf16, #nvmma, #smem, mutable> -> !ttg.memdesc<32x128xf16, #nvmma, #smem, mutable, 64x128>
+    %ld = ttg.local_load %view : !ttg.memdesc<32x128xf16, #nvmma, #smem, mutable, 64x128> -> tensor<32x128xf16, #blocked>
+    tt.return %ld : tensor<32x128xf16, #blocked>
   }
 }
 

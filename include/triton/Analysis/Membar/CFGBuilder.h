@@ -43,24 +43,13 @@ constexpr unsigned coverage(SyncKind action) {
 constexpr unsigned warpBarrier = coverage(SyncKind::WarpBarrier);
 constexpr unsigned fullBarrier = coverage(SyncKind::RegionBarrier);
 
-enum class Boundary {
-  None,
-  WaitAll,      // Complete issued TMEM accesses.
-  Publication,  // Order peer-visible TMEM effects.
-  KernelReturn, // Complete issued TMEM accesses and order CompletionSync::All.
-};
-
 enum class ArrivalMode { Scalar, PerWarp, Either };
 
 // Observe the input before the operation and start new producers at its output.
 // A scratch rendezvous lies between those two sets of effects.
 struct OpModel {
-  BlockInfo sharedIn, sharedOut;
-  SmallVector<TMemAccess, 1> tmemAccesses;
-  // Native transfers need a completion wait; descriptor asm needs region order.
-  std::optional<SyncKind> tmemProducerNeed;
-  Boundary boundary = Boundary::None;
-  bool privateTMem = false;
+  SMemData shared;
+  TMemData tensor;
   ArrivalMode arrivalMode = ArrivalMode::Scalar;
 
   bool operator==(const OpModel &) const = default;
@@ -93,7 +82,33 @@ struct FixedSync {
   bool operator==(const FixedSync &) const = default;
 };
 
-// Arrival observes incoming effects; departure starts outgoing dependencies.
+// Graph point for regional barrier placement. The fixed masks below show
+// shared-memory coverage. A fullBarrier covers every warp in the region.
+//
+// cfg.nodes[i]                      Node<OpModel>
+// │   # Graph Solver Info
+// ├── op                            Operation*  TTGIR op at the insertion site
+// ├── insertionCost                 unsigned    0 forbids insertion here
+// ├── loopDepth                     unsigned    Breaks placement ties
+// ├── body                          unsigned    First point of this body
+// ├── insertionPointId              unsigned    Insertion point before op
+// ├── inWorker                      bool        In a worker partition
+// ├── next                          SmallVector<Edge, 2>
+// │   └── [j]                       Edge
+// │       ├── to                    unsigned    Successor point
+// │       ├── invalidatesIteration  bool        Can rebind SSA values
+// │       └── warp                  WarpEdge    None | EnterWorker | ExitWorker
+// │
+// │   # Sync Info
+// ├── fixed                         FixedSync   Synchronization provided by op
+// │   ├── before                    unsigned    0 | fullBarrier
+// │   ├── inside                    unsigned    0 | fullBarrier
+// │   └── after                     unsigned    0 | warpBarrier | fullBarrier
+// │
+// │   # Dependencies Info
+// └── effects                       OpModel     See SmemModel.h and TmemModel.h
+//
+// Arrival observes incoming effects. Departure starts outgoing dependencies.
 // A fixed internal rendezvous orders paths passing through the operation.
 template <typename Facts> struct Node {
   Operation *op = nullptr;
@@ -105,8 +120,8 @@ template <typename Facts> struct Node {
   FixedSync fixed;
   Facts effects;
   SmallVector<Edge, 2> next;
-  // First CFG point for this operation. Copies in different roles share a gap.
-  unsigned gap = 0;
+  // Index of the first CFG node for op, shared across warp roles.
+  unsigned insertionPointId = 0;
   bool inWorker = false;
 };
 
@@ -127,15 +142,21 @@ template <typename Facts> struct MembarCFG {
 class MembarModel {
 public:
   using Facts = OpModel;
-  MembarModel(std::map<Operation *, SMemModel> &models, TMemModel *tmem)
-      : models(models), tmem(tmem) {}
+  MembarModel(ModuleAllocation &allocation, BufferRegionAnalysis &regions,
+              SMemModel::Mode mode, TMemModel *tmem = nullptr);
 
   const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
-  std::optional<Facts> describe(Operation *op, FixedSync &fixed,
-                                Block *active = nullptr);
+
+  /// Record the operation's effects and fixed synchronization on the node.
+  void describe(Node<Facts> &node);
+
+  /// For a cf.cond_br on ttg.thread_predicate, record the true block's
+  /// effects on the branch node.
+  void describeThreadPredicate(Node<Facts> &node, Block &block);
 
 private:
-  std::map<Operation *, SMemModel> &models;
+  std::map<Operation *, SMemModel> models;
+  BufferRegionAnalysis &regions;
   TMemModel *tmem;
 };
 

@@ -659,6 +659,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-NEXT: %[[SCATTER_MATCH:.*]] = arith.cmpi eq, %[[SCATTER_ACTUAL]], %arg2
   // CHECK-NEXT: tt.assert %[[SCATTER_MATCH]], "Non-atomic local scatter has conflicting values for the same destination"
   // CHECK-LABEL: @local_gather_scatter_effects
+  // CHECK: %[[TARGET_SCRATCH:.*]] = ttg.global_scratch_alloc {alignment = 4 : i32, nbytes = 16 : i32, third_party_allocation
   tt.func public @local_gather_scatter_effects(%out: !tt.tensordesc<8x32xi32, #local_gather_scatter_shared>) {
     %c0 = arith.constant 0 : i32
     %indices = arith.constant dense<0> : tensor<8x32xi32, #local_gather_scatter_blocked>
@@ -666,8 +667,15 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %src = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x32xi32, #local_gather_shared, #local_gather_scatter_smem, mutable>
     %dst = ttg.local_alloc {allocation.offset = 16 : i32} : () -> !ttg.memdesc<8x32xi32, #local_gather_scatter_shared, #local_gather_scatter_smem, mutable>
 
-    // Indexing the sharded axis can target either CTA row.
-    // CHECK: %[[GATHER_CTAS:.*]] = arith.constant 3 : i32
+    // Reduce the per-thread masks within warps, then combine their results.
+    // CHECK: %[[GATHER_LANES:.*]] = tti.experimental_gather_scatter_cta_masks
+    // CHECK: %[[GATHER_WARPS:.*]] = "tt.reduce"(%[[GATHER_LANES]]) <{axis = 1 : i32}>
+    // CHECK: tt.splat %[[TARGET_SCRATCH]] :
+    // CHECK: tt.store {{.*}}, %[[GATHER_WARPS]] {ignore_cta}
+    // CHECK-NEXT: ttg.barrier global_write
+    // CHECK: %[[GATHER_MASKS:.*]] = tt.load
+    // CHECK-NEXT: ttg.barrier global_read
+    // CHECK-NEXT: %[[GATHER_CTAS:.*]] = "tt.reduce"(%[[GATHER_MASKS]]) <{axis = 0 : i32}>
     // CHECK: arith.constant dense<[true, true, false, false]> : tensor<4xi1
     // CHECK: tt.call @__triton_consan_set_proxy_access{{.*}}({{.*}}%[[GATHER_CTAS]]{{.*}})
     // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[GATHER_CTAS]]{{.*}})
@@ -676,6 +684,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %gathered = ttg.local_gather %src[%indices] {axis = 1 : i32} : !ttg.memdesc<8x32xi32, #local_gather_shared, #local_gather_scatter_smem, mutable>, tensor<8x32xi32, #local_gather_scatter_blocked> -> tensor<8x32xi32, #local_gather_scatter_blocked>
 
     // Indexing the unsharded axis leaves the scatter local to the issuing CTA.
+    // CHECK-NOT: tti.experimental_gather_scatter_cta_masks
     // CHECK: %[[SCATTER_CTAS:.*]] = arith.shli {{.*}} : i32
     // CHECK: arith.constant dense<[false, true, true, false]> : tensor<4xi1
     // CHECK: tt.call @__triton_consan_set_proxy_access{{.*}}({{.*}}%[[SCATTER_CTAS]]{{.*}})
@@ -718,15 +727,14 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, ttg.shar
     %dst = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x32xi32, #local_atomic_shared, #local_atomic_smem, mutable>
     %proxy = ttg.local_alloc {allocation.offset = 512 : i32} : () -> !ttg.memdesc<8x32xi32, #local_atomic_tma_shared, #local_atomic_smem, mutable>
 
-    // Runtime indices along the sharded axis can target either CTA row.
-    // CHECK: %[[ATOMIC_CTAS:.*]] = arith.constant 3 : i32
+    // CHECK: tti.experimental_gather_scatter_cta_masks
+    // CHECK: %[[ATOMIC_CTAS:.*]] = "tt.reduce"({{.*}}) <{axis = 0 : i32}>
     // CHECK: arith.constant dense<[true, false, false, false]> : tensor<4xi1
     // CHECK: tt.call @__triton_consan_set_proxy_access{{.*}}({{.*}}%[[ATOMIC_CTAS]])
     // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]]{{.*}})
     // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]]{{.*}})
     // CHECK: tt.call @__triton_consan_publish_write_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]]{{.*}})
-    // The existing destination reaches both CTAs, while independent result
-    // staging remains private to the issuer's shared-memory frame.
+    // Result staging remains private to the issuer's shared-memory frame.
     // CHECK: arith.constant dense<[false, false, true, false]> : tensor<4xi1
     // CHECK: %[[ATOMIC_SCRATCH_CTA_ID:.*]] = tti.experimental_cluster_cta_id
     // CHECK: %[[ATOMIC_SCRATCH_CTA:.*]] = arith.shli {{.*}}, %[[ATOMIC_SCRATCH_CTA_ID]] : i32
@@ -1159,10 +1167,13 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
     %mask = tt.splat %non_issuer_cta : i1 -> tensor<32x32xi1, #blocked>
     ttg.async_copy_global_to_local %ptr, %shmem mask %mask : tensor<32x32x!tt.ptr<f32>, #blocked> -> <32x32xf32, #shared, #smem, mutable>
     ttg.async_commit_group
+    ttng.fence_async_shared {bCluster = true}
     // CHECK: tt.call @__triton_consan_stage_access_for_commit
     // CHECK: ttg.async_copy_global_to_local
     // CHECK: tt.call @__triton_consan_commit_accesses
     // CHECK: ttg.async_commit_group
+    // CHECK: tt.call @__triton_consan_fence_proxy_accesses
+    // CHECK: ttng.fence_async_shared
     // CHECK: %[[RECIPIENTS:.*]] = arith.constant 3 : i32
     // CHECK: tt.call @__triton_consan_check_outstanding_commits{{.*}}({{.*}}, %[[RECIPIENTS]])
     // CHECK: ttng.async_tma_copy_global_to_local
@@ -1734,6 +1745,42 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
     // CHECK: arith.constant 3 : i32
     // CHECK: ttng.tmem_copy
     ttng.tmem_copy %src, %dst : !ttg.memdesc<128x128xf32, #shared, #smem, mutable>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32, CGALayout = [[0, 0]]}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1, CGALayout = [[0, 0]]>
+!smem_buf = !ttg.memdesc<128x32xf32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<2xi64, #barrier, #ttg.shared_memory, mutable>
+!tmem_buf = !ttg.memdesc<128x32xf32, #tmem, #ttng.tensor_memory, mutable>
+!desc = !tt.tensordesc<128x32xf32, #shared>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // The cluster TMA load adds a write slot to shared memory. The shared and
+  // tensor memory masks both have two elements, sliced from different layouts.
+  // CHECK-COUNT-2: tt.func private @__triton_consan_verify_read_visibility
+  // CHECK-NOT: tt.func private @__triton_consan_verify_read_visibility
+  // CHECK-LABEL: @read_visibility_mask_layouts
+  tt.func public @read_visibility_mask_layouts(%desc: !desc) {
+    %zero = arith.constant 0 : i32
+    %true = arith.constant true
+    %src = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !smem_buf
+    %bar = ttg.local_alloc {allocation.offset = 16384 : i32} : () -> !bar
+    %dst0 = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tmem_buf
+    %dst1 = ttng.tmem_alloc {tensor_memory_col_offset = 32 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tmem_buf
+    ttng.init_barrier %bar, 1 : !bar
+    ttng.barrier_expect %bar, 16384, %true : !bar
+    ttng.async_tma_copy_global_to_local %desc[%zero, %zero] %src, %bar, %true : !desc, !bar -> !smem_buf
+    ttng.wait_barrier %bar, %zero, %true : !bar
+    ttng.tmem_copy %src, %dst0 : !smem_buf, !tmem_buf
+    ttng.tmem_copy %src, %dst1 : !smem_buf, !tmem_buf
+    ttng.tc_gen5_commit %bar : !bar
+    %one = arith.constant 1 : i32
+    ttng.wait_barrier %bar, %one, %true : !bar
+    ttng.inval_barrier %bar : !bar
     tt.return
   }
 }
@@ -2774,6 +2821,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
 // physical offsets are equal.
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[1, 0]]}>
+#replicated = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[0, 0]]}>
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32, ttg.shared = 512 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32} {
@@ -2835,12 +2883,15 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-NEXT: tt.call @__triton_consan_verify_local_scatter_destinations
     // CHECK-NEXT: ttng.cluster_barrier
     ttg.local_scatter %remote[%indices], %values {axis = 1 : i32} : !ttg.memdesc<2x32xi32, #shared, #smem, mutable, 4x32>, tensor<2x32xi32, #blocked>, tensor<2x32xi32, #blocked>
+    // Only CTA 0 issues the replicated atomic, even when its result is unused.
+    %ones = arith.constant dense<1> : tensor<2x32xi32, #replicated>
+    // CHECK: %[[ISSUER:.*]] = arith.cmpi eq, {{.*}} : i32
     // CHECK: %[[ATOMIC_CTAS:.*]] = arith.constant 2 : i32
-    // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]])
-    // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}({{.*}}%[[ATOMIC_CTAS]])
+    // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[ISSUER]]{{.*}}%[[ATOMIC_CTAS]])
+    // CHECK: tt.call @__triton_consan_verify_read_visibility{{.*}}({{.*}}%[[ISSUER]]{{.*}}%[[ATOMIC_CTAS]])
     // CHECK-NOT: tt.call @__triton_consan_verify_local_scatter_destinations
     // CHECK: ttg.local_atomic_scatter_rmw
-    %a = ttg.local_atomic_scatter_rmw add, %remote[%indices], %values {axis = 1 : i32} : (!ttg.memdesc<2x32xi32, #shared, #smem, mutable, 4x32>, tensor<2x32xi32, #blocked>, tensor<2x32xi32, #blocked>) -> tensor<2x32xi32, #blocked>
+    %a = ttg.local_atomic_scatter_rmw add, %remote[%ones], %ones {axis = 1 : i32} : (!ttg.memdesc<2x32xi32, #shared, #smem, mutable, 4x32>, tensor<2x32xi32, #replicated>, tensor<2x32xi32, #replicated>) -> tensor<2x32xi32, #replicated>
     tt.return
   }
 }
@@ -2852,7 +2903,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // verify every overlapping barrier with one call.
 #owner_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
 #owner_barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
-#owner_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[1, 0]]}>
+#owner_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[0, 0]]}>
 #owner_smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32, ttg.shared = 512 : i32, ttg.target = "cuda:90", ttg.tensor_memory_size = 0 : i32} {
@@ -3467,7 +3518,12 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // The mapped destination determines the multicast group: {0,2}, then {1,3}.
     // CHECK: %[[MULTICAST_LOWER_CTAS:.*]] = arith.constant 5 : i32
     // CHECK: tt.call @__triton_consan_verify_write_visibility{{.*}}({{.*}}%[[MULTICAST_LOWER_CTAS]])
-    // CHECK: tt.call @__triton_consan_track_barrier_write_for_buffer{{.*}}({{.*}}%[[MULTICAST_LOWER_CTAS]])
+    // The destination selects the CTA pair and the issuer selects the
+    // completion barrier's parity within that pair.
+    // CHECK: %[[PAIR_BIT:.*]] = arith.constant dense<2> : tensor<4xi32
+    // CHECK: %[[PAIRS:.*]] = arith.andi {{.*}}, %[[PAIR_BIT]]
+    // CHECK: %[[BARRIERS:.*]] = arith.shli {{.*}}, %[[PAIRS]]
+    // CHECK: tt.call @__triton_consan_track_barrier_write_for_buffer{{.*}}({{.*}}%[[BARRIERS]], %[[MULTICAST_LOWER_CTAS]])
     // CHECK: ttng.async_tma_copy_global_to_local
     ttng.async_tma_copy_global_to_local %desc[%zero, %zero] %lower, %bar, %true {multicast} : !tt.tensordesc<128x64xf16, #subslice_multicast_shared>, !ttg.memdesc<4xi64, #subslice_multicast_barrier, #subslice_multicast_smem, mutable> -> !ttg.memdesc<128x64xf16, #subslice_multicast_shared, #subslice_multicast_smem, mutable, 256x64>
     // CHECK: %[[MULTICAST_UPPER_CTAS:.*]] = arith.constant 10 : i32

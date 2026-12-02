@@ -1,6 +1,5 @@
 #include "triton/Analysis/Membar/Solver.h"
 #include "triton/Analysis/Membar/AsyncFenceModel.h"
-#include "triton/Analysis/Membar/ClusterBarrierModel.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SparseSet.h"
 #include <limits>
@@ -10,6 +9,7 @@ namespace mlir::triton::membar {
 namespace {
 
 using SiteList = SmallVector<unsigned>;
+using Score = std::pair<uint64_t, uint64_t>;
 constexpr unsigned unseen = std::numeric_limits<unsigned>::max();
 
 auto origin(const Demand &d) { return std::tie(d.first, d.path, d.source); }
@@ -18,21 +18,29 @@ template <typename Facts> struct CutSolver {
   const MembarCFG<Facts> &cfg;
   ArrayRef<SyncKind> actions;
 
-  std::optional<CutSolution> choose(ArrayRef<Demand> required,
-                                    bool reverseTies) const;
+  std::optional<CutSolution> choose(ArrayRef<Demand> required, bool reverseTies,
+                                    SmallVectorImpl<SiteList> &rows) const;
+
+  void refine(ArrayRef<Demand> required, CutSolution &best,
+              SmallVectorImpl<SiteList> &rows, ArrayRef<Score> costs) const;
 
   std::optional<SiteList> search(const llvm::BitVector &selected,
                                  ArrayRef<Demand> &pending,
                                  SiteList *sinks = nullptr) const;
 
+  // Both cluster actions synchronize multiple warps. Only region placement
+  // can vary the cross-warp share of a fixed total cost.
+  unsigned regionCost(const Node<Facts> &node, SyncKind action) const {
+    return cfg.multiWarp && action == SyncKind::RegionBarrier
+               ? node.insertionCost
+               : 0;
+  }
+
   auto score(const CutSolution &cut) const {
     uint64_t multiWarpCost = 0;
-    // Both cluster actions synchronize multiple warps. Only region placement
-    // can vary the cross-warp share of a fixed total cost.
-    if (cfg.multiWarp && llvm::is_contained(actions, SyncKind::RegionBarrier))
-      for (unsigned site : cut.sites.set_bits())
-        if (actions[site % actions.size()] == SyncKind::RegionBarrier)
-          multiWarpCost += cfg.nodes[site / actions.size()].insertionCost;
+    for (unsigned site : cut.sites.set_bits())
+      multiWarpCost += regionCost(cfg.nodes[site / actions.size()],
+                                  actions[site % actions.size()]);
     return std::pair(cut.cost, multiWarpCost);
   }
 };
@@ -68,18 +76,21 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       next = 0;
     }
     // Only a cluster-scoped fence covers a peer access before its owner
-    // acquires it. The insertion gap at the acquire still precedes it.
-    auto needAtGap = [&](bool advanced) {
+    // acquires it. This includes fences inserted just before the acquire.
+    auto needAtInsertionPoint = [&](bool advanced) {
       return d.path == Path::ClusterThenProxy && !advanced
                  ? SyncKind::ClusterProxyFence
                  : d.first;
     };
     auto covered = [&](unsigned mask, bool &advanced) {
       if (d.path != Path::WaitThenOrder)
-        return bool(mask & bit(needAtGap(advanced)));
+        return bool(mask & bit(needAtInsertionPoint(advanced)));
       advanced |= bool(mask & bit(d.first));
       return advanced && (mask & bit(SyncKind::RegionBarrier));
     };
+
+    unsigned acquire =
+        d.path == Path::ClusterThenProxy ? bit(SyncKind::ClusterBarrier) : 0;
 
     // Resume this group's BFS until the sink is reached or the queue is empty.
     unsigned sink = unseen;
@@ -98,12 +109,17 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       const Node<Facts> &from =
           cfg.nodes[state == root ? d.source : state / width];
       bool advanced = state & 1;
-      if ((state != root && covered(from.fixed.inside, advanced)) ||
-          covered(from.fixed.after, advanced))
+      // The insertion point precedes even a leading acquire. The producer
+      // starts at exit, after any internal scratch rendezvous.
+      if (state != root) {
+        advanced |= bool(from.fixed.before & acquire);
+        if (covered(from.fixed.inside, advanced))
+          continue;
+        advanced |= bool(from.fixed.inside & acquire);
+      }
+      if (covered(from.fixed.after, advanced))
         continue;
-      if (d.path == Path::ClusterThenProxy &&
-          (from.fixed.after & bit(SyncKind::ClusterBarrier)))
-        advanced = true;
+      advanced |= bool(from.fixed.after & acquire);
       for (Edge edge : from.next) {
         bool mayExitWorker = workerSource && (state == root || (state & 2));
         if (!edge.follow(mayExitWorker))
@@ -111,7 +127,8 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
         bool after = advanced || (d.path == Path::LoopCarried &&
                                   cfg.invalidatesIteration(edge, d.source));
         const auto &to = cfg.nodes[edge.to];
-        if (covered(credits[to.gap], after) || covered(to.fixed.before, after))
+        if (covered(credits[to.insertionPointId], after) ||
+            covered(to.fixed.before, after))
           continue;
         unsigned child = width * edge.to + 2 * mayExitWorker + after;
         if (parent[child] == unseen) {
@@ -131,22 +148,23 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       pending = demands.drop_front(i);
 
     // A violated handoff needs a wait up to its last rendezvous or another
-    // rendezvous after it. At a shared gap, the wait executes first.
+    // rendezvous after it. At the same insertion point, the wait executes
+    // first.
     labels.clear();
     bool needsBarrier = d.path == Path::WaitThenOrder;
     for (unsigned state = sink; state != root; state = parent[state]) {
       const Node<Facts> &node = cfg.nodes[state / width];
-      unsigned mask = credits[node.gap] | node.fixed.before;
+      unsigned mask = credits[node.insertionPointId] | node.fixed.before;
       if (state != sink)
         mask |= node.fixed.inside | node.fixed.after;
       needsBarrier &= !(mask & bit(SyncKind::RegionBarrier));
       if (!node.insertionCost)
         continue;
-      SyncKind need =
-          needsBarrier ? SyncKind::RegionBarrier : needAtGap(state & 1);
+      SyncKind need = needsBarrier ? SyncKind::RegionBarrier
+                                   : needAtInsertionPoint(state & 1);
       for (unsigned i = actions.size(); i-- > 0;)
         if (coverage(actions[i]) & bit(need))
-          labels.insert(node.gap * actions.size() + i);
+          labels.insert(node.insertionPointId * actions.size() + i);
       if (best && labels.size() >= best->size())
         break;
     }
@@ -159,8 +177,9 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
 }
 
 template <typename Facts>
-std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
-                                                    bool reverseTies) const {
+std::optional<CutSolution>
+CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
+                         SmallVectorImpl<SiteList> &rows) const {
   SmallVector<unsigned> slack, order;
   for (const Node<Facts> &node : cfg.nodes)
     slack.append(actions.size(), node.insertionCost);
@@ -178,7 +197,7 @@ std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
     unsigned site = reverseTies ? *llvm::min_element(llvm::reverse(*cut), less)
                                 : *llvm::min_element(*cut, less);
     unsigned charge = slack[site];
-    // Reverse the choice of gap, preserving action preference at that gap.
+    // Break ties in reverse insertion point order, keeping action preference.
     if (reverseTies)
       site = *llvm::find_if(*cut, [&](unsigned id) {
         return id / actions.size() == site / actions.size() &&
@@ -208,6 +227,7 @@ std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
     result.lowerBound += charge;
     if (cut->size() > 1)
       order.push_back(site);
+    rows.push_back(std::move(*cut));
   }
   if (result.cost == result.lowerBound)
     return result;
@@ -222,28 +242,165 @@ std::optional<CutSolution> CutSolver<Facts>::choose(ArrayRef<Demand> required,
   return result;
 }
 
+// Pack (total, multi-warp) into two 64-bit limbs. Each component of any
+// placement fits in one limb (both site count and site cost are unsigned).
+// Charging a row can borrow from the high limb when a more expensive action
+// has lower multi-warp cost. The packed residual stays nonnegative.
+void addScore(Score &a, Score b) {
+  a.first += b.first + (UINT64_MAX - a.second < b.second);
+  a.second += b.second;
+}
+
+void subtractScore(Score &a, Score b) {
+  a.first -= b.first + (a.second < b.second);
+  a.second -= b.second;
+}
+
+// Every completion must pay for at least one site in this row. Subtract the
+// charge from all of them so later rows cannot spend the same credit twice.
+Score chargeRow(ArrayRef<unsigned> row, MutableArrayRef<Score> slack) {
+  Score charge = slack[row.front()];
+  for (unsigned id : row.drop_front())
+    charge = std::min(charge, slack[id]);
+  for (unsigned id : row)
+    subtractScore(slack[id], charge);
+  return charge;
+}
+
+// One binary variable per site. Every uncovered path gives a valid covering
+// inequality: at least one site on the witness must be selected. For an ordered
+// handoff this splits the path at its last rendezvous: any feasible placement
+// has a wait up to that point or a rendezvous after it, even if it moves both.
+// Keep these inequalities across branches and separate only when all are met.
+template <typename Facts>
+void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
+                              SmallVectorImpl<SiteList> &rows,
+                              ArrayRef<Score> costs) const {
+  Score upper = score(best);
+  if (upper == Score{best.lowerBound, 0})
+    return;
+  SmallVector<Score> slack;
+  llvm::BitVector selected(costs.size()), excluded(costs.size());
+
+  auto visit = [&](auto &&self, Score paid, ArrayRef<Demand> pending) -> void {
+    if (paid >= upper)
+      return;
+
+    // Charge each uncovered row against the remaining site scores to bound
+    // the cost of any completion.
+    Score bound = paid;
+    slack.assign(costs.begin(), costs.end());
+    // A completion choosing id must pay its uncharged cost on top of the
+    // current bound, even if it covers several of the charged rows.
+    auto canImprove = [&](unsigned id) {
+      Score lower = bound;
+      addScore(lower, slack[id]);
+      return lower < upper;
+    };
+    SiteList branch, available;
+    auto bestRank = std::tuple(true, true, std::numeric_limits<size_t>::max());
+    for (const auto &row : rows) {
+      if (llvm::any_of(row, [&](unsigned id) { return selected.test(id); }))
+        continue;
+      available.clear();
+      for (unsigned id : row)
+        if (!excluded.test(id))
+          available.push_back(id);
+      if (available.empty())
+        return;
+      Score charge = chargeRow(available, slack);
+      addScore(bound, charge);
+      if (bound >= upper)
+        return;
+      llvm::erase_if(available, [&](unsigned id) { return !canImprove(id); });
+      if (available.empty())
+        return;
+      // A zero charge means an earlier row already paid for a site here.
+      // Take forced sites first, then decide which sites to share.
+      auto rank = std::tuple(available.size() != 1, charge != Score{},
+                             available.size());
+      if (rank < bestRank) {
+        bestRank = rank;
+        branch.swap(available);
+      }
+    }
+
+    if (branch.empty()) {
+      auto cut = search(selected, pending);
+      if (!cut) {
+        upper = paid;
+        best.sites = selected;
+        best.cost = paid.first;
+        return;
+      }
+      for (unsigned id : *cut)
+        if (!excluded.test(id) && canImprove(id))
+          branch.push_back(id);
+      rows.push_back(std::move(*cut));
+    }
+
+    // Partition the remaining placements by their first selected site in
+    // this row. Each child fixes that site to one and earlier sites to zero.
+    for (unsigned id : branch) {
+      selected.set(id);
+      Score child = paid;
+      addScore(child, costs[id]);
+      self(self, child, pending);
+      selected.reset(id);
+      excluded.set(id);
+    }
+    for (unsigned id : branch)
+      excluded.reset(id);
+  };
+  visit(visit, {}, required);
+  best.lowerBound = best.cost;
+}
+
 } // namespace
 
 template <typename Facts>
 std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
                                           ArrayRef<Demand> demands,
                                           ArrayRef<SyncKind> actions) {
+  if (demands.empty())
+    return CutSolution{llvm::BitVector(cfg.nodes.size() * actions.size())};
   SmallVector<Demand> required(demands);
   llvm::sort(required, [](const Demand &a, const Demand &b) {
     return std::tuple(origin(a), a.sink) < std::tuple(origin(b), b.sink);
   });
   CutSolver<Facts> solver{cfg, actions};
-  auto best = solver.choose(required, false);
+  SmallVector<SiteList> rows;
+  auto best = solver.choose(required, false, rows);
   if (!best)
     return best;
   auto bestScore = solver.score(*best);
-  if (best->cost == best->lowerBound && bestScore.second == 0)
+  if (bestScore == Score{best->lowerBound, 0})
     return best;
-  auto other = solver.choose(required, true);
+
+  SmallVector<Score> costs;
+  costs.reserve(best->sites.size());
+  for (const Node<Facts> &node : cfg.nodes)
+    for (SyncKind action : actions)
+      costs.emplace_back(node.insertionCost, solver.regionCost(node, action));
+
+  if (best->cost == best->lowerBound) {
+    // The first walk already proves the total. Charge its paths in both
+    // dimensions to check whether it also proves the multi-warp tie-break.
+    SmallVector<Score> slack = costs;
+    Score bound{};
+    for (const auto &row : rows)
+      addScore(bound, chargeRow(row, slack));
+    if (bound == bestScore)
+      return best;
+  }
+
+  rows.clear();
+  auto other = solver.choose(required, true, rows);
   assert(other && "changing ties cannot change feasibility");
   if (solver.score(*other) < bestScore)
     best.swap(other);
   best->lowerBound = std::max(best->lowerBound, other->lowerBound);
+  solver.refine(required, *best, rows, costs);
   return best;
 }
 
@@ -261,9 +418,6 @@ template std::optional<CutSolution> solveMembarCut(const MembarCFG<OpModel> &,
                                                    ArrayRef<SyncKind>);
 template std::optional<CutSolution>
 solveMembarCut(const MembarCFG<AsyncFenceFacts> &, ArrayRef<Demand>,
-               ArrayRef<SyncKind>);
-template std::optional<CutSolution>
-solveMembarCut(const MembarCFG<ClusterBarrierModel::Facts> &, ArrayRef<Demand>,
                ArrayRef<SyncKind>);
 
 } // namespace mlir::triton::membar

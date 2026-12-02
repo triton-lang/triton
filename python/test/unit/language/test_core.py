@@ -963,6 +963,13 @@ def test_squeeze_unsqueeze_negative_dim(device):
         t = tl.squeeze(tl.expand_dims(offset1, 0), -2)
         tl.static_assert(t.shape == [N])
 
+        # Test unsqueeze on rank-0 scalar
+        scalar = tl.load(dummy)
+        t_scalar0 = tl.unsqueeze(scalar, 0)
+        tl.static_assert(t_scalar0.shape == [1])
+        t_scalar_neg1 = tl.unsqueeze(scalar, -1)
+        tl.static_assert(t_scalar_neg1.shape == [1])
+
     N = 32
     dummy_tensor = torch.empty((), device=device)
     kernel[(1, )](dummy_tensor, N)
@@ -1552,10 +1559,13 @@ def test_abs(dtype_x, device):
 
 
 @pytest.mark.interpreter
-@pytest.mark.parametrize("in_dtype", [tl.float8e4b15, tl.float8e4nv, tl.float8e5, tl.float8e4b8, tl.float8e5b16])
+@pytest.mark.parametrize("in_dtype",
+                         [tl.float8e4b15, tl.float8e4nv, tl.float8e5, tl.float8e4b8, tl.float8e5b16, tl.float8e8m0fnu])
 def test_abs_fp8(in_dtype, device):
-    if is_hip():
-        pytest.skip('test_abs_fp8 not supported on HIP.')
+    if is_interpreter() and in_dtype == tl.float8e8m0fnu:
+        pytest.skip("float8e8m0fnu not supported in the interpreter")
+    elif is_hip() and in_dtype == tl.float8e4b15:
+        pytest.skip('float8e4b15 not supported on HIP.')
     elif is_cuda():
         cc = torch.cuda.get_device_capability()
         if in_dtype == tl.float8e4b15 and cc >= (9, 0):
@@ -1573,18 +1583,16 @@ def test_abs_fp8(in_dtype, device):
         tl.store(Z + off, z)
 
     f8_tensor = torch.tensor(range(-128, 128), dtype=torch.int8, device=device)
-    # f32_to_f8 doesn't handle nan, so we make sure f8_tensor doesn't contain any nan
-    all_exp_ones = (f8_tensor & 0b01111100) == 128 - 2**in_dtype.fp_mantissa_width
-    f8_tensor[all_exp_ones] = 0
     f8 = triton.reinterpret(f8_tensor, in_dtype)
     n_elements = f8_tensor.numel()
     out_f8 = torch.empty_like(f8_tensor)
     abs_kernel[(1, )](f8, triton.reinterpret(out_f8, in_dtype), n_elements)
 
-    f32_tensor = convert_float_to_float32(f8_tensor, in_dtype)
-    expect = f32_tensor.abs()
-    actual_f8 = convert_float_to_float32(out_f8, in_dtype)
-    torch.testing.assert_close(actual_f8, expect, equal_nan=True)
+    expected = f8_tensor if in_dtype == tl.float8e8m0fnu else f8_tensor & 0x7f
+    if in_dtype in (tl.float8e4b8, tl.float8e5b16):
+        # The FNUZ encoding for NaN is 0x80 (-128 as int8).
+        expected[f8_tensor == -128] = -128
+    torch.testing.assert_close(out_f8, expected)
 
 
 # ----------------
@@ -3516,6 +3524,34 @@ def get_reduced_dtype(dtype_str, op):
 
 def get_reduce_input(dtype_str, shape):
     return numpy_random(shape, dtype_str=dtype_str)
+
+
+@pytest.mark.parametrize("scan", [False, True])
+def test_fp8_selection_reduction(scan, device):
+    check_cuda_or_hip(device)
+
+    @triton.jit
+    def combine(a, ai, b, bi):
+        # Force scans to exercise conditional combine execution.
+        tl.device_assert(ai >= 0)
+        return tl.where(a.to(tl.float16) < b.to(tl.float16), a, b), ai + bi
+
+    @triton.jit(debug=True)
+    def kernel(X, Out, SCAN: tl.constexpr):
+        offsets = tl.arange(0, 128)
+        x = tl.load(X + offsets)
+        result, total = tl.associative_scan((x, offsets), 0, combine) if SCAN else tl.reduce((x, offsets), 0, combine)
+        tl.static_assert(result.dtype == x.dtype and total.dtype == tl.int32)
+        tl.store(Out + offsets, result)
+        tl.store(Out + 128 + offsets, total)
+
+    x = torch.tensor([2, 4, 1, 3] * 32, dtype=torch.float8_e5m2, device=device)
+    expected = x.float().cummin(0).values if scan else x.float().min().expand(128)
+    indices = torch.arange(128, device=device, dtype=torch.float32)
+    expected = torch.stack((expected, indices.cumsum(0) if scan else indices.sum().expand(128)))
+    actual = torch.empty_like(expected)
+    kernel[(1, )](x, actual, scan)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.interpreter
@@ -6835,8 +6871,6 @@ def test_for_iv(lo, hi, iv, device):
             acc += i
         tl.store(Out, acc)
 
-    lo = 2**35
-    hi = 2**35 + 20
     out = to_triton(np.zeros((1, ), dtype=np.int64), device=device)
     kernel[(1, )](out, lo, hi, iv)
     assert out[0] == sum(range(lo, hi, iv))
@@ -7696,7 +7730,7 @@ def test_propagate_nan(dtype, propagate_nan, func, device):
 
 
 @pytest.mark.interpreter
-@pytest.mark.parametrize("dtype", integral_dtypes + ['bool', 'bfloat16', 'float16', 'float32'])
+@pytest.mark.parametrize("dtype", dtypes_with_bfloat16 + ['bool'])
 @pytest.mark.parametrize("scalar_bounds", [False, True])
 @pytest.mark.parametrize("propagate_nan", ['NONE', 'ALL'])
 def test_clamp(dtype, scalar_bounds, propagate_nan, device):
@@ -7750,7 +7784,7 @@ def test_clamp(dtype, scalar_bounds, propagate_nan, device):
 # Test for symmetric clamp(x, -limit, limit), as it may go through optimized
 # codegen in the backends
 @pytest.mark.interpreter
-@pytest.mark.parametrize("dtype", ['bfloat16', 'float16', 'float32'])
+@pytest.mark.parametrize("dtype", float_dtypes_with_bfloat16)
 def test_clamp_symmetric(dtype, device):
     check_type_supported(dtype, device)
 

@@ -33,6 +33,8 @@ enum class SharedKind : uint32_t;
 
 namespace mlir::triton {
 
+class LinearLayout;
+
 //===----------------------------------------------------------------------===//
 // Exact physical address sets
 //===----------------------------------------------------------------------===//
@@ -123,6 +125,11 @@ struct BufferRegion {
 
 /// A physical region and the provenance required to compose descriptor views.
 struct BufferRegionView {
+  /// Enumerate a single CTA's access using its mapping to shared memory.
+  llvm::SmallVector<BufferRegion::CTAAddresses, 2>
+  getAccessAddresses(gpu::MemDescType type, const LinearLayout &conversion,
+                     unsigned issuer, bool includeCTAReplicas) const;
+
   const BufferRegion region;
   const uint32_t storageBase;
   const uint32_t affineOffset;
@@ -192,6 +199,7 @@ private:
 /// indexed by the input region order and all have numLanes bits.
 struct BufferStatePlan {
   unsigned numLanes = 0;
+  llvm::SmallVector<AddressSet> laneAddresses;
   llvm::SmallVector<llvm::SmallBitVector> regionMasks;
   llvm::SmallBitVector unknownMask;
 };
@@ -281,9 +289,11 @@ enum class AllocationOrigin { Any, Same, Different };
 
 /// Prove disjointness only if every candidate pair is disjoint. Missing views
 /// and unnormalized allocation frames may overlap, never denote empty storage.
+/// lhsAllocation restricts the source to one allocation's views.
 bool mayOverlap(const BufferRegionFootprint *lhs,
                 const BufferRegionFootprint *rhs,
-                AllocationOrigin origin = AllocationOrigin::Any);
+                AllocationOrigin origin = AllocationOrigin::Any,
+                Operation *lhsAllocation = nullptr);
 
 enum class RW { Read, Write };
 
@@ -347,10 +357,9 @@ public:
   }
 
   /// Return an immutable footprint covering every possible view, owned by this
-  /// analysis. Call after solver convergence. Return null for unknown geometry
-  /// or views outside allocationFrame, when set.
-  const BufferRegionFootprint *
-  getFootprint(Value value, FunctionOpInterface allocationFrame = {});
+  /// analysis. Call after solver convergence. Return null for unknown geometry.
+  /// Views retain their original allocation frames.
+  const BufferRegionFootprint *getFootprint(Value value);
 
   /// Describe an operation's allocated shared scratch, including cross-CTA
   /// accesses.

@@ -6,12 +6,7 @@
 namespace mlir::triton::membar {
 namespace {
 
-auto stopAt(SyncKind need) {
-  // A TMEM wait can still need a later cross-warp rendezvous.
-  return [mask = bit(need) & fullBarrier](unsigned state, unsigned fixed) {
-    return fixed & mask ? 0u : state;
-  };
-}
+constexpr unsigned carried = 1, reallocated = 2;
 
 void addDemand(MembarDemands &demands, ArrivalMode mode, Demand demand) {
   if (mode == ArrivalMode::Either)
@@ -24,119 +19,228 @@ void addDemand(MembarDemands &demands, ArrivalMode mode, Demand demand) {
   demands.required.push_back(demand);
 }
 
-std::optional<Path> sharedNeed(const BlockInfo &out, const OpModel &in,
-                               bool threadSync, bool carried,
-                               std::optional<BlockInfo> &carriedOut,
-                               Allocation &allocation,
-                               const MembarFilterFn &filter) {
-  // A kernel return has no subsequent CTA-local consumer.
-  if (in.boundary == Boundary::KernelReturn)
-    return out.threadSync.completion == CompletionSync::All
-               ? std::optional(Path::Any)
-               : std::nullopt;
-  if ((threadSync && in.arrivalMode == ArrivalMode::Scalar) ||
-      out.isIntersected(in.sharedIn, filter, &allocation))
-    return Path::Any;
-  if (!carried)
-    return std::nullopt;
-  if (!carriedOut) {
-    carriedOut.emplace(out);
-    carriedOut->invalidateIterationInfo();
-  }
-  if (carriedOut->isIntersected(in.sharedIn, filter, &allocation))
-    return Path::LoopCarried;
-  return std::nullopt;
-}
-
-bool tmemConflicts(ArrayRef<TMemAccess> before, ArrayRef<TMemAccess> after) {
-  for (const TMemAccess &a : before)
-    for (const TMemAccess &b : after)
-      if ((a.isWrite || b.isWrite) && mayOverlap(a.footprint, b.footprint))
-        return true;
-  return false;
-}
-
-std::optional<Path> tmemNeed(const Node<OpModel> &producer,
-                             const Node<OpModel> &consumer, TMemModel &tmem) {
-  bool needsWait =
-      *producer.effects.tmemProducerNeed != SyncKind::RegionBarrier;
-  auto boundary = consumer.effects.boundary;
-  Path ordered = needsWait ? Path::WaitThenOrder : Path::Any;
-  // A scalar publication must observe all issuing warps' completions.
-  if (boundary == Boundary::Publication && !producer.effects.privateTMem)
-    return ordered;
-  // A completion wait orders same-warp RAW, WAR, and WAW dependencies.
-  if (tmemConflicts(producer.effects.tmemAccesses,
-                    consumer.effects.tmemAccesses))
-    return tmem.isSameWarp(producer.op, consumer.op) ? Path::Any : ordered;
-  if (needsWait &&
-      (boundary == Boundary::WaitAll || boundary == Boundary::KernelReturn))
-    return Path::Any;
-  return std::nullopt;
-}
-
 } // namespace
 
 MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
                               Allocation &allocation,
-                              const MembarFilterFn &sharedFilter,
-                              TMemModel *tmem) {
-  bool ordersThreadEffects = llvm::any_of(cfg.nodes, [](const auto &node) {
-    return node.effects.sharedIn.threadDemands.publicationIssuer !=
-           ThreadIssuer::None;
-  });
+                              const MembarFilterFn &sharedFilter) {
+  // Skip thread-only producers when no operation can observe them.
+  unsigned allJoins = 0;
+  for (const auto &node : cfg.nodes)
+    allJoins |= node.effects.shared.threads.joins;
   MembarDemands demands;
   for (unsigned source = 0; source < cfg.nodes.size(); ++source) {
     const auto &producer = cfg.nodes[source];
     const OpModel &out = producer.effects;
-    const BlockInfo &shared = out.sharedOut;
-    const auto &sync = shared.threadSync;
-    bool hasSlices =
-        !shared.syncReadSlices.empty() || !shared.syncWriteSlices.empty();
-    if (hasSlices || sync.completion != CompletionSync::None ||
-        (ordersThreadEffects && sync.effectIssuer != ThreadIssuer::None)) {
-      constexpr unsigned fresh = 1, carried = 2;
-      std::optional<BlockInfo> carriedOut;
-      walkEdges(
-          cfg, producer, fresh,
+    const SMemData &shared = out.shared;
+    if (!shared.accesses.empty() || (shared.threads.pending & allJoins)) {
+      // Only the source's relative coordinates depend on the path.
+      walkEdges<unsigned>(
+          cfg, producer, 0,
           [&](unsigned sink, unsigned state, bool) -> std::optional<unsigned> {
             const auto &in = cfg.nodes[sink].effects;
-            bool threadSync =
-                BlockInfo::requiresThreadSync(shared, in.sharedIn);
-            if (auto path = sharedNeed(shared, in, threadSync, state == carried,
-                                       carriedOut, allocation, sharedFilter)) {
+            bool join = shared.threads.pending & in.shared.threads.joins;
+            auto conflict =
+                join && in.arrivalMode == ArrivalMode::Scalar
+                    ? Conflict::Always
+                    : shared.conflict(in.shared, sharedFilter, allocation);
+            bool rebound =
+                (state & carried) && conflict == Conflict::AfterRebind;
+            if (conflict == Conflict::Always || rebound) {
               demands.required.push_back(
-                  {source, sink, SyncKind::RegionBarrier, *path});
+                  {source, sink, SyncKind::RegionBarrier,
+                   rebound ? Path::LoopCarried : Path::Any});
               return std::nullopt;
             }
-            // A pending effect reaches consecutive direct notifications until a
-            // CTA rendezvous. Lane zero in each warp can issue both in order.
-            if (threadSync)
+            // Lane zero in each warp can issue consecutive direct
+            // notifications in order. A warp rendezvous leaves the producer
+            // live for other warps until a region rendezvous.
+            if (join)
               addDemand(demands, in.arrivalMode,
                         {source, sink, SyncKind::RegionBarrier});
             return state;
           },
-          stopAt(SyncKind::RegionBarrier),
-          [&](Edge edge, unsigned state) {
-            return hasSlices && cfg.invalidatesIteration(edge, source) ? carried
-                                                                       : state;
+          bit(SyncKind::RegionBarrier),
+          [&](Edge edge, unsigned, unsigned &state) {
+            if (cfg.invalidatesIteration(edge, source))
+              state |= carried;
           });
     }
 
-    if (auto need = out.tmemProducerNeed)
+    if (auto need = out.tensor.firstAction())
       walkEdges(
-          cfg, producer, 1,
+          cfg, producer, 0u,
           [&](unsigned sink, unsigned state, bool) {
-            const auto &consumer = cfg.nodes[sink];
-            if (auto path = tmemNeed(producer, consumer, *tmem))
-              addDemand(demands, consumer.effects.arrivalMode,
-                        {source, sink, *need, *path});
+            const auto &in = cfg.nodes[sink].effects;
+            auto scope = out.tensor.observe(in.tensor);
+            if (scope != TMemData::Scope::None) {
+              Demand demand{source, sink, *need};
+              if (scope == TMemData::Scope::Region &&
+                  *need != SyncKind::RegionBarrier)
+                demand.path = Path::WaitThenOrder;
+              addDemand(demands, in.arrivalMode, demand);
+            }
             return std::optional(state);
           },
-          stopAt(*need));
+          // A TMEM wait can still need a later cross-warp rendezvous.
+          bit(*need) & fullBarrier);
   }
   coalesceDemands(demands.required);
   coalesceDemands(demands.optional);
+  return demands;
+}
+
+namespace {
+
+// Publish peer-visible counters independently of storage reuse. Solving
+// both sets of demands together lets a strong barrier cover both.
+void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
+                         ArrayRef<const BufferRegionFootprint *> peers,
+                         SmallVectorImpl<Demand> &demands) {
+  const auto &init = cfg.nodes[source];
+  const auto &out = init.effects.shared;
+  auto *slot = out.accesses.front().footprint;
+  if (llvm::none_of(peers, [&](const auto *peer) {
+        return mayOverlap(slot, peer, AllocationOrigin::Same);
+      }))
+    return;
+  walkEdges(
+      cfg, init, 0u,
+      [&](unsigned sink, unsigned state, bool) -> std::optional<unsigned> {
+        const auto &in = cfg.nodes[sink].effects.shared;
+        unsigned join = out.threads.pending & in.threads.joins;
+        bool shadow =
+            (join & ThreadEffects::ShadowInit) &&
+            mayOverlap(slot, in.shadowCounter, AllocationOrigin::Same);
+        if (shadow || (join & ThreadEffects::PeerInit))
+          demands.push_back({source, sink,
+                             shadow || init.body
+                                 ? SyncKind::ClusterBarrier
+                                 : SyncKind::ClusterFenceMbarInit});
+        return state;
+      },
+      bit(SyncKind::ClusterBarrier));
+}
+
+// Order conflicting peer accesses across allocation lifetimes and before
+// CTA exit. A wait moves the start of the demand on its path.
+void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
+                          const SMemAccess &access, bool trackWait,
+                          SmallVectorImpl<Demand> &demands) {
+  // Track each allocation separately across backedges. A zero frame
+  // denotes multiple possible views or unknown storage.
+  llvm::SmallDenseMap<Operation *, unsigned> frames;
+  if (access.footprint)
+    for (const auto &view : access.footprint->regionInfo.views) {
+      auto [it, inserted] =
+          frames.try_emplace(view.allocation, view.allocationFrame);
+      if (!inserted)
+        it->second = 0;
+    }
+  if (frames.empty())
+    frames[nullptr] = 0;
+
+  using State = std::pair<unsigned, unsigned>; // Last access or wait, flags.
+  const unsigned ordered = cfg.nodes.size();
+  for (auto [allocation, frame] : frames)
+    walkEdges<State>(
+        cfg, cfg.nodes[source], {source, 0},
+        [&](unsigned sink, State state,
+            bool &canExitWorker) -> std::optional<State> {
+          auto &[start, flags] = state;
+          const auto &node = cfg.nodes[sink];
+          auto order = [&] {
+            if (start != ordered)
+              demands.push_back(
+                  {start, sink, SyncKind::ClusterBarrier,
+                   flags & carried ? Path::LoopCarried : Path::Any});
+            start = ordered;
+            flags &= reallocated;
+          };
+          if (node.next.empty() && access.exitCrossCTA) {
+            order();
+            return std::nullopt;
+          }
+          auto origin = flags & reallocated ? AllocationOrigin::Any
+                                            : AllocationOrigin::Different;
+          for (const auto &other : node.effects.shared.accesses) {
+            if (!(access.exitCrossCTA || other.entryCrossCTA) ||
+                !access.hasStorageHazard(other, origin, allocation))
+              continue;
+            order();
+            if (!trackWait)
+              return std::nullopt;
+            // An ambiguous destination can leave this allocation live.
+            if (other.footprint) {
+              const auto &views = other.footprint->regionInfo.views;
+              if (views.size() == 1 && views.begin()->allocationFrame == frame)
+                return std::nullopt;
+            }
+          }
+          // A wait can follow a rendezvous. Start ordering in the wait's
+          // role and iteration while retaining the original allocation.
+          if (trackWait && (node.effects.shared.threads.pending &
+                            ThreadEffects::SharedCompletion)) {
+            canExitWorker = node.inWorker;
+            return State{sink, flags & reallocated};
+          }
+          return state;
+        },
+        trackWait ? 0 : bit(SyncKind::ClusterBarrier),
+        [&](Edge edge, unsigned fixed, State &state) {
+          auto &[start, flags] = state;
+          if (fixed & bit(SyncKind::ClusterBarrier)) {
+            start = ordered;
+            flags &= reallocated;
+          }
+          if (start != ordered && cfg.invalidatesIteration(edge, start))
+            flags |= carried;
+          if (cfg.nodes[edge.to].op == allocation)
+            flags |= reallocated;
+        });
+}
+
+} // namespace
+
+SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
+  SmallVector<const BufferRegionFootprint *> peerEntries;
+  bool hasWait = false;
+  for (const auto &node : cfg.nodes) {
+    const auto &shared = node.effects.shared;
+    hasWait |= bool(shared.threads.pending & ThreadEffects::SharedCompletion);
+    for (const auto &access : shared.accesses)
+      if (access.entryCrossCTA)
+        peerEntries.push_back(access.footprint);
+  }
+
+  SmallVector<Demand> demands;
+  for (auto [source, producer] : llvm::enumerate(cfg.nodes)) {
+    if (producer.effects.shared.threads.pending & ThreadEffects::PeerInit)
+      discoverInitDemands(cfg, source, peerEntries, demands);
+    for (const auto &access : producer.effects.shared.accesses) {
+      if (access.exit == SMemAccess::None ||
+          (!access.exitCrossCTA && peerEntries.empty()))
+        continue;
+      // Implicit scratch is synchronous and has no descriptor issuer.
+      discoverReuseDemands(cfg, source, access, hasWait && access.issuer,
+                           demands);
+    }
+  }
+  coalesceDemands(demands);
+
+  // Open helper sites only for conflicts between private operations.
+  // ConSan can then summarize CTA-local scratch helpers at their calls.
+  auto function = [](const Node<OpModel> &node) {
+    return node.op->getParentOfType<FunctionOpInterface>();
+  };
+  auto kernel = function(cfg.nodes.front());
+  DenseSet<FunctionOpInterface> eligible{kernel};
+  for (const auto &d : demands)
+    if (function(cfg.nodes[d.source]) != kernel)
+      eligible.insert(function(cfg.nodes[d.sink]));
+  for (auto &node : cfg.nodes)
+    if (!eligible.contains(function(node)))
+      node.insertionCost = 0;
   return demands;
 }
 

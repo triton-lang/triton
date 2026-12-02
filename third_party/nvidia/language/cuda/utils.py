@@ -162,10 +162,10 @@ def convert_float16_to_fp8e4b15(arg, has_minx2, _semantic=None):
 @core.builtin
 def convert_custom_float8(arg, dst_ty, fp_downcast_rounding, has_minx2, _semantic=None):
     if arg.type.scalar.is_fp8e4b15():
+        if dst_ty.scalar in (core.float4e2m1x2, core.float8e8m0fnu):
+            raise ValueError(f"Cannot cast {arg.type.scalar} to {dst_ty.scalar}")
         upcast_val = convert_fp8e4b15_to_float16(arg, _semantic=_semantic)
-        if dst_ty.scalar.is_fp32():
-            upcast_val = upcast_val.to(core.float32, _semantic=_semantic)
-        return upcast_val
+        return upcast_val.to(dst_ty.scalar, _semantic=_semantic)
 
     assert arg.type.scalar.is_fp16() or arg.type.scalar.is_fp32()
     downcast_val = arg

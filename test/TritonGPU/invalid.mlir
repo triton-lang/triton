@@ -1179,3 +1179,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#cols = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1]]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
+  tt.func @async_copy_cross_cta(%src: tensor<16x16x!tt.ptr<f32>, #rows>, %dst: !ttg.memdesc<16x16xf32, #cols, #ttg.shared_memory, mutable>) {
+    // expected-error @+1 {{source and destination layouts must allow a CTA-local copy}}
+    %token = ttg.async_copy_global_to_local %src, %dst : tensor<16x16x!tt.ptr<f32>, #rows> -> <16x16xf32, #cols, #ttg.shared_memory, mutable>
+    tt.return
+  }
+}
