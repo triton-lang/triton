@@ -814,8 +814,17 @@ public:
       entryPoint.emitError("ConSan entrypoint must have a function body");
       return failure();
     }
+    hasSplitClusterBarriers =
+        entryPoint
+            .walk([&](Operation *op) {
+              return hooks.isSplitClusterBarrierArrive(op) ||
+                             hooks.isSplitClusterBarrierWait(op)
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
+            .wasInterrupted();
     if (failed(validateNonEntryFunctions()) ||
-        failed(validateSplitClusterBarrierWaits()))
+        failed(validateSplitClusterBarriers()))
       return failure();
 
     // Snapshot and modify the input program before ConSan creates helper
@@ -945,7 +954,8 @@ private:
         bool hasControlState =
             isa<ttg::WarpSpecializeOp, ttg::WarpSpecializePartitionsOp,
                 ttng::ClusterBarrierOp>(op) ||
-            hooks.hasUnsummarizableCalleeState(op);
+            hooks.hasUnsummarizableCalleeState(op) ||
+            getImplicitSplitClusterBarrierStages(op).hasBarrier();
         if (!hasUnsupportedAllocation && !hasOpaqueEffects &&
             !hasUnsupportedResource && !hasMemoryState && !hasBarrierState &&
             !hasAsyncState && !hasControlState && isCTALocalScratch(op))
@@ -964,12 +974,30 @@ private:
     return success();
   }
 
-  LogicalResult validateSplitClusterBarrierWaits() {
+  // Split cluster barriers inserted by lowering `op`, tracked only in kernels
+  // that also use explicit ones, where they can disrupt the pairing of the
+  // user's arrive and wait.
+  BarrierStages getImplicitSplitClusterBarrierStages(Operation *op) const {
+    return hasSplitClusterBarriers ? hooks.getSplitClusterBarrierStages(op)
+                                   : BarrierStages{};
+  }
+
+  LogicalResult validateSplitClusterBarriers() {
     auto totalNumWarps =
         module->getAttrOfType<IntegerAttr>("ttg.total-num-warps");
     bool hasWorkerWarps = totalNumWarps && totalNumWarps.getInt() >
                                                ttg::lookupNumWarps(entryPoint);
     WalkResult result = entryPoint.walk([&](Operation *op) {
+      if (hasWorkerWarps &&
+          getImplicitSplitClusterBarrierStages(op).hasBarrier()) {
+        op->emitError("ConSan does not support ")
+            << op->getName()
+            << " in a warp-specialized kernel with split cluster barriers, "
+               "because its lowering emits an arrive at the split cluster "
+               "barrier, and a wait in another region can consume the "
+               "resulting completion instead of the intended one";
+        return WalkResult::interrupt();
+      }
       if (!hooks.isSplitClusterBarrierWait(op))
         return WalkResult::advance();
       auto wsOp = op->getParentOfType<ttg::WarpSpecializeOp>();
@@ -1045,6 +1073,21 @@ private:
       if (hooks.isSplitClusterBarrierWait(op))
         funcBuilder.createClusterBarrierWaitCall(
             b, *auxData.splitClusterBarrierSlot, baseThread, op);
+
+      BarrierStages implicit = getImplicitSplitClusterBarrierStages(op);
+      int numImplicitBarriers = implicit.beforeMemoryEffects +
+                                implicit.betweenMemoryEffects +
+                                implicit.afterMemoryEffects;
+      for (int i = 0; i < numImplicitBarriers; ++i) {
+        std::string cause =
+            ("; the lowering of " + op->getName().getStringRef() +
+             " emits an arrive at the cluster barrier")
+                .str();
+        funcBuilder.createClusterBarrierArriveCall(
+            b, *auxData.splitClusterBarrierSlot, baseThread, op, cause);
+        funcBuilder.createClusterBarrierWaitCall(
+            b, *auxData.splitClusterBarrierSlot, baseThread, op);
+      }
 
       CriticalSectionListener listener;
       b.setListener(&listener);
@@ -1750,6 +1793,7 @@ private:
   tt::FuncOp entryPoint;
   AuxDataMap auxData;
   const ConSanTargetHooks &hooks;
+  bool hasSplitClusterBarriers = false;
 };
 
 } // namespace

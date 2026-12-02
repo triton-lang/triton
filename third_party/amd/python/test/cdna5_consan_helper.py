@@ -1186,6 +1186,16 @@ def cluster_barrier():
     def barrier_layout(cga_layout):
         return ttgl.amd.cdna5.mbarrier.MBarrierLayout([list(b) for b in cga_layout])
 
+    @gluon.constexpr_function
+    def atomic_sem(mode):
+        return {
+            "atomic_in_phase_acq_rel": "acq_rel",
+            "atomic_in_phase_acquire": "acquire",
+            "atomic_in_phase_release": "release",
+            "atomic_after_wait": "acq_rel",
+            "relaxed_atomic_in_phase": "relaxed",
+        }.get(mode, "")
+
     @gluon.jit
     def default_region(bar, MODE: ttgl.constexpr):
         if MODE == "region_arrive":
@@ -1280,6 +1290,18 @@ def cluster_barrier():
             if MODE == "async_wait":
                 ttgl.amd.cdna5.async_copy.wait_group(0)
             ttgl.store(output_ptr + offsets, smem.load(layout))
+        elif atomic_sem(MODE) != "":
+            layout: ttgl.constexpr = blocked_layout(ttgl.num_warps(), CGA_LAYOUT)
+            row = ttgl.arange(0, M, ttgl.SliceLayout(1, layout))
+            col = ttgl.arange(0, N, ttgl.SliceLayout(0, layout))
+            ptrs = output_ptr + row[:, None] * N + col[None, :]
+            ttgl.amd.cdna5.cluster.arrive()
+            if MODE == "atomic_after_wait":
+                ttgl.amd.cdna5.cluster.wait()
+                ttgl.atomic_add(ptrs, 1, sem=atomic_sem(MODE))
+            else:
+                ttgl.atomic_add(ptrs, 1, sem=atomic_sem(MODE))
+                ttgl.amd.cdna5.cluster.wait()
         else:
             bar = ttgl.allocate_shared_memory(ttgl.int64, [1], barrier_layout(BARRIER_CGA_LAYOUT))
             ttgl.amd.cdna5.mbarrier.init(bar, count=128)
@@ -1303,6 +1325,8 @@ def cluster_barrier():
         torch.cuda.synchronize()
         if mode == "async_wait":
             torch.testing.assert_close(output, source, rtol=0, atol=0)
+        elif mode == "atomic_after_wait" or mode == "relaxed_atomic_in_phase":
+            torch.testing.assert_close(output, torch.zeros_like(source), rtol=0, atol=0)
 
 
 def tdm_store_kernel():

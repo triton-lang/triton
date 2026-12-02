@@ -570,6 +570,13 @@ def test_multi_cta_startup(shape):
          ("Accessing buffer with pending access. Pending access type: async_copy_global_to_shared", ), False),
         ("retained_completion", None, False),
         ("retained_unconsumed", ("Cluster barrier completion not consumed by every warp-specialized thread", ), False),
+        *[(f"atomic_in_phase_{sem}",
+           tuple(message + "; the lowering of tt.atomic_rmw emits an arrive at the cluster barrier"
+                 for message in ("CTA arrived at a cluster barrier twice in the same phase",
+                                 "Cluster barrier arrival before waiting on the previous phase")), False)
+          for sem in ("acq_rel", "acquire", "release")],
+        ("atomic_after_wait", None, False),
+        ("relaxed_atomic_in_phase", None, False),
     ] + [(mode, messages, swap) for swap in (False, True) for mode, messages in [
         ("region_arrive", None),
         ("mbarrier_handoff", None),

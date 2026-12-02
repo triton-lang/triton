@@ -1327,7 +1327,8 @@ Value createStatusBit(ImplicitLocOpBuilder &b, Value flag, int mask) {
 
 void FunctionBuilder::createClusterBarrierArriveCall(ImplicitLocOpBuilder &b,
                                                      int barrierIdx, int thread,
-                                                     Operation *insertPoint) {
+                                                     Operation *insertPoint,
+                                                     StringRef cause) {
   assert(!auxData.barrierStates.empty() &&
          "cluster barrier arrival requires barrier state");
   Value lock = auxData.lock.at(insertPoint).value;
@@ -1418,14 +1419,18 @@ void FunctionBuilder::createClusterBarrierArriveCall(ImplicitLocOpBuilder &b,
   using namespace ClusterBarrierBits;
   tti::createAssertInThread(
       b, isStatusClear(b, status, ArriveStatus::duplicate),
-      "CTA arrived at a cluster barrier twice in the same phase");
+      ("CTA arrived at a cluster barrier twice in the same phase" + cause)
+          .str());
   tti::createAssertInThread(
       b, isStatusClear(b, status, ArriveStatus::beforeConsume),
-      "Cluster barrier arrival before waiting on the previous phase");
+      ("Cluster barrier arrival before waiting on the previous phase" + cause)
+          .str());
   tti::createAssertInThread(
       b, isStatusClear(b, status, ArriveStatus::lostPhase),
-      "Cluster barrier completion lost: a thread has not waited on the "
-      "previous phase");
+      ("Cluster barrier completion lost: a thread has not waited on the "
+       "previous phase" +
+       cause)
+          .str());
 }
 
 void FunctionBuilder::createClusterBarrierWaitCall(ImplicitLocOpBuilder &b,

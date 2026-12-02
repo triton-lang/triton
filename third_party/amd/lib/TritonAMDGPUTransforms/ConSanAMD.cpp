@@ -1,6 +1,7 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonInstrument/Transforms/ConSanTargetHooks.h"
@@ -155,6 +156,16 @@ public:
 
   bool isSplitClusterBarrierWait(Operation *op) const override {
     return isa<ttag::ClusterBarrierWaitOp>(op);
+  }
+
+  triton::BarrierStages
+  getSplitClusterBarrierStages(Operation *op) const override {
+    auto atomic = dyn_cast<triton::AtomicOpInterface>(op);
+    if (!atomic || ttg::lookupNumCTAs(op) == 1 ||
+        op->getParentOfType<ttg::ThreadScopeOp>())
+      return {};
+    return triton::getAtomicBarrierStages(
+        atomic.getMemSemantic(), triton::atomicResultHasCTABroadcast(op));
   }
 
   bool hasUnsummarizableCalleeState(Operation *op) const override {

@@ -181,6 +181,11 @@ public:
     return false;
   }
   virtual bool isSplitClusterBarrierWait(Operation *op) const { return false; }
+  // Return where lowering `op` inserts split cluster barrier
+  // arrive/wait pairs: before, between, or after its memory effects.
+  virtual BarrierStages getSplitClusterBarrierStages(Operation *op) const {
+    return {};
+  }
 
   // A call-frame summary cannot represent target-specific synchronization or
   // compiler scratch that crosses CTA boundaries.

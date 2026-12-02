@@ -9,6 +9,9 @@
 // RUN: not triton-opt %t/private-cross-cta-scratch.mlir -allow-unregistered-dialect -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/private-cross-cta-scratch.mlir --check-prefix=CROSS-CTA
 // RUN: not triton-opt %t/amd-cluster-wait-with-worker-warps.mlir -allow-unregistered-dialect -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/amd-cluster-wait-with-worker-warps.mlir --check-prefix=AMD-WORKERS
 // RUN: not triton-opt %t/amd-cluster-wait-with-empty-partition.mlir -allow-unregistered-dialect -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/amd-cluster-wait-with-empty-partition.mlir --check-prefix=AMD-EMPTY-PARTITION
+// RUN: not triton-opt %t/amd-atomic-with-worker-warps.mlir -allow-unregistered-dialect -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/amd-atomic-with-worker-warps.mlir --check-prefix=AMD-ATOMIC-WORKERS
+// RUN: not triton-opt %t/amd-atomic-in-partition.mlir -allow-unregistered-dialect -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/amd-atomic-in-partition.mlir --check-prefix=AMD-ATOMIC-PARTITION
+// RUN: not triton-opt %t/private-amd-ordered-atomic.mlir -allow-unregistered-dialect -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/private-amd-ordered-atomic.mlir --check-prefix=AMD-ATOMIC-CALLEE
 // RUN: not triton-opt %t/missing-target.mlir -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/missing-target.mlir --check-prefix=MISSING-TARGET
 // RUN: not triton-opt %t/unsupported-target.mlir -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/unsupported-target.mlir --check-prefix=UNSUPPORTED-TARGET
 // RUN: not triton-opt %t/thread-capacity.mlir -tritoninstrument-concurrency-sanitizer 2>&1 | FileCheck %t/thread-capacity.mlir --check-prefix=THREAD-CAPACITY
@@ -127,6 +130,24 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   }
 }
 
+//--- private-amd-ordered-atomic.mlir
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0], CGALayout = [[1]]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 1 : i32, ttg.shared = 0 : i32, ttg.target = "hip:gfx1250"} {
+  tt.func private @private_ordered_atomic(%ptrs: tensor<64x!tt.ptr<i32>, #blocked>, %vals: tensor<64xi32, #blocked>) {
+    // AMD-ATOMIC-CALLEE: ConSan cannot summarize tt.atomic_rmw in non-entry function @private_ordered_atomic
+    %old = tt.atomic_rmw add, release, gpu, %ptrs, %vals : (tensor<64x!tt.ptr<i32>, #blocked>, tensor<64xi32, #blocked>) -> tensor<64xi32, #blocked>
+    tt.return
+  }
+
+  tt.func public @entry(%ptrs: tensor<64x!tt.ptr<i32>, #blocked>, %vals: tensor<64xi32, #blocked>) {
+    amdg.cluster_barrier_arrive
+    amdg.cluster_barrier_wait
+    tt.call @private_ordered_atomic(%ptrs, %vals) : (tensor<64x!tt.ptr<i32>, #blocked>, tensor<64xi32, #blocked>) -> ()
+    tt.return
+  }
+}
+
 //--- amd-cluster-wait-with-worker-warps.mlir
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32, ttg.shared = 0 : i32, ttg.target = "hip:gfx1250"} {
@@ -165,6 +186,49 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     partition1() num_warps(4) {
       ttg.warp_return
     } : () -> ()
+    tt.return
+  }
+}
+
+//--- amd-atomic-with-worker-warps.mlir
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[1]]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32, ttg.shared = 0 : i32, ttg.target = "hip:gfx1250"} {
+  tt.func public @atomic_with_worker_warps(%ptrs: tensor<256x!tt.ptr<i32>, #blocked>, %vals: tensor<256xi32, #blocked>) {
+    // AMD-ATOMIC-WORKERS: ConSan does not support tt.atomic_rmw in a warp-specialized kernel with split cluster barriers
+    // AMD-ATOMIC-WORKERS-SAME: because its lowering emits an arrive at the split cluster barrier, and a wait in another region can consume the resulting completion instead of the intended one
+    %old = tt.atomic_rmw add, acq_rel, gpu, %ptrs, %vals : (tensor<256x!tt.ptr<i32>, #blocked>, tensor<256xi32, #blocked>) -> tensor<256xi32, #blocked>
+    ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+    default {
+      amdg.cluster_barrier_wait
+      ttg.warp_yield
+    }
+    partition0() num_warps(4) {
+      amdg.cluster_barrier_arrive
+      amdg.cluster_barrier_wait
+      ttg.warp_return
+    } : () -> ()
+    tt.return
+  }
+}
+
+//--- amd-atomic-in-partition.mlir
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[1]]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32, ttg.shared = 0 : i32, ttg.target = "hip:gfx1250"} {
+  tt.func public @atomic_in_partition(%ptrs: tensor<256x!tt.ptr<i32>, #blocked>, %vals: tensor<256xi32, #blocked>) {
+    ttg.warp_specialize(%ptrs, %vals) attributes {warpGroupStartIds = array<i32: 4>}
+    default {
+      amdg.cluster_barrier_arrive
+      amdg.cluster_barrier_wait
+      ttg.warp_yield
+    }
+    partition0(%arg0: tensor<256x!tt.ptr<i32>, #blocked>, %arg1: tensor<256xi32, #blocked>) num_warps(4) {
+      amdg.cluster_barrier_wait
+      // AMD-ATOMIC-PARTITION: ConSan does not support tt.atomic_rmw in a warp-specialized kernel with split cluster barriers
+      %old = tt.atomic_rmw add, release, gpu, %arg0, %arg1 : (tensor<256x!tt.ptr<i32>, #blocked>, tensor<256xi32, #blocked>) -> tensor<256xi32, #blocked>
+      ttg.warp_return
+    } : (tensor<256x!tt.ptr<i32>, #blocked>, tensor<256xi32, #blocked>) -> ()
     tt.return
   }
 }

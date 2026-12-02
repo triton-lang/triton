@@ -122,9 +122,10 @@ public:
   // barrier. The last arrival completes the phase and records a pending
   // completion for base thread 0 of every CTA. For CTAs executing a
   // warp_specialize op, it also records one for each worker partition's base
-  // thread.
+  // thread. `cause` is appended to the failure messages.
   void createClusterBarrierArriveCall(ImplicitLocOpBuilder &b, int barrierIdx,
-                                      int thread, Operation *insertPoint);
+                                      int thread, Operation *insertPoint,
+                                      StringRef cause = {});
   // clusterBarrierWait: poll until the base thread consumes a pending
   // completion of a split cluster barrier or a deadlock is reported.
   void createClusterBarrierWaitCall(ImplicitLocOpBuilder &b, int barrierIdx,

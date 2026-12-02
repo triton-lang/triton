@@ -1388,6 +1388,94 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 
 // -----
 
+// Check that ConSan emits one arrive/wait pair before the atomic for each
+// implicit cluster barrier introduced by its lowering: one for release, one
+// for acquire (two for acq_rel), and one for a result shared across CTAs,
+// which replaces the acquire-side barrier. Cover buffer atomics, plus a
+// relaxed atomic that needs no cluster barrier.
+#atomic_split = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[1]]}>
+#atomic_replicated = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[0]]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 0 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 4 : i32} {
+  // CHECK-LABEL: @amd_cluster_barrier_atomic_stages
+  // CHECK: llvm.fence syncscope("cluster") acquire
+  // CHECK: amdg.cluster_barrier_wait
+  // CHECK-COUNT-4: tt.call @__triton_consan_cluster_barrier_
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.atomic_rmw add, acq_rel
+  // CHECK-COUNT-2: tt.call @__triton_consan_cluster_barrier_
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.atomic_rmw add, acquire
+  // CHECK-COUNT-2: tt.call @__triton_consan_cluster_barrier_
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.atomic_rmw add, release
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.atomic_rmw add, relaxed, gpu, %{{.*}} : (tensor<256x
+  // CHECK-COUNT-2: tt.call @__triton_consan_cluster_barrier_
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.atomic_rmw add, relaxed, gpu, %{{.*}} : (tensor<128x
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.call @__triton_consan_cluster_barrier_arrive
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tti.experimental_assert_uniform %{{.*}}, "CTA arrived at a cluster barrier twice in the same phase; the lowering of amdg.buffer_atomic_rmw emits an arrive at the cluster barrier"
+  // CHECK: tti.experimental_assert_uniform %{{.*}}, "Cluster barrier arrival before waiting on the previous phase; the lowering of amdg.buffer_atomic_rmw emits an arrive at the cluster barrier"
+  // CHECK: tti.experimental_assert_uniform %{{.*}}, "Cluster barrier completion lost: a thread has not waited on the previous phase; the lowering of amdg.buffer_atomic_rmw emits an arrive at the cluster barrier"
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.call @__triton_consan_cluster_barrier_wait
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.call @__triton_consan_cluster_barrier_arrive
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.call @__triton_consan_cluster_barrier_wait
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: amdg.buffer_atomic_rmw add, acq_rel
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.return
+  tt.func public @amd_cluster_barrier_atomic_stages(
+      %ptrs: tensor<256x!tt.ptr<i32>, #atomic_split>,
+      %vals: tensor<256xi32, #atomic_split>,
+      %shared_ptrs: tensor<128x!tt.ptr<i32>, #atomic_replicated>,
+      %shared_vals: tensor<128xi32, #atomic_replicated>,
+      %base: !tt.ptr<i32>, %offsets: tensor<256xi32, #atomic_split>) {
+    amdg.cluster_barrier_arrive
+    amdg.cluster_barrier_wait
+    %0 = tt.atomic_rmw add, acq_rel, gpu, %ptrs, %vals : (tensor<256x!tt.ptr<i32>, #atomic_split>, tensor<256xi32, #atomic_split>) -> tensor<256xi32, #atomic_split>
+    %1 = tt.atomic_rmw add, acquire, gpu, %ptrs, %vals : (tensor<256x!tt.ptr<i32>, #atomic_split>, tensor<256xi32, #atomic_split>) -> tensor<256xi32, #atomic_split>
+    %2 = tt.atomic_rmw add, release, gpu, %ptrs, %vals : (tensor<256x!tt.ptr<i32>, #atomic_split>, tensor<256xi32, #atomic_split>) -> tensor<256xi32, #atomic_split>
+    %3 = tt.atomic_rmw add, relaxed, gpu, %ptrs, %vals : (tensor<256x!tt.ptr<i32>, #atomic_split>, tensor<256xi32, #atomic_split>) -> tensor<256xi32, #atomic_split>
+    %4 = tt.atomic_rmw add, relaxed, gpu, %shared_ptrs, %shared_vals : (tensor<128x!tt.ptr<i32>, #atomic_replicated>, tensor<128xi32, #atomic_replicated>) -> tensor<128xi32, #atomic_replicated>
+    tt.store %shared_ptrs, %4 : tensor<128x!tt.ptr<i32>, #atomic_replicated>
+    %5 = amdg.buffer_atomic_rmw add, acq_rel, gpu, %vals, %base[%offsets] : !tt.ptr<i32> -> tensor<256xi32, #atomic_split>
+    tt.return
+  }
+}
+
+// -----
+
+// Check that ConSan emits no arrive/wait calls for the atomic's implicit
+// cluster barriers when the kernel has no explicit split cluster barriers.
+#ws_atomic_blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[1]]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 0 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
+  // CHECK-LABEL: @amd_warp_specialized_atomic_without_split_barrier
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.atomic_rmw add, acq_rel
+  // CHECK-NOT: @__triton_consan_cluster_barrier_
+  // CHECK: tt.return
+  tt.func public @amd_warp_specialized_atomic_without_split_barrier(
+      %ptrs: tensor<256x!tt.ptr<i32>, #ws_atomic_blocked>,
+      %vals: tensor<256xi32, #ws_atomic_blocked>) {
+    %0 = tt.atomic_rmw add, acq_rel, gpu, %ptrs, %vals : (tensor<256x!tt.ptr<i32>, #ws_atomic_blocked>, tensor<256xi32, #ws_atomic_blocked>) -> tensor<256xi32, #ws_atomic_blocked>
+    ttg.warp_specialize() attributes {actualRegisters = array<i32: 32, 32>, allocation.offset = 0 : i32, requestedRegisters = array<i32: 32>, warpGroupStartIds = array<i32: 4>}
+    default {
+      ttg.warp_yield
+    }
+    partition0() num_warps(4) {
+      ttg.warp_return
+    } : () -> ()
+    tt.return
+  }
+}
+
+// -----
+
 #lifetime_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #lifetime_smem = #ttg.shared_memory
 #lifetime_blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
