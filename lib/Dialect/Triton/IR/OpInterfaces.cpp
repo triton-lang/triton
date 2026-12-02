@@ -60,7 +60,9 @@ LogicalResult verifyDotOpInterface(Operation *op) {
   if (aShape.size() != bShape.size() || aShape.size() != cShape.size())
     return dotOp->emitOpError("expected all operands to have the same rank");
 
-  // Check for valid A, B input shapes for dot
+  // A's last dimension and B's second-to-last must have the same logical K.
+  // Counting stored matrix values, dense dots require aK == bK. Sparse A stores
+  // half the values, so sparse dots require 2 * aK == bK.
   if (!dotOp.verifyDims())
     return dotOp->emitOpError("incompatible reduction dimensions");
 
