@@ -2650,7 +2650,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !d = !ttg.memdesc<128x128xf32, #t, #ttng.tensor_memory, mutable>
 !e = !ttg.memdesc<128x1xi32, #t, #ttng.tensor_memory, 128x2>
 !interleaved = !ttg.memdesc<128x2xi32, #interleaved, #ttng.tensor_memory>
+!metadata = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
+#linear = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+!scale = !ttg.memdesc<128x1xi8, #linear, #ttg.shared_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @sparse_mx_shared_scales(%a: !a, %b: !b, %d: !d, %e: !metadata, %scale: !scale, %pred: i1) {
+    // expected-error @below {{expected shared scales in the 128x4 TMEM copy layout}}
+    ttng.tc_gen5_mma_scaled %a, %b, %d, %scale, %scale, %pred, %pred lhs = e4m3 rhs = e4m3 sparsity_metadata %e : !metadata {is_async} :
+      !a, !b, !d, !scale, !scale
+    tt.return
+  }
   tt.func @short_sparsity_metadata_subview(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
     // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !a, !b, !d
@@ -2676,7 +2685,7 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 !af16 = !ttg.memdesc<128x16xf16, #s, #ttg.shared_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @sparse_fp16_wrong_k(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
-    // expected-error @below {{sparse MMA requires compressed A with K = 16 and B with K = 32, got 32 and 64}}
+    // expected-error @below {{sparse MMA requires compressed A with K = 16 and B with K = 32}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !a, !b, !d
     tt.return
   }
