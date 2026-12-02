@@ -351,6 +351,54 @@ getGfx12CachePolicy(std::optional<Attribute> cachePolicy) {
   return policy;
 }
 
+ttng::TCGen5MMAOp createMMA(GluonOpBuilder &self, Value a, Value b, Value acc,
+                            Value useAcc, Value pred,
+                            std::vector<Value> &mbarriers,
+                            std::vector<Value> &mbarrier_preds, bool two_ctas,
+                            bool multicast,
+                            std::optional<tt::ScaleDotElemType> aType,
+                            std::optional<tt::ScaleDotElemType> bType) {
+  Value accDep;
+  auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
+  return self.create<ttng::TCGen5MMAOp>(
+      tokType, a, b, acc, accDep, useAcc, pred, two_ctas, multicast, mbarriers,
+      mbarrier_preds,
+      /*isAsync=*/true, /*isUnsigned=*/false,
+      aType ? tt::ScaleDotElemTypeAttr::get(self.getContext(), *aType)
+            : tt::ScaleDotElemTypeAttr{},
+      bType ? tt::ScaleDotElemTypeAttr::get(self.getContext(), *bType)
+            : tt::ScaleDotElemTypeAttr{});
+}
+
+ttng::TCGen5MMAScaledOp createScaledMMA(
+    GluonOpBuilder &self, Value a, Value b, Value acc, Value aScale,
+    Value bScale, tt::ScaleDotElemType aType, tt::ScaleDotElemType bType,
+    Value useAcc, Value pred, std::vector<Value> &mbarriers,
+    std::vector<Value> &mbarrier_preds, bool two_ctas, bool multicast) {
+  Value accDep;
+  auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
+  return self.create<ttng::TCGen5MMAScaledOp>(
+      tokType, a, b, acc, accDep, aScale, bScale, aType, bType, useAcc, pred,
+      mbarriers, mbarrier_preds, two_ctas,
+      /*isAsync=*/true, multicast);
+}
+
+template <typename Op, typename... Args>
+auto denseMMA(Op (*create)(GluonOpBuilder &, Args...)) {
+  return [create](GluonOpBuilder &self, Args... args) {
+    return create(self, args...)->getResult(0);
+  };
+}
+
+template <typename Op, typename... Args>
+auto sparseMMA(Op (*create)(GluonOpBuilder &, Args...)) {
+  return [create](GluonOpBuilder &self, Args... args, Value metadata) {
+    auto mma = create(self, args...);
+    mma.getSparsityMetadataMutable().assign(metadata);
+    return mma->getResult(0);
+  };
+}
+
 } // namespace
 
 void init_gluon_ir(py::module_ &m) {
@@ -1137,55 +1185,18 @@ void init_gluon_ir(py::module_ &m) {
            [](GluonOpBuilder &self, Value clcResult, int dim) -> Value {
              return self.create<ttng::CLCGetProgramIdOp>(clcResult, dim);
            })
-      .def(
-          "create_tcgen05_mma",
-          [](GluonOpBuilder &self, Value a, Value b, Value acc, Value useAcc,
-             Value pred, std::vector<Value> &mbarriers,
-             std::vector<Value> &mbarrier_preds, bool two_ctas, bool multicast,
-             std::optional<tt::ScaleDotElemType> aType,
-             std::optional<tt::ScaleDotElemType> bType,
-             std::optional<Value> sparsityMetadata) {
-            Value accDep;
-            auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
-            auto mma = self.create<ttng::TCGen5MMAOp>(
-                tokType, a, b, acc, accDep, useAcc, pred, two_ctas, multicast,
-                mbarriers, mbarrier_preds,
-                /*isAsync=*/true, /*isUnsigned=*/false,
-                aType ? tt::ScaleDotElemTypeAttr::get(self.getContext(), *aType)
-                      : tt::ScaleDotElemTypeAttr{},
-                bType ? tt::ScaleDotElemTypeAttr::get(self.getContext(), *bType)
-                      : tt::ScaleDotElemTypeAttr{});
-            if (sparsityMetadata)
-              mma.getSparsityMetadataMutable().assign(*sparsityMetadata);
-            return mma->getResult(0);
-          },
-          py::arg("a"), py::arg("b"), py::arg("acc"), py::arg("useAcc"),
-          py::arg("pred"), py::arg("mbarriers"), py::arg("mbarrier_preds"),
-          py::arg("two_ctas"), py::arg("multicast"), py::arg("a_type").none(),
-          py::arg("b_type").none(), py::arg("sparsity_metadata") = py::none())
-      .def(
-          "create_tcgen05_mma_scaled",
-          [](GluonOpBuilder &self, Value a, Value b, Value acc, Value aScale,
-             Value bScale, tt::ScaleDotElemType aType,
-             tt::ScaleDotElemType bType, Value useAcc, Value pred,
-             std::vector<Value> &mbarriers, std::vector<Value> &mbarrier_preds,
-             bool two_ctas, bool multicast,
-             std::optional<Value> sparsityMetadata) {
-            Value accDep;
-            auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
-            auto mma = self.create<ttng::TCGen5MMAScaledOp>(
-                tokType, a, b, acc, accDep, aScale, bScale, aType, bType,
-                useAcc, pred, mbarriers, mbarrier_preds, two_ctas,
-                /*isAsync=*/true, multicast);
-            if (sparsityMetadata)
-              mma.getSparsityMetadataMutable().assign(*sparsityMetadata);
-            return mma->getResult(0);
-          },
-          py::arg("a"), py::arg("b"), py::arg("acc"), py::arg("a_scale"),
-          py::arg("b_scale"), py::arg("a_type"), py::arg("b_type"),
-          py::arg("useAcc"), py::arg("pred"), py::arg("mbarriers"),
-          py::arg("mbarrier_preds"), py::arg("two_ctas"), py::arg("multicast"),
-          py::arg("sparsity_metadata") = py::none())
+      .def("create_tcgen05_mma", denseMMA(createMMA), py::arg("a"),
+           py::arg("b"), py::arg("acc"), py::arg("useAcc"), py::arg("pred"),
+           py::arg("mbarriers"), py::arg("mbarrier_preds"), py::arg("two_ctas"),
+           py::arg("multicast"), py::arg("a_type").none(),
+           py::arg("b_type").none())
+      .def("create_tcgen05_sparse_mma", sparseMMA(createMMA), py::arg("a"),
+           py::arg("b"), py::arg("acc"), py::arg("useAcc"), py::arg("pred"),
+           py::arg("mbarriers"), py::arg("mbarrier_preds"), py::arg("two_ctas"),
+           py::arg("multicast"), py::arg("a_type").none(),
+           py::arg("b_type").none(), py::arg("sparsity_metadata"))
+      .def("create_tcgen05_mma_scaled", denseMMA(createScaledMMA))
+      .def("create_tcgen05_sparse_mma_scaled", sparseMMA(createScaledMMA))
       .def("create_tcgen05_commit",
            [](GluonOpBuilder &self, Value &barrier, Value &pred,
               std::vector<Value> &descs, bool earlyARelease) {

@@ -668,9 +668,12 @@ def _tcgen05_mma(a, b, acc, sparsity_metadata, use_acc, pred, multicast, mbarrie
     lhs_type = _semantic._str_to_fp_type(lhs_format) if lhs_format is not None else None
     rhs_type = _semantic._str_to_fp_type(rhs_format) if rhs_format is not None else None
     builder = _semantic.builder
-    mma = builder.create_tcgen05_mma(a.handle, b.handle, acc.handle, use_acc.handle, pred.handle, mbarriers,
-                                     mbarrier_preds, acc.layout.two_ctas, multicast, lhs_type, rhs_type,
-                                     sparsity_metadata)
+    args = (a.handle, b.handle, acc.handle, use_acc.handle, pred.handle, mbarriers, mbarrier_preds, acc.layout.two_ctas,
+            multicast, lhs_type, rhs_type)
+    if sparsity_metadata is None:
+        mma = builder.create_tcgen05_mma(*args)
+    else:
+        mma = builder.create_tcgen05_sparse_mma(*args, sparsity_metadata)
     _tag_probability_operands(builder, mma, a_type, b_type)
 
 
@@ -752,9 +755,12 @@ def _tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, sparsity_me
     rhs_type = _semantic._str_to_fp_type(rhs_format)
     multicast = _unwrap_if_constexpr(multicast)
     builder = _semantic.builder
-    mma = builder.create_tcgen05_mma_scaled(a.handle, b.handle, acc.handle, a_scale.handle, b_scale.handle, lhs_type,
-                                            rhs_type, use_acc.handle, pred.handle, mbarriers, mbarrier_preds,
-                                            acc.layout.two_ctas, multicast, sparsity_metadata)
+    args = (a.handle, b.handle, acc.handle, a_scale.handle, b_scale.handle, lhs_type, rhs_type, use_acc.handle,
+            pred.handle, mbarriers, mbarrier_preds, acc.layout.two_ctas, multicast)
+    if sparsity_metadata is None:
+        mma = builder.create_tcgen05_mma_scaled(*args)
+    else:
+        mma = builder.create_tcgen05_sparse_mma_scaled(*args, sparsity_metadata)
     _tag_probability_operands(builder, mma, a_type, b_type)
 
 
