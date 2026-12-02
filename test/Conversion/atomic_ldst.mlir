@@ -473,6 +473,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // -----
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!mbarrier = !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // THREAD-REGIONS-LABEL: @thread_regions_scalar_chain(
   // THREAD-REGIONS: %[[LEADER:.*]] = ttg.thread_predicate <31, 3>
@@ -559,6 +561,34 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // THREAD-REGIONS-NEXT: tt.return
   tt.func @thread_regions_acquire_without_value(%ptr: !tt.ptr<i32>) {
     %value = tt.atomic_load acquire, gpu, %ptr : (!tt.ptr<i32>) -> i32
+    tt.return
+  }
+
+  // The wait keeps all participants of the original conditional, between the
+  // two stores that can each run on one thread.
+  // THREAD-REGIONS-LABEL: @thread_regions_wait_barrier(
+  // THREAD-REGIONS-SAME: %[[BAR:arg[0-9]+]]: !ttg.memdesc<
+  // THREAD-REGIONS-SAME: %[[PHASE:arg[0-9]+]]: i32, %[[ENABLED:arg[0-9]+]]: i1
+  // THREAD-REGIONS-NEXT: scf.if %[[ENABLED]] {
+  // THREAD-REGIONS-NEXT: %[[FIRST:.*]] = ttg.thread_predicate <31, 3>
+  // THREAD-REGIONS-NEXT: scf.if %[[FIRST]] {
+  // THREAD-REGIONS-NEXT: ttg.thread_scope
+  // THREAD-REGIONS-NEXT: tt.store
+  // THREAD-REGIONS-NEXT: ttg.thread_yield
+  // THREAD-REGIONS-NEXT: }
+  // THREAD-REGIONS-NEXT: }
+  // THREAD-REGIONS-NEXT: ttng.wait_barrier %[[BAR]], %[[PHASE]] :
+  // THREAD-REGIONS-NEXT: %[[SECOND:.*]] = ttg.thread_predicate <31, 3>
+  // THREAD-REGIONS-NEXT: scf.if %[[SECOND]] {
+  // THREAD-REGIONS-NEXT: ttg.thread_scope
+  // THREAD-REGIONS-NEXT: tt.store
+  tt.func private @thread_regions_wait_barrier(
+      %before: !tt.ptr<i32>, %after: !tt.ptr<i32>, %bar: !mbarrier, %phase: i32, %enabled: i1) {
+    scf.if %enabled {
+      tt.store %before, %phase : !tt.ptr<i32>
+      ttng.wait_barrier %bar, %phase : !mbarrier
+      tt.store %after, %phase : !tt.ptr<i32>
+    }
     tt.return
   }
 
