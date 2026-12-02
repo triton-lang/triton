@@ -9,7 +9,7 @@
 #shared_fp8 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
 #shared_padded_b = #ttg.shared_linear<{offset = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0], [0, 0], [0, 0], [16, 0], [32, 0]]}, alignment = 16>
 #shared_padded_b32 = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [128, 0]]}, alignment = 16>
-#shared_scales = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 8}>
+#shared_scales = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0]]}, alignment = 128>
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #blocked_broadcast_warps = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 2], order = [0, 1]}>
@@ -679,11 +679,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
-  // Shared scale arguments have unknown addresses, but cannot alias TMEM.
-  // CHECK-LABEL: @st_then_mma_scaled_shared_scales
+  // MMA lowering copies shared scales into TMEM disjoint from the store.
+  // CHECK-LABEL: @st_then_mma_scaled_disjoint_scales
   // CHECK: ttng.tmem_store
   // CHECK-NEXT: ttng.tc_gen5_mma_scaled
-  tt.func @st_then_mma_scaled_shared_scales(
+  tt.func @st_then_mma_scaled_disjoint_scales(
       %data: tensor<128x128xf32, #blocked>,
       %a: !ttg.memdesc<128x128xf8E5M2, #shared_fp8, #ttg.shared_memory>,
       %b: !ttg.memdesc<128x128xf8E5M2, #shared_fp8, #ttg.shared_memory>,
@@ -693,13 +693,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %true = arith.constant true
     %d = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
     %other = ttng.tmem_alloc {tensor_memory_col_offset = 128 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
+    %sa = ttng.tmem_alloc {tensor_memory_col_offset = 256 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x4xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+    %sb = ttng.tmem_alloc {tensor_memory_col_offset = 260 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x4xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+    ttng.tmem_copy %a_scale, %sa : !ttg.memdesc<128x4xi8, #shared_scales, #ttg.shared_memory>, !ttg.memdesc<128x4xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+    ttng.tmem_copy %b_scale, %sb : !ttg.memdesc<128x4xi8, #shared_scales, #ttg.shared_memory>, !ttg.memdesc<128x4xi8, #tmem_scales, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %other, %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
-    ttng.tc_gen5_mma_scaled %a, %b, %d, %a_scale, %b_scale, %false, %true lhs = e5m2 rhs = e5m2 :
+    ttng.tc_gen5_mma_scaled %a, %b, %d, %sa, %sb, %false, %true lhs = e5m2 rhs = e5m2 {is_async} :
       !ttg.memdesc<128x128xf8E5M2, #shared_fp8, #ttg.shared_memory>,
       !ttg.memdesc<128x128xf8E5M2, #shared_fp8, #ttg.shared_memory>,
       !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>,
-      !ttg.memdesc<128x4xi8, #shared_scales, #ttg.shared_memory>,
-      !ttg.memdesc<128x4xi8, #shared_scales, #ttg.shared_memory>
+      !ttg.memdesc<128x4xi8, #tmem_scales, #ttng.tensor_memory, mutable>,
+      !ttg.memdesc<128x4xi8, #tmem_scales, #ttng.tensor_memory, mutable>
     tt.return
   }
 
