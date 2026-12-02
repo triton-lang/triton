@@ -2380,6 +2380,58 @@ def dot_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, acc=None,
                                 rhs_k_pack, out_dtype)
 
 
+@builtin
+def dot_sparse(input, other, sparsity_metadata, acc=None, out_dtype=None, _semantic=None):
+    """Multiply a 2:4 compressed left operand by a dense right operand on Blackwell.
+
+    :param input: Compressed left operand of shape [128, K // 2].
+    :param other: Dense right operand of shape [K, N] with the same dtype.
+    :param acc: Optional accumulator of shape [128, N].
+    :param out_dtype: Output and accumulator dtype. Defaults to the accumulator dtype or float32.
+    :param sparsity_metadata: Selectors packed in Blackwell's native layout, of shape :code:`[128, K // 32]`.
+        On Blackwell SM100 and SM103, pass compressed input [128, K // 2] and dense other [K, N].
+        K is 32 for FP16/BF16 or 64 for FP8. N is a power of two from 16 to 256.
+        For each group of four, store the two selected values in increasing position order.
+        Bits 0–1 and 2–3 of each four-bit selector give the positions of the first and second stored values.
+        Pack selectors in increasing K order, starting at the least significant bits.
+        For FP8, each word holds eight selectors from one row.
+        For FP16 and BF16, pair each of the first eight rows in a group of 16 with the row eight below it.
+        For example, word 0 holds the first four selectors of row 0 in its low 16 bits and the first four
+        of row 8 in its high 16 bits. Word 8 holds their last four selectors in the same order.
+    :type sparsity_metadata: 2D tensor of scalar-type in {:code:`int32`, :code:`uint32`}
+    """
+    return _semantic.dot_sparse(input, other, sparsity_metadata, _unwrap_if_constexpr(acc),
+                                _unwrap_if_constexpr(out_dtype))
+
+
+@builtin
+def dot_sparse_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, sparsity_metadata, acc=None,
+                      _semantic=None):
+    """Multiply a compressed left operand by a dense right operand with block scales on Blackwell.
+
+    NVFP4 × NVFP4 uses K=128 and 4:8 sparsity. Select two adjacent pairs out of four.
+    Pass four E4M3 scales per row of A and per column of B, one per 32 logical K values.
+
+    MXFP4 × MXFP8, MXFP8 × MXFP4 and MXFP8 × MXFP8 use K=64 and 2:4 sparsity.
+    Select two values out of four. Pass one E8M0 scale (uint8 or float8e8m0fnu) for
+    all 32 stored values in each row of A and one for all 64 values in each column of B.
+
+    :param lhs: Compressed [128, K // 2] values. Pack two E2M1 values per byte along K, low nibble first.
+    :param lhs_scale: Scales of shape [128, 4] for NVFP4 or [128, 1] for MX.
+    :param lhs_format: Left format, one of :code:`"e2m1"`, :code:`"e4m3"`, :code:`"e5m2"`.
+    :param rhs: Dense [K, N] values, with the same packing rule for E2M1.
+    :param rhs_scale: Scales of shape [N, 4] for NVFP4 or [N, 1] for MX.
+    :param rhs_format: Right format, with the same choices as :code:`lhs_format`.
+    :param sparsity_metadata: [128, 2] int32 or uint32 selectors in Blackwell SM100/SM103 layout.
+        Each nibble holds the two selected indices in increasing order, low index first.
+        Pack eight nibbles per word, least significant first.
+    :param acc: Optional float32 accumulator of shape [128, N].
+    """
+    return _semantic.dot_sparse_scaled(lhs, _unwrap_if_constexpr(lhs_scale), _unwrap_if_constexpr(lhs_format), rhs,
+                                       _unwrap_if_constexpr(rhs_scale), _unwrap_if_constexpr(rhs_format),
+                                       sparsity_metadata, _unwrap_if_constexpr(acc))
+
+
 # -----------------------
 # Non-Atomic Memory Operations
 # -----------------------

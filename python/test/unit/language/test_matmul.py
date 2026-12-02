@@ -1903,3 +1903,164 @@ def test_warp_specialized_matmul_auxiliary_output(device, fresh_compilation_knob
     assert "ttg.warp_specialize" in compiled.asm["ttgir"]
     torch.testing.assert_close(c, a @ b, atol=0.01, rtol=0.01)
     torch.testing.assert_close(y, x.float().reshape(128, 16, 64).sum(1), atol=0.001, rtol=0.001)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+                    reason="requires sparse MMA on SM100 or SM103")
+@pytest.mark.parametrize("dtype,out_dtype,tiles", [
+    (torch.float16, torch.float16, 4),
+    (torch.bfloat16, torch.float32, 1),
+    (torch.float8_e4m3fn, torch.float32, 4),
+    (torch.float8_e5m2, torch.float16, 1),
+])
+def test_dot_sparse(dtype, out_dtype, tiles, device):
+
+    @triton.jit
+    def kernel(A, B, E, D, tiles, K: tl.constexpr, SINGLE: tl.constexpr):
+        m = tl.arange(0, 128)
+        n = tl.arange(0, 32)
+        ak = tl.arange(0, K // 2)
+        bk = tl.arange(0, K)
+        ek = tl.arange(0, K // 32)
+        acc = tl.full((128, 32), 7., D.dtype.element_ty)
+        for i in range(tiles):
+            a = tl.load(A + (i * 128 + m[:, None]) * (K // 2) + ak[None, :])
+            b = tl.load(B + (i * K + bk[:, None]) * 32 + n[None, :])
+            e = tl.load(E + (i * 128 + m[:, None]) * (K // 32) + ek[None, :])
+            if SINGLE:
+                acc = tl.dot_sparse(a, b, e, out_dtype=tl.float16 if D.dtype.element_ty == tl.float16 else None)
+            else:
+                acc = tl.dot_sparse(a, b, e, acc)
+        tl.static_assert(acc.dtype == D.dtype.element_ty)
+        tl.store(D + m[:, None] * 32 + n[None, :], acc)
+
+    k = 32 if dtype in (torch.float16, torch.bfloat16) else 64
+    # Alternate selectors across pipeline stages. Even tiles select the ones in B,
+    # odd tiles select the zeros. A identifies the tile that supplied the values.
+    a = torch.arange(1, tiles + 1, device=device)[:, None, None].expand(tiles, 128, k // 2).contiguous().to(dtype)
+    pattern = torch.tensor([1, 1, 0, 0], device=device).repeat(tiles, k // 4)
+    b = pattern[:, :, None].expand(-1, -1, 32).contiguous().to(dtype)
+    words = torch.tensor([0x44444444, 0xEEEEEEEE], device=device).int().repeat(tiles)[:tiles]
+    words = words[:, None, None].expand(tiles, 128, k // 32).contiguous()
+    out = torch.empty((128, 32), dtype=out_dtype, device=device)
+    compiled = kernel[(1, )](a, b, words, out, tiles, k, tiles == 1)
+    if is_compile_warmup():
+        return
+    expected = (k // 2) * sum(range(1, tiles + 1, 2))
+    assert torch.all(out == (expected if tiles == 1 else expected + 7))
+    assert "tcgen05.mma.sp." in compiled.asm["ptx"]
+
+
+def _scaled_sparse_selectors(tiles, device):
+    choices = torch.tensor([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]], device=device)
+    pairs = choices[torch.randint(6, (tiles, 128, 16), device=device)]
+    selectors = pairs[..., 0] | (pairs[..., 1] << 2)
+    words = (selectors.reshape(tiles, 128, 2, 8) << (4 * torch.arange(8, device=device))).sum(-1)
+    return pairs, words.int()
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+                    reason="requires sparse MMA on SM100 or SM103")
+@pytest.mark.parametrize("n,tiles,swizzled", [(16, 1, False), (128, 4, False), (256, 1, False), (128, 4, True)])
+def test_dot_sparse_scaled_nvfp4(n, tiles, swizzled, device):
+
+    @triton.jit
+    def load_scales(S, i, ROWS: tl.constexpr, SWIZZLED: tl.constexpr):
+        if SWIZZLED:
+            offsets = tl.arange(0, ROWS // 128)[:, None] * 512 + tl.arange(0, 512)[None, :]
+            packed = tl.load(S + i * ROWS * 4 + offsets)
+            return packed.reshape(ROWS // 128, 1, 32, 4, 4).trans(0, 3, 2, 1, 4).reshape(ROWS, 4)
+        else:
+            row = i * ROWS + tl.arange(0, ROWS)
+            return tl.load(S + row[:, None] * 4 + tl.arange(0, 4)[None, :])
+
+    @triton.jit
+    def kernel(A, B, E, SA, SB, D, tiles, N: tl.constexpr, SWIZZLED: tl.constexpr):
+        m = tl.arange(0, 128)
+        n = tl.arange(0, N)
+        acc = tl.full((128, N), 7., tl.float32)
+        for i in range(tiles):
+            row = i * 128 + m
+            col = i * N + n
+            a = tl.load(A + row[:, None] * 32 + tl.arange(0, 32)[None, :])
+            b = tl.load(B + col[:, None] * 64 + tl.arange(0, 64)[None, :])
+            e = tl.load(E + row[:, None] * 2 + tl.arange(0, 2)[None, :])
+            sa = load_scales(SA, i, 128, SWIZZLED)
+            sb = load_scales(SB, i, N, SWIZZLED)
+            acc = tl.dot_sparse_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", e, acc)
+        tl.store(D + m[:, None] * N + n[None, :], acc)
+
+    # Each selector picks two pairs of adjacent values out of four pairs.
+    pairs, words = _scaled_sparse_selectors(tiles, device)
+    # E2M1 encodings 0..3 represent 0, 0.5, 1, 1.5.
+    a = torch.randint(4, (tiles, 128, 64), device=device)
+    b = torch.randint(4, (tiles, n, 128), device=device)
+    sa, sb = [torch.randint(1, 5, (tiles, rows, 4), device=device).to(torch.float8_e4m3fn) for rows in (128, n)]
+
+    def pack(x):
+        return (x[..., ::2] | (x[..., 1::2] << 4)).byte()
+
+    def pack_scales(x):
+        if swizzled:
+            return x.reshape(tiles, -1, 4, 32, 4).transpose(2, 3).contiguous()
+        return x
+
+    out = torch.empty((128, n), device=device)
+    compiled = kernel[(1, )](pack(a), pack(b), words, pack_scales(sa), pack_scales(sb), out, tiles, n, swizzled)
+    if is_compile_warmup():
+        return
+    pos = (2 * pairs[..., None] + torch.arange(2, device=device)).flatten(-2)
+    dense = torch.zeros(tiles, 128, 16, 8, device=device).scatter_(-1, pos, a.reshape(tiles, 128, 16, 4).float() * 0.5)
+    lhs = dense.reshape(tiles, 128, 128) * sa.float().repeat_interleave(32, -1)
+    rhs = b.float() * 0.5 * sb.float().repeat_interleave(32, -1)
+    torch.testing.assert_close(out, 7 + (lhs @ rhs.transpose(1, 2)).sum(0), rtol=0, atol=0)
+    assert "tcgen05.mma.sp.cta_group::1.kind::mxf4nvf4" in compiled.asm["ptx"]
+    if swizzled:
+        assert "tcgen05.cp" in compiled.asm["ptx"]
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
+                    reason="requires sparse MMA on SM100 or SM103")
+@pytest.mark.parametrize("a_fmt,b_fmt", [("e2m1", "e4m3"), ("e5m2", "e2m1"), ("e4m3", "e5m2")])
+def test_dot_sparse_scaled_mx(a_fmt, b_fmt, device):
+
+    @triton.jit
+    def kernel(A, B, E, SA, SB, D, tiles, AF: tl.constexpr, BF: tl.constexpr):
+        AK: tl.constexpr = 16 if AF == "e2m1" else 32
+        BK: tl.constexpr = 32 if BF == "e2m1" else 64
+        m = tl.arange(0, 128)
+        n = tl.arange(0, 32)
+        acc = tl.full((128, 32), 7., tl.float32)
+        for i in range(tiles):
+            row = i * 128 + m
+            col = i * 32 + n
+            a = tl.load(A + row[:, None] * AK + tl.arange(0, AK)[None, :])
+            b = tl.load(B + col[:, None] * BK + tl.arange(0, BK)[None, :])
+            e = tl.load(E + row[:, None] * 2 + tl.arange(0, 2)[None, :])
+            sa = tl.load(SA + row[:, None])
+            sb = tl.load(SB + col[:, None])
+            acc = tl.dot_sparse_scaled(a, sa, AF, tl.trans(b), sb, BF, e, acc)
+        tl.store(D + m[:, None] * 32 + n[None, :], acc)
+
+    def values(shape, fmt):
+        if fmt == "e2m1":
+            # E2M1 codes 0..3 are 0, 0.5, 1, 1.5.
+            x = torch.randint(4, shape, device=device)
+            return (x[..., ::2] | (x[..., 1::2] << 4)).byte(), x.float() * 0.5
+        x = torch.randint(-3, 4, shape, device=device).to({"e4m3": torch.float8_e4m3fn, "e5m2": torch.float8_e5m2}[fmt])
+        return x, x.float()
+
+    tiles = 3
+    pairs, words = _scaled_sparse_selectors(tiles, device)
+    a, a_ref = values((tiles, 128, 32), a_fmt)
+    b, b_ref = values((tiles, 32, 64), b_fmt)
+    sa, sb = [torch.randint(125, 130, (tiles, rows, 1), dtype=torch.uint8, device=device) for rows in (128, 32)]
+    out = torch.empty((128, 32), device=device)
+    compiled = kernel[(1, )](a, b, words, sa, sb, out, tiles, a_fmt, b_fmt)
+    if is_compile_warmup():
+        return
+    dense = torch.zeros((tiles, 128, 16, 4), device=device).scatter_(-1, pairs, a_ref.reshape(pairs.shape))
+    lhs = dense.reshape(tiles, 128, 64) * torch.exp2(sa.float() - 127)
+    rhs = b_ref * torch.exp2(sb.float() - 127)
+    torch.testing.assert_close(out, 7 + (lhs @ rhs.transpose(1, 2)).sum(0), rtol=0, atol=0)
+    assert "tcgen05.mma.sp.cta_group::1.kind::mxf8f6f4" in compiled.asm["ptx"]

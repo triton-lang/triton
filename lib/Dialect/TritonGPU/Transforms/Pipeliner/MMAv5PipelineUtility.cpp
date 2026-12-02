@@ -94,23 +94,20 @@ void ttng::MMAv5PipelineableOperandsHelper::run() {
   if (!forOp.isDefinedOutsideOfLoop(tmemAlloc)) {
     return;
   }
-  if (auto dotOp = dyn_cast<tt::DotOpInterface>(mmaOp.getOperation())) {
+  auto checkOperand = [&](Value operand) {
     Operation *foundDef = nullptr;
-    if (!isOperandPipelineable(dotOp.getA(), foundDef)) {
-      if (foundDef) {
-        unpipelineableOperandDefs.push_back(foundDef);
-      } else {
-        isOperandsStateDetermined = false;
-      }
-    }
-    if (!isOperandPipelineable(dotOp.getB(), foundDef)) {
-      if (foundDef) {
-        unpipelineableOperandDefs.push_back(foundDef);
-      } else {
-        isOperandsStateDetermined = false;
-      }
-    }
-  }
+    if (isOperandPipelineable(operand, foundDef))
+      return;
+    if (foundDef)
+      unpipelineableOperandDefs.push_back(foundDef);
+    else
+      isOperandsStateDetermined = false;
+  };
+  checkOperand(mmaOp.getA());
+  checkOperand(mmaOp.getB());
+  if (Value metadata = mmaOp.getSparsityMetadata())
+    checkOperand(metadata);
+
   // For scaled MMA check if the scales are passed through shared memory, and
   // also coming from load or outside the loop.
   if (auto scaledOp = dyn_cast<ttng::TCGen5MMAScaledOp>(mmaOp.getOperation())) {
@@ -120,21 +117,8 @@ void ttng::MMAv5PipelineableOperandsHelper::run() {
       isOperandsStateDetermined = false;
       return;
     }
-    Operation *foundDef = nullptr;
-    if (!isOperandPipelineable(scaledOp.getAScale(), foundDef)) {
-      if (foundDef) {
-        unpipelineableOperandDefs.push_back(foundDef);
-      } else {
-        isOperandsStateDetermined = false;
-      }
-    }
-    if (!isOperandPipelineable(scaledOp.getBScale(), foundDef)) {
-      if (foundDef) {
-        unpipelineableOperandDefs.push_back(foundDef);
-      } else {
-        isOperandsStateDetermined = false;
-      }
-    }
+    checkOperand(scaledOp.getAScale());
+    checkOperand(scaledOp.getBScale());
   }
   isPipelineable =
       isOperandsStateDetermined && unpipelineableOperandDefs.empty();
