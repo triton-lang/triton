@@ -350,8 +350,13 @@ bool DotSparseOp::verifyDims() {
   return 2 * a.back() == b[b.size() - 2];
 }
 
-template <typename DotTy> static LogicalResult verifySparseDot(DotTy op) {
-  constexpr bool nvfp4 = std::is_same_v<DotTy, DotSparseScaledOp>;
+static bool isPackedFp4(Type elem) {
+  return elem.isInteger(8) || isa<PackedFloat4E2M1Type>(elem);
+}
+
+template <typename DotTy>
+static LogicalResult verifySparseDot(DotTy op, int64_t expectedBRows) {
+  constexpr bool scaled = std::is_same_v<DotTy, DotSparseScaledOp>;
   auto a = op.getA().getType(), b = op.getB().getType();
   auto sparsityMetadata = op.getSparsityMetadata().getType();
   if (a.getRank() != 2 || a.getDimSize(0) != 128 || b.getDimSize(1) < 16 ||
@@ -359,14 +364,14 @@ template <typename DotTy> static LogicalResult verifySparseDot(DotTy op) {
     return op.emitOpError("requires a 128-row tile with N between 16 and 256");
   Type elem = a.getElementType();
   bool is16Bit = elem.isF16() || elem.isBF16();
-  if (!nvfp4 && (b.getElementType() != elem ||
-                 (!is16Bit && !isa<Float8E4M3FNType, Float8E5M2Type>(elem))))
+  if (!scaled && (b.getElementType() != elem ||
+                  (!is16Bit && !isa<Float8E4M3FNType, Float8E5M2Type>(elem))))
     return op.emitOpError("expected matching FP16, BF16 or FP8 inputs");
   Type acc = op.getC().getType().getElementType();
-  if (!acc.isF32() && !(acc.isF16() && !elem.isBF16() && !nvfp4))
+  if (!acc.isF32() && !(acc.isF16() && !elem.isBF16() && !scaled))
     return op.emitOpError(
         "requires an FP32 accumulator, or FP16 for FP16 or FP8 inputs");
-  if (b.getDimSize(0) != (is16Bit ? 32 : 64) ||
+  if (b.getDimSize(0) != expectedBRows ||
       !sparsityMetadata.getElementType().isInteger(32) ||
       sparsityMetadata.getShape() != ArrayRef<int64_t>({128, is16Bit ? 1 : 2}))
     return op.emitOpError(
@@ -374,23 +379,40 @@ template <typename DotTy> static LogicalResult verifySparseDot(DotTy op) {
   return success();
 }
 
-LogicalResult DotSparseOp::verify() { return verifySparseDot(*this); }
+LogicalResult DotSparseOp::verify() {
+  bool is16Bit = getA().getType().getElementTypeBitWidth() == 16;
+  return verifySparseDot(*this, is16Bit ? 32 : 64);
+}
 
 bool DotSparseScaledOp::verifyDims() {
-  return 2 * getA().getType().getShape().back() ==
-         getB().getType().getShape().drop_back().back();
+  auto a = getA().getType(), b = getB().getType();
+  int64_t storedK =
+      a.getShape().back() * (isPackedFp4(a.getElementType()) ? 2 : 1);
+  int64_t logicalK = b.getShape().drop_back().back() *
+                     (isPackedFp4(b.getElementType()) ? 2 : 1);
+  return 2 * storedK == logicalK;
 }
 
 LogicalResult DotSparseScaledOp::verify() {
-  if (failed(verifySparseDot(*this)))
+  auto a = getA().getType(), b = getB().getType();
+  bool bFp4 = isPackedFp4(b.getElementType());
+  bool nvfp4 = isPackedFp4(a.getElementType()) && bFp4;
+  int64_t k = nvfp4 ? 128 : 64;
+  if (failed(verifySparseDot(*this, bFp4 ? k / 2 : k)))
     return failure();
-  auto checkScale = [](RankedTensorType type, int64_t rows) {
-    return isa<Float8E4M3FNType>(type.getElementType()) &&
-           type.getShape() == ArrayRef<int64_t>({rows, 4});
+  auto checkScale = [nvfp4](RankedTensorType type, int64_t rows) {
+    Type elem = type.getElementType();
+    bool validType = nvfp4
+                         ? isa<Float8E4M3FNType>(elem)
+                         : (elem.isInteger(8) || isa<Float8E8M0FNUType>(elem));
+    return validType &&
+           type.getShape() == ArrayRef<int64_t>({rows, nvfp4 ? 4 : 1});
   };
-  if (!checkScale(getAScale().getType(), getA().getType().getDimSize(0)) ||
-      !checkScale(getBScale().getType(), getB().getType().getDimSize(1)))
-    return emitOpError("sparse NVFP4 requires four E4M3 scales per row");
+  if (!checkScale(getAScale().getType(), a.getDimSize(0)) ||
+      !checkScale(getBScale().getType(), b.getDimSize(1)))
+    return emitOpError(
+        nvfp4 ? "sparse NVFP4 requires four E4M3 scales per row"
+              : "sparse MX requires one E8M0 scale per 64 logical K values");
   return success();
 }
 

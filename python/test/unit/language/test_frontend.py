@@ -2200,22 +2200,23 @@ def test_dot_sparse_operands(acc_shape, metadata_shape, metadata_dtype, error):
         run_parser(kernel, args=args)
 
 
-@pytest.mark.parametrize("scale_cols,scale_dtype,error", [
-    (8, tl.float8e4nv, "rhs_scale must be a tensor of shape"),
-    (4, tl.uint8, "dot_sparse_scaled requires K-packed NVFP4 matrices with E4M3 scales"),
+@pytest.mark.parametrize("scale_cols,scale_dtype,fmt,error", [
+    (2, tl.uint8, "e4m3", "rhs_scale must be a tensor of shape [128, 1]"),
+    (8, tl.float8e4nv, "e2m1", "rhs_scale must be a tensor of shape"),
+    (4, tl.uint8, "e2m1", "dot_sparse_scaled requires K-packed NVFP4 matrices with E4M3 scales"),
 ])
-def test_dot_scaled_sparse_operands(scale_cols, scale_dtype, error):
+def test_dot_scaled_sparse_operands(scale_cols, scale_dtype, fmt, error):
 
     @triton.jit
-    def kernel(COLS: tl.constexpr, DTYPE: tl.constexpr):
+    def kernel(COLS: tl.constexpr, DTYPE: tl.constexpr, FMT: tl.constexpr):
         a = tl.full([128, 32], 0, tl.uint8)
         b = tl.full([64, 128], 0, tl.uint8)
-        sa = tl.full([128, 4], 1, DTYPE)
+        sa = tl.full([128, 4 if FMT == "e2m1" else 1], 1, DTYPE)
         sb = tl.full([128, COLS], 1, DTYPE)
         e = tl.full([128, 2], 0x44444444, tl.int32)
-        tl.dot_sparse_scaled(a, sa, "e2m1", b, sb, "e2m1", e)
+        tl.dot_sparse_scaled(a, sa, FMT, b, sb, FMT, e)
 
-    args = (scale_cols, scale_dtype)
+    args = (scale_cols, scale_dtype, fmt)
     with pytest.raises(CompilationError, match=re.escape(error)):
         run_parser(kernel, args=args)
 

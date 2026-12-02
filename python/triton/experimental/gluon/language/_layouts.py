@@ -403,7 +403,7 @@ class NVMMASharedLayout(SharedLayout):
         if padding is not None:
             assert self.element_bitwidth == 8
         if self.fp4_padded:
-            assert self.swizzle_byte_width == 128, "fp4_padded only supports 128 byte swizzling"
+            assert self.swizzle_byte_width in (32, 64, 128), "fp4_padded requires a swizzled layout"
             assert self.element_bitwidth == 8, "fp4_padded is only supported for element_bitwidth=8"
 
     def _to_ir(self, builder):

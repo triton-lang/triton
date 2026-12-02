@@ -700,11 +700,13 @@ def tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, *, use_acc=T
 @builtin
 def tcgen05_sparse_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, sparsity_metadata, *, use_acc=True,
                               pred=True, multicast=False, mbarriers=None, mbarrier_preds=None, _semantic=None):
-    """Issue an asynchronous Blackwell 4:8 sparse NVFP4 MMA into an FP32 accumulator.
+    """Issue an asynchronous Blackwell sparse scaled MMA into an FP32 accumulator.
 
-    Pass K-packed E2M1 A [128, 32] and B [64, N] in bytes. Each E4M3 scale covers 32 logical K values.
-    The [128, 2] int32 metadata in tensor memory selects two adjacent pairs out of four per group of eight.
-    Each nibble holds their two 2-bit pair indices, low index first. Pack eight nibbles per word, low nibble first.
+    For NVFP4 × NVFP4, use K=128, paired 4:8 selectors and four E4M3 scales per row/column.
+    For MXFP4 × MXFP8, MXFP8 × MXFP4 or MXFP8 × MXFP8, use K=64 and 2:4 selectors.
+    Supply one E8M0 scale per 32 stored A values and one per 64 dense B values.
+    Use fp4_padded on the FP4 operand of mixed MX instructions. Pack FP4 along K.
+    Pass [128, 2] int32 selectors in tensor memory, eight nibbles per word, low nibble first.
     Signal completion with mbarriers or a later tcgen05_commit, as for tcgen05_mma_scaled.
     """
     if not isinstance(sparsity_metadata, tensor_memory_descriptor):

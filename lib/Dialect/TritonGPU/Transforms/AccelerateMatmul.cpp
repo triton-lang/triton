@@ -774,6 +774,14 @@ static void replaceDotWithTmemLoad(PatternRewriter &rewriter,
   rewriter.replaceOpWithNewOp<ConvertLayoutOp>(dot, dot.getD().getType(), ld);
 }
 
+static ScaleDotElemType getSparseScaleFormat(Type elem) {
+  if (isa<Float8E4M3FNType>(elem))
+    return ScaleDotElemType::E4M3;
+  if (isa<Float8E5M2Type>(elem))
+    return ScaleDotElemType::E5M2;
+  return ScaleDotElemType::E2M1;
+}
+
 template <typename DotTy>
 static LogicalResult lowerSparseDot(DotTy op, int capability) {
   namespace nv = triton::nvidia_gpu;
@@ -794,8 +802,21 @@ static LogicalResult lowerSparseDot(DotTy op, int capability) {
     return op.emitOpError(
         "Blackwell tensor-memory operands require at least four warps");
   bool allowTranspose = elementBitWidth == 16;
-  Value a = getSharedMemoryMMAOperand(op.getA(), rewriter, 0, allowTranspose);
-  Value b = getSharedMemoryMMAOperand(op.getB(), rewriter, 1, allowTranspose);
+  // Only the FP4 side of a mixed MX instruction needs byte padding.
+  ScaleDotElemType formatA = ScaleDotElemType::E2M1,
+                   formatB = ScaleDotElemType::E2M1;
+  if constexpr (std::is_same_v<DotTy, DotSparseScaledOp>) {
+    formatA = getSparseScaleFormat(op.getA().getType().getElementType());
+    formatB = getSparseScaleFormat(op.getB().getType().getElementType());
+  }
+  bool padA =
+      formatA == ScaleDotElemType::E2M1 && formatB != ScaleDotElemType::E2M1;
+  bool padB =
+      formatB == ScaleDotElemType::E2M1 && formatA != ScaleDotElemType::E2M1;
+  Value a =
+      getSharedMemoryMMAOperand(op.getA(), rewriter, 0, allowTranspose, padA);
+  Value b =
+      getSharedMemoryMMAOperand(op.getB(), rewriter, 1, allowTranspose, padB);
   auto metaEncoding = nv::TensorMemoryEncodingAttr::get(
       ctx, 128, op.getSparsityMetadata().getType().getDimSize(1), 1, cga);
   Value sparsityMetadata =
@@ -814,9 +835,9 @@ static LogicalResult lowerSparseDot(DotTy op, int capability) {
         ctx, cga, nv::TensorMemoryScalesBlockRepOrder::MN_THEN_K);
     Value sa = createScaleOperand(rewriter, loc, op.getAScale(), enc, warps);
     Value sb = createScaleOperand(rewriter, loc, op.getBScale(), enc, warps);
-    auto mma = nv::TCGen5MMAScaledOp::create(
-        rewriter, loc, tokenTy, a, b, acc, acc.getToken(), sa, sb,
-        ScaleDotElemType::E2M1, ScaleDotElemType::E2M1, pred, pred);
+    auto mma = nv::TCGen5MMAScaledOp::create(rewriter, loc, tokenTy, a, b, acc,
+                                             acc.getToken(), sa, sb, formatA,
+                                             formatB, pred, pred);
     mma.getSparsityMetadataMutable().assign(sparsityMetadata);
     token = mma.getToken();
   } else {

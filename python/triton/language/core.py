@@ -2407,21 +2407,25 @@ def dot_sparse(input, other, sparsity_metadata, acc=None, out_dtype=None, _seman
 @builtin
 def dot_sparse_scaled(lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, sparsity_metadata, acc=None,
                       _semantic=None):
-    """Multiply a 4:8 compressed NVFP4 left operand by a dense NVFP4 right operand on Blackwell.
+    """Multiply a compressed left operand by a dense right operand with block scales on Blackwell.
 
-    :param lhs: Compressed left operand with two E2M1 values per byte along K.
-    :param lhs_scale: E4M3 scale for each group of 16 stored left values.
-    :param lhs_format: Must be :code:`"e2m1"`.
-    :param rhs: Dense right operand with two E2M1 values per byte along K.
-    :param rhs_scale: E4M3 scale for each group of 32 right values.
-    :param rhs_format: Must be :code:`"e2m1"`.
+    NVFP4 × NVFP4 uses K=128 and 4:8 sparsity. Select two adjacent pairs out of four.
+    Pass four E4M3 scales per row of A and per column of B, one per 32 logical K values.
+
+    MXFP4 × MXFP8, MXFP8 × MXFP4 and MXFP8 × MXFP8 use K=64 and 2:4 sparsity.
+    Select two values out of four. Pass one E8M0 scale (uint8 or float8e8m0fnu) for
+    all 32 stored values in each row of A and one for all 64 values in each column of B.
+
+    :param lhs: Compressed [128, K // 2] values. Pack two E2M1 values per byte along K, low nibble first.
+    :param lhs_scale: Scales of shape [128, 4] for NVFP4 or [128, 1] for MX.
+    :param lhs_format: Left format, one of :code:`"e2m1"`, :code:`"e4m3"`, :code:`"e5m2"`.
+    :param rhs: Dense [K, N] values, with the same packing rule for E2M1.
+    :param rhs_scale: Scales of shape [N, 4] for NVFP4 or [N, 1] for MX.
+    :param rhs_format: Right format, with the same choices as :code:`lhs_format`.
+    :param sparsity_metadata: [128, 2] int32 or uint32 selectors in Blackwell SM100/SM103 layout.
+        Each nibble holds the two selected indices in increasing order, low index first.
+        Pack eight nibbles per word, least significant first.
     :param acc: Optional float32 accumulator of shape [128, N].
-    :param sparsity_metadata: Blackwell SM100/SM103 sparse NVFP4 selectors.
-        For each eight logical K values, store two of the four adjacent pairs in order.
-        Each nibble gives the two pair indices, low index first. Pack eight nibbles per
-        int32 or uint32 word, least significant first. Metadata has shape [128, 2].
-        For logical K=128, pass K-packed E2M1 lhs [128, 32] and rhs [64, N] in bytes.
-        Pass E4M3 scales [128, 4] and [N, 4], one per 32 logical K values.
     """
     return _semantic.dot_sparse_scaled(lhs, _unwrap_if_constexpr(lhs_scale), _unwrap_if_constexpr(lhs_format), rhs,
                                        _unwrap_if_constexpr(rhs_scale), _unwrap_if_constexpr(rhs_format),

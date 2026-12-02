@@ -1699,17 +1699,26 @@ class TritonSemantic(Generic[TensorTy]):
 
     def dot_sparse_scaled(self, lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, metadata, acc):
         assert len(lhs.shape) == len(rhs.shape) == 2, "sparse dot requires two matrices"
-        if (lhs_format != "e2m1" or rhs_format != "e2m1" or lhs_scale is None or rhs_scale is None
-                or lhs_scale.dtype != tl.float8e4nv or rhs_scale.dtype != tl.float8e4nv):
-            raise NotImplementedError("dot_sparse_scaled requires K-packed NVFP4 matrices with E4M3 scales")
+        formats = ("e2m1", "e4m3", "e5m2")
+        if lhs_format not in formats or rhs_format not in formats:
+            raise NotImplementedError("dot_sparse_scaled supports e2m1, e4m3 and e5m2")
+        nvfp4 = lhs_format == rhs_format == "e2m1"
+        assert lhs_scale is not None and rhs_scale is not None, "sparse scaled dot requires both scales"
+        if nvfp4:
+            if lhs_scale.dtype != tl.float8e4nv or rhs_scale.dtype != tl.float8e4nv:
+                raise NotImplementedError("dot_sparse_scaled requires K-packed NVFP4 matrices with E4M3 scales")
+        else:
+            e8m0 = (tl.uint8, tl.float8e8m0fnu)
+            assert lhs_scale.dtype in e8m0 and rhs_scale.dtype in e8m0, "sparse MX requires E8M0 scales"
         lhs = self._bitcast_to_fp_type(lhs, lhs_format)
         rhs = self._bitcast_to_fp_type(rhs, rhs_format)
-        m, stored_a_bytes = lhs.type.shape
-        stored_b_bytes, n = rhs.type.shape
-        assert 2 * stored_a_bytes == stored_b_bytes, "compressed A must store half as many K values as B"
-        logical_k = 2 * stored_b_bytes
-        self._check_sparsity_metadata(metadata, [m, logical_k // 64])
-        scale_cols = logical_k // 32
+        m, a_cols = lhs.type.shape
+        b_rows, n = rhs.type.shape
+        stored_k = a_cols * (2 if lhs_format == "e2m1" else 1)
+        logical_k = b_rows * (2 if rhs_format == "e2m1" else 1)
+        assert 2 * stored_k == logical_k, "compressed A must store half as many K values as B"
+        self._check_sparsity_metadata(metadata, [m, logical_k // (64 if nvfp4 else 32)])
+        scale_cols = logical_k // (32 if nvfp4 else 64)
         assert tuple(lhs_scale.type.shape) == (m,
                                                scale_cols), f"lhs_scale must be a tensor of shape [{m}, {scale_cols}]"
         assert tuple(rhs_scale.type.shape) == (n,

@@ -939,10 +939,11 @@ def TT_DotSparseScaledOp : TT_Op<"dot_sparse_scaled", [Pure,
     DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
     AllTypesMatch<["c", "d"]>]> {
   let summary = "structured sparse block-scaled dot product with compressed A";
-  let arguments = (ins RankedTensorOf<[I8, TT_FP4E2M1x2]>:$a,
-                       RankedTensorOf<[I8, TT_FP4E2M1x2]>:$b,
+  let arguments = (ins RankedTensorOf<[I8, TT_FP4E2M1x2, F8E4M3FN, F8E5M2]>:$a,
+                       RankedTensorOf<[I8, TT_FP4E2M1x2, F8E4M3FN, F8E5M2]>:$b,
                        TT_FloatTensor:$c, TT_IntTensor:$sparsityMetadata,
-                       TT_FloatTensor:$a_scale, TT_FloatTensor:$b_scale);
+                       RankedTensorOf<[I8, F8E8M0FNU, F8E4M3FN]>:$a_scale,
+                       RankedTensorOf<[I8, F8E8M0FNU, F8E4M3FN]>:$b_scale);
   let results = (outs TT_FloatTensor:$d);
   let assemblyFormat = [{
     $a `,` $b `,` $c `,` $sparsityMetadata `scales` $a_scale `,` $b_scale

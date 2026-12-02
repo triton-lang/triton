@@ -257,6 +257,7 @@ static Value createScaleInstDescriptorFp8(ConversionPatternRewriter &rewriter,
   static_assert(sizeof(TCGen5InstructionDescriptor) == 4,
                 "instruction descriptor size should be 32 bits.");
   TCGen5InstructionDescriptor desc{};
+  desc.sparsity = bool(op.getSparsityMetadata());
   desc.transposeA = transposeA;
   desc.transposeB = transposeB;
   desc.M = M >> 5;
@@ -908,8 +909,13 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     }
     dot.kOffsets.push_back(blockK);
   }
+  // For mxf8f6f4 the K-size bit and scale count describe stored A.
+  // Sparse K=64 consumes 32 stored A values and one scale on each side.
+  int descriptorK = mxfpInstKind == mxfpKind::mxf8f6f4
+                        ? dot.getACoordinate(dot.mmaSizeK)
+                        : dot.mmaSizeK;
   int mmasPerScaleWord =
-      4 / getScaleFactorColsPerSet(mxfpInstKind, op, dot.mmaSizeK);
+      4 / getScaleFactorColsPerSet(mxfpInstKind, op, descriptorK);
 
   dot.getInstOperands = [&](const DotConversion::InstDesc &desc, int m, int n,
                             int k) -> MMAInstOperands {
@@ -949,7 +955,7 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     if (mxfpInstKind == mxfpKind::mxf8f6f4) {
       instDescriptor = createScaleInstDescriptorFp8(
           rewriter, op, desc.mmaSizeM, desc.mmaSizeN, desc.transA, desc.transB,
-          subWordIdx, subWordIdx, dot.mmaSizeK);
+          subWordIdx, subWordIdx, descriptorK);
     } else {
       // K96 selectors address individual scale bytes rather than K64 sets.
       int scaleId = dot.getKSize(k) == 96
