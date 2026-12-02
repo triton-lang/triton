@@ -1,349 +1,188 @@
 #ifndef TRITON_ANALYSIS_MEMBAR_SMEMMODEL_H
 #define TRITON_ANALYSIS_MEMBAR_SMEMMODEL_H
 
+// Shared-memory fields of OpModel (see Node in CFGBuilder.h).
+// Compare the earlier access's exit with the later access's entry for storage
+// hazards. For thread ordering, intersect the earlier pending mask with
+// the later joins mask.
+//
+// cfg.nodes[i].effects               OpModel
+// ├── arrivalMode                    ArrivalMode   Scalar | PerWarp | Either
+// │                                                Either lets placement choose
+// └── shared                         SMemData
+//     ├── accesses                   SmallVector<SMemAccess, 0>
+//     │   └── [j]                    SMemAccess
+//     │       ├── entry              Kind          Exposed to earlier ops
+//     │       │                                    Read | Write
+//     │       ├── exit               Kind          Exposed to later ops
+//     │       │                                    None | Read | Write
+//     │       ├── isMBarrier         bool          Mbarrier protocol access
+//     │       ├── issuer             Operation*    Op that issued this access
+//     │       ├── footprint          const BufferRegionFootprint*
+//     │       │                      Possible bytes and CTAs, including padding
+//     │       └── relative           RelativeAddress
+//     │           ├── index          const BufferIndexExpr*
+//     │           │                  Slot, e.g. (p + 1) % 3
+//     │           └── subslice       const Subslice*
+//     │               ├── source     mlir::Value        Descriptor being sliced
+//     │               ├── offsets    ArrayRef<int32_t>  First element per axis
+//     │               └── shape      ArrayRef<int64_t>  Element count per axis
+//     └── threads                    ThreadEffects
+//         ├── pending                uint8_t       Effects left pending at exit
+//         └── joins                  uint8_t       Earlier effects to order
+//
+// Relative coordinates can prove disjointness within one SSA binding.
+// A null index or subslice disables only that proof.
+// ThreadEffects combines issuer masks (Thread0, WarpLeaders, Warp0Leader)
+// with SharedCompletion, FullCompletion and PeerWait.
+
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferIndexAnalysis.h"
 #include "triton/Analysis/BufferRegion.h"
-#include "triton/Dialect/TritonGPU/IR/Types.h"
-#include "llvm/Support/raw_ostream.h"
+#include <compare>
 #include <cstdint>
 #include <functional>
-#include <map>
-#include <optional>
-#include <set>
-#include <tuple>
-#include <utility>
 
 namespace mlir {
 
-struct AllocationSlice;
+namespace triton::membar {
 
-/// Callback to allow backend to provide more information on whether a barrier
-/// is needed between two operations. Even though two operations access the same
-/// shared memory they may not require a barrier in between them.
-using MembarFilterFn = std::function<bool(
-    Operation *, Operation *, bool /*lhsIsRead*/, bool /*rhsIsRead*/,
-    Allocation *, const AllocationSlice &, const AllocationSlice &)>;
+// A source can require a rendezvous independently of storage overlap.
+// Summaries union the effects on each side of an operation.
+struct ThreadEffects {
+  enum : uint8_t {
+    // Each participant in a release publishes its own earlier work.
+    // Thread and warp numbers are relative to the executing partition.
+    // The elected lane of warp zero can differ from thread zero.
+    Thread0 = 1 << 0,
+    WarpLeaders = Thread0 | (1 << 1), // Lane zero of every warp.
+    Warp0Leader = 1 << 2,             // Elected lane of the first warp.
+    // Use all issuer bits when the issuing lanes are unknown.
+    AnyIssuer = WarpLeaders | Warp0Leader,
+    SharedCompletion = 1 << 3, // May overlap independent global reads.
+    FullCompletion = 1 << 4,   // Must also finish before reads and kernel exit.
+    Completions = SharedCompletion | FullCompletion,
+    PeerWait = 1 << 5,   // A peer notification can advance the counter phase.
+    PeerInit = 1 << 6,   // Publish the hardware counter before a peer signal.
+    ShadowInit = 1 << 7, // Publish GSan's global shadow before a peer arrival.
+  };
 
-// Represents the access to a slice of an allocation
-// It contains information both on physical memory (the interval) and a
-// logical view on it (layout, subslice offsets and shape for the access)
-struct AllocationSlice {
-public:
-  // Create allocation slice from a value, collecting subslice offsets.
-  // Dynamic buffer-index information is attached by BufferIndexAnalysis; use
-  // BufferIndexAnalysis::makeSlice when constructing slices for membar.
-  AllocationSlice(Value value, Interval<size_t> allocationInterval,
-                  Allocation::BufferId bufferId);
+  // Effects left pending when the operation exits.
+  uint8_t pending = 0;
+  // Earlier effects that require a rendezvous before this operation.
+  // Only a publication adds issuer bits to this mask.
+  // FixedSync records the barriers the operation itself provides.
+  uint8_t joins = 0;
 
-  // Builder for accesses that represent accesses to the whole
-  // allocation (scratch buffers, ArriveBarrierOp, ..)
-  AllocationSlice(Interval<size_t> interval)
-      : allocationInterval(interval), accessTy(nullptr),
-        bufferId(Allocation::InvalidBufferId) {}
-
-  bool operator<(const AllocationSlice &other) const {
-    return asTuple() < other.asTuple();
+  void merge(ThreadEffects other) {
+    pending |= other.pending;
+    joins |= other.joins;
   }
-
-  bool operator==(const AllocationSlice &other) const {
-    return asTuple() == other.asTuple();
-  }
-
-  // Check if a AllocationSlice intersects with another other.
-  // This happens if their subslice regions intersect in all dimensions.
-  // Returns true if it can't prove the AllocationSlices are disjoint.
-  bool intersects(const AllocationSlice &other) const;
-
-  Allocation::BufferId getBufferId() const { return bufferId; }
-
-  /// Translate shared-memory geometry and discard callee-local index facts.
-  /// TODO: Retire this method with the AMD forward-flow summaries.
-  AllocationSlice
-  translateToCallsite(CallOpInterface call, FunctionOpInterface callee,
-                      triton::BufferRegionAnalysis &regions) const;
-
-  void print(raw_ostream &os) const;
-
-  void invalidateIterationInfo() {
-    bufferIndexExpr = nullptr;
-    subsliceSource = {};
-  }
-
-  // Immutable MAY-addresses covering every dynamic instance of this access.
-  // They remain valid across backedges, unlike the epoch-relative facts above.
-  // The owning BufferRegionAnalysis outlives every slice using this pointer.
-  const triton::BufferRegionFootprint *physicalFootprint = nullptr;
-
-  // Effect classification is preserved when geometry is widened or translated.
-  // Unknown for implicit scratch and non-shared accesses.
-  std::optional<triton::gpu::SharedKind> sharedKind;
-
-  // Buffer-index expression attached by BufferIndexAnalysis. It participates
-  // in ordering/equality so accesses to different slots remain separate.
-  // Must not be mutated after the slice is inserted into a sorted container
-  // (e.g. BlockInfo::SliceMapT); rebuild the container instead, as
-  // BlockInfo::invalidateIterationInfo does.
-  const BufferIndexExpr *bufferIndexExpr = nullptr;
-
-private:
-  std::tuple<Interval<size_t>, Allocation::BufferId, const void *,
-             llvm::ArrayRef<int32_t>, const BufferIndexExpr *, const void *,
-             const void *, std::optional<triton::gpu::SharedKind>>
-  asTuple() const {
-    return {allocationInterval,
-            bufferId,
-            accessTy.getAsOpaquePointer(),
-            subsliceOffsets,
-            bufferIndexExpr,
-            subsliceSource.getAsOpaquePointer(),
-            physicalFootprint,
-            sharedKind};
-  }
-  // Offsets from subslice, borrowed from its immutable context-owned attribute.
-  // Empty when offsets are unknown.
-  llvm::ArrayRef<int32_t> subsliceOffsets;
-  // The source descriptor supplying the coordinates for subslice offsets.
-  Value subsliceSource;
-  // The allocated interval for this buffer
-  Interval<size_t> allocationInterval;
-  // Type of the memory descriptor for this access
-  triton::gpu::MemDescType accessTy;
-  // Buffer id for partial sync on wait_barrier deps.
-  Allocation::BufferId bufferId;
+  bool operator==(const ThreadEffects &) const = default;
 };
 
-// Empty summaries contain no operations. Nonempty summaries preserve an issuer
-// only when every operation has the same known kind.
-enum class ThreadIssuer : uint8_t {
-  // No contributing operations.
-  None,
-  // The issuer is unknown or differs across operations.
-  Unknown,
-  // Thread zero of the current execution partition.
-  Thread0,
-  // Lane zero of each warp in the partition.
-  WarpLeaders,
-  // A fixed leader of partition-relative warp zero.
-  // The leader's lane may be nonzero.
-  Warp0Leader
-};
+struct SMemAccess;
 
-enum class CompletionSync : uint8_t {
-  None,
-  // Independent global reads may proceed before the rendezvous.
-  Shared,
-  All,
-};
+} // namespace triton::membar
 
-/// Completion scope, refined by a backend before joining pending state.
-using CompletionScopeFn = CompletionSync (*)(Operation *, CompletionSync);
-
-enum class ThreadDemandKind : uint8_t {
-  None,
-  GlobalReadsOnly,
-  // Base membar demands not proven to have only global-read effects.
-  General
-};
-
-struct BlockInfo {
-  using SliceMapT = std::map<AllocationSlice, std::set<Operation *>>;
-
-  SliceMapT syncReadSlices;
-  SliceMapT syncWriteSlices;
-
-  // Thread ordering is independent of which physical addresses are accessed.
-  struct ThreadSyncState {
-    ThreadIssuer effectIssuer = ThreadIssuer::None;
-    CompletionSync completion = CompletionSync::None;
-    bool peerWaitNeedsSync = false;
-
-    bool operator==(const ThreadSyncState &) const = default;
-  } threadSync;
-  struct ThreadDemandState {
-    ThreadDemandKind kind = ThreadDemandKind::None;
-    // Only publication demands contribute to this issuer summary.
-    ThreadIssuer publicationIssuer = ThreadIssuer::None;
-    bool mayNotifyPeer = false;
-
-    bool operator==(const ThreadDemandState &) const = default;
-  } threadDemands;
-
-  BlockInfo() = default;
-
-  /// Unions two BlockInfo objects.
-  BlockInfo &join(const BlockInfo &other) {
-    for (auto &slice : other.syncReadSlices)
-      syncReadSlices[slice.first].insert(slice.second.begin(),
-                                         slice.second.end());
-
-    for (auto &slice : other.syncWriteSlices)
-      syncWriteSlices[slice.first].insert(slice.second.begin(),
-                                          slice.second.end());
-    joinThreadState(other);
-    return *this;
-  }
-
-  template <typename Transform> void transformSlices(Transform transform) {
-    for (auto *slices : {&syncReadSlices, &syncWriteSlices}) {
-      SliceMapT transformed;
-      for (const auto &[slice, ops] : *slices)
-        transformed[transform(slice)].insert(ops.begin(), ops.end());
-      *slices = std::move(transformed);
-    }
-  }
-
-  /// Clears the buffer index and access origin of every slice, rebuilding both
-  /// maps. Used at loop backedges where the same SSA value can denote a value
-  /// from a different dynamic iteration, and before storing function summaries
-  /// where per-function SSA identity is no longer meaningful.
-  void invalidateIterationInfo();
-
-  void dump() {
-    auto &err = llvm::errs();
-    err << "Block Interval:\n";
-    err << "  Read Intervals:\n";
-    for (auto &[slice, ops] : syncReadSlices) {
-      err << "    ";
-      slice.print(err);
-      err << " ";
-      for (auto &op : ops)
-        err << op->getName() << " ";
-      err << "\n";
-    }
-    err << "  Write Intervals:\n";
-    for (auto &[slice, ops] : syncWriteSlices) {
-      err << "    ";
-      slice.print(err);
-      err << " ";
-      for (auto &op : ops)
-        err << op->getName() << " ";
-      err << "\n";
-    }
-  }
-
-  /// Returns true if Slices in two BlockInfo objects are intersected.
-  bool isIntersected(const BlockInfo &other, const MembarFilterFn &filter,
-                     Allocation *allocation) const {
-    return /*RAW*/ isIntersected(syncWriteSlices, other.syncReadSlices,
-                                 /*lhsIsRead=*/false, /*rhsIsRead=*/true,
-                                 filter, allocation) ||
-           /*WAR*/
-           isIntersected(syncReadSlices, other.syncWriteSlices,
-                         /*lhsIsRead=*/true, /*rhsIsRead=*/false, filter,
-                         allocation) ||
-           /*WAW*/
-           isIntersected(syncWriteSlices, other.syncWriteSlices,
-                         /*lhsIsRead=*/false, /*rhsIsRead=*/false, filter,
-                         allocation);
-  }
-
-  /// Whether pending thread effects must rendezvous before upcoming demands.
-  static bool requiresThreadSync(const BlockInfo &pending,
-                                 const BlockInfo &effects);
-
-  /// Clears the effects because a barrier is inserted.
-  void sync() {
-    syncReadSlices.clear();
-    syncWriteSlices.clear();
-    threadSync = {};
-    threadDemands = {};
-  }
-
-  bool operator==(const BlockInfo &) const = default;
-
-  /// Checks one pair of access maps with the operation filter.
-  static bool isIntersected(const SliceMapT &lhsSlices,
-                            const SliceMapT &rhsSlices, bool lhsIsRead,
-                            bool rhsIsRead, const MembarFilterFn &filter,
-                            Allocation *allocation) {
-    for (auto &lhs : lhsSlices)
-      for (auto &rhs : rhsSlices)
-        if (lhs.first.intersects(rhs.first))
-          for (auto lhsOp : lhs.second)
-            for (auto rhsOp : rhs.second)
-              if (!filter || !filter(lhsOp, rhsOp, lhsIsRead, rhsIsRead,
-                                     allocation, lhs.first, rhs.first))
-                return true;
-    return false;
-  }
-
-private:
-  void joinThreadState(const BlockInfo &other);
-};
+/// Exempt overlapping accesses that commute or are already ordered. The
+/// exemption must hold even across a backedge or call entry.
+using MembarFilterFn =
+    std::function<bool(const triton::membar::SMemAccess &,
+                       const triton::membar::SMemAccess &, Allocation &)>;
 
 namespace triton::membar {
 
 struct FixedSync;
-struct OpModel;
 
-struct SharedAccess {
-  const BufferRegionFootprint *footprint;
-  bool isWrite;
-  bool crossCTA = false;
+enum class Conflict { None, AfterRebind, Always };
 
-  bool operator==(const SharedAccess &) const = default;
+struct SMemAccess {
+  // A write subsumes a read of the same bytes for hazard detection.
+  enum Kind : uint8_t { None, Read, Write };
+  // Exposed to predecessors and successors respectively. An internal
+  // rendezvous separates the first scratch write from the final read.
+  Kind entry, exit;
+  // Scratch can be local at entry and read by peers at exit.
+  bool entryCrossCTA = false;
+  bool exitCrossCTA = false;
+  // A transfer can signal a counter and access a separate payload.
+  bool isMBarrier = false;
+  // Only the backend barrier filter should inspect this operation.
+  Operation *issuer = nullptr;
+  // The footprint covers every possible origin across loop iterations,
+  // retaining the memory space, CTA, partition, subview and padding.
+  // BufferRegionAnalysis outlives the accesses that borrow it. A null
+  // footprint imposes no restriction on physical overlap.
+  const BufferRegionFootprint *footprint = nullptr;
+  // Relative slot and subslice coordinates are valid in one SSA binding.
+  RelativeAddress relative;
+
+  // The caller supplies physical storage in its own coordinate system.
+  static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
+                                   RelativeAddress relative);
+  bool hasStorageHazard(const SMemAccess &sink, AllocationOrigin origin,
+                        Operation *sourceAllocation = nullptr) const;
+  Conflict conflict(const SMemAccess &sink, const MembarFilterFn &filter,
+                    Allocation &allocation) const;
+  auto operator<=>(const SMemAccess &) const = default;
 };
 
-/// Physical shared accesses in kernel coordinates for whole-function placement.
-class SharedAccessModel {
-public:
-  explicit SharedAccessModel(BufferRegionAnalysis &regions)
-      : regions(regions) {}
-  const BufferIndexAnalysis &getIndices(FunctionOpInterface function);
+struct SMemData {
+  // Shared bytes the operation reads or writes, including implicit scratch.
+  // A guard or a call summary can include accesses from several operations.
+  SmallVector<SMemAccess, 0> accesses;
+  // What the issuing threads leave pending and what earlier work they need
+  // to observe.
+  ThreadEffects threads;
 
-protected:
-  SharedAccess getSharedAccess(Operation *op, const MemoryAccess &access);
-  const BufferRegionFootprint *getFootprint(Value value);
-  const BufferRegionFootprint *getScratchFootprint(Operation *op);
+  // Keep even uninitialized local_alloc nodes to detect new lifetimes.
+  bool allocates = false;
+  // GSan publishes the matching counter's global shadow.
+  const BufferRegionFootprint *shadowCounter = nullptr;
 
-private:
-  BufferRegionAnalysis &regions;
-  std::map<Operation *, BufferIndexAnalysis> indices;
+  void merge(const SMemData &other);
+  Conflict conflict(const SMemData &sink, const MembarFilterFn &filter,
+                    Allocation &allocation) const;
+  bool operator==(const SMemData &) const = default;
 };
 
-bool hasRegionLocalUses(Value root, bool followCalls);
+bool mayCrossCTA(Operation *op, const MemoryAccess &access);
+bool hasRegionLocalUses(Value root);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {
 public:
-  enum class AccessMode { AllSharedAccesses, SynchronizationOnly };
+  enum class Mode { AllEffects, SynchronizationOnly, Cluster };
 
-  /// Only AMD::MembarAnalysis uses followCalls=false.
-  /// TODO: When it retires, remove the flag, follow descriptor uses through
-  /// calls unconditionally, and keep callee footprints in kernel coordinates.
-  SMemModel(Allocation &allocation, BufferRegionAnalysis &regions,
-            AccessMode accessMode = AccessMode::AllSharedAccesses,
-            CompletionScopeFn completionScope = nullptr,
-            bool followCalls = false)
-      : allocation(allocation), regions(regions), accessMode(accessMode),
-        completionScope(completionScope), followCalls(followCalls),
+  SMemModel(Allocation &allocation, BufferRegionAnalysis &regions, Mode mode)
+      : allocation(allocation), regions(regions), mode(mode),
         bufferIndexAnalysis(
             cast<FunctionOpInterface>(allocation.getOperation())) {}
 
-  /// SynchronizationOnly records fixed barriers, including scratch rendezvous,
-  /// and the mode of existing per-warp notifications.
-  void describe(Operation *op, OpModel &model, FixedSync &fixed,
-                ArrayRef<MemoryAccess> accesses);
+  /// Describe one operation with each footprint in its allocation frame.
+  /// SynchronizationOnly records fixed barriers, including scratch rendezvous.
+  SMemData describe(Operation *op, FixedSync &fixed,
+                    ArrayRef<MemoryAccess> accesses);
   const BufferIndexAnalysis &getBufferIndexAnalysis() const {
     return bufferIndexAnalysis;
   }
 
 private:
-  SmallVector<AllocationSlice>
-  getAllocationSlices(Value value, std::optional<gpu::SharedKind> sharedKind);
   bool isRegionLocal(Value value);
   bool mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses);
-  BlockInfo getThreadEffects(Operation *op);
-  void addThreadDemand(BlockInfo &effects, Operation *op,
-                       ArrayRef<MemoryAccess> accesses);
+  ThreadEffects getThreadEffects(Operation *op, bool hasScratch,
+                                 ArrayRef<MemoryAccess> accesses);
 
+  // Scratch belongs to the function. Descriptor footprints are module-wide.
   Allocation &allocation;
   BufferRegionAnalysis &regions;
-  AccessMode accessMode;
-  CompletionScopeFn completionScope;
-  bool followCalls;
+  // Standalone TMEM placement only needs the fixed synchronization stages.
+  Mode mode;
+  // Owns the slot expressions and subslice records borrowed by this
+  // function's nodes.
   BufferIndexAnalysis bufferIndexAnalysis;
+  // A counter confined to this region cannot advance a peer's phase.
   DenseMap<Value, bool> regionLocalAllocations;
 };
 

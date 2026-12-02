@@ -9,17 +9,17 @@ using namespace mlir::triton::membar;
 
 namespace {
 
-constexpr unsigned site(unsigned point, SyncKind action) {
-  return point * ACTIONS.size() + unsigned(action);
+constexpr unsigned site(unsigned insertionPointId, SyncKind action) {
+  return insertionPointId * ACTIONS.size() + unsigned(action);
 }
 
-// Give each point its own gap unless a test explicitly shares one.
+// Give each node its own insertion point unless a test shares one.
 template <typename Facts>
 void addPoints(MembarCFG<Facts> &cfg, unsigned count) {
   unsigned first = cfg.nodes.size();
   cfg.nodes.resize(first + count);
   for (unsigned i = first; i < cfg.nodes.size(); ++i)
-    cfg.nodes[i].gap = i;
+    cfg.nodes[i].insertionPointId = i;
 }
 
 // Node zero is entry. A zero insertion cost marks a node with no legal site.
@@ -54,7 +54,7 @@ TEST(MembarCut, SiteIndexesUseTheAvailableActions) {
   EXPECT_FALSE(solveMembarCut(cfg, {{0, 1, SyncKind::WaitStore}}, actions));
 }
 
-TEST(MembarCut, TwoActionsAtOneGapPayTwice) {
+TEST(MembarCut, TwoActionsAtOneInsertionPointPayTwice) {
   constexpr unsigned cost = std::numeric_limits<unsigned>::max();
   auto cfg = linearCFG({0, cost});
   auto solution =
@@ -127,13 +127,15 @@ TEST(MembarCut, OrderedHandoffUsesFirstBFSArrival) {
       solveMembarCut(cfg, {{0, 4, SyncKind::WaitStore, Path::WaitThenOrder}});
   ASSERT_TRUE(solution);
   EXPECT_EQ(solution->sites.count(), 4u);
-  for (unsigned gap : {2u, 3u}) {
-    EXPECT_TRUE(solution->sites.test(site(gap, SyncKind::WaitStore)));
-    EXPECT_TRUE(solution->sites.test(site(gap, SyncKind::RegionBarrier)));
+  for (unsigned insertionPointId : {2u, 3u}) {
+    EXPECT_TRUE(
+        solution->sites.test(site(insertionPointId, SyncKind::WaitStore)));
+    EXPECT_TRUE(
+        solution->sites.test(site(insertionPointId, SyncKind::RegionBarrier)));
   }
 }
 
-TEST(MembarCut, ReverseGapTiesKeepWarpBarrier) {
+TEST(MembarCut, ReverseInsertionPointTiesKeepWarpBarrier) {
   // Six shared store/read pairs need three barriers with forward ties and two
   // with reverse ties. The independent demand only needs warp ordering.
   auto cfg = linearCFG({0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
@@ -149,7 +151,7 @@ TEST(MembarCut, ReverseGapTiesKeepWarpBarrier) {
 }
 
 TEST(MembarCut, WeightedSharedSite) {
-  // The two consumer gaps cost two each. One barrier at the fork costs three.
+  // A barrier costs two at each consumer and three at the fork.
   const unsigned costs[] = {0, 1, 3, 2, 2};
   auto cfg = linearCFG(costs);
   cfg.nodes[2].next.push_back({4});
@@ -226,8 +228,8 @@ TEST(MembarCut, RequiredCutCoversOptionalDemandAtLowerBound) {
   EXPECT_TRUE(sinks.empty());
 }
 
-// Give each original node a separate predecessor for its insertion gap. This
-// preserves the order of gap actions relative to the node's fixed.before.
+// Give each node a predecessor for its insertion point so inserted actions
+// precede the node's fixed.before.
 void checkPlacements(const MembarCFG<OpModel> &cfg, Demand demand,
                      llvm::function_ref<bool(const llvm::BitVector &)> covered,
                      llvm::ArrayRef<SyncKind> offered = ACTIONS) {
@@ -295,13 +297,13 @@ TEST(MembarCut, OrderedWaitAndBarrier) {
   checkPlacements(cfg, demand, ordered);
 
   // A fixed barrier after S is too early. A fixed wait before U follows
-  // U's insertion gap, and U's internal rendezvous follows the deadline.
+  // U's insertion point, and U's internal rendezvous follows the deadline.
   cfg.nodes[1].fixed.after = fullBarrier;
   cfg.nodes[3].fixed.before = bit(SyncKind::WaitStore);
   cfg.nodes[3].fixed.inside = fullBarrier;
   checkPlacements(cfg, demand, ordered);
 
-  // A fixed rendezvous before U also covers a wait inserted at U's gap.
+  // U's fixed.before rendezvous also covers a wait inserted before U.
   cfg.nodes[3].fixed.before = fullBarrier;
   checkPlacements(cfg, demand, [](const llvm::BitVector &s) {
     return s[waitM] || s[waitU];
@@ -316,7 +318,7 @@ TEST(MembarCut, OrderedWaitAndBarrier) {
 
 TEST(MembarCut, CTAFenceAfterClusterAcquire) {
   // Peer store -> CTA fence -> cluster rendezvous -> local TMA reader.
-  // A gap at the rendezvous is still on the writer's side.
+  // A fence inserted before the rendezvous is still on the writer's side.
   auto cfg = linearCFG({0, 1, 1, 1});
   const SyncKind fences[] = {SyncKind::ClusterProxyFence,
                              SyncKind::CTAProxyFence};
@@ -328,13 +330,20 @@ TEST(MembarCut, CTAFenceAfterClusterAcquire) {
       cfg, demand,
       [](const llvm::BitVector &s) { return s[2] || s[4] || s[6]; }, fences);
 
-  cfg.nodes[2].fixed.after = bit(SyncKind::ClusterBarrier);
-  checkPlacements(
-      cfg, demand,
-      [](const llvm::BitVector &s) {
-        return s[2] || s[4] || s[6] || s[7]; // Cluster at 1/2/3 or CTA at 3.
-      },
-      fences);
+  const unsigned acquire = bit(SyncKind::ClusterBarrier);
+  // Peer scratch reads begin after the producer's internal rendezvous.
+  cfg.nodes[0].fixed.inside = acquire;
+  for (auto fixed : {FixedSync{.before = acquire}, FixedSync{.inside = acquire},
+                     FixedSync{.after = acquire}}) {
+    cfg.nodes[2].fixed = fixed;
+    checkPlacements(
+        cfg, demand,
+        [](const llvm::BitVector &s) {
+          // Cluster at 1/2/3 or CTA at 3.
+          return s[2] || s[4] || s[6] || s[7];
+        },
+        fences);
+  }
 
   auto alreadyCovered = [](const llvm::BitVector &) { return true; };
   cfg.nodes[1].fixed.after = coverage(SyncKind::ClusterProxyFence);
@@ -370,7 +379,7 @@ TEST(MembarCut, WorkerFencesFollowTheirIssuerThroughTheJoin) {
   cfg.nodes[5].next = {{6, false, WarpEdge::ExitWorker}};
 
   const SyncKind fences[] = {SyncKind::RegionBarrier};
-  // With no legal insertion gaps, a solution exists only for covered demands.
+  // With no legal insertion points, all demands must already be covered.
   auto covered = [&](unsigned from, unsigned to) {
     return solveMembarCut(cfg, {{from, to, SyncKind::RegionBarrier}}, fences)
         .has_value();
@@ -388,7 +397,7 @@ TEST(MembarCut, SharedCalleeFenceIsChargedOnce) {
   cfg.nodes[0].next = {{1}, {2, false, WarpEdge::EnterWorker}};
   cfg.nodes[2].inWorker = true;
   // Both role contexts execute the same physical instruction.
-  cfg.nodes[2].gap = cfg.nodes[1].gap;
+  cfg.nodes[2].insertionPointId = cfg.nodes[1].insertionPointId;
   cfg.nodes[1].insertionCost = cfg.nodes[2].insertionCost = 4;
   const SyncKind fences[] = {SyncKind::RegionBarrier};
   auto cut = solveMembarCut(
@@ -450,7 +459,7 @@ TEST(MembarCut, SelfDependencyAndLoopCarriedPaths) {
                   });
 }
 
-TEST(MembarCut, BranchBypassesOnlyLegalGap) {
+TEST(MembarCut, BranchBypassesOnlyLegalInsertionPoint) {
   // The consumer executes inside a physical guard.
   auto cfg = linearCFG({0, 1, 1, 0});
   Demand demand{1, 3, SyncKind::RegionBarrier};

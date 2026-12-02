@@ -20,14 +20,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %3 = ttg.async_commit_group tokens %2
 
     // Wait on token %1: 4 instructions outstanding (second async_copy emits 4)
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "shared", num_inst = 4
+    // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 4 : i32
     %9 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 instructions outstanding
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "shared", num_inst = 0
+    // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 0 : i32
     %10 = ttg.async_wait %3 {num = 0 : i32}
     // SCOPE: amdg.async_wait
     // SCOPE: amdg.async_wait
-    // SCOPE-SAME: amdg.completion_scope = "shared"
+    // SCOPE-SAME: may_complete_global_writes = false
     // SCOPE-NEXT: {{.*}} = tt.load
     %observed = tt.load %arg3 : tensor<128x16x!tt.ptr<f16>, #blocked>
     tt.return %observed : tensor<128x16xf16, #blocked>
@@ -53,10 +53,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %2 = amdg.buffer_load_to_local %arg2[%arg3] into %arg5 : !tt.ptr<f16>[tensor<16x256xi32, #blocked1>]  -> <16x256xf16, #shared1, #smem, mutable>
     %3 = ttg.async_commit_group tokens %2
     // Wait on token %1: 2 instructions outstanding (second buffer_load emits 2)
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "shared", num_inst = 2
+    // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 2 : i32
     %4 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 instructions outstanding
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "shared", num_inst = 0
+    // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 0 : i32
     %5 = ttg.async_wait %3 {num = 0 : i32}
     tt.return
   }
@@ -422,10 +422,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %2 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<128x16xf16> -> !ttg.memdesc<128x16xf16, #shared, #smem, mutable>
 
     // Do not wait on the second tdm => waitcnt 1
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "shared", count = 1
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 1 : i32, may_complete_global_writes = false
     %w1 = amdg.async_tdm_wait %1 {num = 0 : i32}
     // No async_copies in between => waitcnt 0
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "shared", count = 0
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, may_complete_global_writes = false
     %w2 = amdg.async_tdm_wait %2 {num = 0 : i32}
     tt.return
   }
@@ -478,14 +478,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %3 = ttg.async_commit_group tokens %2
 
     // Wait on token %1: 2 store instructions outstanding
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "all", num_inst = 2
+    // CHECK: amdg.async_wait {{.*}} {num_inst = 2 : i32
     %9 = ttg.async_wait %1 {num = 0 : i32}
     // Wait on token %3: 0 outstanding
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "all", num_inst = 0
+    // CHECK: amdg.async_wait {{.*}} {num_inst = 0 : i32
     %10 = ttg.async_wait %3 {num = 0 : i32}
     // SCOPE: amdg.async_wait
     // SCOPE: amdg.async_wait
-    // SCOPE-SAME: amdg.completion_scope = "all"
+    // SCOPE-SAME: {num_inst = 0 : i32
     // SCOPE-NEXT: ttg.barrier local
     // SCOPE-NEXT: {{.*}} = tt.load
     %observed = tt.load %arg2 : tensor<32x32x!tt.ptr<f32>, #blocked>
@@ -568,17 +568,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %5 = ttg.async_copy_global_to_local %ptr, %memDesc : tensor<128x8x!tt.ptr<f16>, #blocked> -> <128x8xf16, #shared, #smem, mutable>
     %51 = ttg.async_commit_group tokens %4, %5
 
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "shared", count = 1
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 1 : i32, may_complete_global_writes = false
     %tw1 = amdg.async_tdm_wait %1 {num = 0 : i32}
 
     // Wait on token %21: 2 async_copy instructions outstanding
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "shared", num_inst = 2
+    // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 2 : i32
     %cw1 = ttg.async_wait %21 {num = 0 : i32}
 
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "shared", count = 0
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, may_complete_global_writes = false
     %w2 = amdg.async_tdm_wait %3 {num = 0 : i32}
 
-    // CHECK: amdg.async_wait {{.*}} {amdg.completion_scope = "shared", num_inst = 0
+    // CHECK: amdg.async_wait {{.*}} {may_complete_global_writes = false, num_inst = 0 : i32
     %cw2 = ttg.async_wait %51 {num = 0 : i32}
     tt.return
   }
@@ -642,14 +642,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // Scatter with i16 indices: 4 instructions
     %token4 = amdg.async_tdm_scatter %tensorDesc[%row_indices_i16] from %memDesc : tensor<256xi16, #ttg.slice<{dim = 0, parent = #idx_i16_parent}>>, !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
 
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "all", count = 0
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
     %w1 = amdg.async_tdm_wait %token4 {num = 0 : i32}
     // The full wait above retired all stores, including these older tokens.
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "shared", count = 4
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 4 : i32, may_complete_global_writes = false
     %w2 = amdg.async_tdm_wait %token3 {num = 0 : i32}
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "shared", count = 8
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 8 : i32, may_complete_global_writes = false
     %w3 = amdg.async_tdm_wait %token2 {num = 0 : i32}
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {amdg.completion_scope = "shared", count = 10
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 10 : i32, may_complete_global_writes = false
     %w4 = amdg.async_tdm_wait %token1 {num = 0 : i32}
 
     tt.return
@@ -685,25 +685,76 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// Test bug fix: With warp = [[0], [0]] the warp dimension has free variables,
-// so the load should contribute 0 instructions — non-canonical warps skip the
-// load entirely.
+// With warp = [[0], [0]] the warp dimension has free variables. The redundant
+// thread predicate is warp-uniform and the load has no `other` values, so the
+// lowering masks the redundant warps through an out-of-range LDS address. Every
+// warp still issues the load, which counts as 1 instruction.
 
 #linear_warp_free = #ttg.linear<{register = [[0]], lane = [[1], [2], [4], [8], [16], [32]], warp = [[0], [0]], block = []}>
 #shared_simple = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
-  // CHECK-LABEL: warp_free_variable_returns_zero
-  tt.func public @warp_free_variable_returns_zero(
+  // CHECK-LABEL: warp_free_variable_lds_address_mask
+  tt.func public @warp_free_variable_lds_address_mask(
       %ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
       %offsets: tensor<64xi32, #linear_warp_free>,
       %dest: !ttg.memdesc<64xi32, #shared_simple, #smem, mutable>) {
     %0 = amdg.buffer_load_to_local %ptr[%offsets] into %dest : !tt.ptr<i32>[tensor<64xi32, #linear_warp_free>]  -> <64xi32, #shared_simple, #smem, mutable>
     %1 = ttg.async_commit_group
 
-    // Warp free variable means 0 instructions emitted for this warp config
+    // CHECK: amdg.async_wait {{.*}}num_inst = 1
+    %2 = ttg.async_wait {num = 1 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+// With `other` values the lowering branches around the load for the redundant
+// warps, which then issue nothing, so only a zero count is safe.
+
+#linear_warp_free = #ttg.linear<{register = [[0]], lane = [[1], [2], [4], [8], [16], [32]], warp = [[0], [0]], block = []}>
+#shared_simple = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: warp_free_variable_branch_returns_zero
+  tt.func public @warp_free_variable_branch_returns_zero(
+      %ptr: !tt.ptr<i32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32},
+      %offsets: tensor<64xi32, #linear_warp_free>,
+      %mask: tensor<64xi1, #linear_warp_free>,
+      %other: tensor<64xi32, #linear_warp_free>,
+      %dest: !ttg.memdesc<64xi32, #shared_simple, #smem, mutable>) {
+    %0 = amdg.buffer_load_to_local %ptr[%offsets] mask = %mask other = %other into %dest : !tt.ptr<i32>[tensor<64xi32, #linear_warp_free>] tensor<64xi32, #linear_warp_free> -> <64xi32, #shared_simple, #smem, mutable>
+    %1 = ttg.async_commit_group
+
     // CHECK: amdg.async_wait {{.*}}num_inst = 0
     %2 = ttg.async_wait {num = 1 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+// A 128x16 i8 tile over 8 warps leaves warps 4-7 redundant. gfx1250 masks
+// global loads into LDS per lane through the LDS address, so all 8 warps issue
+// one b128 load per group and waiting for one outstanding group allows 1.
+
+#blocked_redundant_warps = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [8, 1], order = [1, 0]}>
+#shared_scales = #ttg.padded_shared<[256:+16] {order = [1, 0], shape = [128, 16]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: global_copy_redundant_warps_gfx1250
+  tt.func public @global_copy_redundant_warps_gfx1250(
+      %ptrs: tensor<128x16x!tt.ptr<i8>, #blocked_redundant_warps> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
+      %dest0: !ttg.memdesc<128x16xi8, #shared_scales, #smem, mutable>,
+      %dest1: !ttg.memdesc<128x16xi8, #shared_scales, #smem, mutable>) {
+    %0 = ttg.async_copy_global_to_local %ptrs, %dest0 : tensor<128x16x!tt.ptr<i8>, #blocked_redundant_warps> -> <128x16xi8, #shared_scales, #smem, mutable>
+    %1 = ttg.async_commit_group
+    %2 = ttg.async_copy_global_to_local %ptrs, %dest1 : tensor<128x16x!tt.ptr<i8>, #blocked_redundant_warps> -> <128x16xi8, #shared_scales, #smem, mutable>
+    %3 = ttg.async_commit_group
+
+    // CHECK: amdg.async_wait {{.*}}num_inst = 1
+    %4 = ttg.async_wait {num = 1 : i32}
     tt.return
   }
 }
@@ -775,10 +826,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @completion_scope_gather_only(%mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>, %desc: !tt.tensordesc<64x128xf16>, %indices: tensor<64xi32, #idx>, %ptr: tensor<64x128x!tt.ptr<f16>, #copy>) -> tensor<64x128xf16, #copy> {
     %g = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait
-    // CHECK-SAME: amdg.completion_scope = "shared"
+    // CHECK-SAME: may_complete_global_writes = false
     %w = amdg.async_tdm_wait %g {num = 0 : i32}
     // SCOPE: amdg.async_tdm_intrinsic_wait
-    // SCOPE-SAME: amdg.completion_scope = "shared"
+    // SCOPE-SAME: may_complete_global_writes = false
     // SCOPE-NEXT: {{.*}} = tt.load
     %observed = tt.load %ptr : tensor<64x128x!tt.ptr<f16>, #copy>
     tt.return %observed : tensor<64x128xf16, #copy>
@@ -793,21 +844,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c1 = arith.constant 1 : i32
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Partial waits in a load-only phase do not require global ordering.
-    // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "shared", count = 1 : i32}
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
     amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     scf.for %i = %c0 to %n step %c1 : i32 {
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
-      // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "shared", count = 1 : i32}
+      // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
       amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     }
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "shared"
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
     amdg.async_tdm_wait {num = 0 : i32}
     amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Stores require All scope until a full wait completes them.
-    // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "all", count = 0 : i32
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     // The retired store no longer affects scope, even without a new load.
-    // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "shared", count = 1 : i32}
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false}
     amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     tt.return
   }
@@ -820,14 +871,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // A partial wait may leave a store pending, even after later loads.
-    // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "all", count = 1 : i32}
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     amdg.async_tdm_intrinsic_wait {count = 1 : i32}
     %load = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // Waiting on the load also completes earlier stores in the same queue.
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "all"
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}} {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait %load {num = 0 : i32}
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
-    // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "shared", count = 0 : i32}
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, may_complete_global_writes = false}
     amdg.async_tdm_intrinsic_wait {count = 0 : i32}
     tt.return
   }
@@ -842,9 +893,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %storeGroup = ttg.async_commit_group tokens %store
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // A TDM wait neither inherits nor clears ordinary pending stores.
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "shared"
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
     amdg.async_tdm_wait {num = 0 : i32}
-    // CHECK: amdg.async_wait {{.*}}amdg.completion_scope = "all"
+    // CHECK: amdg.async_wait {{.*}} {num_inst = 0 : i32
     ttg.async_wait %storeGroup {num = 0 : i32}
 
     amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
@@ -852,11 +903,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %group = ttg.async_commit_group tokens %copy
     // The same independence holds with the queues reversed, across a barrier.
     ttg.barrier local
-    // CHECK: amdg.async_wait {{.*}}amdg.completion_scope = "shared"
+    // CHECK: amdg.async_wait {{.*}}may_complete_global_writes = false
     ttg.async_wait %group {num = 0 : i32}
     // Draining ordinary copies must not discard the TDM store.
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "all"
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -872,10 +923,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     } else {
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     }
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "all"
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "shared"
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}may_complete_global_writes = false
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -891,11 +942,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     scf.for %i = %c0 to %n step %c1 : i32 {
       amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
       // The previous iteration's scatter reaches this wait.
-      // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "all"
+      // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
       amdg.async_tdm_wait {num = 0 : i32}
       amdg.async_tdm_scatter %desc[%indices] from %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     }
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "all"
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -909,17 +960,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // Warp-specialized regions may run concurrently; retain the fallback.
     ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
     default {
-      // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "all", count = 0 : i32}
+      // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       ttg.warp_yield
     }
     partition0() num_warps(4) {
-      // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "all", count = 0 : i32}
+      // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       amdg.async_tdm_intrinsic_wait {count = 0 : i32}
       ttg.warp_return
     } : () -> ()
     amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
-    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}amdg.completion_scope = "all"
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
     tt.return
   }
@@ -936,7 +987,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func private @completion_scope_callee(%mem: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>, %desc: !tt.tensordesc<64x128xf16>, %indices: tensor<64xi32, #idx>, %ptr: tensor<64x128x!tt.ptr<f16>, #copy>) {
     %g = amdg.async_tdm_gather %desc[%indices] to %mem : tensor<64xi32, #idx>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
     // CHECK: amdg.async_tdm_intrinsic_wait
-    // CHECK-SAME: amdg.completion_scope = "all"
+    // CHECK-SAME: {count = 0 : i32, ttg.num_tdm_ops
     %tw = amdg.async_tdm_wait %g {num = 0 : i32}
     tt.return
   }
@@ -947,7 +998,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c = ttg.async_copy_global_to_local %ptr, %mem : tensor<64x128x!tt.ptr<f16>, #copy> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
     %group = ttg.async_commit_group tokens %c
     // CHECK: amdg.async_wait
-    // CHECK-SAME: amdg.completion_scope = "all"
+    // CHECK-SAME: {num_inst = 0 : i32
     %cw = ttg.async_wait %group {num = 0 : i32}
     tt.return
   }
