@@ -41,6 +41,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
+  // Late cleanup can erase the unused load. The initializer needs its own wait.
   // CHECK-LABEL: @alloc_then_ld
   // CHECK: ttng.tmem_alloc
   // CHECK-NEXT: ttng.tmem_load
@@ -170,22 +171,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
-  // Each warp can pipeline its load and independent overwrite.
-  // WAIT-LABEL: @ld_then_st
-  // WAIT: ttng.tmem_load
-  // WAIT-NEXT: arith.addf
+  // Every warp overwrites all the words it read. One store wait orders
+  // the initializer, the load and the overwrite before deallocation.
+  // WAIT-LABEL: @ld_then_st(
+  // WAIT: ttng.tmem_alloc
+  // WAIT-NEXT: ttng.tmem_load
+  // WAIT-NEXT: ttng.tmem_store
+  // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: tt.return
+  tt.func @ld_then_st(%init: !publish_data, %next: !publish_data) -> !publish_data {
+    %true = arith.constant true
+    %tile = ttng.tmem_alloc %init {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (!publish_data) -> !publish_tmem
+    %old = ttng.tmem_load %tile : !publish_tmem -> !publish_data
+    ttng.tmem_store %next, %tile, %true : !publish_data -> !publish_tmem
+    tt.return %old : !publish_data
+  }
+
+  // If the predicate is false, the overwrite cannot order the load.
+  // WAIT-LABEL: @ld_then_predicated_st
+  // WAIT: ttng.tmem_alloc
+  // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: ttng.tmem_wait store
   // WAIT-NEXT: tt.return
-  tt.func @ld_then_st(%arg0: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
-    %true = arith.constant true
-    %0 = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
-    ttg.barrier local
-    %1 = ttng.tmem_load %0 : !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
-    %updated = arith.addf %arg0, %arg0 : tensor<128x128xf32, #blocked>
-    ttng.tmem_store %updated, %0, %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
-    tt.return %1 : tensor<128x128xf32, #blocked>
+  tt.func @ld_then_predicated_st(%init: !publish_data, %next: !publish_data, %pred: i1) -> !publish_data {
+    %tile = ttng.tmem_alloc %init {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (!publish_data) -> !publish_tmem
+    %old = ttng.tmem_load %tile : !publish_tmem -> !publish_data
+    ttng.tmem_store %next, %tile, %pred : !publish_data -> !publish_tmem
+    tt.return %old : !publish_data
   }
 
   // Reduction loads are outside the pipelined pairs in both directions.
@@ -208,8 +222,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-LABEL: @ld_then_st_broadcast_lanes
   // WAIT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_store
-  // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: tt.return
   tt.func @ld_then_st_broadcast_lanes(%data: tensor<64x1xf32, #linear64>) -> tensor<64x1xf32, #linear64> {
     %true = arith.constant true
     %zero = arith.constant dense<0.0> : tensor<64x1xf32, #linear64>
@@ -910,14 +924,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %loaded : tensor<128x128xf32, #blocked>
   }
 
-  // Keep the same-warp corrections pending and complete them at publication.
+  // One store wait orders both corrections before publication.
   // WAIT-LABEL: @wait_disjoint_corrections
   // WAIT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_store
-  // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: ttng.tmem_wait store
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.arrive_barrier
@@ -1032,6 +1045,48 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   ^merge:
     ttng.tmem_store %data, %mem, %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
     tt.return
+  }
+
+  // Both descriptors have the same possible views, but always select
+  // different tiles. The store cannot cover the load.
+  // WAIT-LABEL: @wait_opposite_tiles
+  // WAIT: ttng.tmem_load
+  // WAIT-NEXT: ttng.tmem_store
+  // WAIT-NEXT: ttng.tmem_wait load
+  // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: tt.return
+  tt.func @wait_opposite_tiles(%p: i1, %init: !publish_data) -> !publish_data {
+    %true = arith.constant true
+    %a = ttng.tmem_alloc %init {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (!publish_data) -> !publish_tmem
+    %b = ttng.tmem_alloc %init {tensor_memory_col_offset = 8 : i32, tensor_memory_row_offset = 0 : i32} : (!publish_data) -> !publish_tmem
+    %src = arith.select %p, %a, %b : !publish_tmem
+    %dst = arith.select %p, %b, %a : !publish_tmem
+    %old = ttng.tmem_load %src : !publish_tmem -> !publish_data
+    ttng.tmem_store %init, %dst, %true : !publish_data -> !publish_tmem
+    tt.return %old : !publish_data
+  }
+
+  // After SCF lowering the load and final store use the same block argument.
+  // The backedge swaps the tiles, so the store misses the last load.
+  // WAIT-LABEL: @wait_rebound_tile
+  // WAIT: ttng.tmem_load
+  // WAIT: ttng.tmem_store
+  // WAIT-NEXT: ttng.tmem_wait load
+  // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: tt.return
+  tt.func @wait_rebound_tile(%n: i32, %init: !publish_data) -> !publish_data {
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %true = arith.constant true
+    %a = ttng.tmem_alloc %init {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (!publish_data) -> !publish_tmem
+    %b = ttng.tmem_alloc %init {tensor_memory_col_offset = 8 : i32, tensor_memory_row_offset = 0 : i32} : (!publish_data) -> !publish_tmem
+    %tiles:3 = scf.for %i = %zero to %n step %one iter_args(%src = %a, %next = %b, %sum = %init) -> (!publish_tmem, !publish_tmem, !publish_data) : i32 {
+      %value = ttng.tmem_load %src : !publish_tmem -> !publish_data
+      %updated = arith.addi %sum, %value : !publish_data
+      scf.yield %next, %src, %updated : !publish_tmem, !publish_tmem, !publish_data
+    }
+    ttng.tmem_store %init, %tiles#0, %true : !publish_data -> !publish_tmem
+    tt.return %tiles#2 : !publish_data
   }
 
   // Warp ownership is stable across iterations. Drain both transfers at exit.

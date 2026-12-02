@@ -6,6 +6,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/Matchers.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -74,6 +75,12 @@ bool TMemAccess::sameWarp(const TMemAccess &other) const {
         }
     }
   return true;
+}
+
+bool TMemAccess::pipelinesWith(const TMemAccess &next) const {
+  // PTX 9.7.18.6.2 orders st -> ld, ld -> st and st -> st in one warp.
+  return pipeline != Pipeline::None && next.pipeline != Pipeline::None &&
+         (isWrite || next.isWrite);
 }
 
 const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
@@ -186,21 +193,27 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
   if (data.accesses.empty() || isa<MMAv5OpInterface, TMEMCopyOp>(op))
     return data;
 
+  using Pipeline = TMemAccess::Pipeline;
+  Pipeline pipeline;
   RankedTensorType regTy;
-  auto load = dyn_cast<TMEMLoadOp>(op);
-  if (load)
+  if (auto load = dyn_cast<TMEMLoadOp>(op)) {
     regTy = load.getType();
-  else if (auto store = dyn_cast<TMEMStoreOp>(op))
+    // A later optimization can remove a dead load, even in ptxas.
+    pipeline = load.getRedOp() ? Pipeline::None : Pipeline::Conditional;
+  } else if (auto store = dyn_cast<TMEMStoreOp>(op)) {
     regTy = store.getSrc().getType();
-  else if (auto alloc = dyn_cast<TMEMAllocOp>(op))
+    pipeline = matchPattern(store.getPred(), m_One()) ? Pipeline::Unconditional
+                                                      : Pipeline::Conditional;
+  } else if (auto alloc = dyn_cast<TMEMAllocOp>(op)) {
     regTy = alloc.getSrc().getType();
-  else {
+    pipeline = Pipeline::Unconditional;
+  } else {
     data.issue = TMemData::Issue::Opaque;
     return data;
   }
   auto &access = llvm::getSingleElement(data.accesses);
   data.issue = TMemData::Issue::MayCrossRegions;
-  access.pipelined = !load || !load.getRedOp();
+  access.pipeline = pipeline;
   if (access.footprint) {
     auto memTy = cast<gpu::MemDescType>(
         llvm::getSingleElement(accesses).value.getType());
@@ -220,21 +233,39 @@ std::optional<SyncKind> TMemData::firstAction() const {
                                                   : SyncKind::WaitLoad;
 }
 
-TMemData::Scope TMemData::observe(const TMemData &sink) const {
-  // A scalar release needs the completion of all participating warps.
-  if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
-    return Scope::Region;
-  Scope required = sink.boundary == Boundary::WaitAll && issue != Issue::Opaque
-                       ? Scope::Warp
-                       : Scope::None;
-  for (const auto &a : accesses)
-    for (const auto &b : sink.accesses)
-      if ((a.isWrite || b.isWrite) && mayOverlap(a.footprint, b.footprint)) {
-        if (!a.sameWarp(b))
+TMemData::Scope TMemData::observe(const TMemData &sink, State &state) const {
+  Scope required = Scope::None;
+  if (state != State::Covered) {
+    if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
+      return Scope::Region;
+    if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
+      required = Scope::Warp;
+  }
+  // A later issue with the same publication obligations can cover this
+  // one if it orders every access. Direct hazards still need checking.
+  bool coversAll = state == State::Pending && issue == sink.issue;
+  for (const auto &a : accesses) {
+    bool covered = false;
+    for (const auto &b : sink.accesses) {
+      bool conflict = a.isWrite || b.isWrite;
+      bool pipeline = a.pipelinesWith(b);
+      if ((!conflict && !pipeline) || !mayOverlap(a.footprint, b.footprint))
+        continue;
+      if (!a.sameWarp(b)) {
+        if (conflict)
           return Scope::Region;
-        if (!a.pipelined || !b.pipelined)
-          required = Scope::Warp;
+      } else if (pipeline) {
+        // getFootprint gives each SSA descriptor a distinct identity.
+        covered |= b.pipeline == TMemAccess::Pipeline::Unconditional &&
+                   a.footprint == b.footprint;
+      } else {
+        required = Scope::Warp;
       }
+    }
+    coversAll &= covered;
+  }
+  if (coversAll)
+    state = State::Covered;
   return required;
 }
 
