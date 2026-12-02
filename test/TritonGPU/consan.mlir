@@ -1751,6 +1751,42 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
 
 // -----
 
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32, CGALayout = [[0, 0]]}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1, CGALayout = [[0, 0]]>
+!smem_buf = !ttg.memdesc<128x32xf32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<2xi64, #barrier, #ttg.shared_memory, mutable>
+!tmem_buf = !ttg.memdesc<128x32xf32, #tmem, #ttng.tensor_memory, mutable>
+!desc = !tt.tensordesc<128x32xf32, #shared>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // The cluster TMA load adds a write slot to shared memory. The shared and
+  // tensor memory masks both have two elements, sliced from different layouts.
+  // CHECK-COUNT-2: tt.func private @__triton_consan_verify_read_visibility
+  // CHECK-NOT: tt.func private @__triton_consan_verify_read_visibility
+  // CHECK-LABEL: @read_visibility_mask_layouts
+  tt.func public @read_visibility_mask_layouts(%desc: !desc) {
+    %zero = arith.constant 0 : i32
+    %true = arith.constant true
+    %src = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !smem_buf
+    %bar = ttg.local_alloc {allocation.offset = 16384 : i32} : () -> !bar
+    %dst0 = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tmem_buf
+    %dst1 = ttng.tmem_alloc {tensor_memory_col_offset = 32 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tmem_buf
+    ttng.init_barrier %bar, 1 : !bar
+    ttng.barrier_expect %bar, 16384, %true : !bar
+    ttng.async_tma_copy_global_to_local %desc[%zero, %zero] %src, %bar, %true : !desc, !bar -> !smem_buf
+    ttng.wait_barrier %bar, %zero, %true : !bar
+    ttng.tmem_copy %src, %dst0 : !smem_buf, !tmem_buf
+    ttng.tmem_copy %src, %dst1 : !smem_buf, !tmem_buf
+    ttng.tc_gen5_commit %bar : !bar
+    %one = arith.constant 1 : i32
+    ttng.wait_barrier %bar, %one, %true : !bar
+    ttng.inval_barrier %bar : !bar
+    tt.return
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [0, 1]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #smem = #ttg.shared_memory
