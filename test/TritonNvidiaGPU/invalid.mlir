@@ -2677,8 +2677,13 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !interleaved {is_async} : !a, !b, !d
     tt.return
   }
+  tt.func @sparse_fp8_uncompressed_a(%a: !wide_a, %b: !b, %d: !d, %e: !e, %pred: i1) {
+    // expected-error @below {{incompatible reduction dimensions}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !wide_a, !b, !d
+    tt.return
+  }
   tt.func @sparse_fp8_wrong_k(%a: !wide_a, %b: !wide_b, %d: !d, %e: !e, %pred: i1) {
-    // expected-error @below {{sparse MMA requires compressed A with K = 32 and B with K = 64}}
+    // expected-error @below {{sparse MMA requires logical K = 64}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !wide_a, !wide_b, !d
     tt.return
   }

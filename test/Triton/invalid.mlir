@@ -680,7 +680,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32}
     %14 = ttg.local_load %12 : !ttg.memdesc<16x32xf32, #shared, #smem> -> tensor<16x32xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>>
     %15 = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #mma>
 
-    // expected-error @below {{'tt.dot' op expected the last dimension of the first operand to be equal to the second-to-last dimension of the second operand}}
+    // expected-error @below {{'tt.dot' op incompatible reduction dimensions}}
     %16 = tt.dot %13, %14, %15 : tensor<32x32xf32, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<16x32xf32, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>> -> tensor<32x32xf32, #mma>
     %17 = ttg.convert_layout %16 : tensor<32x32xf32, #mma> -> tensor<32x32xf32, #blocked>
     tt.store %arg0, %17 : tensor<32x32x!tt.ptr<f32>, #blocked>
@@ -700,7 +700,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32}
     %b_fp8: tensor<128x128xf8E4M3FN, #blocked>
     ) -> tensor<128x128xf32, #blocked> {
     %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
-    // expected-error @below {{'tt.dot_scaled' op expected the last dimension of the first operand to be equal to the second-to-last dimension of the second operand}}
+    // expected-error @below {{'tt.dot_scaled' op incompatible reduction dimensions}}
     %result = tt.dot_scaled %a scale %scale, %b_fp8, %cst lhs = e2m1 rhs = e4m3 {fastMath = true} : tensor<128x32xi8, #blocked2>, tensor<128x2xi8, #blocked1> * tensor<128x128xf8E4M3FN, #blocked> -> tensor<128x128xf32, #blocked>
     tt.return %result : tensor<128x128xf32, #blocked>
   }
@@ -869,7 +869,7 @@ tt.func @rounded_fp8_upcast(%arg0: f8E4M3FN) -> f16 {
 // -----
 
 tt.func @dot_sparse_uncompressed_a(%a: tensor<128x32xbf16>, %b: tensor<32x32xbf16>, %c: tensor<128x32xf32>, %e: tensor<128x1xi32>) {
-  // expected-error @below {{expected the last dimension of the first operand}}
+  // expected-error @below {{incompatible reduction dimensions}}
   %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x32xbf16>, tensor<32x32xbf16>, tensor<128x32xf32>, tensor<128x1xi32>
   tt.return
 }
@@ -877,7 +877,7 @@ tt.func @dot_sparse_uncompressed_a(%a: tensor<128x32xbf16>, %b: tensor<32x32xbf1
 // -----
 
 tt.func @dot_sparse_wrong_accumulator(%a: tensor<128x16xbf16>, %b: tensor<32x32xbf16>, %c: tensor<128x16xf32>, %e: tensor<128x1xi32>) {
-  // expected-error @below {{expected the output shape}}
+  // expected-error @below {{expected output dimensions to match logical M from A and N from B}}
   %d = tt.dot_sparse %a, %b, %c, %e : tensor<128x16xbf16>, tensor<32x32xbf16>, tensor<128x16xf32>, tensor<128x1xi32>
   tt.return
 }
