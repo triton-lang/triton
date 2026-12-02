@@ -1449,31 +1449,38 @@ LogicalResult TCGen5MMAOp::verify() {
   return success();
 }
 
+static MemoryEffects::EffectInstance getMMAv5OperandRead(OpOperand &operand) {
+  auto type = cast<MemDescType>(operand.get().getType());
+  if (isa<SharedMemorySpaceAttr>(type.getMemorySpace()))
+    return makeShared<MemoryEffects::Read>(&operand, SharedKind::Async);
+  return MemoryEffects::EffectInstance(MemoryEffects::Read::get(), &operand,
+                                       TensorMemory::get());
+}
+
+template <typename MMAOp>
+static void
+getMMAv5Effects(MMAOp op,
+                SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  // The op reads the accumulator if `useD` is not known to be false.
+  APInt useD;
+  if (!matchPattern(op.getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
+    effects.emplace_back(MemoryEffects::Read::get(), &op.getDMutable(),
+                         TensorMemory::get());
+  }
+  effects.emplace_back(MemoryEffects::Write::get(), &op.getDMutable(),
+                       TensorMemory::get());
+
+  effects.push_back(getMMAv5OperandRead(op.getAMutable()));
+  effects.push_back(getMMAv5OperandRead(op.getBMutable()));
+  for (auto &barrierMutable : op.getBarriersMutable())
+    effects.push_back(
+        makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
+}
+
 void TCGen5MMAOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
-  // The op reads the accumulator if `useD` is not known to be false.
-  APInt useD;
-  if (!matchPattern(getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
-    effects.emplace_back(MemoryEffects::Read::get(), &getDMutable(),
-                         TensorMemory::get());
-  }
-  effects.emplace_back(MemoryEffects::Write::get(), &getDMutable(),
-                       TensorMemory::get());
-
-  if (isa<SharedMemorySpaceAttr>(getA().getType().getMemorySpace())) {
-    effects.push_back(
-        makeShared<MemoryEffects::Read>(&getAMutable(), SharedKind::Async));
-
-  } else {
-    effects.emplace_back(MemoryEffects::Read::get(), &getAMutable(),
-                         TensorMemory::get());
-  }
-  effects.push_back(
-      makeShared<MemoryEffects::Read>(&getBMutable(), SharedKind::Async));
-  for (auto &barrierMutable : getBarriersMutable())
-    effects.push_back(
-        makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
+  getMMAv5Effects(*this, effects);
 }
 
 Value TCGen5MMAOp::useAccumulator() { return getUseD(); }
@@ -1746,32 +1753,9 @@ LogicalResult TCGen5MMAScaledOp::verify() {
 void TCGen5MMAScaledOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
         &effects) {
-  // The op reads the accumulator if `useD` is not known to be false.
-  APInt useD;
-  if (!matchPattern(getUseD(), m_ConstantInt(&useD)) || !useD.isZero()) {
-    effects.emplace_back(MemoryEffects::Read::get(), &getDMutable(),
-                         TensorMemory::get());
-  }
-  effects.emplace_back(MemoryEffects::Write::get(), &getDMutable(),
-                       TensorMemory::get());
-
-  if (isa<SharedMemorySpaceAttr>(getA().getType().getMemorySpace())) {
-    effects.push_back(
-        makeShared<MemoryEffects::Read>(&getAMutable(), SharedKind::Async));
-
-  } else {
-    effects.emplace_back(MemoryEffects::Read::get(), &getAMutable(),
-                         TensorMemory::get());
-  }
-  effects.push_back(
-      makeShared<MemoryEffects::Read>(&getBMutable(), SharedKind::Async));
-  effects.emplace_back(MemoryEffects::Read::get(), &getAScaleMutable(),
-                       TensorMemory::get());
-  effects.emplace_back(MemoryEffects::Read::get(), &getBScaleMutable(),
-                       TensorMemory::get());
-  for (auto &barrierMutable : getBarriersMutable())
-    effects.push_back(
-        makeShared<MemoryEffects::Write>(&barrierMutable, SharedKind::Barrier));
+  getMMAv5Effects(*this, effects);
+  effects.push_back(getMMAv5OperandRead(getAScaleMutable()));
+  effects.push_back(getMMAv5OperandRead(getBScaleMutable()));
 }
 
 bool TCGen5MMAScaledOp::verifyDims() {
