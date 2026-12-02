@@ -1562,15 +1562,6 @@ class TritonSemantic(Generic[TensorTy]):
             input_precision = "BF16x6"
         return getattr(ir.INPUT_PRECISION, input_precision)
 
-    def _dot_accumulator(self, acc, shape, dtype, *, dtype_error=None):
-        if acc is None:
-            return self.full(shape, 0, dtype)
-        assert list(acc.type.shape) == shape, f"expected accumulator shape {shape}, got {acc.type.shape}"
-        if acc.dtype != dtype:
-            raise AssertionError(
-                dtype_error() if dtype_error else f"expected accumulator dtype {dtype}, got {acc.dtype}")
-        return acc
-
     def dot(self, lhs: TensorTy, rhs: TensorTy, acc: TensorTy, input_precision: Optional[str],
             max_num_imprecise_acc: int, out_dtype: tl.dtype | None) -> TensorTy:
         assert lhs.type.is_block() and rhs.type.is_block(), "dot operands must be block tensors (not scalars)"
@@ -1627,32 +1618,39 @@ class TritonSemantic(Generic[TensorTy]):
                 f"Input shapes should have M >= {min_dot_size[0]}, N >= {min_dot_size[1]} and K >= {min_dot_size[2]}"
         if lhs.type.scalar.is_int():
             assert lhs.type.scalar == tl.int8, "only int8 supported!"
+            _0 = self.builder.get_int32(0)
             ret_scalar_ty = tl.int32
         elif out_dtype.is_bf16():
             raise ValueError(
                 "out_dtype=bfloat16 is unsupported. Please use out_dtype=float32/float16 and cast with `.to(tl.bfloat16)`"
             )
         elif lhs.type.scalar.is_fp32() or lhs.type.scalar.is_bf16():
+            _0 = self.builder.get_fp32(0)
             ret_scalar_ty = tl.float32
         elif lhs.type.scalar.is_fp64():
+            _0 = self.builder.get_fp64(0)
             ret_scalar_ty = tl.float64
         else:
+            _0 = self.builder.get_fp16(0) if out_dtype.is_fp16() else self.builder.get_fp32(0)
             ret_scalar_ty = out_dtype
 
         M = lhs.type.shape[-2]
         N = rhs.type.shape[-1]
         K = lhs.type.shape[-1]
         B = lhs.type.shape[0] if lhs_rank == 3 else None
-
-        def dtype_error():
-            return (f"expected accumulator dtype {ret_scalar_ty} for {lhs.dtype} operands, got {acc.dtype}; "
-                    f"use a {ret_scalar_ty} accumulator, or accumulate with acc += tl.dot(a, b).to(acc.dtype)")
-
-        dot_acc = self._dot_accumulator(acc, [B, M, N] if B else [M, N], ret_scalar_ty, dtype_error=dtype_error)
-        if acc is not None:
-            assert acc.dtype == out_dtype, \
-                f"expected accumulator dtype {out_dtype}, got {acc.dtype}; " \
-                f"pass out_dtype={acc.dtype} to use this accumulator dtype"
+        ret_ty = tl.block_type(ret_scalar_ty, [B, M, N] if B else [M, N])
+        if acc is None:
+            acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), _0)
+        else:
+            acc_handle = acc.handle
+            assert acc.type.shape == ret_ty.shape, \
+                f"expected accumulator shape {ret_ty.shape}, got {acc.type.shape}"
+            assert acc.type.element_ty == ret_ty.element_ty, \
+                f"expected accumulator dtype {ret_ty.element_ty} for {lhs.dtype} operands, got {acc.type.element_ty}; " \
+                f"use a {ret_ty.element_ty} accumulator, or accumulate with acc += tl.dot(a, b).to(acc.dtype)"
+            assert acc.type.element_ty == out_dtype, \
+                f"expected accumulator dtype {out_dtype}, got {acc.type.element_ty}; " \
+                f"pass out_dtype={acc.type.element_ty} to use this accumulator dtype"
 
         # max_num_imprecise_acc only applies to fp8 -> fp32 dot on sm_90
         if max_num_imprecise_acc is None:
@@ -1665,69 +1663,7 @@ class TritonSemantic(Generic[TensorTy]):
                 raise ValueError(f"max_num_imprecise_acc ({max_num_imprecise_acc}) must be <= K ({K})")
 
         return self.make_tensor(
-            self.builder.create_dot(lhs.handle, rhs.handle, dot_acc.handle, input_precision, max_num_imprecise_acc),
-            dot_acc.type)
-
-    def dot_sparse(self, lhs, rhs, metadata, acc, out_dtype):
-        assert len(lhs.shape) == len(rhs.shape) == 2, "sparse dot requires two matrices"
-        if lhs.dtype != rhs.dtype or lhs.dtype not in (tl.float16, tl.bfloat16, tl.float8e4nv, tl.float8e5):
-            raise NotImplementedError("sparse dot requires matching FP16, BF16 or FP8 inputs")
-        m, stored_k = lhs.type.shape
-        k, n = rhs.type.shape
-        assert 2 * stored_k == k, "compressed A must store half as many K values as B"
-        if getattr(self.builder.options, "arch", None) not in ("sm100", "sm103"):
-            raise NotImplementedError("sparse dot is not implemented for this target")
-        shape = tl._unwrap_shape(metadata.shape)
-        expected = [m, k // 32]
-        assert len(shape) == 2, f"sparsity_metadata must be 2D, got shape {shape}"
-        assert shape == expected, f"expected sparsity_metadata shape {expected}, got {shape}"
-        assert metadata.dtype in (tl.int32,
-                                  tl.uint32), f"sparsity_metadata must be int32 or uint32, got {metadata.dtype}"
-        if out_dtype is None:
-            out_dtype = tl.float32 if acc is None else acc.dtype
-        assert out_dtype in (tl.float16, tl.float32), "sparse dot out_dtype must be float16 or float32"
-        assert lhs.dtype != tl.bfloat16 or out_dtype == tl.float32, "BF16 sparse dot requires float32 output"
-        acc = self._dot_accumulator(acc, [m, n], out_dtype)
-        return self.make_tensor(self.builder.create_dot_sparse(lhs.handle, rhs.handle, acc.handle, metadata.handle),
-                                acc.type)
-
-    def dot_sparse_scaled(self, lhs, lhs_scale, lhs_format, rhs, rhs_scale, rhs_format, metadata, acc):
-        assert len(lhs.shape) == len(rhs.shape) == 2, "sparse dot requires two matrices"
-        formats = ("e2m1", "e4m3", "e5m2")
-        if lhs_format not in formats or rhs_format not in formats:
-            raise NotImplementedError("dot_sparse_scaled supports e2m1, e4m3 and e5m2")
-        nvfp4 = lhs_format == rhs_format == "e2m1"
-        assert lhs_scale is not None and rhs_scale is not None, "sparse scaled dot requires both scales"
-        if nvfp4:
-            if lhs_scale.dtype != tl.float8e4nv or rhs_scale.dtype != tl.float8e4nv:
-                raise NotImplementedError("dot_sparse_scaled requires K-packed NVFP4 matrices with E4M3 scales")
-        else:
-            e8m0 = (tl.uint8, tl.float8e8m0fnu)
-            assert lhs_scale.dtype in e8m0 and rhs_scale.dtype in e8m0, "sparse MX requires E8M0 scales"
-        lhs = self._bitcast_to_fp_type(lhs, lhs_format)
-        rhs = self._bitcast_to_fp_type(rhs, rhs_format)
-        m, a_cols = lhs.type.shape
-        b_rows, n = rhs.type.shape
-        stored_k = a_cols * (2 if lhs_format == "e2m1" else 1)
-        logical_k = b_rows * (2 if rhs_format == "e2m1" else 1)
-        assert 2 * stored_k == logical_k, "compressed A must store half as many K values as B"
-        if getattr(self.builder.options, "arch", None) not in ("sm100", "sm103"):
-            raise NotImplementedError("sparse dot is not implemented for this target")
-        shape = tl._unwrap_shape(metadata.shape)
-        expected = [m, logical_k // (64 if nvfp4 else 32)]
-        assert len(shape) == 2, f"sparsity_metadata must be 2D, got shape {shape}"
-        assert shape == expected, f"expected sparsity_metadata shape {expected}, got {shape}"
-        assert metadata.dtype in (tl.int32,
-                                  tl.uint32), f"sparsity_metadata must be int32 or uint32, got {metadata.dtype}"
-        scale_cols = logical_k // (32 if nvfp4 else 64)
-        assert tuple(lhs_scale.type.shape) == (m,
-                                               scale_cols), f"lhs_scale must be a tensor of shape [{m}, {scale_cols}]"
-        assert tuple(rhs_scale.type.shape) == (n,
-                                               scale_cols), f"rhs_scale must be a tensor of shape [{n}, {scale_cols}]"
-        acc = self._dot_accumulator(acc, [m, n], tl.float32)
-        return self.make_tensor(
-            self.builder.create_dot_sparse_scaled(lhs.handle, rhs.handle, acc.handle, metadata.handle, lhs_scale.handle,
-                                                  rhs_scale.handle), acc.type)
+            self.builder.create_dot(lhs.handle, rhs.handle, acc_handle, input_precision, max_num_imprecise_acc), ret_ty)
 
     def _str_to_fp_type(self, float_format: str):
         ty_enum = getattr(ir.ScaleDotElemTypeTY, float_format.upper(), None)
@@ -1812,12 +1748,17 @@ class TritonSemantic(Generic[TensorTy]):
             K = K * PACKED_A
         if not rhs_k_pack:
             N = N * PACKED_B
-
-        def dtype_error():
-            return (f"expected accumulator dtype {out_dtype}, got {acc.dtype}; "
-                    f"pass out_dtype={acc.dtype} to use this accumulator dtype")
-
-        acc = self._dot_accumulator(acc, [B, M, N] if B else [M, N], out_dtype, dtype_error=dtype_error)
+        ret_ty = tl.block_type(out_dtype, [B, M, N] if B else [M, N])
+        _0 = self.builder.get_fp32(0)
+        if acc is None:
+            acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), _0)
+        else:
+            acc_handle = acc.handle
+            assert acc.type.shape == ret_ty.shape, \
+                f"expected accumulator shape {ret_ty.shape}, got {acc.type.shape}"
+            assert acc.type.element_ty == out_dtype, \
+                f"expected accumulator dtype {out_dtype}, got {acc.type.element_ty}; " \
+                f"pass out_dtype={acc.type.element_ty} to use this accumulator dtype"
         rhs_scale_handle = None if rhs_scale_is_none else rhs_scale.handle
         lhs_scale_handle = None if lhs_scale_is_none else lhs_scale.handle
 
@@ -1827,7 +1768,7 @@ class TritonSemantic(Generic[TensorTy]):
                                  None if rhs_scale_is_none else rhs_scale, scale_factor)
         return self.make_tensor(
             self.builder.create_dot_scaled(lhs.handle, lhs_scale_handle, lhs_format_enum, rhs.handle, rhs_scale_handle,
-                                           rhs_format_enum, fast_math, lhs_k_pack, rhs_k_pack, acc.handle), acc.type)
+                                           rhs_format_enum, fast_math, lhs_k_pack, rhs_k_pack, acc_handle), ret_ty)
 
 # ===----------------------------------------------------------------------===//
 #                               Indexing

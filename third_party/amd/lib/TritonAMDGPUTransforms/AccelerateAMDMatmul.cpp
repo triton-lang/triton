@@ -1701,17 +1701,6 @@ struct TritonAMDGPUAccelerateMatmulPass
   using Base::Base;
 
   void runOnOperation() override {
-    if (getOperation()
-            .walk([](Operation *op) {
-              if (isa<tt::DotSparseOp, tt::DotSparseScaledOp>(op)) {
-                op->emitOpError(
-                    "sparse dot is not implemented on the AMD backend");
-                return WalkResult::interrupt();
-              }
-              return WalkResult::advance();
-            })
-            .wasInterrupted())
-      return signalPassFailure();
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
 

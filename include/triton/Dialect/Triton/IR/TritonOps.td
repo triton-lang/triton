@@ -867,23 +867,6 @@ def TT_DotOp : TT_Op<"dot", [Pure,
 
 
 //
-// DotSparse Op
-//
-def TT_DotSparseOp : TT_Op<"dot_sparse", [Pure,
-    DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
-    AllTypesMatch<["c", "d"]>]> {
-  let summary = "structured sparse dot product with compressed A";
-  let arguments = (ins TT_Tensor:$a, TT_Tensor:$b, TT_Tensor:$c,
-                       TT_IntTensor:$sparsityMetadata);
-  let results = (outs TT_Tensor:$d);
-  let assemblyFormat = [{
-    $a `,` $b `,` $c `,` $sparsityMetadata
-    attr-dict `:` type($a) `,` type($b) `,` type($c) `,` type($sparsityMetadata)
-  }];
-  let hasVerifier = 1;
-}
-
-//
 // DotScaled Op
 //
 def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
@@ -933,24 +916,6 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
     }];
 
     let hasVerifier = 1;
-}
-
-def TT_DotSparseScaledOp : TT_Op<"dot_sparse_scaled", [Pure,
-    DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
-    AllTypesMatch<["c", "d"]>]> {
-  let summary = "structured sparse block-scaled dot product with compressed A";
-  let arguments = (ins RankedTensorOf<[I8, TT_FP4E2M1x2, F8E4M3FN, F8E5M2]>:$a,
-                       RankedTensorOf<[I8, TT_FP4E2M1x2, F8E4M3FN, F8E5M2]>:$b,
-                       TT_FloatTensor:$c, TT_IntTensor:$sparsityMetadata,
-                       RankedTensorOf<[I8, F8E8M0FNU, F8E4M3FN]>:$a_scale,
-                       RankedTensorOf<[I8, F8E8M0FNU, F8E4M3FN]>:$b_scale);
-  let results = (outs TT_FloatTensor:$d);
-  let assemblyFormat = [{
-    $a `,` $b `,` $c `,` $sparsityMetadata `scales` $a_scale `,` $b_scale
-    attr-dict `:` type($a) `,` type($b) `,` type($c) `,` type($sparsityMetadata)
-    `,` type($a_scale) `,` type($b_scale)
-  }];
-  let hasVerifier = 1;
 }
 
 //

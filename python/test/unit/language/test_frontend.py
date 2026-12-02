@@ -2161,66 +2161,6 @@ def test_dot_acc_dtype_mismatch():
         run_parser(kernel)
 
 
-@pytest.mark.parametrize("dtype,acc_dtype,out_dtype,message", [
-    (tl.float16, tl.float32, tl.float16, "expected accumulator dtype fp16, got fp32"),
-    (tl.bfloat16, tl.float16, tl.float16, "BF16 sparse dot requires float32 output"),
-])
-def test_dot_sparse_invalid_out_dtype(dtype, acc_dtype, out_dtype, message):
-
-    @triton.jit
-    def kernel(DTYPE: tl.constexpr, ACC: tl.constexpr, OUT: tl.constexpr):
-        a = tl.full([128, 16], 1, DTYPE)
-        b = tl.full([32, 32], 1, DTYPE)
-        e = tl.full([128, 1], 0x44444444, tl.int32)
-        c = tl.zeros([128, 32], ACC)
-        tl.dot_sparse(a, b, e, c, out_dtype=OUT)
-
-    with pytest.raises(CompilationError, match=message):
-        run_parser(kernel, args=(dtype, acc_dtype, out_dtype))
-
-
-@pytest.mark.parametrize("acc_shape,metadata_shape,metadata_dtype,error", [
-    ((128, 16), (128, 1), tl.int32, "expected accumulator shape [128, 32]"),
-    ((128, 32), (128, ), tl.int32, "sparsity_metadata must be 2D"),
-    ((128, 32), (64, 1), tl.int32, "expected sparsity_metadata shape [128, 1], got [64, 1]"),
-    ((128, 32), (128, 1), tl.float32, "sparsity_metadata must be int32 or uint32"),
-])
-def test_dot_sparse_operands(acc_shape, metadata_shape, metadata_dtype, error):
-
-    @triton.jit
-    def kernel(ACC_SHAPE: tl.constexpr, META_SHAPE: tl.constexpr, META_DTYPE: tl.constexpr):
-        a = tl.full([128, 16], 1, tl.float16)
-        b = tl.full([32, 32], 1, tl.float16)
-        e = tl.full(META_SHAPE, 0x44444444, META_DTYPE)
-        c = tl.zeros(ACC_SHAPE, tl.float32)
-        tl.dot_sparse(a, b, e, c)
-
-    args = (acc_shape, metadata_shape, metadata_dtype)
-    with pytest.raises(CompilationError, match=re.escape(error)):
-        run_parser(kernel, args=args)
-
-
-@pytest.mark.parametrize("scale_cols,scale_dtype,fmt,error", [
-    (2, tl.uint8, "e4m3", "rhs_scale must be a tensor of shape [128, 1]"),
-    (8, tl.float8e4nv, "e2m1", "rhs_scale must be a tensor of shape"),
-    (4, tl.uint8, "e2m1", "dot_sparse_scaled requires K-packed NVFP4 matrices with E4M3 scales"),
-])
-def test_dot_scaled_sparse_operands(scale_cols, scale_dtype, fmt, error):
-
-    @triton.jit
-    def kernel(COLS: tl.constexpr, DTYPE: tl.constexpr, FMT: tl.constexpr):
-        a = tl.full([128, 32], 0, tl.uint8)
-        b = tl.full([64, 128], 0, tl.uint8)
-        sa = tl.full([128, 4 if FMT == "e2m1" else 1], 1, DTYPE)
-        sb = tl.full([128, COLS], 1, DTYPE)
-        e = tl.full([128, 2], 0x44444444, tl.int32)
-        tl.dot_sparse_scaled(a, sa, FMT, b, sb, FMT, e)
-
-    args = (scale_cols, scale_dtype, fmt)
-    with pytest.raises(CompilationError, match=re.escape(error)):
-        run_parser(kernel, args=args)
-
-
 # ===-----------------------------------------------------------------------===#
 # Loop-carried variable lowering
 # ===-----------------------------------------------------------------------===#

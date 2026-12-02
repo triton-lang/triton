@@ -9294,26 +9294,40 @@ def _sparse_mma_load_rows(ptr, width: ttgl.constexpr, layout: ttgl.constexpr, ro
     return ttgl.load(ptr + r[:, None] * width + c[None, :])
 
 
+def _sparse_selectors(groups, device):
+    pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (128, groups), device=device)]
+    selectors = pairs[..., 0] | (pairs[..., 1] << 2)
+    if groups == 8:
+        # FP16/BF16 interleave the half-words of rows eight apart.
+        selectors = selectors.reshape(8, 2, 8, 2, 4).transpose(1, 3)
+    words = (selectors.reshape(128, -1, 8) << (4 * torch.arange(8, device=device))).sum(-1)
+    return pairs, words.int()
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
-@pytest.mark.parametrize("dtype,acc_dtype,tmem_a", [(torch.float16, torch.float32, False),
-                                                    (torch.float16, torch.float16, True)])
-def test_tcgen05_sparse_mma_16bit_selectors(dtype, acc_dtype, tmem_a):
+@pytest.mark.parametrize("a_dtype,b_dtype,acc_dtype,tmem_a", [
+    (torch.float16, torch.float16, torch.float32, False),
+    (torch.float16, torch.float16, torch.float16, True),
+    (torch.bfloat16, torch.bfloat16, torch.float32, False),
+] + [(a, b, torch.float32, False) for a, b in product((torch.float8_e4m3fn, torch.float8_e5m2), repeat=2)])
+def test_tcgen05_sparse_mma(a_dtype, b_dtype, acc_dtype, tmem_a, device):
 
     @gluon.jit
-    def kernel(A, B, E, D, TMEM_A: ttgl.constexpr):
+    def kernel(A, B, E, D, K: ttgl.constexpr, TMEM_A: ttgl.constexpr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
         dtype: ttgl.constexpr = A.dtype.element_ty
+        bits: ttgl.constexpr = dtype.primitive_bitwidth
         if TMEM_A:
-            a = allocate_tensor_memory(dtype, [128, 16], TensorMemoryLayout([128, 16], 1))
-            a.store(_sparse_mma_load_rows(A, 16, a.get_reg_layout()))
+            a = allocate_tensor_memory(dtype, [128, K // 2], TensorMemoryLayout([128, K // 2], 1))
+            a.store(_sparse_mma_load_rows(A, K // 2, a.get_reg_layout()))
         else:
-            a = ttgl.allocate_shared_memory(dtype, [128, 16], ttgl.NVMMASharedLayout(32, 16),
-                                            _sparse_mma_load_rows(A, 16, layout))
-        b = ttgl.allocate_shared_memory(dtype, [32, 32], ttgl.NVMMASharedLayout(64, 16, transposed=True),
-                                        ttgl.permute(_sparse_mma_load_rows(B, 32, layout, 32), (1, 0)))
-        e = allocate_tensor_memory(ttgl.int32, [128, 1], TensorMemoryLayout([128, 1], 1))
-        e.store(_sparse_mma_load_rows(E, 1, e.get_reg_layout()))
+            a = ttgl.allocate_shared_memory(dtype, [128, K // 2], ttgl.NVMMASharedLayout(32, bits),
+                                            _sparse_mma_load_rows(A, K // 2, layout))
+        b = ttgl.allocate_shared_memory(B.dtype.element_ty, [K, 32], ttgl.NVMMASharedLayout(64, bits, transposed=True),
+                                        ttgl.permute(_sparse_mma_load_rows(B, K, layout, 32), (1, 0)))
+        e = allocate_tensor_memory(ttgl.int32, [128, K // 32], TensorMemoryLayout([128, K // 32], 1))
+        e.store(_sparse_mma_load_rows(E, K // 32, e.get_reg_layout()))
         acc_dtype: ttgl.constexpr = D.dtype.element_ty
         acc = allocate_tensor_memory(acc_dtype, [128, 32],
                                      TensorMemoryLayout([128, 32], 32 // acc_dtype.primitive_bitwidth))
@@ -9321,75 +9335,90 @@ def test_tcgen05_sparse_mma_16bit_selectors(dtype, acc_dtype, tmem_a):
         mbarrier.init(bar, count=1)
         blackwell.fence_async_shared()
         blackwell.tcgen05_sparse_mma(a, b, acc, e, use_acc=False, mbarriers=[bar])
-        mbarrier.wait(bar, phase=0)
+        mbarrier.wait(bar, phase=0, deps=[a, b, e])
+        mbarrier.invalidate(bar)
         row = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, layout))
         col = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
         ttgl.store(D + row[:, None] * 32 + col[None, :], ttgl.convert_layout(acc.load(), layout))
 
-    device = "cuda"
-    pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (128, 8), device=device)]
-    selectors = pairs[..., 0] | (pairs[..., 1] << 2)
-    # PTX selector zero transposes the row-pair and half-word dimensions.
-    packed = selectors.reshape(8, 2, 8, 2, 4).transpose(1, 3).reshape(128, 8)
-    words = (packed << (4 * torch.arange(8, device=device))).sum(-1).int()
-    a = torch.randint(-3, 4, (128, 16), device=device).to(dtype)
-    b = torch.randint(-3, 4, (32, 32), device=device).to(dtype)
+    k = 32 if a_dtype in (torch.float16, torch.bfloat16) else 64
+    pairs, words = _sparse_selectors(k // 4, device)
+    a = torch.randint(-3, 4, (128, k // 2), device=device).to(a_dtype)
+    b = torch.randint(-3, 4, (32, k), device=device).to(b_dtype)
     out = torch.empty((128, 32), dtype=acc_dtype, device=device)
-    compiled = kernel[(1, )](a, b, words, out, tmem_a)
-    dense = torch.zeros((128, 8, 4), device=device).scatter_(2, pairs, a.float().reshape(128, 8, 2))
-    torch.testing.assert_close(out.float(), dense.reshape(128, 32) @ b.float().T, rtol=0, atol=0)
-    assert "tcgen05.mma.sp.cta_group::1.kind::f16" in compiled.asm["ptx"]
+    kernel[(1, )](a, b, words, out, k, tmem_a)
+    if is_compile_warmup():
+        return
+    dense = torch.zeros((128, k // 4, 4), device=device).scatter_(2, pairs, a.float().reshape(pairs.shape))
+    torch.testing.assert_close(out.float(), dense.reshape(128, k) @ b.float().T, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
-@pytest.mark.parametrize("mx", [False, True])
-def test_tcgen05_sparse_mma_scaled(mx):
+@pytest.mark.parametrize("a_fmt,b_fmt", product(("e2m1", "e4m3", "e5m2"), repeat=2))
+def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
 
     @gluon.jit
-    def kernel(B, E, SA, SB, Out, MX: ttgl.constexpr):
+    def kernel(A, B, E, SA, SB, Out, AF: ttgl.constexpr, BF: ttgl.constexpr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        nvfp4: ttgl.constexpr = AF == "e2m1" and BF == "e2m1"
         a = allocate_tensor_memory(ttgl.uint8, [128, 32], TensorMemoryLayout([128, 32], 1))
-        # E2M1 ones are padded in bits [5:2] for MX, packed two per byte for NVFP4.
-        a.store(ttgl.full((128, 32), 0x08 if MX else 0x22, ttgl.uint8, layout=a.get_reg_layout()))
-        if MX:
+        a.store(_sparse_mma_load_rows(A, 32, a.get_reg_layout()))
+        if AF == "e2m1" and not nvfp4:
             a = a.reinterpret(ttgl.uint8, [128, 16], TensorMemoryLayout([128, 16], 1, fp4_padded=True))
-        b = ttgl.allocate_shared_memory(ttgl.uint8, [64, 128], ttgl.NVMMASharedLayout(64, 8, transposed=True),
-                                        ttgl.permute(_sparse_mma_load_rows(B, 64, layout), (1, 0)))
+        pad_b: ttgl.constexpr = BF == "e2m1" and not nvfp4
+        bk: ttgl.constexpr = 32 if pad_b else 64
+        b_layout: ttgl.constexpr = ttgl.NVMMASharedLayout(64, 8, transposed=True, fp4_padded=pad_b)
+        b = ttgl.allocate_shared_memory(ttgl.uint8, [bk, 128], b_layout,
+                                        ttgl.permute(_sparse_mma_load_rows(B, bk, layout), (1, 0)))
         e = allocate_tensor_memory(ttgl.int32, [128, 2], TensorMemoryLayout([128, 2], 1))
         e.store(_sparse_mma_load_rows(E, 2, e.get_reg_layout()))
-        COLS: ttgl.constexpr = 1 if MX else 4
-        sa = allocate_tensor_memory(SA.dtype.element_ty, [128, COLS], TensorMemoryScalesLayout())
-        sb = allocate_tensor_memory(SB.dtype.element_ty, [128, COLS], TensorMemoryScalesLayout())
-        sa.store(_sparse_mma_load_rows(SA, COLS, sa.get_reg_layout()))
-        sb.store(_sparse_mma_load_rows(SB, COLS, sb.get_reg_layout()))
+        cols: ttgl.constexpr = 4 if nvfp4 else 1
+        sa = allocate_tensor_memory(SA.dtype.element_ty, [128, cols], TensorMemoryScalesLayout())
+        sb = allocate_tensor_memory(SB.dtype.element_ty, [128, cols], TensorMemoryScalesLayout())
+        sa.store(_sparse_mma_load_rows(SA, cols, sa.get_reg_layout()))
+        sb.store(_sparse_mma_load_rows(SB, cols, sb.get_reg_layout()))
         d = allocate_tensor_memory(ttgl.float32, [128, 128], TensorMemoryLayout([128, 128], 1))
         bar = ttgl.allocate_shared_memory(ttgl.int64, [1], mbarrier.MBarrierLayout())
         mbarrier.init(bar, count=1)
         blackwell.fence_async_shared()
-        blackwell.tcgen05_sparse_mma_scaled(a, b, d, sa, sb, "e2m1", "e4m3" if MX else "e2m1", e, use_acc=False,
-                                            mbarriers=[bar])
+        blackwell.tcgen05_sparse_mma_scaled(a, b, d, sa, sb, AF, BF, e, use_acc=False, mbarriers=[bar])
         mbarrier.wait(bar, phase=0, deps=[a, b, e, sa, sb])
         mbarrier.invalidate(bar)
         rows = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, layout))
-        cols = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))
-        ttgl.store(Out + rows[:, None] * 128 + cols[None, :], ttgl.convert_layout(d.load(), layout))
+        columns = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))
+        ttgl.store(Out + rows[:, None] * 128 + columns[None, :], ttgl.convert_layout(d.load(), layout))
 
-    # Even rows select positions 0, 1 and odd rows select 1, 3.
-    # B repeats 1, 2, 3, 4 as individual MX values or NVFP4 pairs.
-    codes = [0x38, 0x40, 0x44, 0x48] if mx else [0x22, 0x44, 0x55, 0x66]
-    b = torch.tensor(codes, dtype=torch.uint8, device="cuda").repeat(128, 16)
-    e = torch.tensor([0x44444444, 0xDDDDDDDD], device="cuda").int().repeat(64)[:, None].expand(-1, 2).contiguous()
-    if mx:
-        sa, sb = [torch.randint(125, 130, (128, 1), device="cuda", dtype=torch.uint8) for _ in range(2)]
-        scale_product = torch.exp2(sa.float() - 127) @ torch.exp2(sb.float() - 127).T
+    nvfp4 = a_fmt == b_fmt == "e2m1"
+    k = 128 if nvfp4 else 64
+
+    def values(fmt, width, padded=False):
+        if fmt != "e2m1":
+            dtype = torch.float8_e4m3fn if fmt == "e4m3" else torch.float8_e5m2
+            x = torch.randint(-3, 4, (128, width), device=device).to(dtype)
+            return x.view(torch.uint8), x.float()
+        # Codes 0..3 encode 0, 0.5, 1, 1.5. Padded TMEM stores each code in bits [5:2].
+        x = torch.randint(4, (128, width), device=device, dtype=torch.uint8)
+        packed = x << 2 if padded else x[:, ::2] | (x[:, 1::2] << 4)
+        return packed, x.float() * 0.5
+
+    pairs, words = _sparse_selectors(16, device)
+    a, a_ref = values(a_fmt, k // 2, padded=not nvfp4)
+    b, b_ref = values(b_fmt, k)
+    if nvfp4:
+        # Each NVFP4 selector chooses two adjacent pairs out of four.
+        pairs = (2 * pairs[..., None] + torch.arange(2, device=device)).flatten(-2)
+        sa, sb = [torch.randint(1, 5, (128, 4), device=device).to(torch.float8_e4m3fn) for _ in range(2)]
+        a_scale, b_scale = [s.float().repeat_interleave(32, -1) for s in (sa, sb)]
     else:
-        sa, sb = [torch.randint(1, 5, (128, 4), device="cuda").to(torch.float8_e4m3fn) for _ in range(2)]
-        scale_product = sa.float() @ sb.float().T
-    out = torch.empty((128, 128), device="cuda")
-    kernel[(1, )](b, e, sa, sb, out, mx)
-    pair_sum = torch.tensor([1 + 2, 2 + 4], device="cuda").repeat(64)
-    expected = (16 if mx else 8) * pair_sum[:, None] * scale_product
+        sa, sb = [torch.randint(125, 130, (128, 1), device=device, dtype=torch.uint8) for _ in range(2)]
+        a_scale, b_scale = [torch.exp2(s.float() - 127) for s in (sa, sb)]
+    out = torch.empty((128, 128), device=device)
+    kernel[(1, )](a, b, words, sa, sb, out, a_fmt, b_fmt)
+    if is_compile_warmup():
+        return
+    dense = torch.zeros((128, 16, k // 16), device=device).scatter_(2, pairs, a_ref.reshape(pairs.shape))
+    expected = (dense.reshape(128, k) * a_scale) @ (b_ref * b_scale).T
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 

@@ -3520,8 +3520,7 @@ public:
     if (getOperation()
             .walk([](Operation *op) {
               auto mma = dyn_cast<ttng::MMAv5OpInterface>(op);
-              if (isa<tt::DotSparseOp, tt::DotSparseScaledOp>(op) ||
-                  (mma && mma.getSparsityMetadata())) {
+              if (mma && mma.getSparsityMetadata()) {
                 op->emitOpError(
                     "structured sparse MMA is unsupported by fpsan");
                 return WalkResult::interrupt();

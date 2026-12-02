@@ -1334,36 +1334,3 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
     tt.return
   }
 }
-
-// -----
-
-#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
-#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
-#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
-!tile = !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
-!buffers = !ttg.memdesc<2x128x128xf16, #shared, #ttg.shared_memory>
-!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
-
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
-// CHECK-LABEL: @tc_gen5_mma_indexed_b
-tt.func @tc_gen5_mma_indexed_b(%n: i32, %a: tensor<128x128xf16, #blocked>, %buffers: !buffers) {
-  %zero = arith.constant 0 : i32
-  %one = arith.constant 1 : i32
-  %two = arith.constant 2 : i32
-  %true = arith.constant true
-  %false = arith.constant false
-  %d = ttng.tmem_alloc : () -> !acc
-  scf.for %i = %zero to %n step %one : i32 {
-    %idx = arith.remui %i, %two : i32
-    %b = ttg.memdesc_index %buffers[%idx] : !buffers -> !tile
-    %v = arith.addf %a, %a : tensor<128x128xf16, #blocked>
-    %smem = ttg.local_alloc %v : (tensor<128x128xf16, #blocked>) -> !tile
-    // A's allocation cannot tell us when the indexed B buffer is safe to reuse.
-    // CHECK: ttng.tc_gen5_mma
-    // CHECK-NOT: tt.self_latency
-    // CHECK: tt.return
-    ttng.tc_gen5_mma %smem, %b, %d, %false, %true : !tile, !tile, !acc
-  }
-  tt.return
-}
-}

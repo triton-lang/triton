@@ -626,13 +626,15 @@ def tcgen05_sparse_mma(a, b, acc, sparsity_metadata, *, use_acc=True, pred=True,
                        mbarrier_preds=None, a_type=None, b_type=None, _semantic=None):
     """Emit native 2:4 MMA with logical K=32 for FP16/BF16 or K=64 for FP8.
 
-    A stores half of K. Each four-bit selector identifies two positions in a group of four.
+    A stores half of K. B is dense. For each group of four, store the two selected A values in
+    increasing position order. Bits 0–1 and 2–3 of each selector give their respective positions.
     For FP8, supply [128, 2] int32 words in tensor memory, eight selectors per word, low nibble first.
     For matching FP16 or BF16 inputs, supply [128, 1] int32 words in the selector-zero layout. For every
     pair of rows r and r+8 with bit 3 of r clear, word r packs their first four selectors each.
     Word r+8 packs their last four selectors each. In both words, row r occupies the low 16 bits.
     In tensor memory, A must start on a four-column boundary and the accumulator and sparsity metadata
     must each start on a two-column boundary. These alignments apply to descriptor subviews too.
+    Signal completion with mbarriers or a later tcgen05_commit, as for tcgen05_mma.
     """
     if not isinstance(sparsity_metadata, tensor_memory_descriptor):
         raise ValueError("sparse MMA requires a tensor-memory sparsity metadata descriptor")
@@ -702,7 +704,9 @@ def tcgen05_sparse_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, spars
                               pred=True, multicast=False, mbarriers=None, mbarrier_preds=None, _semantic=None):
     """Issue an asynchronous Blackwell sparse scaled MMA into an FP32 accumulator.
 
-    For NVFP4 × NVFP4, use K=128, paired 4:8 selectors and four E4M3 scales per row/column.
+    A stores half of K and B is dense. Each selector encodes two increasing positions as in
+    tcgen05_sparse_mma. For NVFP4 × NVFP4, each position selects a pair of adjacent values
+    from a group of eight. Use K=128 and one E4M3 scale per 32 logical K values on both sides.
     For MXFP4 × MXFP8, MXFP8 × MXFP4 or MXFP8 × MXFP8, use K=64 and 2:4 selectors.
     Supply one E8M0 scale per 32 stored A values and one per 64 dense B values.
     Use fp4_padded on the FP4 operand of mixed MX instructions. Pack FP4 along K.
