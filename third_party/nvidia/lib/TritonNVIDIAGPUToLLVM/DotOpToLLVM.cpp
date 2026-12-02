@@ -22,6 +22,11 @@ LogicalResult convertMMA(triton::instrument::DotI8Op op,
                          const LLVMTypeConverter *typeConverter,
                          ConversionPatternRewriter &rewriter);
 
+LogicalResult convertMMA(triton::instrument::DotI16Op op,
+                         triton::instrument::DotI16Op::Adaptor adaptor,
+                         const LLVMTypeConverter *typeConverter,
+                         ConversionPatternRewriter &rewriter);
+
 LogicalResult convertMMADotScaled(triton::DotScaledOp op,
                                   triton::DotScaledOp::Adaptor adaptor,
                                   const LLVMTypeConverter *typeConverter,
@@ -91,30 +96,27 @@ struct DotOpConversion : public ConvertOpToLLVMPattern<triton::DotOp> {
   }
 };
 
-struct DotI8OpConversion
-    : public ConvertOpToLLVMPattern<triton::instrument::DotI8Op> {
-  using ConvertOpToLLVMPattern<
-      triton::instrument::DotI8Op>::ConvertOpToLLVMPattern;
-
-  DotI8OpConversion(LLVMTypeConverter &converter, int, PatternBenefit benefit)
-      : ConvertOpToLLVMPattern<triton::instrument::DotI8Op>(converter,
-                                                            benefit) {}
+template <typename Op>
+struct IntegerDotOpConversion : public ConvertOpToLLVMPattern<Op> {
+  IntegerDotOpConversion(LLVMTypeConverter &converter, PatternBenefit benefit)
+      : ConvertOpToLLVMPattern<Op>(converter, benefit) {}
 
   LogicalResult
-  matchAndRewrite(triton::instrument::DotI8Op op, OpAdaptor adaptor,
+  matchAndRewrite(Op op, typename Op::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto dType = op.getD().getType();
     auto dEncoding = dType.getEncoding();
     if (!isPermutationMatrixLayout(toLinearLayout(dType.getShape(), dEncoding)))
       return rewriter.notifyMatchFailure(
-          op, "DotI8Op result encoding must have a permutation-matrix linear "
-              "layout");
+          op,
+          "integer dot result encoding must have a permutation-matrix linear "
+          "layout");
 
     auto mmaLayout = dyn_cast<NvidiaMmaEncodingAttr>(dEncoding);
     if (!mmaLayout || mmaLayout.getVersionMajor() != 2 || mmaLayout.isTuring())
       return rewriter.notifyMatchFailure(
-          op, "DotI8Op requires an Ampere MMA layout");
-    return convertMMA(op, adaptor, getTypeConverter(), rewriter);
+          op, "integer dot requires an Ampere MMA layout");
+    return convertMMA(op, adaptor, this->getTypeConverter(), rewriter);
   }
 };
 
@@ -212,7 +214,9 @@ void mlir::triton::NVIDIA::populateDotOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     int computeCapability, PatternBenefit benefit) {
   patterns.add<DotOpConversion>(typeConverter, computeCapability, benefit);
-  patterns.add<DotI8OpConversion>(typeConverter, computeCapability, benefit);
+  patterns.add<IntegerDotOpConversion<triton::instrument::DotI8Op>,
+               IntegerDotOpConversion<triton::instrument::DotI16Op>>(
+      typeConverter, benefit);
   patterns.add<WarpGroupDotOpConversion>(typeConverter, benefit);
   patterns.add<WarpGroupDotWaitOpConversion>(typeConverter, benefit);
   patterns.add<ScaledDotOpConversion>(typeConverter, computeCapability,

@@ -458,6 +458,64 @@ computeLocalOffsetsWithLogicalOffsets(Location loc, ttg::MemDescType memDescTy,
   return offsetAndBlock;
 }
 
+struct LocalLoadTileOpConversion
+    : public ConvertOpToLLVMPattern<tti::ExperimentalLocalLoadTileOp> {
+  LocalLoadTileOpConversion(const LLVMTypeConverter &converter,
+                            const TargetInfoBase &targetInfo,
+                            PatternBenefit benefit = 1)
+      : ConvertOpToLLVMPattern<tti::ExperimentalLocalLoadTileOp>(converter,
+                                                                 benefit),
+        targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(tti::ExperimentalLocalLoadTileOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    auto memDescTy = cast<ttg::MemDescType>(op.getSrc().getType());
+    auto regTy = cast<RankedTensorType>(op.getType());
+    auto typeConverter = getTypeConverter();
+
+    Type llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
+                                                         llvmElemTy, rewriter);
+    // Treat the aligned tile as a subview of the original allocation. Keep
+    // its swizzle, parent offsets and allocation shape when computing
+    // addresses.
+    auto *ctx = op.getContext();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto tileTy = ttg::MemDescType::get(
+        regTy.getShape(), memDescTy.getElementType(), memDescTy.getEncoding(),
+        memDescTy.getMemorySpace(), memDescTy.getMutableMemory(),
+        memDescTy.getAllocShape());
+    auto offsets = smemObj.getOffsets();
+    for (auto [offset, tile, size] :
+         llvm::zip(offsets, adaptor.getTiles(), regTy.getShape()))
+      offset = b.add(offset, b.mul(tile, b.i32_val(size)));
+    LLVM::SharedMemoryObject tile(smemObj.getBases(), llvmElemTy, offsets);
+    auto reg = ttg::toLinearLayout(regTy).removeZeroBasesAlongDim(
+        str_attr("register"));
+    auto shared = ttg::toLinearLayoutIgnoringPadding(tileTy);
+    auto cvt = reg.compose(shared.pseudoinvert());
+    // The dynamic tile origin may swizzle low address bits. Limit each vector
+    // to the contiguous elements below the first bit the origin can change.
+    uint64_t mask = LLVM::SharedMemoryObject::getMaskSpanOffsets(tileTy);
+    std::optional<int> maxVec;
+    if (mask)
+      maxVec = mask & -mask;
+    auto [lane, warp] = getLaneAndWarpId(rewriter, loc);
+    auto values = lowerLdSt(loc, ctx, cvt, {}, llvmElemTy, tile.getBases(), {},
+                            tile.getShmemOffset(loc, rewriter, tileTy), mask,
+                            b.i32_val(0), 0, lane, warp, rewriter, targetInfo,
+                            maxVec, makeSharedLoadEmitter(targetInfo, op));
+    rewriter.replaceOp(op, packUniqueTensorElements(loc, typeConverter, values,
+                                                    rewriter, regTy));
+    return success();
+  }
+
+private:
+  const TargetInfoBase &targetInfo;
+};
+
 struct LocalGatherOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalLocalGatherOp> {
   LocalGatherOpConversion(const LLVMTypeConverter &converter,
@@ -517,5 +575,6 @@ void mlir::triton::populateInstrumentationToLLVMPatterns(
   patterns.add<MemoryOffsetToI32OpConversion>(typeConverter);
   patterns.add<ClusterCTAIdOpConversion>(typeConverter, targetInfo);
   patterns.add<GatherScatterCTAMasksOpConversion>(typeConverter, targetInfo);
+  patterns.add<LocalLoadTileOpConversion>(typeConverter, targetInfo);
   patterns.add<LocalGatherOpConversion>(typeConverter, targetInfo);
 }
