@@ -2796,6 +2796,38 @@ def test_to_linear_layout(layout, shape, capsys):
         assert "DistributedLinearLayout" in out or "SharedLinearLayout" in out
 
 
+@pytest.mark.parametrize("size,message", [(3, "Shape element 0 must be a power of 2"),
+                                          (2**21, "exceeds triton maximum tensor numel")])
+def test_to_linear_layout_invalid_shape(size, message):
+
+    @gluon.jit
+    def kernel(SIZE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        ttgl.to_linear_layout(layout, [SIZE])
+
+    with pytest.raises(CompilationError, match=message):
+        run_parser(kernel, args=(size, ), target=AMPERE_TARGET)
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_to_linear_layout_padded(partitioned):
+    layout = ttgl.PaddedSharedLayout.with_identity_for([[64, 16]], [256, 64], [1, 0])
+    if partitioned:
+        layout = PartitionedSharedLayout(2, 2, 0, layout)
+
+    @gluon.jit
+    def kernel(LAYOUT: ttgl.constexpr):
+        ttgl.to_linear_layout(LAYOUT, [256, 64])
+
+    with pytest.raises(CompilationError, match="padded shared layouts have no linear layout representation"):
+        run_parser(kernel, args=(layout, ), target=HIP_TARGET_CDNA5)
+
+
+def test_distributed_linear_layout_invalid_shape():
+    with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
+        ttgl.DistributedLinearLayout([[1], [2]], [], [], [], [3])
+
+
 @filecheck_test
 @gluon.jit
 def test_zeros():
@@ -6160,3 +6192,24 @@ def test_tma_cache_policy_frontend_invalid(kind, policy, message):
     with pytest.raises(CompilationError, match=message):
         run_parser(tma_cache_policy_kernel, *make_args(make_tma_cache_policy_desc(kind=kind), False, policy, kind,
                                                        False), target=BLACKWELL_TARGET)
+
+
+@pytest.mark.parametrize("helper", ["mfma_scale", "wmma_scale", "padded"])
+def test_amd_layout_helper_shape_validation(helper):
+    if helper == "wmma_scale":
+        parent = ttgl.amd.AMDWMMALayout(3, True, [[0, 1], [1, 0]], instr_shape=[16, 16, 64])
+        layout = ttgl.DotOperandLayout(0, parent, 16)
+        fn = ttgl.amd.cdna5.get_wmma_scale_layout
+        args = (layout, [48, 4])
+    elif helper == "mfma_scale":
+        parent = ttgl.amd.AMDMFMALayout(4, [16, 16, 128], True, [1, 1])
+        layout = ttgl.DotOperandLayout(0, parent, 16)
+        fn = ttgl.amd.cdna4.get_mfma_scale_layout
+        args = (layout, [48, 4])
+    else:
+        parent = ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2])
+        layout = ttgl.DotOperandLayout(0, parent, 4)
+        fn = ttgl.amd.cdna4.compute_efficient_padded_shared_layout
+        args = (layout, [48, 64], ttgl.float16)
+    with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
+        fn(*args)
