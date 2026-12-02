@@ -5227,7 +5227,7 @@ def test_buffer_atomic_load_store_bounds_mask(num_records):
     torch.testing.assert_close(dst, expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not is_hip_cdna5() or THREADS_PER_WARP != 32, reason="Requires gfx1250 wave32")
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("op", ["add", "cas"])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("num_elements, soffset", [(0, 0), (32, 0), (20, 5), (32, 5)])
@@ -5267,7 +5267,7 @@ def test_buffer_descriptor_atomic_bounds_soffset(op, dtype, num_elements, soffse
     torch.testing.assert_close(src, expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not is_hip_cdna5() or THREADS_PER_WARP != 32, reason="Requires gfx1250 wave32")
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("op", ["add", "cas"])
 @pytest.mark.parametrize("block, num_warps", [(32, 1), (16, 4)])
 def test_buffer_descriptor_atomic_contended_redundant(op, block, num_warps):
@@ -5300,7 +5300,7 @@ def test_buffer_descriptor_atomic_contended_redundant(op, block, num_warps):
         torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 
-@pytest.mark.skipif(not is_hip_cdna5() or THREADS_PER_WARP != 32, reason="Requires gfx1250 wave32")
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("return_old", [False, True])
 def test_buffer_descriptor_atomic_add_packed_bounds(dtype, return_old):

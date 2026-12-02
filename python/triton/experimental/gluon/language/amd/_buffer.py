@@ -323,7 +323,7 @@ def _format_atomic_doc(fn):
 @builtin
 @_format_atomic_doc
 def atomic_add(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
-    """Atomically add to int32/uint32/int64/uint64, float32/float64 or float16/bfloat16 elements.
+    """Atomically add to 32/64-bit integer or 16/32/64-bit floating-point elements.
 
     Half and bfloat16 additions require aligned contiguous pairs, with the same
     mask and scalar offset for both elements. Pair-wide atomicity is not implied.
@@ -334,50 +334,42 @@ def atomic_add(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset
 @builtin
 @_format_atomic_doc
 def atomic_min(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
-    """Atomically minimize int32/uint32/int64/uint64 or float32/float64 elements.
-
-    Floating-point extrema use native hardware semantics, which need not match
-    generic Triton atomics for exceptional values or signed zero.
-    """
+    """Atomically minimize 32/64-bit integer or 32/64-bit floating-point elements."""
     return _atomic_rmw(ir.ATOMIC_OP.MIN, desc, offsets, value, mask, sem, scope, soffset, _semantic)
 
 
 @builtin
 @_format_atomic_doc
 def atomic_max(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
-    """Atomically maximize int32/uint32/int64/uint64 or float32/float64 elements.
-
-    Floating-point extrema use native hardware semantics, which need not match
-    generic Triton atomics for exceptional values or signed zero.
-    """
+    """Atomically maximize 32/64-bit integer or 32/64-bit floating-point elements."""
     return _atomic_rmw(ir.ATOMIC_OP.MAX, desc, offsets, value, mask, sem, scope, soffset, _semantic)
 
 
 @builtin
 @_format_atomic_doc
 def atomic_and(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
-    """Atomically bitwise-AND int32/uint32/int64/uint64 elements."""
+    """Atomically bitwise-AND 32/64-bit integer elements."""
     return _atomic_rmw(ir.ATOMIC_OP.AND, desc, offsets, value, mask, sem, scope, soffset, _semantic)
 
 
 @builtin
 @_format_atomic_doc
 def atomic_or(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
-    """Atomically bitwise-OR int32/uint32/int64/uint64 elements."""
+    """Atomically bitwise-OR 32/64-bit integer elements."""
     return _atomic_rmw(ir.ATOMIC_OP.OR, desc, offsets, value, mask, sem, scope, soffset, _semantic)
 
 
 @builtin
 @_format_atomic_doc
 def atomic_xor(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
-    """Atomically bitwise-XOR int32/uint32/int64/uint64 elements."""
+    """Atomically bitwise-XOR 32/64-bit integer elements."""
     return _atomic_rmw(ir.ATOMIC_OP.XOR, desc, offsets, value, mask, sem, scope, soffset, _semantic)
 
 
 @builtin
 @_format_atomic_doc
 def atomic_xchg(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
-    """Atomically exchange int32/uint32/int64/uint64 elements."""
+    """Atomically exchange 32/64-bit integer elements."""
     return _atomic_rmw(ir.ATOMIC_OP.XCHG, desc, offsets, value, mask, sem, scope, soffset, _semantic)
 
 
@@ -385,7 +377,7 @@ def atomic_xchg(desc, offsets, value, mask=None, sem=None, scope=None, *, soffse
 @_format_doc
 def atomic_cas(desc, offsets, cmp, val, sem=None, scope=None, *, soffset=None, _semantic=None):
     """
-    Atomically compare and exchange int32/uint32/int64/uint64 elements.
+    Atomically compare and exchange 32/64-bit integer elements.
 
     At ``base + soffset + offsets[i]``, replace the old value with ``val`` only
     when it equals ``cmp``. Offsets count descriptor elements; ``num_records``
