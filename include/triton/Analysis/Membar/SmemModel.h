@@ -40,12 +40,13 @@
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferIndexAnalysis.h"
 #include "triton/Analysis/BufferRegion.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/Hashing.h"
 #include <compare>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <tuple>
 
 namespace mlir {
 
@@ -196,7 +197,19 @@ private:
   BufferIndexAnalysis bufferIndexAnalysis;
   // A counter confined to this region cannot advance a peer's phase.
   DenseMap<Value, bool> regionLocalAllocations;
-  DenseMap<std::tuple<Type, Type, RW>, std::unique_ptr<SMemWarpLayout>>
+
+  struct LocalLoadStoreInfo {
+    static unsigned getHashValue(const gpu::LocalLoadStore &transfer) {
+      return llvm::hash_combine(transfer.memTy, transfer.regTy,
+                                transfer.isStore);
+    }
+    static bool isEqual(const gpu::LocalLoadStore &a,
+                        const gpu::LocalLoadStore &b) {
+      return a == b;
+    }
+  };
+  DenseMap<gpu::LocalLoadStore, std::unique_ptr<SMemWarpLayout>,
+           LocalLoadStoreInfo>
       warpLayouts;
 };
 

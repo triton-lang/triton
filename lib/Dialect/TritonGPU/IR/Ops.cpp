@@ -874,13 +874,14 @@ LogicalResult MemDescReinterpretOp::verify() {
   return success();
 }
 
-std::optional<LocalLoadStore> getLocalLoadStore(Operation *op) {
+std::optional<LocalLoadStore> LocalLoadStore::create(Operation *op) {
   if (auto load = dyn_cast<LocalLoadOp>(op))
-    return LocalLoadStore{load.getSrc(), load.getResult(), false};
+    return LocalLoadStore{load.getSrc().getType(), load.getType(), false};
   if (auto store = dyn_cast<LocalStoreOp>(op))
-    return LocalLoadStore{store.getDst(), store.getSrc(), true};
-  if (auto alloc = dyn_cast<LocalAllocOp>(op))
-    return LocalLoadStore{alloc.getResult(), alloc.getSrc(), true};
+    return LocalLoadStore{store.getDst().getType(), store.getSrc().getType(),
+                          true};
+  if (auto alloc = dyn_cast<LocalAllocOp>(op); alloc && alloc.getSrc())
+    return LocalLoadStore{alloc.getType(), alloc.getSrc().getType(), true};
   return std::nullopt;
 }
 

@@ -2,7 +2,6 @@
 #include "triton/Analysis/Membar/CFGBuilder.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
@@ -53,11 +52,11 @@ bool SMemAccess::sameWarp(const SMemAccess &sink) const {
   if (!footprint || !sink.footprint || footprint->regionInfo.views.empty() ||
       sink.footprint->regionInfo.views.empty())
     return false;
-  // Equal descriptor layouts and origins map each common byte to the same
-  // logical element, even when a loop or call rebinds the descriptor.
+  // Equal layouts and origins map each common byte to the same element.
+  // Padding can map several offsets to that element, all with the same owner.
   for (const auto &a : footprint->regionInfo.views)
     for (const auto &b : sink.footprint->regionInfo.views) {
-      if (!a.allocationFrame || a.allocationFrame != b.allocationFrame)
+      if (a.allocationFrame != b.allocationFrame)
         return false;
       if (!a.hasSameOrigin(b) && a.region.intersects(b.region))
         return false;
@@ -67,27 +66,19 @@ bool SMemAccess::sameWarp(const SMemAccess &sink) const {
 
 const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op,
                                                const MemoryAccess &access) {
-  auto transfer = gpu::getLocalLoadStore(op);
-  if (!transfer || transfer->buffer != access.value || !transfer->tensor)
+  auto transfer = gpu::LocalLoadStore::create(op);
+  if (!transfer)
     return nullptr;
-  auto regTy = transfer->tensor.getType();
-  auto memTy = transfer->buffer.getType();
-  auto [it, inserted] = warpLayouts.try_emplace(
-      {regTy, memTy, transfer->isStore ? RW::Write : RW::Read});
+  auto [it, inserted] = warpLayouts.try_emplace(*transfer);
   if (!inserted)
     return it->second.get();
-  if (!gpu::isCudaTarget(op) || !regTy.getEncoding() ||
-      getIntOrFloatOrPtrBitWidth(regTy.getElementType()) % 8 != 0 ||
-      ttng::isCrossCTALoadStore(memTy, regTy, transfer->isStore))
-    return nullptr;
-  auto offset = StringAttr::get(op->getContext(), "offset");
-  if (gpu::toLinearLayoutIgnoringPadding(memTy).getFreeVariableMasks().lookup(
-          offset))
+  if (mayCrossCTA(op, access))
     return nullptr;
   // Matrix instructions only permute within a warp.
-  auto owners = getWarpOwners(gpu::toLinearLayout(regTy));
+  auto owners = getWarpOwners(gpu::toLinearLayout(transfer->regTy));
   if (owners)
-    it->second = std::make_unique<SMemWarpLayout>(memTy, std::move(*owners));
+    it->second =
+        std::make_unique<SMemWarpLayout>(transfer->memTy, std::move(*owners));
   return it->second.get();
 }
 

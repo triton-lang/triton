@@ -23,7 +23,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %c1 = arith.constant 1 : i32
     // CHECK: ttg.local_alloc
     // CHECK-NEXT: ttng.tensormap_create
-    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttg.barrier warp local
     // CHECK-NEXT: ttg.local_load
     %mem = ttg.local_alloc %data : (tensor<128xi32, #blocked0>) -> !ttg.memdesc<128xi32, #shared0, #smem>
     ttng.tensormap_create %desc, %src, [%c256], [%size], [], [%c1] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
@@ -214,7 +214,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %mem = ttg.local_alloc %data : (tensor<128xi32, #blocked>) -> !ttg.memdesc<128xi32, #shared, #smem, mutable>
     // CHECK-NEXT: ttg.inline_asm
     ttg.inline_asm "// access descriptor" {constraints = "r", pure = false} %mem : (!ttg.memdesc<128xi32, #shared, #smem, mutable>) -> ()
-    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttg.barrier warp local
     // CHECK-NEXT: {{.*}}ttg.local_load
     %value = ttg.local_load %mem : !ttg.memdesc<128xi32, #shared, #smem, mutable> -> tensor<128xi32, #blocked>
     tt.return %value : tensor<128xi32, #blocked>
@@ -1435,5 +1435,42 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %slot = ttg.local_alloc %values : (tensor<32xi64, #linear>) -> !ttg.memdesc<32xi64, #shared, #ttg.shared_memory, mutable>
     %v = ttg.local_load %slot : !ttg.memdesc<32xi64, #shared, #ttg.shared_memory, mutable> -> tensor<32xi64, #linear>
     tt.return %v : tensor<32xi64, #linear>
+  }
+}
+
+// -----
+
+#regs = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#padded = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 8, fp4Padded = true}>
+#lanes = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#bytes = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!tile = tensor<128x64xi8, #regs>
+!mem = !ttg.memdesc<128x64xi8, #padded, #ttg.shared_memory, mutable>
+!raw = !ttg.memdesc<16384xi8, #bytes, #ttg.shared_memory, mutable>
+!padding = !ttg.memdesc<8xi8, #bytes, #ttg.shared_memory, mutable, 16384>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // The padding and the packed FP4 bytes have the same warp owner.
+  // CHECK-LABEL: @shared_fp4_padding
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  tt.func @shared_fp4_padding(%values: !tile) -> !tile {
+    %slot = ttg.local_alloc %values : (!tile) -> !mem
+    %v = ttg.local_load %slot : !mem -> !tile
+    tt.return %v : !tile
+  }
+
+  // Bytes 8 through 15 belong to the first group of FP4 padding.
+  // CHECK-LABEL: @shared_fp4_padding_alias
+  // CHECK: ttg.memdesc_subslice
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttg.local_store
+  tt.func @shared_fp4_padding_alias(%values: !tile, %bytes: tensor<8xi8, #lanes>) {
+    %slot = ttg.local_alloc %values : (!tile) -> !mem
+    %raw = ttg.memdesc_reinterpret %slot : !mem -> !raw
+    %padding = ttg.memdesc_subslice %raw[8] : !raw -> !padding
+    ttg.local_store %bytes, %padding : tensor<8xi8, #lanes> -> !padding
+    tt.return
   }
 }
