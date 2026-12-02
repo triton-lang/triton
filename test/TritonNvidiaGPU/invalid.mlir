@@ -2658,7 +2658,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
 !wide_a = !ttg.memdesc<128x64xf8E4M3FN, #s, #ttg.shared_memory>
 !wide_b = !ttg.memdesc<128x128xf8E4M3FN, #s, #ttg.shared_memory>
+#linear = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+!scale = !ttg.memdesc<128x1xi8, #linear, #ttg.shared_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @sparse_mx_shared_scales(%a: !a, %b: !b, %d: !d, %e: !e, %scale: !scale, %pred: i1) {
+    // expected-error @below {{expected TMEM scales or the shared 128x4 TMEM copy layout}}
+    ttng.tc_gen5_mma_scaled %a, %b, %d, %scale, %scale, %pred, %pred lhs = e4m3 rhs = e4m3 sparsity_metadata %e : !e {is_async} :
+      !a, !b, !d, !scale, !scale
+    tt.return
+  }
   tt.func @short_sparsity_metadata_subview(%a: !a, %b: !b, %d: !d, %e: !one_word, %pred: i1) {
     // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !one_word {is_async} : !a, !b, !d

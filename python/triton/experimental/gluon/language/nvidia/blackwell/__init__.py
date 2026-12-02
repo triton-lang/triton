@@ -720,6 +720,8 @@ def tcgen05_sparse_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, spars
     """
     if not isinstance(sparsity_metadata, tensor_memory_descriptor):
         raise ValueError("sparse MMA requires a tensor-memory sparsity metadata descriptor")
+    if not isinstance(a_scale, tensor_memory_descriptor) or not isinstance(b_scale, tensor_memory_descriptor):
+        raise ValueError("Gluon sparse MMA requires both scales in tensor memory")
     _tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, sparsity_metadata.handle, use_acc, pred, multicast,
                         mbarriers, mbarrier_preds, _semantic)
 

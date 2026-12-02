@@ -3562,6 +3562,12 @@ public:
              ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern,
              ExtFOpPattern, TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern,
              PackedArithPattern, DotPattern, DotScaledPattern>(&getContext());
+    patterns.add(+[](tt::DotSparseOp op, PatternRewriter &) {
+      return emitFpSanUnsupported(op);
+    });
+    patterns.add(+[](tt::DotSparseScaledOp op, PatternRewriter &) {
+      return emitFpSanUnsupported(op);
+    });
     patterns.add<UnaryPattern<math::LogOp>>(&getContext(), UnaryOpId::Log);
     patterns.add<UnaryPattern<math::Log2Op>>(&getContext(), UnaryOpId::Log2);
     patterns.add<UnaryPattern<math::SqrtOp>>(&getContext(), UnaryOpId::Sqrt);

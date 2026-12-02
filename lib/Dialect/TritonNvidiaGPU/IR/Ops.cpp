@@ -1812,13 +1812,21 @@ LogicalResult TCGen5MMAScaledOp::verify() {
       bool validShape =
           scale.getShape() == ArrayRef<int64_t>({rows, nvfp4 ? 4 : 1});
 
-      if (!isa<TensorMemoryScalesEncodingAttr>(scale.getEncoding()))
-        return emitOpError(
-            "sparse MMA requires scales in the TMEM scales layout");
       if (!validType || !validShape)
         return emitOpError(
             nvfp4 ? "expected one E4M3 scale per 32 logical K values"
                   : "expected one E8M0 scale per 64 logical K values");
+      if (isa<TensorMemoryScalesEncodingAttr>(scale.getEncoding()))
+        continue;
+      // Triton can stage a complete 128x4 scale tile for tcgen05.cp.
+      auto shape = scale.getShape();
+      if (!isa<SharedMemorySpaceAttr>(scale.getMemorySpace()) || rows % 128 ||
+          !nvfp4 ||
+          toLinearLayout(scale) !=
+              getScaleSmemLayoutForTMEMCopy(getContext(), shape,
+                                            getCGALayout(scale.getEncoding())))
+        return emitOpError(
+            "expected TMEM scales or the shared 128x4 TMEM copy layout");
     }
   }
   int64_t minK = 32;
