@@ -709,6 +709,7 @@ def tcgen05_sparse_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, spars
     from a group of eight. Use K=128 and one E4M3 scale per 32 logical K values on both sides.
     For MXFP4 × MXFP8, MXFP8 × MXFP4 or MXFP8 × MXFP8, use K=64 and 2:4 selectors.
     Supply one E8M0 scale per 32 stored A values and one per 64 dense B values.
+    For MXFP8 A in tensor memory, use the matching E4M3 or E5M2 element type.
     Use fp4_padded on the FP4 operand of mixed MX instructions. Pack FP4 along K.
     Pass [128, 2] int32 selectors in tensor memory, eight nibbles per word, low nibble first.
     Signal completion with mbarriers or a later tcgen05_commit, as for tcgen05_mma_scaled.

@@ -9295,7 +9295,8 @@ def _sparse_mma_load_rows(ptr, width: ttgl.constexpr, layout: ttgl.constexpr, ro
 
 
 def _sparse_selectors(groups, device):
-    pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (128, groups), device=device)]
+    choices = torch.tensor([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]], device=device)
+    pairs = choices[torch.randint(6, (128, groups), device=device)]
     selectors = pairs[..., 0] | (pairs[..., 1] << 2)
     if groups == 8:
         # FP16/BF16 interleave the half-words of rows eight apart.
@@ -9362,14 +9363,14 @@ def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
     def kernel(A, B, E, SA, SB, Out, AF: ttgl.constexpr, BF: ttgl.constexpr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
         nvfp4: ttgl.constexpr = AF == "e2m1" and BF == "e2m1"
-        a = allocate_tensor_memory(ttgl.uint8, [128, 32], TensorMemoryLayout([128, 32], 1))
+        a = allocate_tensor_memory(A.dtype.element_ty, [128, 32], TensorMemoryLayout([128, 32], 1))
         a.store(_sparse_mma_load_rows(A, 32, a.get_reg_layout()))
         if AF == "e2m1" and not nvfp4:
             a = a.reinterpret(ttgl.uint8, [128, 16], TensorMemoryLayout([128, 16], 1, fp4_padded=True))
         pad_b: ttgl.constexpr = BF == "e2m1" and not nvfp4
         bk: ttgl.constexpr = 32 if pad_b else 64
         b_layout: ttgl.constexpr = ttgl.NVMMASharedLayout(64, 8, transposed=True, fp4_padded=pad_b)
-        b = ttgl.allocate_shared_memory(ttgl.uint8, [bk, 128], b_layout,
+        b = ttgl.allocate_shared_memory(B.dtype.element_ty, [bk, 128], b_layout,
                                         ttgl.permute(_sparse_mma_load_rows(B, bk, layout), (1, 0)))
         e = allocate_tensor_memory(ttgl.int32, [128, 2], TensorMemoryLayout([128, 2], 1))
         e.store(_sparse_mma_load_rows(E, 2, e.get_reg_layout()))
@@ -9396,7 +9397,7 @@ def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
         if fmt != "e2m1":
             dtype = torch.float8_e4m3fn if fmt == "e4m3" else torch.float8_e5m2
             x = torch.randint(-3, 4, (128, width), device=device).to(dtype)
-            return x.view(torch.uint8), x.float()
+            return x, x.float()
         # Codes 0..3 encode 0, 0.5, 1, 1.5. Padded TMEM stores each code in bits [5:2].
         x = torch.randint(4, (128, width), device=device, dtype=torch.uint8)
         packed = x << 2 if padded else x[:, ::2] | (x[:, 1::2] << 4)
