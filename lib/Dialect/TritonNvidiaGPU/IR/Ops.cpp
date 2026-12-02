@@ -1347,7 +1347,7 @@ static LogicalResult verifyMMAOperandPacking(Operation *op, MemDescType mem,
 }
 
 bool TCGen5MMAOp::verifyDims() {
-  // Check sparse K in verifySparseTile so the diagnostic describes compressed A.
+  // Let verifySparseTile report K mismatches in terms of compressed A.
   return getSparsityMetadata() ||
          getA().getType().getDimSize(1) == getB().getType().getDimSize(0);
 }

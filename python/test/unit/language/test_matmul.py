@@ -1905,6 +1905,11 @@ def test_warp_specialized_matmul_auxiliary_output(device, fresh_compilation_knob
     torch.testing.assert_close(y, x.float().reshape(128, 16, 64).sum(1), atol=0.001, rtol=0.001)
 
 
+def _random_sparse_pairs(shape, device):
+    pairs = torch.tensor([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]], device=device)
+    return pairs[torch.randint(6, shape, device=device)]
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
 @pytest.mark.parametrize("dtype,out_dtype,tiles", [
@@ -1935,7 +1940,7 @@ def test_dot_sparse(dtype, out_dtype, tiles, device):
         tl.store(D + m[:, None] * 32 + n[None, :], acc)
 
     k = 32 if dtype in (torch.float16, torch.bfloat16) else 64
-    pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (tiles, 128, k // 4), device=device)]
+    pairs = _random_sparse_pairs((tiles, 128, k // 4), device)
     selectors = pairs[..., 0] | (pairs[..., 1] << 2)
     if dtype in (torch.float16, torch.bfloat16):
         # Pair rows eight apart, with four selectors from each row per word.
@@ -1945,6 +1950,8 @@ def test_dot_sparse(dtype, out_dtype, tiles, device):
     b = torch.randint(-3, 4, (tiles, k, 32), device=device).to(dtype)
     out = torch.empty((128, 32), dtype=out_dtype, device=device)
     compiled = kernel[(1, )](a, b, words, out, tiles, k, tiles == 1)
+    if is_compile_warmup():
+        return
     dense = torch.zeros((tiles, 128, k // 4, 4), device=device).scatter_(-1, pairs, a.float().reshape(pairs.shape))
     expected = (dense.reshape(tiles, 128, k) @ b.float()).sum(0)
     torch.testing.assert_close(out.float(), expected if tiles == 1 else expected + 7, rtol=0, atol=0)
@@ -1983,7 +1990,7 @@ def test_dot_sparse_scaled_nvfp4(n, tiles, swizzled, device):
         tl.store(D + m[:, None] * N + n[None, :], acc)
 
     # Each selector picks two pairs of adjacent values out of four pairs.
-    pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (tiles, 128, 16), device=device)]
+    pairs = _random_sparse_pairs((tiles, 128, 16), device)
     nibbles = pairs[..., 0] | (pairs[..., 1] << 2)
     words = (nibbles.reshape(tiles, 128, 2, 8) << (4 * torch.arange(8, device=device))).sum(-1).int()
     # E2M1 encodings 0..3 represent 0, 0.5, 1, 1.5.
@@ -2001,6 +2008,8 @@ def test_dot_sparse_scaled_nvfp4(n, tiles, swizzled, device):
 
     out = torch.empty((128, n), device=device)
     compiled = kernel[(1, )](pack(a), pack(b), words, pack_scales(sa), pack_scales(sb), out, tiles, n, swizzled)
+    if is_compile_warmup():
+        return
     pos = (2 * pairs[..., None] + torch.arange(2, device=device)).flatten(-2)
     dense = torch.zeros(tiles, 128, 16, 8, device=device).scatter_(-1, pos, a.reshape(tiles, 128, 16, 4).float() * 0.5)
     lhs = dense.reshape(tiles, 128, 128) * sa.float().repeat_interleave(32, -1)
@@ -2043,7 +2052,7 @@ def test_dot_sparse_scaled_mx(a_fmt, b_fmt, device):
         return x, x.float()
 
     tiles = 3
-    pairs = torch.combinations(torch.arange(4, device=device))[torch.randint(6, (tiles, 128, 16), device=device)]
+    pairs = _random_sparse_pairs((tiles, 128, 16), device)
     selectors = pairs[..., 0] | (pairs[..., 1] << 2)
     words = (selectors.reshape(tiles, 128, 2, 8) << (4 * torch.arange(8, device=device))).sum(-1).int()
     a, a_ref = values((tiles, 128, 32), a_fmt)
@@ -2051,6 +2060,8 @@ def test_dot_sparse_scaled_mx(a_fmt, b_fmt, device):
     sa, sb = [torch.randint(125, 130, (tiles, rows, 1), dtype=torch.uint8, device=device) for rows in (128, 32)]
     out = torch.empty((128, 32), device=device)
     compiled = kernel[(1, )](a, b, words, sa, sb, out, tiles, a_fmt, b_fmt)
+    if is_compile_warmup():
+        return
     dense = torch.zeros((tiles, 128, 16, 4), device=device).scatter_(-1, pairs, a_ref.reshape(pairs.shape))
     lhs = dense.reshape(tiles, 128, 64) * torch.exp2(sa.float() - 127)
     rhs = b_ref * torch.exp2(sb.float() - 127)
