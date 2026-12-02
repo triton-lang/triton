@@ -289,9 +289,11 @@ enum class AllocationOrigin { Any, Same, Different };
 
 /// Prove disjointness only if every candidate pair is disjoint. Missing views
 /// and unnormalized allocation frames may overlap, never denote empty storage.
+/// lhsAllocation restricts the source to one allocation's views.
 bool mayOverlap(const BufferRegionFootprint *lhs,
                 const BufferRegionFootprint *rhs,
-                AllocationOrigin origin = AllocationOrigin::Any);
+                AllocationOrigin origin = AllocationOrigin::Any,
+                Operation *lhsAllocation = nullptr);
 
 enum class RW { Read, Write };
 

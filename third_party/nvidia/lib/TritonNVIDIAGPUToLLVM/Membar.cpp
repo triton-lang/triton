@@ -69,7 +69,7 @@ bool hasOnlySourceAliases(const membar::SMemAccess &lhs,
         return false;
       if (!a.region.intersects(b.region))
         continue;
-      if (!a.allocation || a.allocation != b.allocation ||
+      if (a.allocation != b.allocation ||
           a.allocation->getParentOfType<FunctionOpInterface>() != kernel ||
           (!local &&
            a.allocation->getBlock() != &kernel.getFunctionBody().front()))

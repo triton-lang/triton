@@ -1,6 +1,5 @@
 #include "triton/Analysis/Membar/Solver.h"
 #include "triton/Analysis/Membar/AsyncFenceModel.h"
-#include "triton/Analysis/Membar/ClusterBarrierModel.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SparseSet.h"
 #include <limits>
@@ -271,9 +270,6 @@ template std::optional<CutSolution> solveMembarCut(const MembarCFG<OpModel> &,
                                                    ArrayRef<SyncKind>);
 template std::optional<CutSolution>
 solveMembarCut(const MembarCFG<AsyncFenceFacts> &, ArrayRef<Demand>,
-               ArrayRef<SyncKind>);
-template std::optional<CutSolution>
-solveMembarCut(const MembarCFG<ClusterBarrierModel::Facts> &, ArrayRef<Demand>,
                ArrayRef<SyncKind>);
 
 } // namespace mlir::triton::membar
