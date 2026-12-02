@@ -32,6 +32,7 @@ def sparse_mma(out, iterations, A_TYPE: gl.constexpr, B_TYPE: gl.constexpr, MX: 
     metadata = bw.allocate_tensor_memory(gl.int32, [M, WORDS], bw.TensorMemoryLayout([M, WORDS], 1))
     metadata.store(gl.full((M, WORDS), 0x44444444, gl.int32, layout=metadata.get_reg_layout()))
     acc = bw.allocate_tensor_memory(gl.float32, [M, N], bw.TensorMemoryLayout([M, N], 1))
+    acc.store(gl.full((M, N), 0, gl.float32, layout=acc.get_reg_layout()))
     if SCALED:
         A_FMT: gl.constexpr = "e2m1" if A_FP4 else ("e4m3" if A_TYPE == gl.float8e4nv else "e5m2")
         B_FMT: gl.constexpr = "e2m1" if B_FP4 else ("e4m3" if B_TYPE == gl.float8e4nv else "e5m2")
@@ -46,11 +47,11 @@ def sparse_mma(out, iterations, A_TYPE: gl.constexpr, B_TYPE: gl.constexpr, MX: 
     bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
     mbarrier.init(bar, count=1)
     bw.fence_async_shared()
-    for i in range(iterations):
+    for _ in range(iterations):
         if SCALED:
-            bw.tcgen05_sparse_mma_scaled(a, b, acc, sa, sb, A_FMT, B_FMT, metadata, use_acc=i != 0)
+            bw.tcgen05_sparse_mma_scaled(a, b, acc, sa, sb, A_FMT, B_FMT, metadata)
         else:
-            bw.tcgen05_sparse_mma(a, b, acc, metadata, use_acc=i != 0)
+            bw.tcgen05_sparse_mma(a, b, acc, metadata)
 
     # All inputs stay live and unchanged until the whole chain completes.
     bw.tcgen05_commit(bar)
