@@ -1347,10 +1347,9 @@ static LogicalResult verifyMMAOperandPacking(Operation *op, MemDescType mem,
 }
 
 bool TCGen5MMAOp::verifyDims() {
-  // The generic dot diagnostic assumes equal K. Report compressed sizes in
-  // verify().
-  return getSparsityMetadata() ||
-         getA().getType().getDimSize(1) == getB().getType().getDimSize(0);
+  int64_t aK = getA().getType().getDimSize(1);
+  int64_t bK = getB().getType().getDimSize(0);
+  return getSparsityMetadata() ? 2 * aK == bK : aK == bK;
 }
 
 // A subview can have extra allocation padding after the instruction tile.
@@ -1437,9 +1436,8 @@ LogicalResult TCGen5MMAOp::verify() {
       return emitOpError(
           "sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs");
     int64_t logicalK = getB().getType().getDimSize(0);
-    if (k != minK || logicalK != 2 * k)
-      return emitOpError("sparse MMA requires compressed A with K = ")
-             << minK << " and B with K = " << 2 * minK;
+    if (logicalK != 2 * minK)
+      return emitOpError("sparse MMA requires logical K = ") << 2 * minK;
     if (failed(verifySparseTile(*this, logicalK / 32)))
       return failure();
   } else if (k < minK)
