@@ -545,8 +545,9 @@ tt.func @for_alias(%lb : index, %ub : index, %step : index, %A : !tt.ptr<f16>, %
 }
 
 // The loop reuses the same physical offset for %1 and %2 even though neither
-// is an operand of scf.yield. Barriers before the allocations order reuse
-// across and within iterations. The exit barrier orders the final load.
+// is an operand of scf.yield. The header barrier orders reuse across iterations
+// and the final load, even when the loop is skipped. A second barrier orders
+// the two allocations within an iteration.
 // CHECK-LABEL: for_reuse
 tt.func @for_reuse(%lb : index, %ub : index, %step : index, %A : !tt.ptr<f16>, %B : !tt.ptr<f16>) {
   %cst = arith.constant dense<0.000000e+00> : tensor<128x32xf16, #AL>
@@ -559,12 +560,13 @@ tt.func @for_reuse(%lb : index, %ub : index, %step : index, %A : !tt.ptr<f16>, %
   %0 = ttg.local_alloc %a0 : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>
   %c_shared_init = ttg.local_alloc %cst : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>
   // CHECK: arith.cmpi slt
-  // CHECK-NEXT: cf.cond_br
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: cf.cond_br {{.*}}, ^[[REUSE_EXIT:bb[0-9]+]]
   %a_shared, %b_shared, %c_shared = scf.for %iv = %lb to %ub step %step iter_args(%a_shared = %a_shared_init, %b_shared = %b_shared_init, %c_shared = %c_shared_init) -> (!ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>, !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>, !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>) {
     %a1 = ttg.local_load %a_shared_init : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory> -> tensor<128x32xf16, #AL>
     %b1 = ttg.local_load %b_shared_init : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory> -> tensor<128x32xf16, #AL>
-    // CHECK: ttg.barrier local
-    // CHECK-NEXT: ttg.local_alloc {{.*}}allocation.offset = [[REUSED:[0-9]+]]
+    // CHECK-NOT: ttg.barrier local
+    // CHECK: ttg.local_alloc {{.*}}allocation.offset = [[REUSED:[0-9]+]]
     %1 = ttg.local_alloc %a1 : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>
     // CHECK: ttg.barrier local
     // CHECK-NEXT: ttg.local_alloc {{.*}}allocation.offset = [[REUSED]]
@@ -573,7 +575,8 @@ tt.func @for_reuse(%lb : index, %ub : index, %step : index, %A : !tt.ptr<f16>, %
     %2 = ttg.local_alloc %a1 : (tensor<128x32xf16, #AL>) -> !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>
     scf.yield %c_shared, %a_shared, %b_shared : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>, !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>, !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory>
   }
-  // CHECK: ttg.barrier local
+  // CHECK-NOT: ttg.barrier local
+  // CHECK: ^[[REUSE_EXIT]]:
   // CHECK-NEXT: {{.*}} = ttg.local_load
   %r = ttg.local_load %0 : !ttg.memdesc<128x32xf16, #A_SHARED, #ttg.shared_memory> -> tensor<128x32xf16, #AL>
   tt.return

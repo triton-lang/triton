@@ -200,15 +200,15 @@ def rsqrt(x, _semantic=None):
 def abs(x, _semantic=None):
     x = _semantic.to_tensor(x)
     dtype = x.dtype
-    if dtype.is_fp8e4b15():
+    if dtype.is_int_unsigned() or dtype == core.float8e8m0fnu:
+        return x
+    elif dtype.is_fp8e4b15():
         mask = core.full(x.shape, 0x7F, core.int8, _semantic=_semantic)
         return core.tensor(_semantic.builder.create_and(x.handle, mask.handle), x.type)
     elif dtype.is_floating():
         return core.tensor(_semantic.builder.create_fabs(x.handle), x.type)
     elif dtype.is_int_signed():
         return core.tensor(_semantic.builder.create_iabs(x.handle), x.type)
-    elif dtype.is_int_unsigned():
-        return x  # no-op
     else:
         assert False, f"Unexpected dtype {dtype}"
 

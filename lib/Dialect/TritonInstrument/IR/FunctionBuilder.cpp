@@ -18,7 +18,6 @@
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/Support/MathExtras.h"
-#include "llvm/Support/xxhash.h"
 
 namespace mlir::triton::instrument {
 
@@ -200,33 +199,33 @@ Value reduceAll(ImplicitLocOpBuilder &b, Value tensor) {
 }
 
 FuncOp getOrCreateFunction(
-    ModuleOp module, const std::string &name, llvm::ArrayRef<Type> argTypes,
-    ManglingArgs specializationArgs, int numWarps, Type assertType,
+    ModuleOp module, const std::string &name, FunctionType funcType,
+    ManglingArgs specializationArgs, int numWarps,
     std::function<void(ImplicitLocOpBuilder &b, Block *entryBlock)> buildBody) {
   ManglingArgs manglingArgs;
-  manglingArgs.append(argTypes);
+  manglingArgs.append(funcType.getInputs());
   manglingArgs.append(specializationArgs);
-  if (assertType) {
-    manglingArgs.append(assertType);
-  }
-  std::string funcName = manglingArgs.mangle(name, numWarps);
-  if (auto existing = module.lookupSymbol<FuncOp>(funcName)) {
-    return existing;
+  manglingArgs.append(funcType.getResults());
+
+  // Tensor layouts are omitted from the mangled name. Give each distinct
+  // signature its own symbol.
+  std::string baseName = manglingArgs.mangle(name, numWarps);
+  std::string funcName = baseName;
+  unsigned suffix = 0;
+  while (auto existing = module.lookupSymbol<FuncOp>(funcName)) {
+    if (existing.getFunctionType() == funcType)
+      return existing;
+    funcName = baseName + "_" + std::to_string(++suffix);
   }
 
   OpBuilder moduleBuilder(module.getContext());
   moduleBuilder.setInsertionPointToStart(module.getBody());
   Location loc = module.getLoc();
-  SmallVector<Type> resultTypes = {};
-  if (assertType) {
-    resultTypes.push_back(assertType);
-  }
-  auto funcType = moduleBuilder.getFunctionType(argTypes, resultTypes);
   FuncOp func = FuncOp::create(moduleBuilder, loc, funcName, funcType);
   func.setVisibility(SymbolTable::Visibility::Private);
   func->setAttr(ttg::AttrNumWarpsName,
                 moduleBuilder.getI32IntegerAttr(numWarps));
-  for (auto [i, argType] : llvm::enumerate(argTypes)) {
+  for (auto [i, argType] : llvm::enumerate(funcType.getInputs())) {
     if (isa<PointerType>(argType)) {
       func.setArgAttr(i, "tt.divisibility",
                       moduleBuilder.getI32IntegerAttr(16));
@@ -255,16 +254,13 @@ Value createCallToCachedFunction(
   Region *region = b.getInsertionBlock()->getParent();
   ModuleOp module = region->getParentOp()->getParentOfType<ModuleOp>();
   int numWarps = ttg::lookupNumWarps(region);
-  SmallVector<Type> argTypes = llvm::to_vector(
-      llvm::map_range(args, [](Value v) { return v.getType(); }));
-  Type assertType = assertInfo ? assertInfo->type : nullptr;
-  triton::FuncOp func =
-      getOrCreateFunction(module, name, argTypes, specializationArgs, numWarps,
-                          assertType, buildBody);
   SmallVector<Type> resultTypes = {};
   if (assertInfo) {
     resultTypes.push_back(assertInfo->type);
   }
+  auto funcType = b.getFunctionType(ValueRange(args).getTypes(), resultTypes);
+  triton::FuncOp func = getOrCreateFunction(
+      module, name, funcType, specializationArgs, numWarps, buildBody);
   auto callOp = triton::CallOp::create(b, func.getName(), resultTypes, args);
   if (assertInfo) {
     Value result = callOp->getResult(0);
@@ -729,14 +725,9 @@ void FunctionBuilder::createFillGlobalTensorCall(ImplicitLocOpBuilder &b,
 void FunctionBuilder::createVerifyLocalScatterDestinationsCall(
     ImplicitLocOpBuilder &b, Value destination, Value indices, Value values,
     unsigned axis) {
-  auto indicesType = cast<RankedTensorType>(indices.getType());
-  ManglingArgs specializationArgs{static_cast<uint64_t>(axis)};
-  specializationArgs.append(
-      llvm::xxh3_64bits(mlir::debugString(indicesType.getEncoding())));
-
   createCallToCachedFunction(
       b, "verify_local_scatter_destinations", {destination, indices, values},
-      /*assertInfo=*/std::nullopt, std::move(specializationArgs),
+      /*assertInfo=*/std::nullopt, {static_cast<uint64_t>(axis)},
       [axis](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value destination = entryBlock->getArgument(0);
         Value indices = entryBlock->getArgument(1);
@@ -2554,15 +2545,12 @@ void FunctionBuilder::createTrackBarrierWriteForBufferCall(
   SmallVector<Value> args = {mbarOffset,       mbarLengthVal, pred,
                              bufferMask,       barriersVal,   writeTrackingVal,
                              barrierStatesVal, barrierCTAs,   effectCTAs};
-  auto maskEncoding =
-      cast<RankedTensorType>(bufferMask.getType()).getEncoding();
   bool asyncLoad = tracksLoadSeparately(insertPoint);
   createCallToCachedFunction(
       b, "track_barrier_write_for_buffer", args,
       /*assertInfo=*/std::nullopt,
       {barriersType, writeTrackingType, barrierStatesType,
-       static_cast<uint64_t>(asyncLoad),
-       llvm::xxh3_64bits(mlir::debugString(maskEncoding))},
+       static_cast<uint64_t>(asyncLoad)},
       [writeTrackingType, barrierStatesType,
        asyncLoad](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value mbarOffset = entryBlock->getArgument(0);

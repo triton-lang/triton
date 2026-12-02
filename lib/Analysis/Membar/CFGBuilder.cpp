@@ -1,6 +1,5 @@
 #include "triton/Analysis/Membar/CFGBuilder.h"
 #include "triton/Analysis/Membar/AsyncFenceModel.h"
-#include "triton/Analysis/Membar/ClusterBarrierModel.h"
 #include "triton/Analysis/Membar/TmemModel.h"
 
 #include "mlir/Analysis/CFGLoopInfo.h"
@@ -108,6 +107,16 @@ static Block *getThreadGuardThenBlock(Operation *op) {
   return nullptr;
 }
 
+MembarModel::MembarModel(ModuleAllocation &allocation,
+                         BufferRegionAnalysis &regions, SMemModel::Mode mode,
+                         TMemModel *tmem)
+    : regions(regions), tmem(tmem) {
+  // Graph accesses borrow index expressions from the issuing function.
+  for (auto function : allocation.getModuleOp().getOps<FunctionOpInterface>())
+    models.try_emplace(function, *allocation.getFuncData(function), regions,
+                       mode);
+}
+
 const BufferIndexAnalysis &
 MembarModel::getIndices(FunctionOpInterface function) {
   return models.at(function).getBufferIndexAnalysis();
@@ -122,8 +131,8 @@ void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
     Node<Facts> nested{.op = op};
     describe(nested);
     node.effects.shared.merge(nested.effects.shared);
-    if (nested.effects.boundary == Boundary::Publication)
-      node.effects.boundary = Boundary::Publication;
+    if (nested.effects.tensor.boundary == TMemData::Boundary::WaitNonLocal)
+      node.effects.tensor.boundary = TMemData::Boundary::WaitNonLocal;
   });
 }
 
@@ -134,7 +143,7 @@ void MembarModel::describe(Node<Facts> &node) {
   auto function = op->getParentOfType<FunctionOpInterface>();
   if (isa<triton::ReturnOp>(op)) {
     if (isKernel(function)) {
-      effects.boundary = Boundary::KernelReturn;
+      effects.tensor.boundary = TMemData::Boundary::WaitAll;
       // A kernel return has no subsequent CTA-local consumer. Only full
       // completions need a SHMEM rendezvous at exit.
       effects.shared.threads.joins = ThreadEffects::FullCompletion;
@@ -144,16 +153,18 @@ void MembarModel::describe(Node<Facts> &node) {
 
   auto accesses = getMemoryAccesses(op);
   effects.shared = models.at(function).describe(op, fixed, accesses);
-  // A role graph compares accesses across calls, including callee scratch.
+  // Both graphs compare accesses across calls, including callee scratch.
   // Express every possible allocation origin in kernel coordinates.
   for (auto &access : effects.shared.accesses)
     access.footprint = regions.getKernelFootprint(access.footprint);
+  effects.shared.shadowCounter =
+      regions.getKernelFootprint(effects.shared.shadowCounter);
   // Retain the notification mode even in synchronization-only placement.
   if (auto barrier = dyn_cast<ttg::MBarrierOpInterface>(op);
       barrier && barrier.isPerWarp())
     effects.arrivalMode = ArrivalMode::PerWarp;
   if (tmem)
-    tmem->describe(op, effects, fixed, accesses);
+    effects.tensor = tmem->describe(op, fixed, accesses);
 }
 
 template <typename Model>
@@ -295,4 +306,3 @@ auto MembarCFGBuilder<Model>::build(Region &root, bool expandWarpRoles)
 
 template class mlir::triton::membar::MembarCFGBuilder<MembarModel>;
 template class mlir::triton::membar::MembarCFGBuilder<AsyncFenceModel>;
-template class mlir::triton::membar::MembarCFGBuilder<ClusterBarrierModel>;
