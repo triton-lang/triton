@@ -536,6 +536,27 @@ unsigned getMMAv5InstructionN(MemDescType type) {
   return n;
 }
 
+bool matchesTMemInstructionLayout(MemDescType type,
+                                  TensorMemoryEncodingAttr instrEncoding) {
+  auto *ctx = type.getContext();
+  auto encoding = type.getEncoding();
+  auto allocShape = dropPipeliningDim(type.getAllocShape(), encoding);
+  if (type.getShape() == allocShape && encoding == instrEncoding)
+    return true;
+
+  auto dims = standardOutDimNames(ctx, 2);
+  SmallVector<int64_t> instrShape = {instrEncoding.getBlockM(),
+                                     instrEncoding.getBlockN()};
+  auto expected = ensureLayoutNotLargerThan(
+      toLinearLayout(type.getShape(), instrEncoding), dims, instrShape);
+  auto actual = ensureLayoutNotLargerThan(toLinearLayout(allocShape, encoding),
+                                          dims, instrShape);
+  // The allocation can have extra padding after the instruction tile.
+  auto col = StringAttr::get(ctx, "col");
+  return expected.getInDimSize(col) <= actual.getInDimSize(col) &&
+         expected.resizeInDim(col, actual.getInDimSize(col)) == actual;
+}
+
 bool areTMemRowsAligned(MemDescType lhs, MemDescType acc) {
   auto row = StringAttr::get(lhs.getContext(), "row");
   auto a = toLinearLayout(lhs);
@@ -708,22 +729,10 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
              << n;
   }
 
-  // Complete allocations already have the declared instruction layout.
-  auto allocShape = dropPipeliningDim(dType.getAllocShape(), encoding);
-  if (dType.getShape() == allocShape)
-    return success();
-
   auto instrEncoding = TensorMemoryEncodingAttr::get(
       ctx, encoding.getBlockM(), n, encoding.getColStride(),
       encoding.getCGALayout(), encoding.getTwoCTAs());
-  SmallVector<int64_t> instrShape = {encoding.getBlockM(), n};
-  auto expected = ensureLayoutNotLargerThan(
-      toLinearLayout(dType.getShape(), instrEncoding), dims, instrShape);
-  auto actual = ensureLayoutNotLargerThan(toLinearLayout(allocShape, encoding),
-                                          dims, instrShape);
-  auto col = StringAttr::get(ctx, "col");
-  if (expected.getInDimSize(col) > actual.getInDimSize(col) ||
-      expected.resizeInDim(col, actual.getInDimSize(col)) != actual)
+  if (!matchesTMemInstructionLayout(dType, instrEncoding))
     return op->emitOpError(
                "accumulator layout does not match MMA instruction N = ")
            << n;

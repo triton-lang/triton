@@ -161,6 +161,10 @@ TMemAllocation getTmemAllocSizes(gpu::MemDescType memDescType);
 
 constexpr unsigned kMaxTMemBlockN = 512;
 
+// Check that the allocation preserves the layout within one instruction tile.
+bool matchesTMemInstructionLayout(gpu::MemDescType type,
+                                  TensorMemoryEncodingAttr instrEncoding);
+
 // Check the relative TMEM rows of A and D across MMA tiles.
 bool areTMemRowsAligned(gpu::MemDescType lhs, gpu::MemDescType acc);
 

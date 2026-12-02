@@ -1352,17 +1352,14 @@ bool TCGen5MMAOp::verifyDims() {
   return getSparsityMetadata() ? 2 * aK == bK : aK == bK;
 }
 
-// A subview can have extra allocation padding after the instruction tile.
-static bool isPackedSparseTmemTile(MemDescType type, bool fp4Padded = false) {
+static bool isPackedTMemTile(MemDescType type, bool fp4Padded = false) {
   auto enc = dyn_cast<TensorMemoryEncodingAttr>(type.getEncoding());
   if (!enc || enc.getFp4Padded() != fp4Padded || getNumCTAs(enc) != 1)
     return false;
   auto packed = TensorMemoryEncodingAttr::get(
       type.getContext(), 128, type.getDimSize(1), /*colStride=*/1,
       enc.getCGALayout(), /*twoCTAs=*/false, fp4Padded);
-  return divideLeft(toLinearLayout(type),
-                    toLinearLayout(type.getShape(), packed))
-      .has_value();
+  return matchesTMemInstructionLayout(type, packed);
 }
 
 static LogicalResult verifySparseTile(MMAv5OpInterface mma, int64_t wordsPerRow,
@@ -1383,14 +1380,14 @@ static LogicalResult verifySparseTile(MMAv5OpInterface mma, int64_t wordsPerRow,
 
   auto a = mma.getA().getType();
   if (isa<TensorMemorySpaceAttr>(a.getMemorySpace()) &&
-      !isPackedSparseTmemTile(a, fp4Padded))
+      !isPackedTMemTile(a, fp4Padded))
     return mma->emitOpError(
         "sparse MMA requires packed 128-row TMEM storage for A");
 
   auto metadata = mma.getSparsityMetadata().getType();
   if (!metadata.getElementType().isInteger(32) ||
       metadata.getShape() != ArrayRef<int64_t>({128, wordsPerRow}) ||
-      !isPackedSparseTmemTile(metadata))
+      !isPackedTMemTile(metadata))
     return mma->emitOpError("sparsity metadata must be a packed 128x")
            << wordsPerRow << " i32 TMEM tile";
   return success();
