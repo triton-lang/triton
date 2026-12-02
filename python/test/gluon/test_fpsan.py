@@ -2139,6 +2139,8 @@ _TCGEN05_MMA_CASES = [
     pytest.param("f16", "f16", "f16", 64, 64, 16, False, id="k16-f16-acc"),
     pytest.param("f32", "f32", "f32", 64, 64, 16, False, id="k16-f32-inputs"),
     pytest.param("bf16", "bf16", "f32", 64, 64, 64, True, id="nonzero-shared-subviews"),
+    # FPSan tiles A in M but loads the entire transposed B subview.
+    pytest.param("bf16", "bf16", "f32", 128, 64, 32, True, id="whole-and-tiled-subviews"),
 ]
 
 _TCGEN05_MMA_SCALED_CASES = [

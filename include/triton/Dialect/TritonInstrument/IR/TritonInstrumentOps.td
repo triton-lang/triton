@@ -119,7 +119,7 @@ def TTI_ExperimentalLocalLoadTileOp
   let description = [{
     Load the tile at the given tile indices. In dimension d, result coordinate
     i reads source coordinate tiles[d] * resultShape[d] + i. The caller must
-    supply in-bounds tile indices. Private to single-CTA MMA instrumentation.
+    supply in-bounds tile indices. Private to MMA instrumentation.
   }];
   let arguments = (ins
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
@@ -128,29 +128,6 @@ def TTI_ExperimentalLocalLoadTileOp
   let results = (outs TT_Tensor:$result);
   let assemblyFormat = [{
     $src `[` $tiles `]` attr-dict `:` qualified(type($src)) `->` type($result)
-  }];
-  let hasVerifier = 1;
-}
-
-def TTI_ExperimentalLocalGatherOp
-    : TTI_Op<"experimental_local_gather"> {
-  let summary = "Gather elements from shared memory with logical base offsets";
-  let description = [{
-    Gather elements from a shared memory descriptor using an index tensor along
-    one axis, after shifting the logical source coordinates by rank-sized scalar
-    offsets. This is intentionally private to instrumentation passes.
-  }];
-  let arguments = (ins
-    Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
-    TT_IntTensor:$indices,
-    Variadic<I32>:$offsets,
-    I32Attr:$axis
-  );
-  let results = (outs TT_Tensor:$result);
-
-  let assemblyFormat = [{
-    $src `[` $indices `]` `offsets` `=` `[` $offsets `]`
-    attr-dict `:` qualified(type($src)) `,` type($indices) `->` type($result)
   }];
   let hasVerifier = 1;
 }

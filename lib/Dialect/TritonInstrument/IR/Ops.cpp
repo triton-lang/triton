@@ -83,56 +83,23 @@ LogicalResult DotI16Op::verify() {
 LogicalResult ExperimentalLocalLoadTileOp::verify() {
   auto src = getSrc().getType();
   auto dst = getResult().getType();
-  auto shared = dyn_cast<ttg::NVMMASharedEncodingAttr>(src.getEncoding());
-  if (!shared || shared.isPaddedFp6() || ttg::lookupNumCTAs(*this) != 1)
+  if (!isa_and_nonnull<ttg::SharedEncodingTrait>(src.getEncoding()) ||
+      ttg::NVMMASharedEncodingAttr::isPackedFp6(src.getEncoding()))
     return emitOpError(
-        "requires a single-CTA NVIDIA MMA shared layout without FP6 padding");
+        "expected shared memory with individually addressable elements");
   if (src.getRank() != 2 || dst.getRank() != 2 || getTiles().size() != 2)
     return emitOpError(
         "expected a rank-two source, result and two tile indices");
   if (src.getElementType() != dst.getElementType())
     return emitOpError("result element type must match source element type");
-  if (!isa_and_nonnull<ttg::DistributedEncodingTrait>(dst.getEncoding()) ||
-      ttg::getNumCTAs(dst.getEncoding()) != 1 || ttg::getNumCTAs(shared) != 1)
+  if (!isa_and_nonnull<ttg::DistributedEncodingTrait>(dst.getEncoding()))
     return emitOpError("expected a distributed result layout");
+  if (ttg::getNumCTAs(src.getEncoding()) != ttg::getNumCTAs(dst.getEncoding()))
+    return emitOpError("source and result must have the same number of CTAs");
   for (auto [extent, tile] : llvm::zip(src.getShape(), dst.getShape()))
     if (!llvm::isPowerOf2_64(tile) || extent % tile != 0)
       return emitOpError(
           "tile dimensions must be powers of two dividing the source");
-  return success();
-}
-
-LogicalResult ExperimentalLocalGatherOp::verify() {
-  auto srcTy = getSrc().getType();
-  auto indicesTy = cast<RankedTensorType>(getIndices().getType());
-  auto dstTy = cast<RankedTensorType>(getType());
-  unsigned axis = getAxis();
-
-  if (!isa<ttg::SharedEncodingTrait>(srcTy.getEncoding()))
-    return emitError("source must have shared memory encoding");
-
-  if (!indicesTy.getElementType().isInteger())
-    return emitError("indices must have integer element type");
-
-  if (dstTy.getShape() != indicesTy.getShape())
-    return emitError("result shape must match indices shape");
-
-  if (srcTy.getRank() != indicesTy.getRank())
-    return emitError("source and indices must have the same rank");
-
-  if (axis >= srcTy.getRank())
-    return emitError("axis ")
-           << axis << " is out of bounds for source rank " << srcTy.getRank();
-
-  if (srcTy.getElementType() != dstTy.getElementType())
-    return emitError("result element type must match source element type");
-
-  if (indicesTy.getEncoding() != dstTy.getEncoding())
-    return emitError("indices and result must have the same layout");
-
-  if (static_cast<int64_t>(getOffsets().size()) != srcTy.getRank())
-    return emitError("offset count must match source rank");
-
   return success();
 }
 

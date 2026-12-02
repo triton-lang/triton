@@ -186,32 +186,13 @@ public:
   LogicalResult
   matchAndRewrite(LocalLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto loc = op.getLoc();
-    auto *ctx = op.getContext();
-    auto memDescVal = op.getSrc();
-    auto regVal = op.getResult();
-    auto memDescTy = cast<MemDescType>(memDescVal.getType());
-    auto regTy = cast<RankedTensorType>(regVal.getType());
-    auto typeConverter = getTypeConverter();
-
-    auto llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
-    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
-                                                         llvmElemTy, rewriter);
-
-    auto regLayout =
-        toLinearLayout(regTy).removeZeroBasesAlongDim(str_attr("register"));
-    auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
-    auto kBlock = str_attr("block");
-    auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
-
-    auto outVals = lowerLocalLdSt(loc, ctx, cvt, {}, llvmElemTy, memDescTy,
-                                  smemObj, rewriter, targetInfo,
-                                  makeSharedLoadEmitter(targetInfo, op));
-
-    Value result =
-        packUniqueTensorElements(loc, typeConverter, outVals, rewriter, regTy);
-    rewriter.replaceOp(op, result);
-
+    auto srcTy = op.getSrc().getType();
+    auto elemTy = getTypeConverter()->convertType(srcTy.getElementType());
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
+        op.getLoc(), adaptor.getSrc(), elemTy, rewriter);
+    rewriter.replaceOp(op,
+                       lowerLocalLoad(op, srcTy, smemObj, getTypeConverter(),
+                                      rewriter, targetInfo));
     return success();
   }
 
