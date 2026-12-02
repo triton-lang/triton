@@ -3,7 +3,6 @@
 // RUN: triton-opt %t/preserve-calls.mlir -tritoninstrument-fp-sanitizer | FileCheck %t/preserve-calls.mlir
 // RUN: triton-opt %t/required-calls.mlir -split-input-file -tritoninstrument-fp-sanitizer -verify-diagnostics
 // RUN: triton-opt %t/blocked-call.mlir -inline -tritoninstrument-fp-sanitizer -verify-diagnostics
-
 // RUN: triton-opt %t/sparse.mlir -tritoninstrument-fp-sanitizer -verify-diagnostics
 
 //--- success.mlir
@@ -797,7 +796,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   }
 }
 
-
 //--- sparse.mlir
 
 #s = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
@@ -808,7 +806,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
 module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @unsupported_sparse_mma(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
-    // expected-error @below {{structured sparse MMA is unsupported by fpsan}}
+    // expected-error @below {{unsupported by fpsan}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !a, !b, !d
     tt.return
   }

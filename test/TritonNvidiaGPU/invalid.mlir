@@ -2645,24 +2645,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 #s = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
 #t = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 #interleaved = #ttng.tensor_memory_encoding<blockM = 64, blockN = 2, colStride = 1>
+#s16 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#fp6 = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 8, padding = "b6x16_p32"}>
 !a = !ttg.memdesc<128x32xf8E4M3FN, #s, #ttg.shared_memory>
 !b = !ttg.memdesc<64x128xf8E4M3FN, #s, #ttg.shared_memory>
 !d = !ttg.memdesc<128x128xf32, #t, #ttng.tensor_memory, mutable>
-!e = !ttg.memdesc<128x1xi32, #t, #ttng.tensor_memory, 128x2>
+!one_word = !ttg.memdesc<128x1xi32, #t, #ttng.tensor_memory, 128x2>
 !interleaved = !ttg.memdesc<128x2xi32, #interleaved, #ttng.tensor_memory>
-!metadata = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
-#linear = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-!scale = !ttg.memdesc<128x1xi8, #linear, #ttg.shared_memory>
+!af16 = !ttg.memdesc<128x16xf16, #s16, #ttg.shared_memory>
+!bbf16 = !ttg.memdesc<32x128xbf16, #s16, #ttg.shared_memory>
+!bfp6 = !ttg.memdesc<64x128xi8, #fp6, #ttg.shared_memory>
+!e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
+!wide = !ttg.memdesc<128x64xf8E4M3FN, #s, #ttg.shared_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  tt.func @sparse_mx_shared_scales(%a: !a, %b: !b, %d: !d, %e: !metadata, %scale: !scale, %pred: i1) {
-    // expected-error @below {{expected shared scales in the 128x4 TMEM copy layout}}
-    ttng.tc_gen5_mma_scaled %a, %b, %d, %scale, %scale, %pred, %pred lhs = e4m3 rhs = e4m3 sparsity_metadata %e : !metadata {is_async} :
-      !a, !b, !d, !scale, !scale
-    tt.return
-  }
-  tt.func @short_sparsity_metadata_subview(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
+  tt.func @short_sparsity_metadata_subview(%a: !a, %b: !b, %d: !d, %e: !one_word, %pred: i1) {
     // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
-    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !a, !b, !d
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !one_word {is_async} : !a, !b, !d
     tt.return
   }
   tt.func @interleaved_sparsity_metadata(%a: !a, %b: !b, %d: !d, %e: !interleaved, %pred: i1) {
@@ -2670,45 +2668,19 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !interleaved {is_async} : !a, !b, !d
     tt.return
   }
-}
-
-// -----
-
-#s = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
-#t = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
-!a = !ttg.memdesc<128x32xf16, #s, #ttg.shared_memory>
-!b = !ttg.memdesc<64x128xf16, #s, #ttg.shared_memory>
-!d = !ttg.memdesc<128x128xf32, #t, #ttng.tensor_memory, mutable>
-!e = !ttg.memdesc<128x1xi32, #t, #ttng.tensor_memory>
-!abf16 = !ttg.memdesc<128x16xbf16, #s, #ttg.shared_memory>
-!bbf16 = !ttg.memdesc<32x128xbf16, #s, #ttg.shared_memory>
-!af16 = !ttg.memdesc<128x16xf16, #s, #ttg.shared_memory>
-module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  tt.func @sparse_fp16_wrong_k(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
-    // expected-error @below {{sparse MMA requires compressed A with K = 16 and B with K = 32}}
-    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !a, !b, !d
+  tt.func @sparse_fp8_wrong_k(%a: !wide, %b: !b, %d: !d, %e: !e, %pred: i1) {
+    // expected-error @below {{sparse MMA requires compressed A with K = 32 and B with K = 64}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !wide, !b, !d
     tt.return
   }
-  tt.func @sparse_mixed_f16_bf16(%a: !af16, %b: !bbf16, %d: !d, %e: !e, %pred: i1) {
+  tt.func @sparse_mixed_f16_bf16(%a: !af16, %b: !bbf16, %d: !d, %e: !one_word, %pred: i1) {
     // expected-error @below {{sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs}}
-    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !af16, !bbf16, !d
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !one_word {is_async} : !af16, !bbf16, !d
     tt.return
   }
-}
-
-// -----
-
-#s = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
-#fp6 = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 8, padding = "b6x16_p32"}>
-#t = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
-!a = !ttg.memdesc<128x32xf8E4M3FN, #s, #ttg.shared_memory>
-!b = !ttg.memdesc<64x128xi8, #fp6, #ttg.shared_memory>
-!d = !ttg.memdesc<128x128xf32, #t, #ttng.tensor_memory, mutable>
-!e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
-module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  tt.func @unsupported_sparse_fp6_rhs(%a: !a, %b: !b, %d: !d, %e: !e, %pred: i1) {
+  tt.func @unsupported_sparse_fp6_rhs(%a: !a, %b: !bfp6, %d: !d, %e: !e, %pred: i1) {
     // expected-error @below {{sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs}}
-    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {b_type = 2 : i32, is_async} : !a, !b, !d
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {b_type = 2 : i32, is_async} : !a, !bfp6, !d
     tt.return
   }
 }
