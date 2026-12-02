@@ -864,6 +864,17 @@ def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [MemWaitOpInterface]> 
   }];
 }
 
+// Preserve the dense builders generated before sparsityMetadata was added.
+// Keep metadata last so the full builders cannot match shorter dense calls.
+class TCGen5DenseBuilder<string resultType, string flagType> : OpBuilder<(ins
+    resultType:$token, "Value":$a, "Value":$b, "Value":$d, "Value":$acc_dep,
+    "Value":$useD, "Value":$pred, "ValueRange":$barriers, "ValueRange":$barrier_preds,
+    flagType:$is_async, flagType:$two_ctas, flagType:$multicast, flagType:$is_unsigned,
+    "::mlir::triton::ScaleDotElemTypeAttr":$a_type, "::mlir::triton::ScaleDotElemTypeAttr":$b_type), [{
+  build($_builder, $_state, token, a, b, d, acc_dep, useD, pred, barriers,
+        barrier_preds, is_async, two_ctas, multicast, is_unsigned, a_type, b_type, Value());
+}]>;
+
 def TTNG_TCGen5MMAOp : TTNG_Op<"tc_gen5_mma", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
     DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
@@ -903,17 +914,21 @@ def TTNG_TCGen5MMAOp : TTNG_Op<"tc_gen5_mma", [
     I1:$pred,
     Variadic<TTG_MemDescType>:$barriers,
     Variadic<I1>:$barrier_preds,
-    Optional<TTG_MemDescType>:$sparsityMetadata,
     UnitAttr:$is_async,
     UnitAttr:$two_ctas,
     UnitAttr:$multicast,
     UnitAttr:$is_unsigned,
     OptionalAttr<TT_ScaleDotElemTypeAttr>:$a_type,
-    OptionalAttr<TT_ScaleDotElemTypeAttr>:$b_type
+    OptionalAttr<TT_ScaleDotElemTypeAttr>:$b_type,
+    Optional<TTG_MemDescType>:$sparsityMetadata
   );
   let results = (outs Optional<TTG_AsyncToken>:$token);
 
   let builders = [
+    TCGen5DenseBuilder<"Type", "UnitAttr">,
+    TCGen5DenseBuilder<"TypeRange", "UnitAttr">,
+    TCGen5DenseBuilder<"Type", "bool">,
+    TCGen5DenseBuilder<"TypeRange", "bool">,
     OpBuilder<(ins "Type":$token,
       "Value":$a, "Value":$b, "Value":$d, "Value":$acc_dep, "Value":$useD,
       "Value":$pred, CArg<"bool", "false">:$two_ctas,
@@ -940,6 +955,17 @@ def TTNG_TCGen5MMAOp : TTNG_Op<"tc_gen5_mma", [
   }];
   let hasVerifier = 1;
 }
+
+class TCGen5ScaledDenseBuilder<string resultType, string scaleType, string flagType,
+                               string flagDefault> : OpBuilder<(ins
+    resultType:$token, "Value":$a, "Value":$b, "Value":$d, "Value":$acc_dep,
+    "Value":$a_scale, "Value":$b_scale, scaleType:$a_type, scaleType:$b_type,
+    "Value":$useD, "Value":$pred, "ValueRange":$barriers, "ValueRange":$barrier_preds,
+    CArg<flagType, flagDefault>:$two_ctas, CArg<flagType, flagDefault>:$multicast,
+    CArg<flagType, flagDefault>:$is_async), [{
+  build($_builder, $_state, token, a, b, d, acc_dep, a_scale, b_scale, a_type,
+        b_type, useD, pred, barriers, barrier_preds, two_ctas, multicast, is_async, Value());
+}]>;
 
 def TTNG_TCGen5MMAScaledOp : TTNG_Op<"tc_gen5_mma_scaled", [
     DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
@@ -983,10 +1009,10 @@ def TTNG_TCGen5MMAScaledOp : TTNG_Op<"tc_gen5_mma_scaled", [
     I1:$pred,
     Variadic<TTG_MemDescType>:$barriers,
     Variadic<I1>:$barrier_preds,
-    Optional<TTG_MemDescType>:$sparsityMetadata,
     UnitAttr:$two_ctas,
     UnitAttr:$multicast,
-    UnitAttr:$is_async
+    UnitAttr:$is_async,
+    Optional<TTG_MemDescType>:$sparsityMetadata
   );
   let results = (outs Optional<TTG_AsyncToken>:$token);
 
@@ -997,6 +1023,9 @@ def TTNG_TCGen5MMAScaledOp : TTNG_Op<"tc_gen5_mma_scaled", [
   }];
 
   let builders = [
+    TCGen5ScaledDenseBuilder<"Type", "::mlir::triton::ScaleDotElemTypeAttr", "UnitAttr", "nullptr">,
+    TCGen5ScaledDenseBuilder<"TypeRange", "::mlir::triton::ScaleDotElemTypeAttr", "UnitAttr", "nullptr">,
+    TCGen5ScaledDenseBuilder<"TypeRange", "::mlir::triton::ScaleDotElemType", "bool", "false">,
     // Namespaces need to be prefixed so ODS prefers our
     // custom builder signature over the default-generated one.
     OpBuilder<(ins "::mlir::Type":$token,

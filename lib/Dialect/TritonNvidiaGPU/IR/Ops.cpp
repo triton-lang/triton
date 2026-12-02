@@ -1623,7 +1623,7 @@ void TCGen5MMAOp::build(OpBuilder &builder, OperationState &state, Type token,
     isAsync = true;
   }
   build(builder, state, token, a, b, d, accDep, useD, pred, barriers,
-        barrierPreds, Value(), isAsync ? builder.getUnitAttr() : UnitAttr(),
+        barrierPreds, isAsync ? builder.getUnitAttr() : UnitAttr(),
         twoCtas ? builder.getUnitAttr() : UnitAttr(),
         multicast ? builder.getUnitAttr() : UnitAttr(),
         isUnsigned ? builder.getUnitAttr() : UnitAttr(), aType, bType);
@@ -2023,7 +2023,7 @@ void TCGen5MMAScaledOp::build(OpBuilder &builder, OperationState &state,
   build(builder, state, token, a, b, d, accDep, aScale, bScale,
         ScaleDotElemTypeAttr::get(ctx, aType),
         ScaleDotElemTypeAttr::get(ctx, bType), useD, pred, barriers,
-        barrierPreds, Value(), twoCTAs ? builder.getUnitAttr() : UnitAttr(),
+        barrierPreds, twoCTAs ? builder.getUnitAttr() : UnitAttr(),
         multicast ? builder.getUnitAttr() : UnitAttr(),
         isAsync ? builder.getUnitAttr() : UnitAttr());
 }
