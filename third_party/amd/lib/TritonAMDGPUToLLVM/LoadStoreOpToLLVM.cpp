@@ -615,8 +615,7 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, llShared,
                                                          resElemTy, rewriter);
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, sharedTy);
-    auto maskSpanAffineOffset =
-        SharedMemoryObject::getMaskSpanOffsets(sharedTy);
+    auto maskSpanAffineOffset = getSharedSubviewMasks(sharedTy).offset;
 
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 

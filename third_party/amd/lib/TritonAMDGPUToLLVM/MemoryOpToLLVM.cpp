@@ -486,7 +486,8 @@ public:
     auto ldsParamsVec = targetInfo.queryLDSTransLoadParams(logicalBitWidth);
     if (ldsParamsVec.empty())
       return failure();
-    if (SharedMemoryObject::getMaskSpanOffsetsAndBlocks(srcTy).second != 0)
+    auto masks = triton::gpu::getSharedSubviewMasks(srcTy);
+    if (masks.block)
       return failure();
 
     auto dstLL = triton::gpu::toLinearLayout(dstTy);
@@ -533,7 +534,6 @@ public:
                                                          llvmElemTy, rewriter);
     SmallVector<Value> smemBases = llvm::to_vector(smemObj.getBases());
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, srcTy);
-    auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(srcTy);
     auto paddingShifts = getPaddedSharedShifts(srcTy.getEncoding(),
                                                srcTy.getElementTypeBitWidth(),
                                                /*offsetInBytes=*/true);
@@ -548,8 +548,8 @@ public:
       SmallVector<Value> values;
       auto result =
           lowerDsReadTr(op, ldsParams, loc, cvtDstLL, logicalBitWidth, values,
-                        smemBases, affineOffset, maskSpanAffineOffset,
-                        paddingShifts, llvmElemTy, rewriter, targetInfo);
+                        smemBases, affineOffset, masks.offset, paddingShifts,
+                        llvmElemTy, rewriter, targetInfo);
       if (failed(result))
         continue;
 

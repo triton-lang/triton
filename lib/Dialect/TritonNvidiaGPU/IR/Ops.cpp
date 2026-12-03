@@ -724,7 +724,8 @@ bool hasCrossCTAAsyncSharedAccess(Operation *op) {
     return bulk.getMulticast();
   if (auto tma = dyn_cast<TMALoadLikeOpInterface>(op))
     return tma.getMulticast() ||
-           getTMASubviewCTAMask(cast<MemDescType>(tma.getResult().getType()));
+           getSharedSubviewMasks(cast<MemDescType>(tma.getResult().getType()))
+               .block;
   if (auto mma = dyn_cast<MMAv5OpInterface>(op))
     return mma.getTwoCtas();
   if (isa<TMEMCopyOp>(op))
@@ -742,7 +743,7 @@ static LogicalResult verifyAsyncTMALoadOp(Operation *op,
     return op->emitOpError("cannot store into immutable memory");
   if (failed(verifyTMAEncoding(op, desc, resultType)))
     return failure();
-  uint32_t subviewMask = getTMASubviewCTAMask(resultType);
+  uint32_t subviewMask = getSharedSubviewMasks(resultType).block;
   if (!subviewMask)
     return success();
   auto block = StringAttr::get(op->getContext(), "block");
@@ -763,9 +764,11 @@ static LogicalResult verifyAsyncTMAStoreOp(Operation *op,
   // do not support fp4_padded operands.
   if (isFp4Padded(srcEnc))
     return op->emitOpError("does not support fp4_padded operands");
-  if (getTMASubviewCTAMask(srcType))
+  if (failed(verifyTMAEncoding(op, desc.getType(), srcType)))
+    return failure();
+  if (getSharedSubviewMasks(srcType).block)
     return op->emitOpError("source subview may have an origin in another CTA");
-  return verifyTMAEncoding(op, desc.getType(), srcType);
+  return success();
 }
 
 static LogicalResult verifyAsyncTMAGatherScatterOp(Operation *op,
