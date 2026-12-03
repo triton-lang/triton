@@ -352,6 +352,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32,
 
 // -----
 
+#mma = #ttg.nvidia_mma<{versionMajor=2, warpsPerCTA=[2, 2, 1], instrShape=[1, 16, 8]}>
+#a = #ttg.dot_op<{opIdx=0, parent=#mma, kWidth=2}>
+#b = #ttg.dot_op<{opIdx=1, parent=#mma, kWidth=2}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32,
+                   "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:103"} {
+  // CHECK-LABEL: @batched_register_dot
+  tt.func public @batched_register_dot(%a: tensor<4x8x16xbf16, #a>,
+                                       %b: tensor<4x16x4xbf16, #b>,
+                                       %c: tensor<4x8x4xf32, #mma>) -> tensor<4x8x4xf32, #mma> {
+    // CHECK-NOT: global_scratch_alloc
+    // CHECK: tti.dot_i16 {{.*}}tensor<4x8x16xi16, {{.*}} * tensor<4x16x4xi16,
+    // CHECK-NOT: global_scratch_alloc
+    // CHECK: tt.return
+    %d = tt.dot %a, %b, %c : tensor<4x8x16xbf16, #a> * tensor<4x16x4xbf16, #b> -> tensor<4x8x4xf32, #mma>
+    tt.return %d : tensor<4x8x4xf32, #mma>
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
 #dot_operand_a = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
 #dot_operand_b = #ttg.dot_op<{opIdx = 1, parent = #blocked}>
