@@ -305,6 +305,31 @@ LogicalResult WarpGroupDotOp::inferReturnTypes(
   return success();
 }
 
+// With selector zero, lanes 0 and 1 of each quad provide the words
+// for rows r and r+8. For FP8, lanes 2 and 3 provide their second words.
+Attribute WarpGroupDotOp::getMetadataLayout(MLIRContext *ctx, int rows,
+                                            int words, int warps) {
+  LinearLayout::BasesT bases;
+  auto &regs = bases[StringAttr::get(ctx, "register")];
+  for (int row = 16 * warps; row < rows; row *= 2)
+    regs.push_back({row, 0});
+  bases[StringAttr::get(ctx, "lane")] = {
+      {8, 0}, {0, words - 1}, {1, 0}, {2, 0}, {4, 0}};
+  auto &warp = bases[StringAttr::get(ctx, "warp")];
+  for (int w = 1; w < warps; w *= 2)
+    warp.push_back({16 * w < rows ? 16 * w : 0, 0});
+  bases[StringAttr::get(ctx, "block")] = {};
+  return LinearEncodingAttr::get(
+      ctx, LinearLayout(std::move(bases), standardOutDimNames(ctx, 2)));
+}
+
+bool WarpGroupDotOp::verifyDims() {
+  int64_t aK = getA().getType().getShape().back();
+  auto bShape = getB().getType().getShape();
+  int64_t bK = bShape[bShape.size() - 2];
+  return getSparsityMetadata() ? 2 * aK == bK : aK == bK;
+}
+
 LogicalResult WarpGroupDotOp::verify() {
   auto resTy = getD().getType();
   auto nvmmaEnc = dyn_cast<NvidiaMmaEncodingAttr>(resTy.getEncoding());
@@ -337,6 +362,44 @@ LogicalResult WarpGroupDotOp::verify() {
     return emitOpError("unsupported MMA version for the given operands");
 
   auto aElemTy = getA().getType().getElementType();
+  if (auto metadata = getSparsityMetadata()) {
+    auto module = (*this)->getParentOfType<ModuleOp>();
+    if (module && module->hasAttr(gpu::AttrTargetName) &&
+        getNVIDIAComputeCapability(module) != 90)
+      return emitOpError("sparse WGMMA is only implemented on SM90");
+
+    auto bElemTy = getB().getType().getElementType();
+    bool fp8 = isa<Float8E4M3FNType, Float8E5M2Type>(aElemTy) &&
+               isa<Float8E4M3FNType, Float8E5M2Type>(bElemTy);
+    bool matching16 =
+        (aElemTy.isF16() || aElemTy.isBF16()) && aElemTy == bElemTy;
+    if (!(fp8 || matching16) || !resTy.getElementType().isF32())
+      return emitOpError("sparse WGMMA requires matching FP16, matching BF16 "
+                         "or two FP8 inputs and FP32 accumulation");
+
+    int logicalK = fp8 ? 64 : 32;
+    if (getNumCTAs(nvmmaEnc) != 1 || nvmmaEnc.getWarpsPerCTA()[1] != 1)
+      return emitOpError("sparse WGMMA requires one CTA with warps along M");
+    auto instr = nvmmaEnc.getInstrShape();
+    if (instr.size() != 3 || instr[0] != 16 || instr[1] < 8 || instr[1] > 256 ||
+        instr[1] % 8 || resTy.getDimSize(1) % instr[1])
+      return emitOpError("invalid sparse WGMMA instruction shape");
+    if (getB().getType().getDimSize(0) != logicalK || instr[2] != logicalK / 2)
+      return emitOpError("sparse WGMMA requires one K tile of ") << logicalK;
+    if (fp8 && getMaxNumImpreciseAcc() < 64)
+      return emitOpError(
+          "sparse FP8 WGMMA requires max_num_imprecise_acc >= 64");
+
+    auto metaTy = metadata.getType();
+    int rows = resTy.getDimSize(0);
+    int words = logicalK / 32;
+    if (!metaTy.getElementType().isInteger(32) ||
+        metaTy.getShape() != ArrayRef<int64_t>({rows, words}) ||
+        metaTy.getEncoding() !=
+            getMetadataLayout(getContext(), rows, words, numWarps))
+      return emitOpError("invalid sparse WGMMA metadata shape, type or layout");
+  }
+
   if (getMaxNumImpreciseAcc() < 32 &&
       (llvm::isa<Float8E5M2Type, Float8E4M3FNType>(aElemTy)) &&
       resTy.getElementType().isF32()) {
@@ -370,14 +433,14 @@ void WarpGroupDotOp::getEffects(
 bool WarpGroupDotOp::needsPartialAccumulator() {
   const auto &a = getA();
   const auto &d = getD();
-  auto aTensorTy = cast<triton::gpu::TensorOrMemDesc>(a.getType());
   auto aElTy = cast<triton::gpu::TensorOrMemDesc>(a.getType()).getElementType();
   bool isFP8 = llvm::isa<Float8E5M2Type, Float8E4M3FNType, Float8E5M2FNUZType,
                          Float8E4M3FNUZType>(aElTy);
   bool accFP32 =
       cast<triton::gpu::TensorOrMemDesc>(d.getType()).getElementType().isF32();
   uint32_t maxNumImpreciseAcc = getMaxNumImpreciseAcc();
-  return isFP8 && accFP32 && maxNumImpreciseAcc <= aTensorTy.getShape()[1];
+  return isFP8 && accFP32 &&
+         maxNumImpreciseAcc <= getB().getType().getDimSize(0);
 }
 
 // -- WarpGroupDotWaitOp --

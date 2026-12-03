@@ -21,6 +21,7 @@ __all__ = [
     "mma_v2",
     "tma",
     "warpgroup_mma",
+    "warpgroup_sparse_mma",
     "warpgroup_mma_wait",
 ]
 
@@ -130,6 +131,45 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
     Returns:
         tensor or warpgroup_mma_accumulator: Returns the result if synchronous, or a token to load the value once computed if asynchronous.
     """
+    return _warpgroup_mma(a, b, acc, use_acc, precision, max_num_imprecise_acc, is_async, _semantic)
+
+
+@_core.builtin
+def warpgroup_sparse_mma(a, b, acc, sparsity_metadata, *, use_acc=True, max_num_imprecise_acc=None, is_async=False,
+                         _semantic=None, _generator=None):
+    """Perform Hopper 2:4 sparse WGMMA with an FP32 accumulator.
+
+    A holds the two selected values per group of four, in increasing position order.
+    Supply A in registers or shared memory and dense B in shared memory.
+    Use one CTA with warps along M and one logical K tile. The MMA layout uses
+    the stored K of A. Matching FP16/BF16 inputs use K=32. FP8 inputs use K=64
+    and may independently be E4M3 or E5M2. FP8 shared operands must be K-major.
+    For FP8, leave max_num_imprecise_acc unset for native accumulation or set it
+    to 64 to add the instruction result to the initial accumulator in FP32.
+
+    Pass [M, K // 32] int32 or uint32 metadata in registers. Each nibble encodes
+    the first position in bits 0–1 and the second in bits 2–3, low nibble first.
+    FP8 words are consecutive along K. For FP16/BF16, pair rows r and r+8 with
+    bit 3 of r clear. Word r packs the first four selectors from both rows and
+    word r+8 packs the last four. Row r occupies the low half of each word.
+
+    Accumulation and waits follow warpgroup_mma. With is_async=True, pass the
+    returned accumulator to warpgroup_mma_wait before reading the result.
+    """
+    m = a.type.shape[0]
+    words = 2 if a.dtype.is_fp8() else 1
+    warps = _semantic.num_warps(_generator).value
+    if m % 64 or warps % 4:
+        raise ValueError("sparse WGMMA requires multiples of 64 rows and four warps")
+    if (not isinstance(sparsity_metadata, _core.tensor) or sparsity_metadata.dtype not in (_core.int32, _core.uint32)
+            or list(sparsity_metadata.type.shape) != [m, words]):
+        raise ValueError(f"sparse WGMMA requires [{m}, {words}] int32 or uint32 metadata")
+    return _warpgroup_mma(a, b, acc, use_acc, None, max_num_imprecise_acc, is_async, _semantic, sparsity_metadata,
+                          warps)
+
+
+def _warpgroup_mma(a, b, acc, use_acc, precision, max_num_imprecise_acc, is_async, _semantic, metadata=None,
+                   warps=None):
     use_acc = _semantic.to_tensor(use_acc)
 
     precision = _core._unwrap_if_constexpr(precision)
@@ -138,7 +178,7 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
 
     precision = _semantic._str_to_dot_input_precision(precision)
 
-    K = a.type.shape[-1]
+    K = b.type.shape[-2]
     max_num_imprecise_acc = _core._unwrap_if_constexpr(max_num_imprecise_acc)
     if max_num_imprecise_acc is None:
         if a.dtype.is_fp8() and b.dtype.is_fp8():
@@ -151,8 +191,11 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
 
     is_async = _core._unwrap_if_constexpr(is_async)
 
-    handle = _semantic.builder.create_warpgroup_mma(a.handle, b.handle, acc.handle, use_acc.handle, precision,
-                                                    max_num_imprecise_acc, is_async)
+    args = (a.handle, b.handle, acc.handle, use_acc.handle, precision, max_num_imprecise_acc, is_async)
+    if metadata is None:
+        handle = _semantic.builder.create_warpgroup_mma(*args)
+    else:
+        handle = _semantic.builder.create_warpgroup_sparse_mma(*args, metadata.handle, warps)
     tensor_ty = acc.type.tensor_type if isinstance(acc, warpgroup_mma_accumulator) else acc.type
     if is_async:
         return warpgroup_mma_accumulator(handle, tensor_ty)

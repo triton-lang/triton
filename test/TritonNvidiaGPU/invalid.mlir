@@ -2698,3 +2698,20 @@ module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-w
     tt.return
   }
 }
+
+// -----
+
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 32, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
+#meta = #ttg.linear<{register = [], lane = [[8, 0], [0, 0], [1, 0], [2, 0], [4, 0]], warp = [[16, 0], [32, 0]], block = []}>
+!a = !ttg.memdesc<64x32xf16, #shared, #ttg.shared_memory>
+!b = !ttg.memdesc<64x32xf16, #shared, #ttg.shared_memory>
+!acc = tensor<64x32xf32, #mma>
+!e = tensor<64x1xi32, #meta>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+  tt.func @sparse_wgmma_two_k_tiles(%a: !a, %b: !b, %c: !acc, %e: !e) {
+    // expected-error @below {{sparse WGMMA requires one K tile of 32}}
+    %0 = ttng.warp_group_dot %a, %b, %c sparsity_metadata %e : !e : !a * !b -> !acc
+    tt.return
+  }
+}
