@@ -2380,6 +2380,42 @@ def test_mma_v2(device, type_a, type_b, acc_type, m, n, k, instr_m, fresh_knobs)
     _assert_payload_equal(out, exp_bits)
 
 
+@pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA MMA v2")
+@pytest.mark.parametrize("m,n,k,dtype", [(8, 4, 16, "bf16"), (32, 16, 32, "f16"), (32, 8, 32, "e5m2")])
+def test_mma_v2_batched_payload(device, fresh_knobs, m, n, k, dtype):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @gluon.jit
+    def kernel(A, B, C, Out, M: gl.constexpr, N: gl.constexpr, K: gl.constexpr, KW: gl.constexpr):
+        blocked: gl.constexpr = gl.BlockedLayout([1, 1, 1], [1, 4, 8], [2, 2, 1], [2, 1, 0])
+        mma: gl.constexpr = gl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[2, 2, 1], instr_shape=[1, 16, 8])
+        batch_layout: gl.constexpr = gl.SliceLayout(1, gl.SliceLayout(2, blocked))
+        row: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(2, blocked))
+        col: gl.constexpr = gl.SliceLayout(0, gl.SliceLayout(1, blocked))
+        batch = gl.arange(0, 4, layout=batch_layout)[:, None, None]
+        i = gl.arange(0, M, layout=row)[None, :, None]
+        j = gl.arange(0, N, layout=col)[None, None, :]
+        a = gl.load(A + (batch * M + i) * K + gl.arange(0, K, layout=col)[None, None, :])
+        b = gl.load(B + (batch * K + gl.arange(0, K, layout=row)[None, :, None]) * N + j)
+        idx = (batch * M + i) * N + j
+        c = gl.convert_layout(gl.load(C + idx), mma)
+        a = gl.convert_layout(a, gl.DotOperandLayout(operand_index=0, parent=mma, k_width=KW))
+        b = gl.convert_layout(b, gl.DotOperandLayout(operand_index=1, parent=mma, k_width=KW))
+        gl.store(Out + idx, gl.convert_layout(mma_v2(a, b, c), blocked))
+
+    rs = np.random.RandomState(79)
+    a = _random_float_bits(rs, (4, m, k), dtype)
+    b = _random_float_bits(rs, (4, k, n), dtype)
+    c = _random_float_bits(rs, (4, m, n), "f32")
+    _, aw = _as_float_bits_tensor(a, dtype)
+    _, bw = _as_float_bits_tensor(b, dtype)
+    _, cw = _as_float_bits_tensor(c, "f32")
+    out, outw = _as_float_bits_tensor(np.empty_like(c), "f32")
+    kernel[(1, )](aw, bw, cw, outw, m, n, k, 32 // _float_dtype_info(dtype)[0], num_warps=4)
+    _assert_payload_equal(out, _mm_payload_bits(a, b, c, dtype, dtype, "f32"))
+
+
 def test_dot_fma_batched(device, fresh_knobs):
     _require_cuda_backend(device)
 
@@ -2661,7 +2697,7 @@ def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, subview
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("block_k", [16, 64])
+@pytest.mark.parametrize("block_k", [16, 32, 64])
 @pytest.mark.parametrize("steps", [0, 1, 3])
 def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
     _require_cuda_backend(device)
@@ -2684,6 +2720,13 @@ def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
     a = _random_float_bits(rs, (128, 3 * block_k), "bf16")
     b = _random_float_bits(rs, (128, 3 * block_k), "bf16")
     c = _random_float_bits(rs, (128, 128), "f32")
+    # Repeat the extrema of the low byte, signed high byte and their sum
+    # across K. Cross every pair and exercise wraparound with a nonzero C.
+    edges = np.array([0x0000, 0x00FF, 0x7FFF, 0x8000, 0x80FF, 0xFFFF], dtype=np.uint64)
+    rows = _unmix_payload_to_float_bits(edges, "bf16")[:, None]
+    a[:len(rows)] = rows
+    b[:len(rows)] = rows
+    c[:len(rows), :len(rows)] = _unmix_payload_to_float_bits(np.array([0x7FFFFFFF], dtype=np.uint64), "f32")[0]
     _, aw = _as_float_bits_tensor(a, "bf16")
     _, bw = _as_float_bits_tensor(b, "bf16")
     _, cw = _as_float_bits_tensor(c, "f32")
@@ -2692,7 +2735,9 @@ def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
     end = steps * block_k
     expected = _mm_payload_bits(a[:, :end], b[:, :end].T, c, "bf16", "bf16", "f32")
     _assert_payload_equal(out, expected)
-    if block_k == 16:
+    if is_blackwell_ultra():
+        assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in compiled.asm["ptx"]
+    elif block_k == 16:
         assert "mma.sync.aligned.m16n8k16.row.col.s32" in compiled.asm["ptx"]
 
 

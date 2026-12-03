@@ -2232,6 +2232,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 
 // -----
 
+#mma = #ttg.nvidia_mma<{versionMajor=2, warpsPerCTA=[1, 1], instrShape = [16, 8]}>
+#a = #ttg.dot_op<{opIdx=0, parent=#mma, kWidth=4}>
+#b = #ttg.dot_op<{opIdx=1, parent=#mma, kWidth=4}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "cuda:103"} {
+  // CHECK-LABEL: matmul_signed_i16_half_products
+  tt.func private @matmul_signed_i16_half_products(%a: tensor<16x32xi16, #a>,
+                                           %b: tensor<32x8xi16, #b>,
+                                           %c: tensor<16x8xi32, #mma>) -> tensor<16x8xi32, #mma> {
+    // CHECK: llvm.freeze
+    // CHECK: llvm.inline_asm
+    // CHECK-SAME: sub.f16x2
+    // CHECK-COUNT-6: nvvm.mma.sync {{.*}}k = 16>{{.*}}(vector<2xf16>, vector<2xf16>, f32)
+    // CHECK-NOT: nvvm.mma.sync
+    // CHECK: llvm.bitcast {{.*}} : f32 to i32
+    // CHECK: llvm.inline_asm {{.*}}mad.lo.u32
+    %d = tti.dot_i16 %a, %b, %c : tensor<16x32xi16, #a> * tensor<32x8xi16, #b> -> tensor<16x8xi32, #mma>
+    tt.return %d : tensor<16x8xi32, #mma>
+  }
+}
+
+// -----
+
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.target" = "cuda:80"} {
   // CHECK-LABEL: atomic_add_f32

@@ -4,6 +4,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/IR/FpSan.h"
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
 
 #define GET_OP_CLASSES
@@ -61,24 +62,28 @@ LogicalResult DotI8Op::verify() {
 LogicalResult DotI16Op::verify() {
   if (failed(verifyIntegerDot(*this)))
     return failure();
-  // The generic dot verifier checks for a native MMA of the operand
-  // type. Here each signed i16 input is split into two i8 planes instead.
-  if (ttg::lookupNumCTAs(*this) != 1)
-    return emitOpError("expected a single CTA");
+  // There is no native i16 MMA. Validate the layouts used by the
+  // decomposition instead of checking for a native instruction.
   auto a = getA().getType(), b = getB().getType();
   auto aEnc = cast<ttg::DotOperandEncodingAttr>(a.getEncoding());
   auto bEnc = cast<ttg::DotOperandEncodingAttr>(b.getEncoding());
   auto mma = cast<ttg::NvidiaMmaEncodingAttr>(aEnc.getParent());
-  if (mma.isTuring() || mma.getInstrShape() != ArrayRef<unsigned>({16, 8}))
+  auto instr = mma.getInstrShape();
+  if (mma.isTuring() || a.getRank() != b.getRank() ||
+      !((a.getRank() == 2 && instr == ArrayRef<unsigned>({16, 8})) ||
+        (a.getRank() == 3 && instr == ArrayRef<unsigned>({1, 16, 8}))))
     return emitOpError("expected an Ampere m16n8 layout");
   if (aEnc.getOpIdx() != 0 || bEnc.getOpIdx() != 1)
     return emitOpError("expected operand indices 0 and 1");
-  if (a.getRank() != 2 || b.getRank() != 2 || aEnc.getKWidth() != 4 ||
-      bEnc.getKWidth() != 4)
-    return emitOpError("expected rank-two MMAv2 operands with kWidth = 4");
   auto k = a.getShape().back();
   if (k != 16 && (k < 32 || k % 32 != 0))
     return emitOpError("expected K = 16 or a positive multiple of 32");
+  unsigned width = aEnc.getKWidth();
+  if (width != bEnc.getKWidth() ||
+      (width != 4 &&
+       !(width == 2 && k <= 32 &&
+         preferFpSanHalfProducts((*this)->getParentOfType<ModuleOp>()))))
+    return emitOpError("expected matching kWidth = 4, or 2 for half products");
   return success();
 }
 

@@ -10,6 +10,7 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/IR/FpSan.h"
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -1703,10 +1704,10 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
   auto compactLoadTy = RankedTensorType::get(
       compactShape, scaleTileTy.getElementType(), compactLoadLayout);
 
-  // A single K group can be loaded directly in its final operand layout.
-  bool broadcastGroup =
-      groups == 1 &&
-      ttg::lookupNumCTAs(rewriter.getInsertionBlock()->getParentOp()) == 1;
+  // Dot operand layouts distribute only M or N across CTAs. K is
+  // replicated, so a single scale group can broadcast locally even when
+  // its rows or columns are distributed across a cluster.
+  bool broadcastGroup = groups == 1;
   if (broadcastGroup)
     compactLoadTy = compactLoadTy.cloneWithEncoding(targetTy.getEncoding());
 
@@ -1818,8 +1819,7 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
     return DotI8Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
                            initialAccumulator, true, true);
 
-  if (aLimbs == 2 && bLimbs == 2 && accElem.getWidth() == 32 &&
-      ttg::lookupNumCTAs(rewriter.getInsertionBlock()->getParentOp()) == 1)
+  if (aLimbs == 2 && bLimbs == 2 && accElem.getWidth() == 32)
     return DotI16Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
                             initialAccumulator);
 
@@ -1960,11 +1960,17 @@ Value emitByteLoop(PatternRewriter &rw, Location loc, const MmaOperandSource &a,
       !scale.computeElem && !a.probabilityFormat && !b.probabilityFormat &&
       a.tileType.getElementType().getIntOrFloatBitWidth() == 16 &&
       b.tileType.getElementType().getIntOrFloatBitWidth() == 16;
+  // The exact half products need at most 32 terms in each biased sum.
+  bool useIntegerProducts =
+      i16Dot &&
+      !preferFpSanHalfProducts(
+          rw.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>());
   // Three i32 accumulators fit for small tiles. For larger register tiles
   // amortize reconstruction by processing two IMMA K groups together.
-  bool accumulateDiagonals = i16Dot && k >= 64 && registers <= 32;
-  int64_t chunkK =
-      i16Dot && registers > 32 && k % 64 == 0 ? 64 : std::min(k, kI8MmaK);
+  bool accumulateDiagonals = useIntegerProducts && k >= 64 && registers <= 32;
+  int64_t chunkK = useIntegerProducts && registers > 32 && k % 64 == 0
+                       ? 64
+                       : std::min(k, kI8MmaK);
   auto constant = [&](int v) {
     return arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(v));
   };
@@ -2607,6 +2613,44 @@ struct PackedArithPattern : public OpRewritePattern<ttng::PackedArithOp> {
   }
 };
 
+// A small MMAv2 dot already owns each input and output fragment in
+// registers. Preserve its batch dimension and skip scratch allocation,
+// stores, tile loops and reloads. Larger K still benefits from tiling.
+static Value tryRegisterDot(PatternRewriter &rw, tt::DotOp op) {
+  auto aTy = op.getA().getType();
+  auto bTy = op.getB().getType();
+  auto cTy = op.getC().getType();
+  auto mma = dyn_cast<ttg::NvidiaMmaEncodingAttr>(cTy.getEncoding());
+  unsigned width = aTy.getElementTypeBitWidth();
+  int64_t k = aTy.getShape().back();
+  if (!mma || !mma.isAmpere() || mma.isTuring() ||
+      ttg::lookupNumCTAs(op) != 1 || (k != 16 && k != 32) ||
+      cTy.getElementTypeBitWidth() != 32 || (width != 8 && width != 16) ||
+      bTy.getElementTypeBitWidth() != width)
+    return {};
+
+  auto loc = op.getLoc();
+  // Half products accept native kWidth=2 fragments. Integer MMAs need
+  // groups of four bytes per thread.
+  unsigned kWidth =
+      width == 16 && preferFpSanHalfProducts(op->getParentOfType<ModuleOp>())
+          ? 2
+          : 4;
+  auto operand = [&](Value input, unsigned idx) -> Value {
+    Value payload = embedToInt(rw, loc, input);
+    auto enc =
+        ttg::DotOperandEncodingAttr::get(rw.getContext(), idx, mma, kWidth);
+    auto ty = cast<RankedTensorType>(payload.getType()).cloneWithEncoding(enc);
+    return ttg::ConvertLayoutOp::create(rw, loc, ty, payload);
+  };
+  Value a = operand(op.getA(), 0);
+  Value b = operand(op.getB(), 1);
+  Value c = embedToInt(rw, loc, op.getC());
+  if (width == 8)
+    return DotI8Op::create(rw, loc, c.getType(), a, b, c, true, true);
+  return DotI16Op::create(rw, loc, c.getType(), a, b, c);
+}
+
 struct DotPattern : public OpRewritePattern<tt::DotOp> {
   using OpRewritePattern::OpRewritePattern;
   LogicalResult matchAndRewrite(tt::DotOp op,
@@ -2623,6 +2667,12 @@ struct DotPattern : public OpRewritePattern<tt::DotOp> {
       return emitFpSanUnsupported(op.getOperation());
     if (!aTy.getEncoding() || !bTy.getEncoding() || !cTy.getEncoding())
       return emitFpSanUnsupported(op.getOperation());
+
+    if (Value result = tryRegisterDot(rewriter, op)) {
+      rewriter.replaceOp(op,
+                         unembedToFloat(rewriter, op.getLoc(), result, cTy));
+      return success();
+    }
 
     auto aShape = aTy.getShape();
     auto bShape = bTy.getShape();

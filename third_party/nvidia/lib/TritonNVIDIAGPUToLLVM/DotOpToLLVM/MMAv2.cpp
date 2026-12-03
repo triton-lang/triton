@@ -7,6 +7,7 @@
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/IR/FpSan.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Intrinsics.h"
@@ -585,6 +586,120 @@ LogicalResult convertMMAWithType(DotOpInterface op, Value llvmA, Value llvmB,
                         mmaType, numRegisters, emit);
 }
 
+// For a signed i16 write x = l + 256h, with l unsigned and h signed.
+// Three half-precision products suffice. If P, Q, R are the dots of l,
+// l+h, h respectively, the integer result is
+//   P + 256(Q - P - R) + 65536 R  (mod 2^32).
+// Every input to the MMA is an exactly representable small integer,
+// independent of the floating-point bit pattern that FPSan encoded.
+using HalfPlanes = std::array<ValueTableV2, 3>;
+
+// Between 1024 and 2048 the f16 spacing is one. Insert the bytes as
+// mantissas and subtract 1024. For the signed high bytes also flip
+// the sign bit and subtract another 128.
+static constexpr char splitI16PTX[] = "{ "
+                                      ".reg .b32 l, h, bias, signedBias; "
+                                      "mov.b32 bias, 0x64006400; "
+                                      "mov.b32 signedBias, 0x64806480; "
+                                      "prmt.b32 l, $2, 0x64646464, 0x4240; "
+                                      "prmt.b32 h, $2, 0x64646464, 0x4341; "
+                                      "xor.b32 h, h, 0x00800080; "
+                                      "sub.f16x2 $0, l, bias; "
+                                      "sub.f16x2 $1, h, signedBias; "
+                                      "}";
+
+static HalfPlanes getHalfPlanes(Location loc, ConversionPatternRewriter &rw,
+                                const LLVMTypeConverter *tc, Value operand,
+                                RankedTensorType ty, int batches, int outer,
+                                int repK) {
+  auto b = TritonLLVMOpBuilder(loc, rw);
+  auto i32 = rw.getI32Type();
+  auto elems = unpackTensorElements(loc, operand, rw, ty);
+  // A masked-off element must not poison its packed neighbour.
+  for (Value &v : elems)
+    v = LLVM::FreezeOp::create(rw, loc, v.getType(), v);
+  auto pairs = getMmaOperandTable(tc, loc, rw, std::move(elems), batches, outer,
+                                  repK, ty, NumRegisters{2, 1, 2});
+  auto halves = LLVM::LLVMStructType::getLiteral(rw.getContext(), {i32, i32});
+  HalfPlanes planes;
+  for (auto &[index, pair] : pairs) {
+    // The low byte is unsigned. Only the high byte needs the sign flip.
+    auto parts = LLVM::InlineAsmOp::create(
+        rw, loc, halves, ValueRange{pair}, splitI16PTX, "=r,=r,r", false, false,
+        LLVM::TailCallKind::None, false,
+        LLVM::AsmDialectAttr::get(rw.getContext(), LLVM::AsmDialect::AD_ATT),
+        ArrayAttr());
+    Value lo = b.extract_val(i32, parts.getResult(0), 0);
+    Value hi = b.extract_val(i32, parts.getResult(0), 1);
+    planes[0][index] = lo;
+    auto f16x2 = vec_ty(rw.getF16Type(), 2);
+    Value sum = LLVM::FAddOp::create(rw, loc, b.bitcast(lo, f16x2),
+                                     b.bitcast(hi, f16x2));
+    planes[1][index] = b.bitcast(sum, i32);
+    planes[2][index] = hi;
+  }
+  return planes;
+}
+
+// Bias each dot so every partial sum stays in [2^23, 2^24], where
+// consecutive integers have consecutive f32 bit patterns. Thus a bitcast
+// gives the exact integer sum plus the seed's bits, even if MMA reorders
+// the terms. Choose the middle seed so the three biases cancel mod 2^32.
+// The arbitrary incoming i32 accumulator stays outside the floating dots.
+static void emitHalfProducts(Location loc, ConversionPatternRewriter &rw,
+                             HalfPlanes &a, HalfPlanes &b, int batch, int m,
+                             int n, int repK, MutableArrayRef<Value> acc) {
+  constexpr uint32_t weights[] = {1u - 256, 256, 65536 - 256};
+  constexpr uint32_t seeds[] = {0x4b400000, 0x4b34c000, 0x4b400000};
+  static_assert(weights[0] * seeds[0] + weights[1] * seeds[1] +
+                    weights[2] * seeds[2] ==
+                0);
+  // Offsets above 2^23. P and R have factors in [-128,255], Q in
+  // [-128,382]. Products and all partial sums are exact in f32.
+  constexpr auto fits = [](int offset, int max) {
+    return offset >= 32 * 128 * max && offset + 32 * max * max <= (1 << 23);
+  };
+  static_assert(fits(seeds[0] - 0x4b000000, 255) &&
+                fits(seeds[1] - 0x4b000000, 382) &&
+                fits(seeds[2] - 0x4b000000, 255));
+  assert((repK == 1 || repK == 2) && "at most 32 terms per biased dot");
+  auto builder = TritonLLVMOpBuilder(loc, rw);
+  auto f32 = rw.getF32Type();
+  auto pair = vec_ty(rw.getF16Type(), 2);
+  auto outTy =
+      getMmaRetType(TensorCoreType::FP32_FP16_FP16_FP32, rw.getContext());
+  const std::array<int64_t, 3> shape = {16, 8, 16};
+  const std::array<NVVM::MMATypes, 2> types = {NVVM::MMATypes::f16,
+                                               NVVM::MMATypes::f16};
+  for (unsigned i = 0; i < std::size(seeds); ++i) {
+    SmallVector<Value> dot(4, builder.bitcast(builder.i32_val(seeds[i]), f32));
+    for (int k = 0; k < repK; ++k) {
+      auto inputs = getMmaInputs(loc, rw, batch, BaseOffset{2 * m, n, 2 * k},
+                                 NumRegisters{2, 1, 2}, pair, a[i], b[i]);
+      auto mma =
+          NVVM::MmaOp::create(rw, loc, outTy, inputs[0], inputs[1], dot, shape,
+                              std::nullopt, std::nullopt, types, std::nullopt);
+      declareConvergentMma(mma, shape, rw);
+      for (unsigned j = 0; j < 4; ++j)
+        dot[j] = builder.extract_val(f32, mma.getResult(), j);
+    }
+    // Keep each modular weighted add as one instruction. Expanding the
+    // multiplies and adds costs LLVM time on every register of every tile.
+    std::string mad =
+        "mad.lo.u32 $0, $1, " + std::to_string(weights[i]) + ", $2;";
+    for (unsigned j = 0; j < 4; ++j) {
+      Value bits = builder.bitcast(dot[j], rw.getI32Type());
+      acc[j] = LLVM::InlineAsmOp::create(
+                   rw, loc, rw.getI32Type(), ValueRange{bits, acc[j]}, mad,
+                   "=r,r,r", false, false, LLVM::TailCallKind::None, false,
+                   LLVM::AsmDialectAttr::get(rw.getContext(),
+                                             LLVM::AsmDialect::AD_ATT),
+                   ArrayAttr())
+                   .getResult(0);
+    }
+  }
+}
+
 } // namespace
 
 LogicalResult convertMMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
@@ -623,7 +738,26 @@ LogicalResult convertMMA(triton::instrument::DotI16Op op,
   auto mma = cast<NvidiaMmaEncodingAttr>(dTy.getEncoding());
   auto repA = mma.getRepForOperand(triton::gpu::getShapePerCTA(aTy), 8, 4, 0);
   auto repB = mma.getRepForOperand(triton::gpu::getShapePerCTA(bTy), 8, 4, 1);
-  int repM = repA[1], repN = repB[2], repK = repA[2];
+  assert(repA[0] == repB[0] && repA[2] == repB[1]);
+  int batches = repA[0], repM = repA[1], repN = repB[2], repK = repA[2];
+  auto fc = loadC(op.getC(), adaptor.getC(), loc, rw);
+  if (aTy.getShape().back() <= 32 &&
+      triton::instrument::preferFpSanHalfProducts(
+          op->getParentOfType<ModuleOp>())) {
+    int halves = aTy.getShape().back() / 16;
+    auto a =
+        getHalfPlanes(loc, rw, tc, adaptor.getA(), aTy, batches, repM, halves);
+    auto b =
+        getHalfPlanes(loc, rw, tc, adaptor.getB(), bTy, batches, repN, halves);
+    for (int batch = 0; batch < batches; ++batch)
+      for (int m = 0; m < repM; ++m)
+        for (int n = 0; n < repN; ++n)
+          emitHalfProducts(loc, rw, a, b, batch, m, n, halves,
+                           MutableArrayRef<Value>(fc).slice(
+                               4 * ((batch * repM + m) * repN + n), 4));
+    rw.replaceOp(op, packTensorElements(loc, tc, fc, rw, dTy));
+    return success();
+  }
   NumRegisters regs{2, 1, 2};
   auto split = [&](Value v, RankedTensorType ty, int rep) {
     auto tb = TritonLLVMOpBuilder(loc, rw);
@@ -635,14 +769,13 @@ LogicalResult convertMMA(triton::instrument::DotI16Op op,
       lo.push_back(tb.trunc(i8, e));
       hi.push_back(tb.trunc(i8, tb.lshr(e, tb.i16_val(8))));
     }
-    return std::pair{getMmaOperandTable(tc, loc, rw, std::move(lo), 1, rep,
-                                        repK, byteTy, regs),
-                     getMmaOperandTable(tc, loc, rw, std::move(hi), 1, rep,
-                                        repK, byteTy, regs)};
+    return std::pair{getMmaOperandTable(tc, loc, rw, std::move(lo), batches,
+                                        rep, repK, byteTy, regs),
+                     getMmaOperandTable(tc, loc, rw, std::move(hi), batches,
+                                        rep, repK, byteTy, regs)};
   };
   auto [al, ah] = split(adaptor.getA(), aTy, repM);
   auto [bl, bh] = split(adaptor.getB(), bTy, repN);
-  auto fc = loadC(op.getC(), adaptor.getC(), loc, rw);
   auto outTy =
       getMmaRetType(TensorCoreType::INT32_INT8_INT8_INT32, op->getContext());
   auto b = TritonLLVMOpBuilder(loc, rw);
@@ -656,38 +789,41 @@ LogicalResult convertMMA(triton::instrument::DotI16Op op,
   // a = al + 256*ah, with al unsigned and ah signed (likewise for b).
   // Reconstruct four outputs at a time, keeping only this fragment's
   // intermediate diagonals live. All arithmetic wraps modulo 2^32.
-  for (int m = 0; m < repM; ++m)
-    for (int n = 0; n < repN; ++n) {
-      unsigned off = 4 * (m * repN + n);
-      SmallVector<Value> lo(fc.begin() + off, fc.begin() + off + 4);
-      SmallVector<Value> mid(4, b.i32_val(0)), hi = mid;
-      auto emit = [&](int k, bool sa, bool sb, SmallVector<Value> &acc) {
-        std::array<NVVM::MMATypes, 2> ptx = {
-            sa ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8,
-            sb ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8};
-        auto operands = getMmaInputs(loc, rw, 0, BaseOffset{2 * m, n, 2 * k},
-                                     regs, i32, sa ? ah : al, sb ? bh : bl);
-        auto inst = NVVM::MmaOp::create(
-            rw, loc, outTy, operands[0], operands[1], acc, shape, std::nullopt,
-            std::optional<NVVM::MMAIntOverflow>(NVVM::MMAIntOverflow::wrapped),
-            ptx, std::nullopt);
-        declareConvergentMma(inst, shape, rw);
+  for (int batch = 0; batch < batches; ++batch)
+    for (int m = 0; m < repM; ++m)
+      for (int n = 0; n < repN; ++n) {
+        unsigned off = 4 * ((batch * repM + m) * repN + n);
+        SmallVector<Value> lo(fc.begin() + off, fc.begin() + off + 4);
+        SmallVector<Value> mid(4, b.i32_val(0)), hi = mid;
+        auto emit = [&](int k, bool sa, bool sb, SmallVector<Value> &acc) {
+          std::array<NVVM::MMATypes, 2> ptx = {
+              sa ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8,
+              sb ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8};
+          auto operands =
+              getMmaInputs(loc, rw, batch, BaseOffset{2 * m, n, 2 * k}, regs,
+                           i32, sa ? ah : al, sb ? bh : bl);
+          auto inst = NVVM::MmaOp::create(rw, loc, outTy, operands[0],
+                                          operands[1], acc, shape, std::nullopt,
+                                          std::optional<NVVM::MMAIntOverflow>(
+                                              NVVM::MMAIntOverflow::wrapped),
+                                          ptx, std::nullopt);
+          declareConvergentMma(inst, shape, rw);
+          for (int i = 0; i < 4; ++i)
+            acc[i] = b.extract_val(i32, inst.getResult(), i);
+        };
+        for (int k = 0; k < repK; ++k)
+          emit(k, false, false, lo);
+        for (int k = 0; k < repK; ++k)
+          emit(k, false, true, mid);
+        for (int k = 0; k < repK; ++k)
+          emit(k, true, false, mid);
         for (int i = 0; i < 4; ++i)
-          acc[i] = b.extract_val(i32, inst.getResult(), i);
-      };
-      for (int k = 0; k < repK; ++k)
-        emit(k, false, false, lo);
-      for (int k = 0; k < repK; ++k)
-        emit(k, false, true, mid);
-      for (int k = 0; k < repK; ++k)
-        emit(k, true, false, mid);
-      for (int i = 0; i < 4; ++i)
-        lo[i] = b.add(lo[i], b.shl(mid[i], b.i32_val(8)));
-      for (int k = 0; k < repK; ++k)
-        emit(k, true, true, hi);
-      for (int i = 0; i < 4; ++i)
-        fc[off + i] = b.add(lo[i], b.shl(hi[i], b.i32_val(16)));
-    }
+          lo[i] = b.add(lo[i], b.shl(mid[i], b.i32_val(8)));
+        for (int k = 0; k < repK; ++k)
+          emit(k, true, true, hi);
+        for (int i = 0; i < 4; ++i)
+          fc[off + i] = b.add(lo[i], b.shl(hi[i], b.i32_val(16)));
+      }
   rw.replaceOp(op, packTensorElements(loc, tc, fc, rw, dTy));
   return success();
 }
