@@ -616,8 +616,8 @@ class Mark:
             if save_path:
                 plt.savefig(os.path.join(save_path, f"{bench.plot_name}.png"))
         df = df[x_names + y_mean_labels]
-        if diff_col and df.shape[1] == 2:
-            col0, col1 = df.columns.tolist()
+        if diff_col and len(y_mean_labels) == 2:
+            col0, col1 = y_mean_labels
             df['Diff'] = df[col1] - df[col0]
 
         if print_data:
