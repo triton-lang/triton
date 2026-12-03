@@ -479,6 +479,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // -----
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!barrier = !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // THREAD-REGIONS-LABEL: @thread_regions_scalar_chain(
   // THREAD-REGIONS: %[[LEADER:.*]] = ttg.thread_predicate <3>
@@ -677,6 +679,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.store %first, %one : !tt.ptr<i32>
     ttg.async_wait {num = 0 : i32}
     tt.store %out, %one : !tt.ptr<i32>
+    tt.return
+  }
+
+  // Thread zero publishes its own scalar accesses. It must join the other
+  // lanes before publishing the tensor store in the warp guard.
+  // THREAD-MEMBAR-LABEL: @thread_regions_publish(
+  // THREAD-MEMBAR: ttg.warp_scope
+  // THREAD-MEMBAR: tt.store
+  // THREAD-MEMBAR-NOT: ttg.barrier
+  // THREAD-MEMBAR: ttng.arrive_barrier
+  // THREAD-MEMBAR: ttg.thread_predicate <3>
+  // THREAD-MEMBAR: tt.store
+  // THREAD-MEMBAR: ttg.barrier local
+  // THREAD-MEMBAR-NEXT: ttng.arrive_barrier
+  tt.func private @thread_regions_publish(%src: !tt.ptr<i32>, %dst: !tt.ptr<i32>, %ptrs: tensor<32x!tt.ptr<i32>, #blocked>, %bar: !barrier) attributes {noinline = true} {
+    %x = tt.load %src : !tt.ptr<i32>
+    tt.store %dst, %x : !tt.ptr<i32>
+    ttng.arrive_barrier %bar, 1 : !barrier
+    %y = tt.load %src : !tt.ptr<i32>
+    %values = tt.splat %y : i32 -> tensor<32xi32, #blocked>
+    tt.store %ptrs, %values : tensor<32x!tt.ptr<i32>, #blocked>
+    ttng.arrive_barrier %bar, 1 : !barrier
     tt.return
   }
 
