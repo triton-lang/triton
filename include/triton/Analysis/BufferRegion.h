@@ -440,8 +440,9 @@ private:
 
   Allocation *getAllocation(Operation *op) const;
 
-  BufferRegionView getAllocView(Value allocation, uint32_t storageBase,
-                                llvm::ArrayRef<uint32_t> partitionBases = {});
+  BufferRegionView getBaseView(Operation *allocation, gpu::MemDescType type,
+                               uint32_t storageBase,
+                               llvm::ArrayRef<uint32_t> partitionBases = {});
   // Global registry of all regions
   std::set<BufferRegion> usedBufferRegions[NUM_REGION_TYPES];
   bool usedUnknownBufferRegions[NUM_REGION_TYPES] = {};
