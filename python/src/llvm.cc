@@ -191,26 +191,33 @@ void installTritonDAGScheduler() {
       ->setInitialValue(createTritonDAGScheduler);
 }
 
-class ScopedLSRPassGate : public llvm::OptPassGate {
+class ScopedStrengthReductionPassGate : public llvm::OptPassGate {
   llvm::LLVMContext &context;
   llvm::OptPassGate &previousGate;
+  bool disableLSR;
+  bool disableSLSR;
 
 public:
-  ScopedLSRPassGate(llvm::LLVMContext &context, bool disableLSR)
-      : context(context), previousGate(context.getOptPassGate()) {
+  ScopedStrengthReductionPassGate(llvm::LLVMContext &context, bool disableLSR,
+                                  bool disableSLSR)
+      : context(context), previousGate(context.getOptPassGate()),
+        disableLSR(disableLSR), disableSLSR(disableSLSR) {
     // The gate belongs to this compilation's context, not LLVM's global
     // command-line state, so concurrent compilations can choose independently.
-    if (disableLSR)
+    if (disableLSR || disableSLSR)
       context.setOptPassGate(*this);
   }
 
-  ~ScopedLSRPassGate() override { context.setOptPassGate(previousGate); }
+  ~ScopedStrengthReductionPassGate() override {
+    context.setOptPassGate(previousGate);
+  }
 
   bool isEnabled() const override { return true; }
 
   bool shouldRunPass(llvm::StringRef passName,
                      llvm::StringRef irDescription) const override {
-    return passName != "Loop Strength Reduction" &&
+    return !(disableLSR && passName == "Loop Strength Reduction") &&
+           !(disableSLSR && passName == "slsr") &&
            (!previousGate.isEnabled() ||
             previousGate.shouldRunPass(passName, irDescription));
   }
@@ -776,7 +783,11 @@ void init_triton_llvm(py::module_ &m) {
                                                 sched4reg);
           // create LLVM module from C++
           llvm::LLVMContext context;
-          ScopedLSRPassGate lsrGate(context, disableLSR);
+          // Straight-line strength reduction spends substantial time comparing
+          // the repeated integer expressions in instrumented dot products.
+          ScopedStrengthReductionPassGate gate(
+              context, disableLSR,
+              enableFpSan && llvm::Triple(triple).isNVPTX());
           std::unique_ptr<llvm::MemoryBuffer> buffer =
               llvm::MemoryBuffer::getMemBuffer(llvmIR.c_str());
           llvm::SMDiagnostic error;
