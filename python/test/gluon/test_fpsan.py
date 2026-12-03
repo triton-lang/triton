@@ -3536,18 +3536,18 @@ def test_f32_loop_preserves_snan_payload(device, fresh_knobs):
         pytest.skip("regression is specific to NVPTX fabs lowering")
 
     @triton.jit
-    def sum_kernel(x_ptr, out_ptr, BLOCK: tl.constexpr):
+    def sum_kernel(x_ptr, out_ptr, steps, BLOCK: tl.constexpr):
         offsets = tl.arange(0, BLOCK)
-        acc = tl.zeros((BLOCK, ), tl.float32)
-        for i in range(3):
-            acc += tl.load(x_ptr + i * BLOCK + offsets)
+        acc = tl.load(x_ptr + offsets)
+        for i in range(steps):
+            acc += tl.load(x_ptr + (i + 1) * BLOCK + offsets)
         tl.store(out_ptr + offsets, acc)
 
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
     fresh_knobs.compilation.always_compile = True
 
     block = 128
-    # The first two finite values sum to an sNaN; the zero row forces it through the next loop embed.
+    # The first two finite values sum to an sNaN. The zero row carries it through another iteration.
     input_bits = np.zeros((3, block), dtype=np.int32)
     input_bits[0].fill(0x1B0F5789)
     input_bits[1].fill(0x4EBA6F3C)
@@ -3557,6 +3557,7 @@ def test_f32_loop_preserves_snan_payload(device, fresh_knobs):
     sum_kernel[(1, )](
         triton.TensorWrapper(x, dtype=torch.float32),
         triton.TensorWrapper(out, dtype=torch.float32),
+        2,
         BLOCK=block,
         num_warps=1,
     )
@@ -3565,6 +3566,12 @@ def test_f32_loop_preserves_snan_payload(device, fresh_knobs):
     expected = _expected_add_i32(expected, input_bits[2])
     assert np.all(_as_u32(expected) == np.uint32(0x7FA12345))
     _assert_payload_equal(out, expected)
+
+    # A zero-trip loop must return the initial sNaN bit for bit.
+    initial = out.view(torch.float32)
+    result = torch.empty_like(initial)
+    sum_kernel[(1, )](initial, result, 0, BLOCK=block, num_warps=1)
+    _assert_payload_equal(result.view(torch.int32), expected)
 
 
 @pytest.mark.skipif(not (is_hip_cdna3() or is_hip_cdna4()), reason="Requires CDNA3 or CDNA4")
