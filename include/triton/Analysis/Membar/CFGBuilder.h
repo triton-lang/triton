@@ -55,19 +55,15 @@ struct OpModel {
   bool operator==(const OpModel &) const = default;
 };
 
-enum class WarpEdge { None, EnterWorker, ExitWorker };
-
 struct Edge {
   unsigned to;
   bool invalidatesIteration = false;
-  WarpEdge warp = WarpEdge::None;
+  bool exitsWorker = false;
 
   // A worker exports its own effects. An effect inherited at launch follows
   // the default warps to the continuation, including on later loop iterations.
   bool follow(bool &mayExitWorker) const {
-    if (warp != WarpEdge::ExitWorker)
-      return true;
-    return std::exchange(mayExitWorker, false);
+    return !exitsWorker || std::exchange(mayExitWorker, false);
   }
 };
 
@@ -97,7 +93,7 @@ struct FixedSync {
 // │   └── [j]                       Edge
 // │       ├── to                    unsigned    Successor point
 // │       ├── invalidatesIteration  bool        Can rebind SSA values
-// │       └── warp                  WarpEdge    None | EnterWorker | ExitWorker
+// │       └── exitsWorker           bool        Returns to the default warps
 // │
 // │   # Sync Info
 // ├── fixed                         FixedSync   Synchronization provided by op

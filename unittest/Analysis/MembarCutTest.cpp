@@ -522,16 +522,16 @@ TEST(MembarCut, WorkerFencesFollowTheirIssuerThroughTheJoin) {
   // Two launches in sequence. Each default fences before its join.
   MembarCFG<OpModel> cfg;
   addPoints(cfg, 7);
-  cfg.nodes[0].next = {{1}, {2, false, WarpEdge::EnterWorker}};
+  cfg.nodes[0].next = {{1}, {2}};
   cfg.nodes[1].fixed.after = coverage(SyncKind::RegionBarrier);
   cfg.nodes[1].next = {{3}};
   cfg.nodes[2].inWorker = true;
-  cfg.nodes[2].next = {{3, false, WarpEdge::ExitWorker}};
-  cfg.nodes[3].next = {{4}, {5, false, WarpEdge::EnterWorker}};
+  cfg.nodes[2].next = {{.to = 3, .exitsWorker = true}};
+  cfg.nodes[3].next = {{4}, {5}};
   cfg.nodes[4].fixed.after = coverage(SyncKind::RegionBarrier);
   cfg.nodes[4].next = {{6}};
   cfg.nodes[5].inWorker = true;
-  cfg.nodes[5].next = {{6, false, WarpEdge::ExitWorker}};
+  cfg.nodes[5].next = {{.to = 6, .exitsWorker = true}};
 
   const SyncKind fences[] = {SyncKind::RegionBarrier};
   // With no legal insertion points, all demands must already be covered.
@@ -549,7 +549,7 @@ TEST(MembarCut, WorkerFencesFollowTheirIssuerThroughTheJoin) {
 TEST(MembarCut, SharedCalleeFenceIsChargedOnce) {
   MembarCFG<OpModel> cfg;
   addPoints(cfg, 3);
-  cfg.nodes[0].next = {{1}, {2, false, WarpEdge::EnterWorker}};
+  cfg.nodes[0].next = {{1}, {2}};
   cfg.nodes[2].inWorker = true;
   // Both role contexts execute the same physical instruction.
   cfg.nodes[2].insertionPointId = cfg.nodes[1].insertionPointId;
