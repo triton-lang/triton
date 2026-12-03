@@ -105,8 +105,15 @@ std::pair<int64_t, int64_t> getMmaEmulationTileShape(PatternRewriter &rewriter,
     return tile;
 
   int64_t registerBudget = std::min(ttng::getContextualMaxNReg(op), 32);
-  int64_t maxTileArea =
-      registerBudget * 32 * numWarps / (accElem.getWidth() == 64 ? 2 : 1);
+  // The budget is per thread in a CTA. A cluster can hold a larger
+  // logical tile when it distributes the accumulator across CTAs.
+  int64_t splits = 1;
+  if (auto mma = dyn_cast<ttng::MMAv5OpInterface>(op)) {
+    auto d = mma.getAccumulator().getType();
+    splits = product(ttg::getCGALayout(d.getEncoding()).getCTASplitNum());
+  }
+  int64_t maxTileArea = registerBudget * 32 * numWarps * splits /
+                        (accElem.getWidth() == 64 ? 2 : 1);
   for (int64_t tileM = kI8MmaM; tileM <= m; tileM *= 2) {
     if ((m % tileM) != 0)
       continue;
@@ -130,6 +137,18 @@ Operation *createGlobalScratchBarrier(PatternRewriter &rewriter, Location loc,
   if (sharedClusterState)
     barrier = ttng::ClusterBarrierOp::create(rewriter, loc).getOperation();
   return barrier;
+}
+
+void fenceEmulatedSharedReads(PatternRewriter &rewriter, Operation *op) {
+  // The proxy fence pass cannot follow a handoff between partitions. A
+  // producer may refill the buffer through the async proxy as soon as
+  // completion is signaled. Fence the generic loads before that handoff,
+  // including in private helpers called from a partition.
+  if (!op->getParentOfType<ttg::WarpSpecializeOp>() &&
+      op->getParentOfType<tt::FuncOp>().isPublic())
+    return;
+  ttng::FenceAsyncSharedOp::create(rewriter, op->getLoc(),
+                                   /*bCluster=*/ttg::lookupNumCTAs(op) > 1);
 }
 
 void createSynchronousCompletionArrive(PatternRewriter &rewriter, Location loc,
@@ -3165,6 +3184,7 @@ struct TMEMCopyPattern : public OpRewritePattern<ttng::TMEMCopyOp> {
         return emitFpSanCodegenError(op.getOperation());
     }
 
+    fenceEmulatedSharedReads(rewriter, op);
     createGlobalScratchBarrier(rewriter, loc,
                                scratch->usesSharedClusterState());
 
@@ -3271,6 +3291,7 @@ struct WarpGroupDotPattern : public OpRewritePattern<ttng::WarpGroupDotOp> {
     auto bTileTy =
         RankedTensorType::get({k, tileN}, bMemTy.getElementType(), bTileLayout);
 
+    fenceEmulatedSharedReads(rewriter, op);
     createGlobalScratchBarrier(rewriter, loc);
 
     auto mLoop = emitMmaEmulationLoops(
@@ -3602,6 +3623,7 @@ static void promoteMmaAccumulator(PatternRewriter &rw, ttng::TCGen5MMAOp op,
     Value zero = arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(0));
     Value result = emitByteLoop(rw, loc, a, b, {}, zero, zero, k, layout,
                                 rw.getI32Type(), acc);
+    fenceEmulatedSharedReads(rw, op);
     createGlobalScratchBarrier(rw, loc);
     for (auto [barrier, pred] :
          llvm::zip(op.getBarriers(), op.getBarrierPreds()))
@@ -3733,6 +3755,7 @@ struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
       return emitFpSanUnsupported(op.getOperation());
     rewriter.setInsertionPointAfter(*mLoop);
 
+    fenceEmulatedSharedReads(rewriter, op);
     // The emulation loop also writes D through scratch memory from multiple
     // warps, so make those stores visible before signaling completion.
     auto postLoopBarrier = createGlobalScratchBarrier(
@@ -3921,6 +3944,7 @@ struct TCGen5MMAScaledPattern
       return emitFpSanUnsupported(op.getOperation());
     rewriter.setInsertionPointAfter(*mLoop);
 
+    fenceEmulatedSharedReads(rewriter, op);
     // The emulated MMA updates the accumulator scratch cooperatively as well.
     // Flush those stores before completion barriers or later TMEM loads.
     auto postLoopBarrier = createGlobalScratchBarrier(
@@ -4184,6 +4208,197 @@ getFpSanCallsRequiringInlining(ModuleOp module) {
   return calls;
 }
 
+// A statically unrolled MMA pipeline is cheap to issue in hardware, but
+// expands to a complete software matrix multiply at every step under FPSan.
+// Share that code across iterations. Only constants and descriptor views
+// can move across steps. Keep every wait and commit in its original order.
+static bool canShareMma(ArrayRef<Operation *> steps) {
+  auto *first = steps.front();
+  return llvm::all_of(steps, [&](Operation *op) {
+    auto sameOperand = [](Value a, Value b) -> LogicalResult {
+      if (a.getType() != b.getType())
+        return failure();
+      if (a == b || isa<IntegerType>(a.getType()))
+        return success();
+      auto x = a.getDefiningOp<ttg::MemDescIndexOp>();
+      auto y = b.getDefiningOp<ttg::MemDescIndexOp>();
+      return success(x && y && x.getSrc() == y.getSrc() &&
+                     x.getIndex().getType() == y.getIndex().getType());
+    };
+    return op->use_empty() && OperationEquivalence::isEquivalentTo(
+                                  first, op, sameOperand, nullptr,
+                                  OperationEquivalence::IgnoreLocations);
+  });
+}
+
+static void emitSharedMma(OpBuilder &b, ArrayRef<Value> matches,
+                          ArrayRef<Operation *> steps) {
+  auto loc = b.getFusedLoc(
+      llvm::map_to_vector(steps, [](Operation *op) { return op->getLoc(); }));
+  SmallVector<Value> operands;
+  for (unsigned i = 0; i < steps.front()->getNumOperands(); ++i) {
+    auto values = llvm::map_to_vector(
+        steps, [i](Operation *op) { return op->getOperand(i); });
+    Value first = values.front();
+    if (llvm::all_equal(values)) {
+      operands.push_back(first);
+      continue;
+    }
+    // Select the stage index, never the descriptor itself. The scratch
+    // allocator must still be able to identify the underlying allocation.
+    auto view = first.getDefiningOp<ttg::MemDescIndexOp>();
+    if (view)
+      for (Value &v : values)
+        v = v.getDefiningOp<ttg::MemDescIndexOp>().getIndex();
+    Value selected = values.back();
+    for (auto [match, value] :
+         llvm::reverse(llvm::zip_equal(matches, ArrayRef(values).drop_back())))
+      selected = arith::SelectOp::create(b, loc, match, value, selected);
+    if (view)
+      selected = ttg::MemDescIndexOp::create(b, loc, view.getType(),
+                                             view.getSrc(), selected);
+    operands.push_back(selected);
+  }
+  Operation *mma = b.clone(*steps.front());
+  mma->setOperands(operands);
+  mma->setLoc(loc);
+}
+
+// Only the MMAs are shared. Synchronization before the first and after
+// the last MMA stays in place. Move each intervening group to the end
+// of the iteration that issued it.
+static void rollMmaPartition(Region &region) {
+  SmallVector<Operation *> mmas;
+  SmallVector<SmallVector<Operation *>> after;
+  for (Operation &op : region.front().without_terminator()) {
+    if (isa<ttg::MemDescIndexOp, arith::ConstantOp>(op))
+      continue;
+    if (auto mma = dyn_cast<ttng::MMAv5OpInterface>(op)) {
+      if (!isa<ttng::TCGen5MMAOp, ttng::TCGen5MMAScaledOp>(op) ||
+          !isa<FloatType>(mma.getAccumulator().getType().getElementType()))
+        return;
+      mmas.push_back(&op);
+      after.emplace_back();
+      continue;
+    }
+    if (!isa<ttng::WaitBarrierOp, ttng::TCGen5CommitOp>(op))
+      return;
+    if (!after.empty())
+      after.back().push_back(&op);
+  }
+  // Amortize loop control and stage selection over several emulations.
+  if (mmas.size() < 4 || !canShareMma(mmas))
+    return;
+
+  OpBuilder b(mmas.back());
+  Location loc = mmas.front()->getLoc();
+  auto constant = [&](int i) {
+    return arith::ConstantIntOp::create(b, loc, i, 32);
+  };
+  auto loop = scf::ForOp::create(b, loc, constant(0), constant(mmas.size()),
+                                 constant(1));
+  b.setInsertionPointToStart(loop.getBody());
+  SmallVector<Value> matches;
+  // The final iteration is the default arm of the operand selects.
+  for (unsigned i = 0; i + 1 < mmas.size(); ++i)
+    matches.push_back(arith::CmpIOp::create(
+        b, loc, arith::CmpIPredicate::eq, loop.getInductionVar(), constant(i)));
+  emitSharedMma(b, matches, mmas);
+  for (auto [match, group] : llvm::zip_equal(matches, llvm::drop_end(after))) {
+    if (group.empty())
+      continue;
+    auto cond = scf::IfOp::create(b, loc, match, false);
+    for (auto *op : group)
+      op->moveBefore(cond.thenBlock()->getTerminator());
+  }
+  for (auto *mma : mmas)
+    mma->erase();
+}
+
+static bool isMmaPartitionControl(Operation *op) {
+  return isa<arith::ArithDialect>(op->getDialect()) ||
+         isa<scf::ForOp, scf::IfOp, scf::WhileOp, scf::ConditionOp,
+             scf::YieldOp, tt::GetProgramIdOp, tt::GetNumProgramsOp,
+             ttg::WarpReturnOp, ttg::MemDescIndexOp, ttg::MemDescTransOp,
+             ttg::MemDescReshapeOp, ttng::TMEMAllocOp, ttng::TMEMCopyOp,
+             ttng::WaitBarrierOp>(op);
+}
+
+// A warp that only issues tcgen05 instructions becomes a software matrix
+// multiply under FPSan. Its original warp and register budgets are a poor
+// fit for the integer tiles. Distribute that work before choosing layouts.
+static bool canWidenMmaPartition(Region &region) {
+  auto tensor = [](Type t) { return isa<RankedTensorType>(t); };
+  if (llvm::any_of(region.getArgumentTypes(), tensor))
+    return false;
+  bool emulatesMma = false;
+  auto result = region.walk([&](Operation *op) {
+    // The original warp count is part of every distributed tensor layout.
+    if (llvm::any_of(op->getOperandTypes(), tensor) ||
+        llvm::any_of(op->getResultTypes(), tensor))
+      return WalkResult::interrupt();
+    if (auto mma = dyn_cast<ttng::MMAv5OpInterface>(op)) {
+      if (!isa<ttng::TCGen5MMAOp, ttng::TCGen5MMAScaledOp>(op))
+        return WalkResult::interrupt();
+      if (auto plain = dyn_cast<ttng::TCGen5MMAOp>(op);
+          plain && getFpSanMmaKind(plain) != FpSanMmaKind::Floating)
+        return WalkResult::interrupt();
+      auto shape = mma.getAccumulator().getType().getShape();
+      if (shape.size() != 2 || shape[0] < 64 || shape[1] < 64)
+        return WalkResult::interrupt();
+      emulatesMma = true;
+      return WalkResult::advance();
+    }
+    // Only uniform control flow, descriptor views and synchronization with
+    // warp-count-independent effects may accompany the emulated operations.
+    if (isMmaPartitionControl(op) ||
+        isa<ttg::MemDescReinterpretOp, ttng::TCGen5CommitOp>(op))
+      return WalkResult::advance();
+    return WalkResult::interrupt();
+  });
+  return emulatesMma && !result.wasInterrupted();
+}
+
+static void widenMmaPartitions(ttg::WarpSpecializeOp ws) {
+  auto mod = ws->getParentOfType<ModuleOp>();
+  auto target = mod->getAttrOfType<StringAttr>(ttg::AttrTargetName);
+  if (!target || target.getValue() != "cuda:103" || ws.getActualRegisters() ||
+      ws.getWarpGroupStartIds() || ws->hasAttr("allocation.offset") ||
+      mod->hasAttr("ttg.total-num-warps") ||
+      mod->hasAttr(ttg::AttrMaxRegistersName))
+    return;
+  // Two warp groups amortize the tile loop and leave at least 96
+  // registers per thread on average for a CTA of at most 20 warps.
+  constexpr int targetWarps = 8;
+  auto warps = llvm::to_vector(ws.getPartitionNumWarps());
+  auto regs =
+      llvm::to_vector(ws.getRequestedRegisters().value_or(ArrayRef<int32_t>{}));
+  int total = ttg::lookupNumWarps(ws) + ws.getTotalPartitionWarps();
+  for (auto [i, region] : llvm::enumerate(ws.getPartitionRegions())) {
+    if (warps[i] != 1 || total + targetWarps - 1 > 20 ||
+        !canWidenMmaPartition(*region))
+      continue;
+    warps[i] = targetWarps;
+    total += targetWarps - 1;
+    // The original issuer generally asks for the minimum. Reserve room
+    // for the emulated operands and accumulators during register balancing.
+    if (!regs.empty())
+      regs[i] = std::max(regs[i], 144);
+    // All participating warps must finish a wait before a later arrival
+    // can let the producer reuse the barrier.
+    region->walk([](ttng::WaitBarrierOp wait) {
+      OpBuilder builder(wait);
+      builder.setInsertionPointAfter(wait);
+      ttg::BarrierOp::create(builder, wait.getLoc(), ttg::AddrSpace::Local);
+    });
+  }
+  if (ArrayRef<int32_t>(warps) == ws.getPartitionNumWarps())
+    return;
+  ws.setPartitionNumWarps(warps);
+  if (!regs.empty())
+    ws.setRequestedRegisters(regs);
+}
+
 class FpSanitizerPass
     : public impl::TritonInstrumentFpSanitizerBase<FpSanitizerPass> {
 public:
@@ -4209,6 +4424,11 @@ public:
           return failure();
         });
 
+    getOperation().walk([](ttg::WarpSpecializeOp ws) {
+      for (Region *region : ws.getPartitionRegions())
+        rollMmaPartition(*region);
+      widenMmaPartitions(ws);
+    });
     bool twoCTAs = hasTwoCTAMma(getOperation());
 
     getOperation()->setAttr(ttng::AttrTwoCTAsName,
