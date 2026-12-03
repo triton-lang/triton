@@ -52,7 +52,9 @@ def TritonInstrumentFpSanitizer: Pass<"tritoninstrument-fp-sanitizer", "mlir::Mo
 
   let options = [
     Option<"homomorphicCasts", "homomorphic-casts", "bool", /*default*/"false",
-           "Use truncating FPSan payload downcasts">
+           "Use truncating FPSan payload downcasts">,
+    Option<"extraMmaStorage", "extra-mma-storage", "bool", /*default*/"true",
+           "Allow additional shared or tensor memory for FPSan matrix products">
   ];
 }
 

@@ -825,6 +825,27 @@ void init_triton_ir(py::module_ &m) {
                return py::none();
              return py::int_(ret.getInt());
            })
+      .def("clone",
+           [](ModuleOp &self) {
+             auto context = py::find(self.getContext());
+             auto copy = py::cast(OwningModuleOp(self.clone(), context));
+             copy.attr("context") = context;
+             return copy;
+           })
+      .def("remove_attr",
+           [](ModuleOp &self, std::string name) {
+             return static_cast<bool>(self->removeAttr(name));
+           })
+      .def("has_op",
+           [](ModuleOp &self, std::string name) {
+             return self
+                 .walk([&](Operation *op) {
+                   return op->getName().getStringRef() == name
+                              ? WalkResult::interrupt()
+                              : WalkResult::advance();
+                 })
+                 .wasInterrupted();
+           })
       .def("get_tensordesc_metadata", getTensorDescMetadata)
       .def("create_location_snapshot",
            [](ModuleOp &self, const std::string &fileName) -> void {
