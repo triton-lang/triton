@@ -9,7 +9,6 @@
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Analysis/CFG.h"
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <optional>
@@ -209,17 +208,7 @@ BufferIndexExpr analyzeSlot(triton::gpu::MemDescIndexOp index,
 } // namespace
 
 BufferIndexAnalysis::BufferIndexAnalysis(FunctionOpInterface funcOp)
-    : dominanceInfo(funcOp), hasReducibleCFG(true) {
-  Region &body = funcOp.getFunctionBody();
-  if (const auto *info = getLoopInfo(&body)) {
-    // A CFG is reducible iff every retreating edge in a depth-first traversal
-    // is a backedge, i.e. its target dominates its source. Only blocks
-    // reachable from the function entry matter to membar's forward dataflow
-    // analysis.
-    llvm::ReversePostOrderTraversal<Block *> blocks(&body.front());
-    hasReducibleCFG = !llvm::containsIrreducibleCFG<Block *>(blocks, *info);
-  }
-}
+    : dominanceInfo(funcOp) {}
 
 BufferIndexAnalysis::~BufferIndexAnalysis() = default;
 
@@ -232,10 +221,8 @@ RelativeAddress BufferIndexAnalysis::getRelativeAddress(Value value) {
   RelativeAddress address;
   while (auto *def = value.getDefiningOp()) {
     if (def->hasTrait<OpTrait::MemDescViewTrait>()) {
-      // In an irreducible CFG a cycle can rebind the index without crossing
-      // a dominance backedge that invalidates the proof.
       if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def);
-          hasReducibleCFG && index && !address.index) {
+          index && !address.index) {
         auto &expr = expressions[value];
         if (!expr)
           expr = std::make_unique<BufferIndexExpr>(
@@ -297,10 +284,16 @@ const CFGLoopInfo *BufferIndexAnalysis::getLoopInfo(Region *region) const {
 
 bool BufferIndexAnalysis::isBackedgeSuccessor(Operation *terminator,
                                               Block *successor) const {
-  if (isa<BranchOpInterface>(terminator))
-    return !hasReducibleCFG ||
-           !isa<FunctionOpInterface>(terminator->getParentOp()) ||
-           dominanceInfo.dominates(successor, terminator->getBlock());
+  if (isa<BranchOpInterface>(terminator)) {
+    Block *from = terminator->getBlock();
+    Block *entry = &from->getParent()->front();
+    if (!postOrder.contains(entry))
+      for (Block *block : llvm::post_order(entry))
+        postOrder.try_emplace(block, postOrder.size());
+    // A definition dominates its uses. Any path back to it must cross a
+    // backward or self edge in reverse postorder, even in an irreducible CFG.
+    return postOrder.lookup(successor) >= postOrder.lookup(from);
+  }
   // Region-to-region edges can start another dynamic iteration (scf.for and
   // scf.while). Conservatively invalidate on all such edges; exits to the
   // parent operation's continuation do not revisit the region's definitions.
