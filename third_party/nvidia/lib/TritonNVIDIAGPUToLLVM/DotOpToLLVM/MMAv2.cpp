@@ -594,9 +594,22 @@ LogicalResult convertMMAWithType(DotOpInterface op, Value llvmA, Value llvmB,
 // independent of the floating-point bit pattern that FPSan encoded.
 using HalfPlanes = std::array<ValueTableV2, 3>;
 
-// Between 1024 and 2048 the f16 spacing is one. Insert the bytes as
-// mantissas and subtract 1024. For the signed high bytes also flip
-// the sign bit and subtract another 128.
+// Convert one word of signed bytes to two pairs of f16 values. Flip each
+// sign bit to bias by 128. The f16 spacing at 1024 is one, so insert the
+// biased bytes into the mantissa of 1024 and subtract 1152.
+static constexpr char expandSignedBytesPTX[] =
+    "{ "
+    ".reg .b32 x, l, h, bias; "
+    "xor.b32 x, $2, 0x80808080; "
+    "prmt.b32 l, x, 0x64646464, 0x4140; "
+    "prmt.b32 h, x, 0x64646464, 0x4342; "
+    "mov.b32 bias, 0x64806480; "
+    "sub.f16x2 $0, l, bias; "
+    "sub.f16x2 $1, h, bias; "
+    "}";
+
+// Split two signed words into f16 low and high bytes. Only the high
+// byte is signed, so only it needs the sign flip and extra bias.
 static constexpr char splitI16PTX[] = "{ "
                                       ".reg .b32 l, h, bias, signedBias; "
                                       "mov.b32 bias, 0x64006400; "
@@ -608,21 +621,60 @@ static constexpr char splitI16PTX[] = "{ "
                                       "sub.f16x2 $1, h, signedBias; "
                                       "}";
 
+// Expand four adjacent bytes before the MMA fragment permutation so they
+// share the XOR and neither pair needs zero-extension and repacking.
+static void expandSignedBytes(Location loc, ConversionPatternRewriter &rw,
+                              SmallVectorImpl<Value> &elems) {
+  auto b = TritonLLVMOpBuilder(loc, rw);
+  auto i32 = rw.getI32Type();
+  auto pair = vec_ty(rw.getI16Type(), 2);
+  auto both = LLVM::LLVMStructType::getLiteral(rw.getContext(), {i32, i32});
+  size_t count = elems.size();
+  // Pad only the temporary word. The MMA mapping consumes the original count.
+  if (count % 4)
+    elems.resize(llvm::alignTo(count, 4), elems.front());
+  for (size_t i = 0; i < count; i += 4) {
+    Value word = b.bitcast(
+        packLLVector(loc, ArrayRef<Value>(elems).slice(i, 4), rw), i32);
+    auto parts = LLVM::InlineAsmOp::create(
+        rw, loc, both, ValueRange{word}, expandSignedBytesPTX, "=r,=r,r", false,
+        false, LLVM::TailCallKind::None, false,
+        LLVM::AsmDialectAttr::get(rw.getContext(), LLVM::AsmDialect::AD_ATT),
+        ArrayAttr());
+    for (unsigned j = 0; j < 2; ++j) {
+      Value bits = b.extract_val(i32, parts.getResult(0), j);
+      auto lanes = unpackLLVector(loc, b.bitcast(bits, pair), rw);
+      llvm::copy(lanes, elems.begin() + i + 2 * j);
+    }
+  }
+  elems.resize(count);
+}
+
 static HalfPlanes getHalfPlanes(Location loc, ConversionPatternRewriter &rw,
                                 const LLVMTypeConverter *tc, Value operand,
                                 RankedTensorType ty, int batches, int outer,
-                                int repK) {
+                                int repK, bool mixed) {
   auto b = TritonLLVMOpBuilder(loc, rw);
   auto i32 = rw.getI32Type();
   auto elems = unpackTensorElements(loc, operand, rw, ty);
   // A masked-off element must not poison its packed neighbour.
   for (Value &v : elems)
     v = LLVM::FreezeOp::create(rw, loc, v.getType(), v);
+  bool narrow = ty.getElementType().isInteger(8);
+  if (narrow) {
+    expandSignedBytes(loc, rw, elems);
+    ty = ty.clone(rw.getI16Type());
+  }
   auto pairs = getMmaOperandTable(tc, loc, rw, std::move(elems), batches, outer,
                                   repK, ty, NumRegisters{2, 1, 2});
   auto halves = LLVM::LLVMStructType::getLiteral(rw.getContext(), {i32, i32});
   HalfPlanes planes;
   for (auto &[index, pair] : pairs) {
+    if (narrow) {
+      // Multiply this signed byte by both halves of the wide operand.
+      planes[0][index] = planes[1][index] = pair;
+      continue;
+    }
     // The low byte is unsigned. Only the high byte needs the sign flip.
     auto parts = LLVM::InlineAsmOp::create(
         rw, loc, halves, ValueRange{pair}, splitI16PTX, "=r,=r,r", false, false,
@@ -632,36 +684,53 @@ static HalfPlanes getHalfPlanes(Location loc, ConversionPatternRewriter &rw,
     Value lo = b.extract_val(i32, parts.getResult(0), 0);
     Value hi = b.extract_val(i32, parts.getResult(0), 1);
     planes[0][index] = lo;
-    auto f16x2 = vec_ty(rw.getF16Type(), 2);
-    Value sum = LLVM::FAddOp::create(rw, loc, b.bitcast(lo, f16x2),
-                                     b.bitcast(hi, f16x2));
-    planes[1][index] = b.bitcast(sum, i32);
-    planes[2][index] = hi;
+    if (mixed) {
+      planes[1][index] = hi;
+    } else {
+      auto f16x2 = vec_ty(rw.getF16Type(), 2);
+      Value sum = LLVM::FAddOp::create(rw, loc, b.bitcast(lo, f16x2),
+                                       b.bitcast(hi, f16x2));
+      planes[1][index] = b.bitcast(sum, i32);
+      planes[2][index] = hi;
+    }
   }
   return planes;
 }
 
-// Bias each dot so every partial sum stays in [2^23, 2^24], where
-// consecutive integers have consecutive f32 bit patterns. Thus a bitcast
-// gives the exact integer sum plus the seed's bits, even if MMA reorders
-// the terms. Choose the middle seed so the three biases cancel mod 2^32.
+// Keep every partial sum in a binade with unit spacing (magnitude
+// between 2^23 and 2^24). A bitcast gives the seed bits plus the dot
+// product for a positive seed, or minus it for a negative seed. Choose
+// weights that cancel the seeds modulo 2^32.
 // The arbitrary incoming i32 accumulator stays outside the floating dots.
 static void emitHalfProducts(Location loc, ConversionPatternRewriter &rw,
                              HalfPlanes &a, HalfPlanes &b, int batch, int m,
                              int n, int repK, MutableArrayRef<Value> acc) {
-  constexpr uint32_t weights[] = {1u - 256, 256, 65536 - 256};
-  constexpr uint32_t seeds[] = {0x4b400000, 0x4b34c000, 0x4b400000};
-  static_assert(weights[0] * seeds[0] + weights[1] * seeds[1] +
-                    weights[2] * seeds[2] ==
+  constexpr uint32_t fullWeights[] = {1u - 256, 256, 65536 - 256};
+  constexpr uint32_t full[] = {0x4b400000, 0x4b34c000, 0x4b400000};
+  static_assert(fullWeights[0] * full[0] + fullWeights[1] * full[1] +
+                    fullWeights[2] * full[2] ==
                 0);
-  // Offsets above 2^23. P and R have factors in [-128,255], Q in
-  // [-128,382]. Products and all partial sums are exact in f32.
-  constexpr auto fits = [](int offset, int max) {
-    return offset >= 32 * 128 * max && offset + 32 * max * max <= (1 << 23);
+  // Bound every prefix of at most 32 products. Each factor is at least
+  // -128. For the negative seed both factors are signed bytes, so the
+  // bounds on the magnitude change are symmetric.
+  constexpr auto fits = [](uint32_t seed, int aMax, int bMax) {
+    int offset = (seed & 0x7fffffffu) - 0x4b000000;
+    return offset >= 32 * 128 * std::max(aMax, bMax) &&
+           offset + 32 * aMax * bMax <= (1 << 23);
   };
-  static_assert(fits(seeds[0] - 0x4b000000, 255) &&
-                fits(seeds[1] - 0x4b000000, 382) &&
-                fits(seeds[2] - 0x4b000000, 255));
+  static_assert(fits(full[0], 255, 255) && fits(full[1], 382, 382) &&
+                fits(full[2], 255, 255));
+  // For byte x times (lo + 256 * hi), compute just x * lo and x * hi.
+  // A negative seed for the latter lets the two biases cancel exactly.
+  constexpr uint32_t mixed[] = {0x4b400000, 0xcb4b4000};
+  constexpr uint32_t mixedWeights[] = {1u, 0u - 256};
+  static_assert(mixedWeights[0] * mixed[0] + mixedWeights[1] * mixed[1] == 0);
+  static_assert(fits(mixed[0], 128, 255) && fits(mixed[1], 128, 128));
+  bool isMixed = a[2].empty();
+  assert(isMixed == b[2].empty());
+  ArrayRef<uint32_t> seeds = isMixed ? ArrayRef(mixed) : ArrayRef(full);
+  ArrayRef<uint32_t> factors =
+      isMixed ? ArrayRef(mixedWeights) : ArrayRef(fullWeights);
   assert((repK == 1 || repK == 2) && "at most 32 terms per biased dot");
   auto builder = TritonLLVMOpBuilder(loc, rw);
   auto f32 = rw.getF32Type();
@@ -671,7 +740,7 @@ static void emitHalfProducts(Location loc, ConversionPatternRewriter &rw,
   const std::array<int64_t, 3> shape = {16, 8, 16};
   const std::array<NVVM::MMATypes, 2> types = {NVVM::MMATypes::f16,
                                                NVVM::MMATypes::f16};
-  for (unsigned i = 0; i < std::size(seeds); ++i) {
+  for (unsigned i = 0; i < seeds.size(); ++i) {
     SmallVector<Value> dot(4, builder.bitcast(builder.i32_val(seeds[i]), f32));
     for (int k = 0; k < repK; ++k) {
       auto inputs = getMmaInputs(loc, rw, batch, BaseOffset{2 * m, n, 2 * k},
@@ -686,7 +755,7 @@ static void emitHalfProducts(Location loc, ConversionPatternRewriter &rw,
     // Keep each modular weighted add as one instruction. Expanding the
     // multiplies and adds costs LLVM time on every register of every tile.
     std::string mad =
-        "mad.lo.u32 $0, $1, " + std::to_string(weights[i]) + ", $2;";
+        "mad.lo.u32 $0, $1, " + std::to_string(factors[i]) + ", $2;";
     for (unsigned j = 0; j < 4; ++j) {
       Value bits = builder.bitcast(dot[j], rw.getI32Type());
       acc[j] = LLVM::InlineAsmOp::create(
@@ -745,10 +814,12 @@ LogicalResult convertMMA(triton::instrument::DotI16Op op,
       triton::instrument::preferFpSanHalfProducts(
           op->getParentOfType<ModuleOp>())) {
     int halves = aTy.getShape().back() / 16;
-    auto a =
-        getHalfPlanes(loc, rw, tc, adaptor.getA(), aTy, batches, repM, halves);
-    auto b =
-        getHalfPlanes(loc, rw, tc, adaptor.getB(), bTy, batches, repN, halves);
+    bool mixed =
+        aTy.getElementType().isInteger(8) || bTy.getElementType().isInteger(8);
+    auto a = getHalfPlanes(loc, rw, tc, adaptor.getA(), aTy, batches, repM,
+                           halves, mixed);
+    auto b = getHalfPlanes(loc, rw, tc, adaptor.getB(), bTy, batches, repN,
+                           halves, mixed);
     for (int batch = 0; batch < batches; ++batch)
       for (int m = 0; m < repM; ++m)
         for (int n = 0; n < repN; ++n)

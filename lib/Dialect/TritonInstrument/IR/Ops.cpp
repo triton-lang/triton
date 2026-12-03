@@ -78,11 +78,17 @@ LogicalResult DotI16Op::verify() {
   auto k = a.getShape().back();
   if (k != 16 && (k < 32 || k % 32 != 0))
     return emitOpError("expected K = 16 or a positive multiple of 32");
+  bool halfProducts =
+      k <= 32 && preferFpSanHalfProducts((*this)->getParentOfType<ModuleOp>());
+  bool narrowA = a.getElementType().isInteger(8);
+  bool narrowB = b.getElementType().isInteger(8);
+  if (narrowA && narrowB)
+    return emitOpError("expected at least one i16 operand");
+  if ((narrowA || narrowB) && !halfProducts)
+    return emitOpError("mixed widths require the exact half product lowering");
   unsigned width = aEnc.getKWidth();
   if (width != bEnc.getKWidth() ||
-      (width != 4 &&
-       !(width == 2 && k <= 32 &&
-         preferFpSanHalfProducts((*this)->getParentOfType<ModuleOp>()))))
+      (width != 4 && !(width == 2 && halfProducts)))
     return emitOpError("expected matching kWidth = 4, or 2 for half products");
   return success();
 }

@@ -551,11 +551,12 @@ def TTI_DotI16Op : TTI_Op<"dot_i16", [
 ]> {
   let summary = "wrapping signed i16 dot with an i32 accumulator";
   let description = [{
-    Multiplies signed i16 elements and accumulates modulo 2^32. Operands use
-    the K-width of an i8 MMAv2 dot so both bytes stay in the same thread.
-    The lowering reconstructs one accumulator fragment at a time.
+    Multiplies signed elements and accumulates modulo 2^32. Both operands
+    normally use i16 and the K-width of an i8 MMAv2 dot. The exact half
+    product lowering also accepts K-width 2 and can sign extend one i8
+    operand as part of the dot. This saves one of the three products.
   }];
-  let arguments = (ins RankedTensorOf<[I16]>:$a, RankedTensorOf<[I16]>:$b,
+  let arguments = (ins RankedTensorOf<[I8, I16]>:$a, RankedTensorOf<[I8, I16]>:$b,
                        RankedTensorOf<[I32]>:$c);
   let results = (outs RankedTensorOf<[I32]>:$d);
   let assemblyFormat = "$a `,` $b `,` $c attr-dict `:` type($a) `*` type($b) `->` type($d)";
