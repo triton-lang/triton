@@ -4217,6 +4217,47 @@ def test_fpsan_pipelined_dot_payload(device, fresh_knobs, stages, bk, k, dtype):
     _assert_payload_equal(out, _mm_payload_bits(a, b.T, initial, dtype, dtype, "f32"))
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="TCGen5 accumulator promotion")
+def test_fpsan_rescaled_accumulator(device, fresh_knobs):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit(do_not_specialize=["split"])
+    def kernel(A, B, Scale, Out, split):
+        row = tl.arange(0, 128)
+        col = tl.arange(0, 64)
+        offsets = row[:, None] * 64 + col[None, :]
+        acc = tl.load(Out + offsets)
+        for i in range(0, split, 32):
+            k = i + tl.arange(0, 32)
+            a = tl.load(A + row[:, None] * 96 + k[None, :])
+            b = tl.load(B + col[None, :] * 96 + k[:, None])
+            acc = tl.dot(a, b, acc)
+        acc *= tl.load(Scale + offsets)
+        for j in range(split, 96, 32):
+            k = j + tl.arange(0, 32)
+            a = tl.load(A + row[:, None] * 96 + k[None, :])
+            b = tl.load(B + col[None, :] * 96 + k[:, None])
+            acc = tl.dot(a, b, acc)
+        tl.store(Out + offsets, acc)
+
+    rng = np.random.RandomState(2026)
+    a = _random_float_bits(rng, (128, 96), "bf16")
+    b = _random_float_bits(rng, (64, 96), "bf16")
+    scale, initial = [_random_float_bits(rng, (128, 64), "f32") for _ in range(2)]
+    _, x = _as_float_bits_tensor(a, "bf16")
+    _, y = _as_float_bits_tensor(b, "bf16")
+    _, s = _as_float_bits_tensor(scale, "f32")
+    for split in (0, 32, 96):
+        raw, out = _as_float_bits_tensor(initial, "f32")
+        compiled = kernel[(1, )](x, y, s, out, split, num_stages=1)
+        assert "ttg.global_scratch_alloc" not in compiled.asm["ttgir"]
+        first = _mm_payload_bits(a[:, :split], b[:, :split].T, initial, "bf16", "bf16", "f32")
+        product = _mix_float_bits(first, "f32") * _mix_float_bits(scale, "f32")
+        seed = _unmix_payload_to_float_bits(product & _low_mask_u64(32), "f32")
+        expected = _mm_payload_bits(a[:, split:], b[:, split:].T, seed, "bf16", "bf16", "f32")
+        _assert_payload_equal(raw.view(torch.float32), expected)
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="TCGen5 descriptor loads")
 @pytest.mark.parametrize("observe", [False, True])
 def test_fpsan_descriptor_dot_reuse(device, fresh_knobs, observe):

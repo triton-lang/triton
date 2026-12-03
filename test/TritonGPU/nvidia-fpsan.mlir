@@ -3,6 +3,8 @@
 // RUN: triton-opt %t/preserve-calls.mlir -tritoninstrument-fp-sanitizer | FileCheck %t/preserve-calls.mlir
 // RUN: triton-opt %t/required-calls.mlir -split-input-file -tritoninstrument-fp-sanitizer -verify-diagnostics
 // RUN: triton-opt %t/blocked-call.mlir -inline -tritoninstrument-fp-sanitizer -verify-diagnostics
+// RUN: triton-opt %t/staging.mlir -tritoninstrument-fp-sanitizer | FileCheck %t/staging.mlir --check-prefix=STAGE
+// RUN: triton-opt %t/staging.mlir -tritoninstrument-fp-sanitizer=extra-mma-storage=false | FileCheck %t/staging.mlir --check-prefix=FALLBACK
 
 //--- success.mlir
 
@@ -901,5 +903,43 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   ^zero:
     %zero = arith.constant dense<0.0> : tensor<128x128xf32, #blocked>
     tt.return %zero : tensor<128x128xf32, #blocked>
+  }
+}
+
+//--- staging.mlir
+
+// The backend can retry without staging the register LHS in shared memory
+// when the pipeline leaves too little space for the extra buffer.
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0]], block = []}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+!a = !ttg.memdesc<128x64xf16, #tmem, #ttng.tensor_memory>
+!b = !ttg.memdesc<64x64xf16, #shared, #ttg.shared_memory, mutable>
+!stages = !ttg.memdesc<16x64x64xf16, #shared, #ttg.shared_memory, mutable>
+!d = !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+!acc = tensor<128x64xf32, #linear>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:103", "ttg.threads-per-warp" = 32 : i32} {
+  // STAGE-LABEL: @large_shared_pipeline
+  // STAGE-NOT: ttg.global_scratch_alloc
+  // STAGE: tti.dot_i16
+  // FALLBACK-LABEL: @large_shared_pipeline
+  // FALLBACK: ttg.global_scratch_alloc
+  // FALLBACK: tti.dot_i16
+  tt.func public @large_shared_pipeline(%x: tensor<128x64xf16, #linear>, %y: tensor<64x64xf16, #blocked>, %init: !acc, %n: i32) -> !acc {
+    %true = arith.constant true
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %stages = ttg.local_alloc : () -> !stages
+    %b = ttg.memdesc_index %stages[%zero] : !stages -> !b
+    ttg.local_store %y, %b : tensor<64x64xf16, #blocked> -> !b
+    %d = ttng.tmem_alloc : () -> !d
+    ttng.tmem_store %init, %d, %true : !acc -> !d
+    scf.for %i = %zero to %n step %one : i32 {
+      %a = ttng.tmem_alloc %x : (tensor<128x64xf16, #linear>) -> !a
+      ttng.tc_gen5_mma %a, %b, %d, %true, %true : !a, !b, !d
+    }
+    %result = ttng.tmem_load %d : !d -> !acc
+    tt.return %result : !acc
   }
 }

@@ -640,11 +640,17 @@ def test_ir_module_lifetime(tmp_path):
     backend.load_dialects(ctx)
     mod = src.make_ir(target, options, codegen_fns, module_map, ctx)
     ttir_file.write_text(str(mod))
-    del mod.context, ctx
+    clone = mod.clone()
+    assert clone.has_op("tt.func")
+    assert not clone.has_op("ttng.tmem_alloc")
+    del clone.context, mod.context, ctx
     gc.collect()
     assert "reduce_kernel" in str(mod)
     mod._self_cycle = mod
     del mod
+    gc.collect()
+    assert str(clone) == ttir_file.read_text()
+    del clone
 
     ctx2 = ir.context()
     ir.load_dialects(ctx2)

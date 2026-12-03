@@ -106,8 +106,14 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
         });
   ADD_PASS_WRAPPER_0("add_concurrency_sanitizer",
                      createTritonInstrumentConcurrencySanitizer);
-  ADD_PASS_OPTION_WRAPPER_1("add_fp_sanitizer",
-                            createTritonInstrumentFpSanitizer, bool);
+  m.def(
+      "add_fp_sanitizer",
+      [](PassManager &pm, bool casts, bool extraStorage) {
+        pm.addPass(createTritonInstrumentFpSanitizer(
+            TritonInstrumentFpSanitizerOptions{casts, extraStorage}));
+      },
+      py::arg("pm"), py::arg("homomorphic_casts"),
+      py::arg("extra_mma_storage") = true);
   m.def(
       "add_optimize_partition_warps",
       [](PassManager &pm, bool emulateMma) {
