@@ -2710,6 +2710,55 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("mode", ["fpsan", "fpsan,consan"])
+def test_tcgen05_partition_tma_reuse(device, fresh_knobs, mode):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = mode
+    N = gl.constexpr(64)
+
+    @gluon.jit
+    def fill(desc, tile, ready, done):
+        for i in range(2):
+            mbarrier.expect(ready, N * N * 2)
+            hopper.tma.async_load(desc, [i * N, 0], ready, tile)
+            mbarrier.wait(done, phase=i)
+
+    @gluon.jit
+    def multiply(tile, acc, ready, done):
+        for i in range(2):
+            mbarrier.wait(ready, phase=i)
+            # The other partition can overwrite the tile as soon as the MMA completes.
+            tcgen05_mma(tile, tile.permute((1, 0)), acc, use_acc=i != 0, mbarriers=[done])
+
+    @gluon.jit
+    def kernel(desc, out):
+        tile = gl.allocate_shared_memory(gl.float16, [N, N], desc.layout)
+        acc = allocate_tensor_memory(gl.float32, [N, N], layout=TensorMemoryLayout((N, N), col_stride=1))
+        ready = mbarrier.allocate_mbarrier()
+        done = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(done, count=1)
+        gl.warp_specialize([(fill, (desc, tile, ready, done)), (multiply, (tile, acc, ready, done))], [2])
+        mbarrier.invalidate(ready)
+        mbarrier.invalidate(done)
+        row = gl.arange(0, N)[:, None]
+        col = gl.arange(0, N)[None, :]
+        gl.store(out + row * N + col, acc.load())
+
+    n = N.value
+    bits = _random_float_bits(np.random.RandomState(0), (2 * n, n), "f16")
+    x = torch.tensor(bits, device=device).view(torch.float16)
+    layout = gl.NVMMASharedLayout.get_default_for([n, n], gl.float16)
+    desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(x, [n, n], layout)
+    out = torch.empty((n, n), device=device, dtype=torch.float32)
+    kernel[(1, )](desc, out)
+    expected = None
+    for a in np.split(bits, 2):
+        expected = _mm_payload_bits(a, a.T, expected, "f16", "f16", "f32")
+    _assert_payload_equal(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("num_ctas", [1, 2, 4])
 def test_tcgen05_mma_independent_ctas(device, num_ctas, fresh_knobs):
     _require_cuda_backend(device)
