@@ -68,16 +68,23 @@ auto MembarCFGBuilder<Model>::getBlockWeight(Block *block) -> BlockWeight {
   // their shares at joins. Price each block once, before backedges contribute.
   for (Block *b : llvm::ReversePostOrderTraversal<Region *>(region)) {
     auto *loop = loops ? loops->getLoopFor(b) : nullptr;
-    unsigned depth = loop ? loop->getLoopDepth() : 0;
+    unsigned successors = b->getNumSuccessors();
+    bool exitsLoop = successors > 1 && loop && loop->isLoopExiting(b);
     Fraction share = incoming[b];
     Fraction cost = share;
-    for (unsigned i = 0; i < depth; ++i)
-      cost *= 4;
-    blockWeights[b] = {cost, entry.loopDepth + depth};
+    unsigned depth = entry.loopDepth;
+    for (; loop; loop = loop->getParentLoop()) {
+      // The header tests once more on exit unless it is also the latch.
+      bool headerTest =
+          exitsLoop && b == loop->getHeader() && !loop->isLoopLatch(b);
+      cost *= 4 + headerTest;
+      ++depth;
+    }
+    blockWeights[b] = {cost, depth};
     // The loop body and its continuation can both execute. The depth factor
     // already accounts for their relative frequency.
-    if (b->getNumSuccessors() > 1 && !(loop && loop->isLoopExiting(b)))
-      share /= b->getNumSuccessors();
+    if (successors > 1 && !exitsLoop)
+      share /= successors;
     for (Block *succ : b->getSuccessors())
       incoming[succ] += share;
   }

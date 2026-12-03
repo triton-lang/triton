@@ -1171,14 +1171,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
-  // The preceding wait is in the previous iteration, after the static arrival.
+  // Join after the wait on the backedge. This orders both the next arrival
+  // and invalidation without an extra barrier on entry.
   // FOLD-LABEL: @distributed_arrival_on_backedge
+  // FOLD: cf.br ^[[HEADER:bb[0-9]+]]
   // FOLD: arith.cmpi
-  // FOLD-NEXT: ttg.barrier local
   // FOLD-NEXT: cf.cond_br
   // FOLD: ttng.arrive_barrier {{.*}}, 1 :
   // FOLD-NEXT: ttg.barrier local
   // FOLD: ttng.wait_barrier
+  // FOLD: ttg.barrier local
+  // FOLD-NEXT: cf.br ^[[HEADER]]
   tt.func @distributed_arrival_on_backedge(%iterations: i32) {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
