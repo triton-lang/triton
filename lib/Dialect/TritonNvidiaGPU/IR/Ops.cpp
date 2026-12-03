@@ -53,19 +53,23 @@ namespace mlir {
 namespace triton {
 namespace nvidia_gpu {
 
-static LogicalResult verifyTcgen05Target(Operation *op, bool sparse = false) {
-  auto module = op->getParentOfType<ModuleOp>();
-  auto targetInfo = TargetInfoBase::fromModuleOp(module);
-
+static LogicalResult verifyTcgen05Target(Operation *op) {
+  auto targetInfo =
+      TargetInfoBase::fromModuleOp(op->getParentOfType<ModuleOp>());
   if (targetInfo && !targetInfo->supportsTcgen05())
     return op->emitOpError("requires tcgen05 support");
-  if (sparse && module && module->hasAttr(triton::gpu::AttrTargetName)) {
-    auto cc = getNVIDIAComputeCapability(module);
+  return success();
+}
 
-    if (cc != 100 && cc != 103)
-      return op->emitOpError(
-          "sparse tcgen05 MMA is not implemented for this target");
-  }
+static LogicalResult verifySparseMmaTarget(Operation *op) {
+  auto module = op->getParentOfType<ModuleOp>();
+  if (!module || !module->hasAttr(triton::gpu::AttrTargetName))
+    return success();
+
+  auto cc = getNVIDIAComputeCapability(module);
+  if (cc != 100 && cc != 103)
+    return op->emitOpError(
+        "sparse tcgen05 MMA is not implemented for this target");
   return success();
 }
 
@@ -1361,7 +1365,9 @@ bool TCGen5MMAOp::verifyDims() {
 }
 
 LogicalResult TCGen5MMAOp::verify() {
-  if (failed(verifyTcgen05Target(getOperation(), bool(getSparsityMetadata()))))
+  if (failed(verifyTcgen05Target(getOperation())))
+    return failure();
+  if (getSparsityMetadata() && failed(verifySparseMmaTarget(getOperation())))
     return failure();
   for (auto barrier : getBarriers()) {
     if (failed(verifyCompletionBarrierLayout(getOperation(), barrier)))
@@ -1689,7 +1695,9 @@ static LogicalResult verifyScaleEncoding(TCGen5MMAScaledOp op,
 }
 
 LogicalResult TCGen5MMAScaledOp::verify() {
-  if (failed(verifyTcgen05Target(getOperation(), bool(getSparsityMetadata()))))
+  if (failed(verifyTcgen05Target(getOperation())))
+    return failure();
+  if (getSparsityMetadata() && failed(verifySparseMmaTarget(getOperation())))
     return failure();
   for (auto barrier : getBarriers()) {
     if (failed(verifyCompletionBarrierLayout(getOperation(), barrier)))
