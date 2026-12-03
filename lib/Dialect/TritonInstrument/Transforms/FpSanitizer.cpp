@@ -2876,6 +2876,8 @@ struct WarpGroupDotPattern : public OpRewritePattern<ttng::WarpGroupDotOp> {
 
   LogicalResult matchAndRewrite(ttng::WarpGroupDotOp op,
                                 PatternRewriter &rewriter) const override {
+    if (op.getSparsityMetadata())
+      return emitFpSanUnsupported(op.getOperation());
     auto aTy = dyn_cast<ttg::TensorOrMemDesc>(op.getA().getType());
     auto bMemTy = dyn_cast<ttg::MemDescType>(op.getB().getType());
     auto cTy = dyn_cast<RankedTensorType>(op.getC().getType());

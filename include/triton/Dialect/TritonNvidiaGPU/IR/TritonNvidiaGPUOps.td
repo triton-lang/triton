@@ -225,10 +225,20 @@ def TTNG_CLCGetProgramIdOp : TTNG_Op<"clc_get_program_id", [Pure]> {
 //
 // WarpGroupDot Op
 //
+// Preserve the dense builders, including inferred results and default attributes.
+class DenseWarpGroupDotBuilder<dag result, string prefix, bit attrs>
+    : OpBuilder<!con(result, (ins "Value":$a, "Value":$b, "Value":$c, "Value":$useC),
+        !if(attrs, (ins "::mlir::triton::InputPrecisionAttr":$precision,
+                        "IntegerAttr":$limit, "BoolAttr":$async),
+                   (ins CArg<"::mlir::triton::InputPrecision", "::mlir::triton::InputPrecision::IEEE">:$precision,
+                        CArg<"uint32_t", "0">:$limit, CArg<"bool", "false">:$async))),
+        "build($_builder, $_state, " # prefix # "a, b, c, useC, precision, limit, async, Value());">;
+
 def TTNG_WarpGroupDotOp : TTNG_Op<"warp_group_dot", [
   DeclareOpInterfaceMethods<InferTypeOpInterface>,
   DeclareOpInterfaceMethods<MemoryEffectsOpInterface>,
-  DeclareOpInterfaceMethods<DotOpInterface>,
+  AttrSizedOperandSegments,
+  DeclareOpInterfaceMethods<DotOpInterface, ["verifyDims"]>,
   TypesMatchWith<"result's type matches accumulator's type", "d", "c", "$_self">
 ]> {
   let summary = "warp group dot";
@@ -244,17 +254,28 @@ def TTNG_WarpGroupDotOp : TTNG_Op<"warp_group_dot", [
     Optional<I1>:$useC,
     DefaultValuedAttr<TT_InputPrecisionAttr, "::mlir::triton::InputPrecision::IEEE">:$inputPrecision,
     DefaultValuedAttr<I32Attr, "0">:$maxNumImpreciseAcc,
-    DefaultValuedAttr<BoolAttr, "false">:$isAsync
+    DefaultValuedAttr<BoolAttr, "false">:$isAsync,
+    Optional<TT_Tensor>:$sparsityMetadata
   );
 
   let results = (outs TT_FpIntTensor:$d);
 
+  let builders = [
+    DenseWarpGroupDotBuilder<(ins), "", 0>,
+    DenseWarpGroupDotBuilder<(ins), "", 1>,
+    DenseWarpGroupDotBuilder<(ins "Type":$d), "d, ", 0>,
+    DenseWarpGroupDotBuilder<(ins "Type":$d), "d, ", 1>,
+    DenseWarpGroupDotBuilder<(ins "TypeRange":$d), "d, ", 0>,
+    DenseWarpGroupDotBuilder<(ins "TypeRange":$d), "d, ", 1>
+  ];
+
   let assemblyFormat = [{
-    $a`,` $b`,` $c (`,` $useC^)? attr-dict
+    $a`,` $b`,` $c (`,` $useC^)? (`sparsity_metadata` $sparsityMetadata^ `:` type($sparsityMetadata))? attr-dict
     `:` type($a) `*` qualified(type($b)) `->` type($d)
   }];
 
   let extraClassDeclaration = [{
+    static Attribute getMetadataLayout(MLIRContext *ctx, int rows, int words, int warps);
     bool needsPartialAccumulator();
   }];
 

@@ -9305,6 +9305,48 @@ def _sparse_selectors(groups, device):
     return pairs, words.int()
 
 
+@pytest.mark.skipif(not is_hopper(), reason="requires Hopper WGMMA")
+@pytest.mark.parametrize("a_dtype,b_dtype", [(torch.float16, torch.float16), (torch.bfloat16, torch.bfloat16)] +
+                         list(product((torch.float8_e4m3fn, torch.float8_e5m2), repeat=2)))
+@pytest.mark.parametrize("register_a", [False, True])
+def test_warpgroup_sparse_mma(a_dtype, b_dtype, register_a, device):
+
+    @gluon.jit
+    def kernel(A, B, E, D, K: ttgl.constexpr, RS: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [ttgl.num_warps(), 1], [1, 0])
+        mma: ttgl.constexpr = ttgl.NVMMADistributedLayout([3, 0], [ttgl.num_warps(), 1], [16, 32, K // 2])
+        bits: ttgl.constexpr = A.dtype.element_ty.primitive_bitwidth
+        a = _sparse_mma_load_rows(A, K // 2, layout)
+        if RS:
+            a = ttgl.convert_layout(a, ttgl.DotOperandLayout(0, mma, 32 // bits))
+        else:
+            a = ttgl.allocate_shared_memory(A.dtype.element_ty, [128, K // 2], ttgl.NVMMASharedLayout(32, bits), a)
+        b = ttgl.allocate_shared_memory(B.dtype.element_ty, [K, 32], ttgl.NVMMASharedLayout(64, bits, transposed=True),
+                                        ttgl.permute(_sparse_mma_load_rows(B, K, layout, 32), (1, 0)))
+        e = _sparse_mma_load_rows(E, K // 32, layout)
+        acc = ttgl.full([128, 32], 7, ttgl.float32, mma)
+        hopper.fence_async_shared()
+        result = hopper.warpgroup_sparse_mma(a, b, acc, e, use_acc=RS, is_async=RS)
+        if RS:
+            result = hopper.warpgroup_mma_wait(deps=[result])
+        row = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, layout))
+        col = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
+        ttgl.store(D + row[:, None] * 32 + col[None, :], ttgl.convert_layout(result, layout))
+
+    k = 32 if a_dtype in (torch.float16, torch.bfloat16) else 64
+    pairs, words = _sparse_selectors(k // 4, device)
+    a = torch.randint(-3, 4, (128, k // 2), device=device).to(a_dtype)
+    b = torch.randint(-3, 4, (32, k), device=device).to(b_dtype)
+    out = torch.empty((128, 32), dtype=torch.float32, device=device)
+    compiled = kernel[(1, )](a, b, words, out, k, register_a, num_warps=4 if register_a else 8)
+    if is_compile_warmup():
+        return
+    dense = torch.zeros((128, k // 4, 4), device=device).scatter_(2, pairs, a.float().reshape(pairs.shape))
+    expected = dense.reshape(128, k) @ b.float().T + (7 if register_a else 0)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    assert f"wgmma.mma_async.sp.sync.aligned.m64n32k{k}" in compiled.asm["ptx"]
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
 @pytest.mark.parametrize("a_dtype,b_dtype,acc_dtype,tmem_a", [

@@ -1012,6 +1012,19 @@ void init_gluon_ir(py::module_ &m) {
              return self.create<ttng::WarpGroupDotOp>(
                  a, b, acc, useAcc, precision, maxNumImpreciseAcc, isAsync);
            })
+      .def("create_warpgroup_sparse_mma",
+           [](GluonOpBuilder &self, Value a, Value b, Value acc, Value useAcc,
+              triton::InputPrecision precision, int limit, bool isAsync,
+              Value metadata, int warps) -> Value {
+             auto ty = cast<RankedTensorType>(metadata.getType());
+             auto layout = ttng::WarpGroupDotOp::getMetadataLayout(
+                 self.getContext(), ty.getDimSize(0), ty.getDimSize(1), warps);
+             auto words = self.create<ttg::ConvertLayoutOp>(
+                 ty.cloneWithEncoding(layout), metadata);
+             return self.create<ttng::WarpGroupDotOp>(a, b, acc, useAcc,
+                                                      precision, limit, isAsync,
+                                                      words.getResult());
+           })
       .def("create_warpgroup_mma_wait",
            [](GluonOpBuilder &self, std::vector<Value> &deps, int pendings) {
              std::vector<Value> results;

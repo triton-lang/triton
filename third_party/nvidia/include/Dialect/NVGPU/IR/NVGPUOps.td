@@ -97,13 +97,27 @@ def WGMMA_EltTypeAttr : I32EnumAttr<"WGMMAEltType",
 
 def WGMMA_OperandType : AnyTypeOf<[LLVM_AnyStruct, I64], "wgmma operand A/B type">;
 
-def NVGPU_WGMMAOp : NVGPU_Op<"wgmma", []> {
+class DenseWgmmaBuilder<string result, string size, string elem, string layout>
+    : OpBuilder<(ins result:$res, "Value":$a, "Value":$b, "Value":$useC, "Value":$c,
+                     size:$m, size:$n, size:$k, elem:$typeC, elem:$typeA, elem:$typeB,
+                     layout:$layoutA, layout:$layoutB), [{
+  build($_builder, $_state, res, a, b, useC, c, m, n, k, typeC, typeA, typeB,
+        layoutA, layoutB, Value());
+}]>;
+
+def NVGPU_WGMMAOp : NVGPU_Op<"wgmma", [AttrSizedOperandSegments]> {
   let arguments = (ins WGMMA_OperandType:$opA, WGMMA_OperandType:$opB, I1:$useC, Optional<LLVM_AnyStruct>:$opC,
                    I32Attr:$m, I32Attr:$n, I32Attr:$k,
                    WGMMA_EltTypeAttr:$eltTypeC, WGMMA_EltTypeAttr:$eltTypeA, WGMMA_EltTypeAttr:$eltTypeB,
-                   WGMMA_LayoutAttr:$layoutA, WGMMA_LayoutAttr:$layoutB);
+                   WGMMA_LayoutAttr:$layoutA, WGMMA_LayoutAttr:$layoutB, Optional<I32>:$sparsityMetadata);
+  let builders = [
+    DenseWgmmaBuilder<"Type", "uint32_t", "WGMMAEltType", "WGMMALayout">,
+    DenseWgmmaBuilder<"TypeRange", "uint32_t", "WGMMAEltType", "WGMMALayout">,
+    DenseWgmmaBuilder<"Type", "IntegerAttr", "WGMMAEltTypeAttr", "WGMMALayoutAttr">,
+    DenseWgmmaBuilder<"TypeRange", "IntegerAttr", "WGMMAEltTypeAttr", "WGMMALayoutAttr">
+  ];
   let results = (outs LLVM_AnyStruct:$res);
-  let assemblyFormat = "$opA `,` $opB `,` $useC (`,` $opC^)? attr-dict `:` functional-type(operands, $res)";
+  let assemblyFormat = "$opA `,` $opB `,` $useC (`,` $opC^)? (`sparsity_metadata` $sparsityMetadata^)? attr-dict `:` functional-type(operands, $res)";
 }
 
 def NVGPU_ClusterCTAIdOp : NVGPU_Op<"cluster_id", [Pure]> {
