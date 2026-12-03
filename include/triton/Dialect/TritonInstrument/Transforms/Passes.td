@@ -34,6 +34,14 @@ def TritonInstrumentPrepareConSanCaptures: Pass<"tritoninstrument-prepare-consan
   ];
 }
 
+def TritonInstrumentPrepareFpSan: Pass<"tritoninstrument-prepare-fp-san", "mlir::ModuleOp"> {
+  let summary = "Choose loop staging before FPSan emulates matrix operations";
+  let options = [
+    Option<"defaultNumStages", "num-stages", "int32_t", /*default*/"1",
+           "Default number of pipeline stages">
+  ];
+}
+
 def TritonInstrumentFpSanitizer: Pass<"tritoninstrument-fp-sanitizer", "mlir::ModuleOp"> {
   let summary = "Replace floating-point ops with integer-payload equivalents";
 
