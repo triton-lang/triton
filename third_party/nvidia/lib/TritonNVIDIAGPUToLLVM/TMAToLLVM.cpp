@@ -58,7 +58,8 @@ void tensormap_replace_generic(Location loc, MLIRContext *ctx,
     newVal = b.ptrtoint(IntegerType::get(ctx, 64), newVal);
   NVVM::TensormapReplaceOp::create(
       rewriter, loc, NVVM::TensormapFieldAttr::get(ctx, field), descPtr, newVal,
-      ord ? rewriter.getI32IntegerAttr(*ord) : IntegerAttr(), Attribute());
+      ord ? rewriter.getI32IntegerAttr(*ord) : IntegerAttr(), Attribute(),
+      NVVM::TensormapAllocClassAttr());
 }
 
 template <typename Attr>
@@ -69,9 +70,9 @@ void tensormap_replace_attr(Location loc, MLIRContext *ctx,
   // The zero-initialized descriptor already has the default attribute values.
   if (static_cast<int32_t>(newVal.getValue()) == 0)
     return;
-  NVVM::TensormapReplaceOp::create(rewriter, loc,
-                                   NVVM::TensormapFieldAttr::get(ctx, field),
-                                   descPtr, Value(), IntegerAttr(), newVal);
+  NVVM::TensormapReplaceOp::create(
+      rewriter, loc, NVVM::TensormapFieldAttr::get(ctx, field), descPtr,
+      Value(), IntegerAttr(), newVal, NVVM::TensormapAllocClassAttr());
 }
 
 struct TensormapFenceproxyAcquireOpConversion
