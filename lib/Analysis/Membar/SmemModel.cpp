@@ -14,7 +14,7 @@
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
-#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SetVector.h"
 
 namespace ttng = mlir::triton::nvidia_gpu;
 
@@ -138,26 +138,31 @@ uint8_t publicationIssuer(Operation *op) {
 
 } // namespace
 
-// Follow views and selects within this region. For calls, record which results
-// carry each descriptor argument back to the caller.
+// Follow views, selects and branch arguments within this region. For calls,
+// record which results carry each descriptor argument back to the caller.
 static bool
 usesStayLocal(Value root,
               DenseMap<Value, SmallVector<unsigned>> &calleeReturns) {
-  SmallVector<Value> worklist{root};
-  llvm::SmallPtrSet<Value, 8> seen;
-  while (!worklist.empty()) {
-    Value value = worklist.pop_back_val();
-    if (!seen.insert(value).second)
-      continue;
+  llvm::SmallSetVector<Value, 8> worklist;
+  worklist.insert(root);
+  for (unsigned i = 0; i < worklist.size(); ++i) {
+    Value value = worklist[i];
     for (OpOperand &use : value.getUses()) {
       Operation *user = use.getOwner();
       if (user->hasTrait<OpTrait::MemDescViewTrait>() ||
           isa<arith::SelectOp>(user)) {
-        llvm::append_range(worklist, user->getResults());
+        worklist.insert(user->result_begin(), user->result_end());
         continue;
       }
       if (user->getParentRegion() != root.getParentRegion())
         return false;
+      if (auto branch = dyn_cast<BranchOpInterface>(user)) {
+        auto arg = branch.getSuccessorBlockArgument(use.getOperandNumber());
+        if (!arg)
+          return false;
+        worklist.insert(*arg);
+        continue;
+      }
       if (auto call = dyn_cast<triton::CallOp>(user)) {
         auto callee = cast<triton::FuncOp>(call.resolveCallable());
         BlockArgument arg = callee.getArgument(use.getOperandNumber());
@@ -165,7 +170,7 @@ usesStayLocal(Value root,
             !usesStayLocal(arg, calleeReturns))
           return false;
         for (unsigned index : calleeReturns.at(arg))
-          worklist.push_back(call.getResult(index));
+          worklist.insert(call.getResult(index));
         continue;
       }
       if (isa<BlockArgument>(root) && isa<triton::ReturnOp>(user)) {
