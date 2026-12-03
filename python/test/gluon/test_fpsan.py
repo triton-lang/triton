@@ -2829,6 +2829,75 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, n, reint
         assert compiled.metadata.num_warps == (12 if partition_warps == 1 and n == 128 else 8)
 
 
+@pytest.mark.skipif(not is_blackwell_ultra(), reason="Requires SM103 native FPSan products")
+@pytest.mark.parametrize("k, observe_steps", [(64, True), (128, True), (256, True), (512, True), (256, False)])
+def test_tcgen05_partition_publication(device, fresh_knobs, k, observe_steps):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    M = gl.constexpr(64)
+    K = gl.constexpr(k)
+    STEPS = gl.constexpr(5)
+    OBSERVE = gl.constexpr(observe_steps)
+
+    @gluon.jit
+    def produce(a, acc, ready, ack):
+        use_acc = False
+        for i in range(STEPS):
+            tcgen05_mma(a, a.permute((1, 0)), acc, use_acc=use_acc, mbarriers=[ready])
+            use_acc = True
+            mbarrier.wait(ack if OBSERVE else ready, phase=i % 2)
+        if not OBSERVE:
+            tcgen05_commit(ack)
+
+    @gluon.jit
+    def consume(out, acc, ready, ack):
+        layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [gl.num_warps(), 1], [1, 0])
+        row = gl.arange(0, M, layout=gl.SliceLayout(1, layout))[:, None]
+        col = gl.arange(0, M, layout=gl.SliceLayout(0, layout))[None, :]
+        for i in range(STEPS if OBSERVE else 1):
+            mbarrier.wait(ready if OBSERVE else ack, phase=i % 2)
+            gl.store(out + (i * M + row) * M + col, gl.convert_layout(acc.load(), layout))
+            if OBSERVE:
+                mbarrier.arrive(ack, count=1)
+
+    @gluon.jit
+    def kernel(x, out):
+        layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [gl.num_warps(), 1], [1, 0])
+        row = gl.arange(0, M, layout=gl.SliceLayout(1, layout))[:, None]
+        col = gl.arange(0, K, layout=gl.SliceLayout(0, layout))[None, :]
+        shared: gl.constexpr = gl.NVMMASharedLayout.get_default_for([M, K], gl.float16)
+        a = gl.allocate_shared_memory(gl.float16, [M, K], shared, gl.load(x + row * K + col))
+        acc = allocate_tensor_memory(gl.float32, [M, M], layout=TensorMemoryLayout((M, M), col_stride=1))
+        ready = mbarrier.allocate_mbarrier()
+        ack = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(ack, count=1)
+        gl.warp_specialize([(consume, (out, acc, ready, ack)), (produce, (a, acc, ready, ack))], [1])
+        mbarrier.invalidate(ready)
+        mbarrier.invalidate(ack)
+
+    # The digits of 0x7f80 are -128 and +128. At K=256 their products
+    # hit both ends of the exact biased conversion range. Mix in random
+    # rows to exercise values that would round outside that range.
+    payload = np.random.RandomState(0).randint(0, 65536, size=(M.value, k), dtype=np.uint16)
+    payload[:2] = 0x7f80
+    payload[1, 0] = 0x7e81  # Odd square above the biased range when K=512.
+    # At K=64 a low byte of 255 can be squared K times and still fit.
+    # At K=128 the low digit must be signed for the biased conversion.
+    payload[2] = 0x7fff
+    payload[3] = 0x80ff
+    a = _unmix_payload_to_float_bits(payload, "f16")
+    out = torch.empty((STEPS.value if observe_steps else 1, M.value, M.value), device=device, dtype=torch.int32)
+    compiled = kernel[(1, )](torch.tensor(a, device=device).view(torch.float16), out.view(torch.float32))
+    assert "ttng.tc_gen5_mma " in compiled.asm["ttgir"]
+    expected = None
+    for i in range(STEPS.value):
+        expected = _mm_payload_bits(a, a.T, expected, "f16", "f16", "f32")
+        if observe_steps:
+            _assert_payload_equal(out[i], expected)
+    _assert_payload_equal(out[-1], expected)
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 def test_tcgen05_partition_tma_reuse(device, fresh_knobs):
     _require_cuda_backend(device)
