@@ -6,6 +6,7 @@
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/FpSan.h"
 #include "triton/Dialect/TritonInstrument/Transforms/FpSanNvidia.h"
+#include "triton/Tools/LayoutUtils.h"
 
 namespace mlir::triton::instrument {
 namespace ttg = mlir::triton::gpu;
@@ -197,7 +198,8 @@ struct Products {
   }
 
   void issue(OpBuilder &b, Location loc, ArrayRef<Value> lhs,
-             ArrayRef<Value> rhs, Value accumulate, Value barrier) const {
+             ArrayRef<Value> rhs, Value accumulate, Value barrier,
+             bool twoCTAs = false) const {
     Value yes = arith::ConstantIntOp::create(b, loc, 1, 1);
     unsigned i = 0;
     assert(lhs.size() * rhs.size() == stacks.size() * depth);
@@ -206,6 +208,7 @@ struct Products {
         Value d = at(b, loc, stacks[i / depth], i32(b, loc, i % depth));
         auto product = ttng::TCGen5MMAOp::create(b, loc, Type(), a, rhsDigit, d,
                                                  Value(), accumulate, yes);
+        product.setTwoCtas(twoCTAs);
         product.setIsAsync(true);
         if (++i == stacks.size() * depth)
           product.addCompletionBarrier(barrier, yes);
@@ -215,9 +218,18 @@ struct Products {
 
   // Reconstruct the dot modulo 2^32. Loop over the stack to share the
   // large TMEM reads, conversions and integer adds in the generated code.
-  Value addTo(OpBuilder &b, Location loc, Value sum) const {
+  Value addTo(OpBuilder &b, Location loc, Value sum, Value strip = {}) const {
     auto ints = cast<RankedTensorType>(sum.getType());
     auto read = [&](Value stack, Value index = Value()) -> Value {
+      if (strip) {
+        // The stack was split into consecutive column strips. Walk
+        // the same strip of each product, preserving digit order.
+        auto count =
+            cast<ttg::MemDescType>(stack.getType()).getShape().front() / depth;
+        index = arith::AddIOp::create(
+            b, loc, strip,
+            arith::MulIOp::create(b, loc, index, i32(b, loc, count)));
+      }
       Value d = at(b, loc, stack, index);
       return ttng::TMEMLoadOp::create(b, loc, ints.clone(b.getF32Type()), d)
           .getResult();
@@ -381,18 +393,32 @@ template <typename Op> std::optional<Inputs> matchTile(ModuleOp mod, Op mma) {
   return inputs;
 }
 
-// Allocate before the loop and write only after the previous use completes.
+// Allocate outside the issue loop, but store after its wait. Keep any
+// TMEM input buffers out of the subsequent software emulation pass.
 SmallVector<Value> storeDigits(PatternRewriter &rw, Location loc,
-                               scf::ForOp loop, const Digits &digits) {
+                               scf::ForOp loop, const Digits &digits,
+                               SmallVectorImpl<Value> &native) {
   SmallVector<Value> buffers;
+  bool tmem = isa<ttng::TensorMemorySpaceAttr>(digits.memory.getMemorySpace());
   for (Value value : digits.values) {
     Value mem;
     {
       OpBuilder::InsertionGuard guard(rw);
       rw.setInsertionPoint(loop);
-      mem = ttg::LocalAllocOp::create(rw, loc, digits.memory, Value());
+      if (tmem) {
+        mem = ttng::TMEMAllocOp::create(rw, loc, digits.memory, Type(), Value())
+                  .getResult();
+        native.push_back(mem);
+      } else {
+        mem = ttg::LocalAllocOp::create(rw, loc, digits.memory, Value());
+      }
     }
-    ttg::LocalStoreOp::create(rw, loc, value, mem);
+    if (tmem) {
+      Value yes = arith::ConstantIntOp::create(rw, loc, 1, 1);
+      ttng::TMEMStoreOp::create(rw, loc, mem, value, yes);
+    } else {
+      ttg::LocalStoreOp::create(rw, loc, value, mem);
+    }
     buffers.push_back(mem);
   }
   return buffers;
@@ -405,13 +431,14 @@ SmallVector<Value> storeDigits(PatternRewriter &rw, Location loc,
 // behind every warp's wait. Drain the last issue before invalidation.
 SmallVector<Value> issueLoop(PatternRewriter &rw, Location loc, scf::ForOp loop,
                              const Products &products, const Digits &lhs,
-                             const Digits &rhs, Value accumulate) {
+                             const Digits &rhs, Value accumulate,
+                             bool pair = false) {
   Value bar, one;
   {
     OpBuilder::InsertionGuard guard(rw);
     rw.setInsertionPoint(loop);
     auto ctx = rw.getContext();
-    constexpr int ctas = 1;
+    int ctas = pair ? 2 : 1;
     auto enc = ttg::SwizzledSharedEncodingAttr::get(
         ctx, 1, 1, 1, {0}, ttg::CGAEncodingAttr::get1DLayout(ctx, ctas));
     auto type =
@@ -437,17 +464,21 @@ SmallVector<Value> issueLoop(PatternRewriter &rw, Location loc, scf::ForOp loop,
       ttng::WaitBarrierOp::create(rw, loc, bar, phase, active, ValueRange{});
 
   SmallVector<Value> native(products.stacks);
-  auto a = storeDigits(rw, loc, loop, lhs);
-  auto b = storeDigits(rw, loc, loop, rhs);
+  auto a = storeDigits(rw, loc, loop, lhs, native);
+  auto b = storeDigits(rw, loc, loop, rhs, native);
   wait.getDepsMutable().append(a);
   wait.getDepsMutable().append(b);
-  products.issue(rw, loc, a, b, accumulate, bar);
+  if (pair)
+    ttng::ClusterBarrierOp::create(rw, loc);
+  products.issue(rw, loc, a, b, accumulate, bar, pair);
 
   rw.setInsertionPointAfter(loop);
   Value last = arith::SubIOp::create(rw, loc, loop.getUpperBound(), one);
   Value finalPhase = arith::AndIOp::create(rw, loc, index(last), one);
   ttng::WaitBarrierOp::create(rw, loc, bar, finalPhase, Value(),
                               wait.getDeps());
+  if (pair)
+    ttng::ClusterBarrierOp::create(rw, loc);
   ttng::InvalBarrierOp::create(rw, loc, bar);
   return native;
 }
@@ -615,6 +646,156 @@ SmallVector<Value> tryLowerNativeMma(PatternRewriter &rw, Operation *op,
   if (auto mma = dyn_cast<ttng::TCGen5MMAScaledOp>(op))
     return lowerLoop(rw, mma, init, load);
   return {};
+}
+
+// A partition consumes one input tile and must publish the exact integer
+// result before it releases that tile. Use the same bounded products as
+// private loops, with one group per MMA and up to 128 rows per CTA.
+bool supportsPartitionProducts(ttng::MMAv5OpInterface mma, bool lhsUnit) {
+  auto a = mma.getA().getType(), b = mma.getB().getType(),
+       d = mma.getAccumulator().getType();
+  bool pair = mma.getTwoCtas();
+  unsigned ctas = pair ? 2 : 1;
+  if (ttg::lookupNumCTAs(mma) != ctas || a.getRank() != 2 || b.getRank() != 2 ||
+      d.getRank() != 2 ||
+      !isa<ttg::SharedMemorySpaceAttr>(a.getMemorySpace()) ||
+      !isa<ttg::SharedMemorySpaceAttr>(b.getMemorySpace()) ||
+      !d.getElementType().isF32() ||
+      !isa<ttng::TensorMemoryEncodingAttr>(d.getEncoding()))
+    return false;
+  int64_t m = d.getShape()[0], n = d.getShape()[1];
+  auto rows = ttg::getCGALayout(a.getEncoding()),
+       cols = ttg::getCGALayout(b.getEncoding());
+  if (rows != ttg::getCGALayout(d.getEncoding()) ||
+      rows.getCTASplitNum() != SmallVector<unsigned>({ctas, 1}) ||
+      cols.getCTASplitNum() != SmallVector<unsigned>({1, ctas}))
+    return false;
+  if (isa<ttng::TCGen5MMAOp>(mma.getOperation())) {
+    int64_t k = a.getShape()[1];
+    if (pair || mma.getMulticast() || (m != 64 && m != 128) || n < 32 ||
+        n > 128 || !llvm::isPowerOf2_64(n) || k < 16 || k > maxExactK ||
+        k % 16 || !llvm::isPowerOf2_64(k) || a.getShape()[0] != m ||
+        b.getShape() != ArrayRef<int64_t>({k, n}) ||
+        (!a.getElementType().isF16() && !a.getElementType().isBF16()) ||
+        a.getElementType() != b.getElementType())
+      return false;
+    return true;
+  }
+  auto scaled = dyn_cast<ttng::TCGen5MMAScaledOp>(mma.getOperation());
+  // Forwarding the scale copy also moves its reads into the MMA.
+  // Keep that optimization limited to unconditional operations.
+  if (!scaled || !matchPattern(mma.getPredicate(), m_One()) ||
+      !isByte((lhsUnit ? a : b).getElementType()))
+    return false;
+  int64_t k = scaled.getBlockK();
+  auto scaleMatches = [&](ttg::MemDescType scale, int64_t extent) {
+    return scale.getElementType().isInteger(8) &&
+           scale.getShape() == ArrayRef<int64_t>({extent, k / 32});
+  };
+  // A row tile must stay local to its original CTA. Splitting a
+  // taller two-CTA input would change the bit that selects the CTA.
+  if ((pair && m != 256) || m % 128 || (n != 128 && !(pair && n == 256)) ||
+      k < 32 || k > maxExactK || !llvm::isPowerOf2_64(k) ||
+      !isMXOperand(a, scaled.getAType(), m, k, true) ||
+      !isMXOperand(b, scaled.getBType(), n, k, false) ||
+      !scaleMatches(scaled.getAScale().getType(), m) ||
+      !scaleMatches(scaled.getBScale().getType(), n))
+    return false;
+  return true;
+}
+
+SmallVector<Value> emitPartitionProducts(
+    PatternRewriter &rw, ttng::MMAv5OpInterface mma,
+    function_ref<Value(bool, Value, Value, RankedTensorType)> load,
+    function_ref<void(Value, Value, Value, Value)> store) {
+  auto scaled = dyn_cast<ttng::TCGen5MMAScaledOp>(mma.getOperation());
+  int64_t width = scaled ? 32 : 16;
+  int64_t k = scaled ? scaled.getBlockK() : mma.getA().getType().getShape()[1];
+  auto ctx = rw.getContext();
+  auto loc = mma.getLoc();
+  bool pair = mma.getTwoCtas();
+  unsigned ctas = pair ? 2 : 1;
+  auto dst = mma.getAccumulator().getType();
+  int64_t m = std::min<int64_t>(128 * ctas, dst.getShape()[0]),
+          n = dst.getShape()[1];
+  auto cga = ttg::getCGALayout(dst.getEncoding());
+  auto tmem = ttng::TensorMemorySpaceAttr::get(ctx);
+  auto type = [&](int64_t width, Type elem, bool mut) {
+    auto enc =
+        ttng::TensorMemoryEncodingAttr::get(ctx, m / ctas, width, 1, cga, pair);
+    return ttg::MemDescType::get({m, width}, elem, enc, tmem, mut);
+  };
+  auto regs = [](ttg::MemDescType mem) {
+    return RankedTensorType::get(mem.getShape(), mem.getElementType(),
+                                 ttng::getDefaultLayoutForTmemLdSt(mem, 4));
+  };
+  Value zero = i32(rw, loc, 0);
+  auto loop = [&](int bound, int step) {
+    auto op = scf::ForOp::create(rw, loc, zero, i32(rw, loc, bound),
+                                 i32(rw, loc, step));
+    rw.setInsertionPointToStart(op.getBody());
+    return op;
+  };
+  auto rows = loop(dst.getShape()[0], m);
+  Value row = rows.getInductionVar();
+  auto products =
+      allocateProducts(rw, loc, type(n, rw.getF32Type(), true), scaled ? 2 : 4);
+  auto groups = loop(k / width, 1);
+  Value group = groups.getInductionVar();
+  auto prepare = [&](bool lhs) {
+    Value desc = lhs ? mma.getA() : mma.getB();
+    auto layout =
+        ttg::getCGALayout(cast<ttg::MemDescType>(desc.getType()).getEncoding());
+    SmallVector<int64_t> shape{lhs ? m : width, lhs ? width : n};
+    unsigned axis = lhs ? 1 : 0;
+    SmallVector<unsigned> order{axis, 1 - axis}, size(2, 1);
+    size[axis] = scaled ? 32 : 8;
+    auto enc =
+        ttg::BlockedEncodingAttr::get(ctx, shape, size, order, 4, 32, layout);
+    auto tile = RankedTensorType::get(shape, rw.getI16Type(), enc);
+    Value offset = lhs ? row : zero;
+    Value payload = load(lhs, offset, group, tile);
+    if (!scaled || !lhs || pair)
+      return prepareDigits(rw, loc, payload, order);
+    // On one CTA there is room alongside D in TMEM. This saves scarce
+    // shared storage in kernels with several prefetched stages.
+    auto mem = type(32, rw.getF16Type(), true);
+    Digits result{mem, getDigits(rw, loc, payload)};
+    for (Value &digit : result.values)
+      digit = ttg::ConvertLayoutOp::create(rw, loc, regs(mem), digit);
+    return result;
+  };
+  auto lhs = prepare(true);
+  auto rhs = prepare(false);
+  Value more =
+      arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::ne, group, zero);
+  auto native = issueLoop(rw, loc, groups, products, lhs, rhs, more, pair);
+
+  // Each stack owns the same rows across contiguous TMEM columns,
+  // including the half-row allocations for M=64. Split only the columns
+  // to bound register pressure when reconstructing the result.
+  int stripWidth = n >= 128 && m >= 128 ? 32 : 16;
+  assert(n % stripWidth == 0 && "product strips must cover all columns");
+  auto strip = type(stripWidth, rw.getF32Type(), true);
+  auto view =
+      ttg::MemDescType::get({products.depth * (n / stripWidth), m, stripWidth},
+                            rw.getF32Type(), strip.getEncoding(), tmem, true);
+  Products sliced{strip, {}, products.depth};
+  for (Value stack : products.stacks)
+    sliced.stacks.push_back(
+        ttg::MemDescReinterpretOp::create(rw, loc, view, stack));
+  auto columns = loop(n / stripWidth, 1);
+  Value j = columns.getInductionVar();
+  auto ints = regs(strip).clone(rw.getI32Type());
+  Value seed = arith::ConstantOp::create(rw, loc, rw.getZeroAttr(ints));
+  Value sum = sliced.addTo(rw, loc, seed, j);
+  Value col = arith::MulIOp::create(rw, loc, j, i32(rw, loc, stripWidth));
+  store(row, col, sum, mma.useAccumulator());
+  // Finish reading all products before reusing their storage.
+  rw.setInsertionPointAfter(columns);
+  ttg::BarrierOp::create(rw, loc, ttg::AddrSpace::Local);
+  rw.setInsertionPointAfter(rows);
+  return native;
 }
 
 } // namespace mlir::triton::instrument

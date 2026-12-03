@@ -17,6 +17,16 @@ Value loadScaledPayload(PatternRewriter &rw, nvidia_gpu::TCGen5MMAScaledOp mma,
                         bool lhs, Value desc, Value offset, Value group,
                         RankedTensorType logical, Value scale);
 
+// Scaled operations must have exactly one proven unit scale.
+bool supportsPartitionProducts(nvidia_gpu::MMAv5OpInterface mma, bool lhsUnit);
+
+// Load a payload at (side, outer offset, K group, logical type) and
+// publish an integer tile at (row, column), optionally adding the old D.
+SmallVector<Value> emitPartitionProducts(
+    PatternRewriter &rw, nvidia_gpu::MMAv5OpInterface mma,
+    function_ref<Value(bool, Value, Value, RankedTensorType)> load,
+    function_ref<void(Value, Value, Value, Value)> store);
+
 } // namespace mlir::triton::instrument
 
 #endif
