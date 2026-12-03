@@ -667,17 +667,18 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
     tt.return
   }
 
-  // A strong phase covers paired teardown through local counter invalidation.
-  // A relaxed phase does not provide the same ordering.
+  // The TMA store reads shared memory, so the strong barrier still covers
+  // paired teardown. The relaxed barrier on the other path is insufficient.
   // CHECK-LABEL: @paired_teardown_two_exits
   // CHECK: cf.cond_br
   // CHECK: ttng.cluster_barrier{{$}}
   // CHECK: ttng.inval_barrier
+  // CHECK-NEXT: ttng.async_tma_copy_local_to_global
   // CHECK-NEXT: tt.return
   // CHECK: ttng.cluster_barrier {relaxed = true}
   // CHECK: ttng.cluster_barrier{{$}}
   // CHECK-NEXT: tt.return
-  tt.func @paired_teardown_two_exits(%pred: i1) {
+  tt.func @paired_teardown_two_exits(%pred: i1, %out: !tt.tensordesc<256x32xf16, #sharedA>) {
     %true = arith.constant true
     %false = arith.constant false
     %c0 = arith.constant 0 : i32
@@ -692,18 +693,20 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
   ^ordered:
     ttng.cluster_barrier
     ttng.inval_barrier %bar : !counter
+    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %a : !tt.tensordesc<256x32xf16, #sharedA>, !aTile
     tt.return
   ^pending:
     ttng.cluster_barrier {relaxed = true}
     tt.return
   }
 
-  // The second MMA needs another phase on its path to the common exit.
+  // The second MMA can still be running at the cluster barrier before its wait.
   // CHECK-LABEL: @paired_teardown_after_late_use
   // CHECK: ttng.wait_barrier
   // CHECK: ttng.cluster_barrier{{$}}
   // CHECK: cf.cond_br
   // CHECK: ttng.tc_gen5_mma
+  // CHECK: ttng.cluster_barrier{{$}}
   // CHECK: ttng.wait_barrier
   // CHECK: ttng.cluster_barrier{{$}}
   // CHECK-NEXT: cf.br
@@ -725,6 +728,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
     cf.cond_br %pred, ^again, ^exit
   ^again:
     %second = ttng.tc_gen5_mma %a, %b, %acc[], %true, %true, %bar[%true] {is_async, two_ctas, multicast} : !aTile, !bTile, !accTile, !counter
+    ttng.cluster_barrier
     ttng.wait_barrier %bar, %c1 deps %a, %b : !counter, !aTile, !bTile
     cf.br ^exit
   ^exit:

@@ -54,6 +54,8 @@ struct OpModel {
   SMemData shared;
   TMemData tensor;
   ArrivalMode arrivalMode = ArrivalMode::Scalar;
+  // Paired deallocation must synchronize after this access or completion wait.
+  bool mayObserveTMem = false;
 
   bool operator==(const OpModel &) const = default;
 };
@@ -161,6 +163,7 @@ private:
   std::map<Operation *, SMemModel> models;
   BufferRegionAnalysis &regions;
   TMemModel *tmem;
+  bool trackPairedTMem;
 };
 
 template <typename Model> class MembarCFGBuilder {

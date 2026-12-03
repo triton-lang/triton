@@ -138,8 +138,6 @@ struct SMemData {
 
   // Keep even uninitialized local_alloc nodes to detect new lifetimes.
   bool allocates = false;
-  // Can access TMEM or observe completion before paired deallocation.
-  bool mayObserveTMem = false;
   // GSan publishes the matching counter's global shadow.
   const BufferRegionFootprint *shadowCounter = nullptr;
 
@@ -151,6 +149,7 @@ struct SMemData {
 
 bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
+bool isImpureInlineAsm(Operation *op);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {

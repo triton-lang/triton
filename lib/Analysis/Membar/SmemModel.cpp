@@ -43,7 +43,6 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
 void SMemData::merge(const SMemData &other) {
   llvm::append_range(accesses, other.accesses);
   threads.merge(other.threads);
-  mayObserveTMem |= other.mayObserveTMem;
 }
 
 Conflict SMemData::conflict(const SMemData &sink, const MembarFilterFn &filter,
@@ -366,6 +365,11 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   return threads;
 }
 
+bool isImpureInlineAsm(Operation *op) {
+  return isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
+         !isMemoryEffectFree(op);
+}
+
 static void describeClusterEffects(Operation *op, SMemData &data,
                                    BufferRegionAnalysis &regions) {
   using namespace nvidia_gpu;
@@ -374,8 +378,7 @@ static void describeClusterEffects(Operation *op, SMemData &data,
   if ((dot && !dot.getIsAsync()) ||
       isa<gpu::WarpYieldOp, gpu::WarpReturnOp>(op)) {
     data.threads.pending |= ThreadEffects::SharedCompletion;
-  } else if (isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
-             !isMemoryEffectFree(op)) {
+  } else if (isImpureInlineAsm(op)) {
     // Impure assembly may wait for a transfer or signal a peer.
     data.threads.pending |= ThreadEffects::SharedCompletion;
     data.threads.joins |= ThreadEffects::PeerInit;
@@ -392,37 +395,18 @@ static void describeClusterEffects(Operation *op, SMemData &data,
   }
 }
 
-// A read can observe completion, including a wait on an mbarrier.
-// Opaque effects can hide both accesses and waits.
-static bool mayObserveTMem(Operation *op) {
-  auto memory = dyn_cast<MemoryEffectOpInterface>(op);
-  if (!memory)
-    return true;
-  SmallVector<MemoryEffects::EffectInstance> effects;
-  memory.getEffects(effects);
-  return llvm::any_of(effects, [](const auto &effect) {
-    return isa<MemoryEffects::Read>(effect.getEffect()) ||
-           (isa<MemoryEffects::Write>(effect.getEffect()) &&
-            isa<ttng::TensorMemory, SideEffects::DefaultResource>(
-                effect.getResource()));
-  });
-}
-
 SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
-  bool cluster = mode == Mode::Cluster;
-  SMemData data;
-  if (cluster && ttng::getModuleTwoCTAs(op) && !isa<ttng::ClusterBarrierOp>(op))
-    data.mayObserveTMem = mayObserveTMem(op);
   // A verified callback has no scratch or payload accesses to publish.
   // TMEM waits order the transfers described by the TMEM model.
   if (isa<triton::MapElementwiseOp, ttng::TMEMWaitOp>(op))
-    return data;
+    return {};
   // The local-memory mask guarantees ordering of local memory accesses.
+  bool cluster = mode == Mode::Cluster;
   if (auto barrier = dyn_cast<triton::gpu::BarrierOp>(op)) {
     if (!cluster && barrier.hasLocal())
       fixed.after = barrier.isWarp() ? warpBarrier : fullBarrier;
-    return data;
+    return {};
   }
 
   bool hasScratch = allocation.getBufferId(op) != Allocation::InvalidBufferId;
@@ -439,6 +423,7 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   if (mode == Mode::SynchronizationOnly)
     return {};
 
+  SMemData data;
   data.threads = getThreadEffects(op, hasScratch, accesses);
   // Only the lead CTA waits on a paired load. Its peer must rendezvous
   // before reusing even a CTA-local destination.

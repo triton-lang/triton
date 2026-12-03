@@ -219,7 +219,7 @@ void discoverTMemExitDemands(MembarCFG<OpModel> &cfg,
               bool returns = node.op->hasTrait<OpTrait::ReturnLike>();
               if (returns && !node.body) {
                 demands.push_back({last, id, SyncKind::ClusterTMemBarrier});
-              } else if (returns || node.effects.shared.mayObserveTMem) {
+              } else if (returns || node.effects.mayObserveTMem) {
                 // A helper or role can join fewer warps than deallocation
                 // requires. Start again at its return.
                 last = id;
