@@ -449,11 +449,16 @@ class CUDABackend(BaseBackend):
         # Run the actual allocators on a copy so the cached TTGIR stays reusable.
         probe = mod.clone()
         pm = ir.pass_manager(probe.context)
-        CUDABackend._add_memory_allocation(pm, options, 103, get_ptx_version_from_options(options, 103))
+        ptx_version = get_ptx_version_from_options(options, 103)
+        CUDABackend._add_memory_allocation(pm, options, 103, ptx_version)
+        if options.num_ctas > 1:
+            # Warp-specialized cluster barriers reserve extra shared slots
+            # after synchronization and instrumentation have added barriers.
+            CUDABackend._add_synchronization(pm, is_enabled(options, "consan"), 103, ptx_version)
         pm.run(probe, 'fpsan_memory')
         # The SM103 per-CTA opt-in shared limit excludes 1 KiB reserved by
         # the driver. Use target limits here so offline compilation works.
-        shared_bytes = probe.get_int_attr("ttg.shared") or 0
+        shared_bytes = probe.get_int_attr("ttg.shared")
         tmem_columns = probe.get_int_attr("ttg.tensor_memory_size") or 0
         return shared_bytes <= 227 * 1024 and tmem_columns <= 512
 
@@ -475,6 +480,16 @@ class CUDABackend(BaseBackend):
         nvidia.passes.ttgpuir.add_allocate_shared_memory_nv(pm, capability, ptx_version)
         nvidia.passes.ttnvgpuir.add_allocate_tensor_memory(pm)
 
+    @staticmethod
+    def _add_synchronization(pm, consan, capability, ptx_version):
+        nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
+        nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
+        if consan:
+            passes.ttgpuir.add_concurrency_sanitizer(pm)
+            passes.gluon.add_canonicalizer(pm)
+            passes.common.add_cse(pm)
+        nvidia.passes.ttnvgpuir.add_cluster_barrier_mbar_allocator(pm)
+
     def make_llir(self, src, metadata, options, capability):
         ptx_version = get_ptx_version_from_options(options, self.target.arch)
 
@@ -487,13 +502,7 @@ class CUDABackend(BaseBackend):
         self._add_memory_allocation(pm, options, capability, ptx_version)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
-        nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
-        nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
-        if consan:
-            passes.ttgpuir.add_concurrency_sanitizer(pm)
-            passes.gluon.add_canonicalizer(pm)
-            passes.common.add_cse(pm)
-        nvidia.passes.ttnvgpuir.add_cluster_barrier_mbar_allocator(pm)
+        self._add_synchronization(pm, consan, capability, ptx_version)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
         nvidia.passes.ttgpuir.add_to_llvmir(pm, capability, ptx_version, consan)
         nvidia.passes.ttnvgpuir.add_initialize_ws_cluster_barriers(pm, capability, ptx_version)
