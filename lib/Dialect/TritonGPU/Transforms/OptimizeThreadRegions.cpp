@@ -103,6 +103,12 @@ std::optional<RegionEffects> getScalarRegionEffects(Operation *root) {
     effects.needsBarrierAfter |= loop || barrier;
     effects.needsBarrierBefore |= barrier;
     if (atomic) {
+      // Keep the loop outside the guard. Its body can still issue the atomic
+      // on one lane and hand the result back to the warp before the branch.
+      if (auto whileOp = op->getParentOfType<scf::WhileOp>();
+          whileOp && root->isAncestor(whileOp) && !op->use_empty() &&
+          shouldKeepPollWarpUniform(whileOp))
+        return WalkResult::interrupt();
       effects.hasAtomic = true;
       auto stages = getAtomicBarrierStages(atomic.getMemSemantic(),
                                            /*hasResultBarrier=*/false);

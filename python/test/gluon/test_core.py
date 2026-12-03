@@ -11,6 +11,7 @@ from triton import CompilationError
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
+    count_ptx_loop_instructions,
     is_compile_warmup,
     run_in_process,
     is_cuda,
@@ -8745,6 +8746,47 @@ def test_thread_regions_map_elementwise_callees(call_depth, device, fresh_knobs)
     assert compiled.asm["ttgir"].count("noinline = true") >= call_depth
     # The scalar atomic/store outside the map should still avoid a broadcast.
     assert compiled.metadata.shared == 0
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="requires warp specialization")
+@pytest.mark.parametrize("worker_warps", [1, 4])
+@pytest.mark.parametrize("use_poll, timeout_ns, target", [
+    pytest.param(False, None, 7, id="while"),
+    pytest.param(True, None, 7, id="atomic-poll"),
+    pytest.param(True, 10_000_000_000, 7, id="matched"),
+    pytest.param(True, 1, 8, id="timed-out"),
+])
+def test_thread_regions_worker_poll(worker_warps, use_poll, timeout_ns, target, device, fresh_knobs):
+    fresh_knobs.compilation.instrumentation_mode = ""
+
+    @gluon.jit
+    def publish(Flag, Data):
+        ttgl.store(Data, 42)
+        ttgl.atomic_store(Flag, 7, sem="release", scope="cta")
+
+    @gluon.jit
+    def consume(Flag, Data, Out, target, USE_POLL: ttgl.constexpr, TIMEOUT: ttgl.constexpr):
+        if USE_POLL:
+            ready = ttgl.atomic_poll(Flag, target, sem="acquire", scope="cta", timeout_ns=TIMEOUT)
+        else:
+            value = 0
+            while value != target:
+                value = ttgl.atomic_load(Flag, sem="acquire", scope="cta")
+            ready = True
+        if ready:
+            ttgl.store(Out, ttgl.load(Data))
+
+    @gluon.jit
+    def kernel(Flag, Data, Out, target, WARPS: ttgl.constexpr, USE_POLL: ttgl.constexpr, TIMEOUT: ttgl.constexpr):
+        ttgl.warp_specialize([(publish, (Flag, Data)), (consume, (Flag, Data, Out, target, USE_POLL, TIMEOUT))],
+                             [WARPS])
+
+    flag, data, out = torch.zeros(3, dtype=torch.int32, device=device).unbind()
+    compiled = kernel[(1, )](flag, data, out, target, worker_warps, use_poll, timeout_ns, num_warps=4)
+    assert out.item() == (42 if target == 7 else 0)
+    # The worker broadcasts the match and, when present, the timeout decision.
+    decisions = 1 + (timeout_ns is not None)
+    assert count_ptx_loop_instructions(compiled.asm["ptx"], "shfl.sync") == (decisions if worker_warps == 1 else 0)
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="requires warp specialization and CTA clusters")

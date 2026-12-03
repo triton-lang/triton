@@ -387,6 +387,9 @@ struct BarrierStages {
 BarrierStages getAtomicBarrierStages(MemSemantic semantic,
                                      bool hasResultBarrier);
 
+// Whether a scalar polling loop should broadcast the retry decision.
+bool shouldKeepPollWarpUniform(Operation *op);
+
 // Lane bits to clear when shuffling an atomic result from its issuing lane.
 // Returns nullopt when broadcasting the result requires shared memory.
 std::optional<int32_t> getAtomicResultShuffleMask(Value result);

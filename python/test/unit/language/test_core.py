@@ -1990,7 +1990,8 @@ def test_atomic_poll_no_timeout_uses_no_shared_memory(device):
 
 @pytest.mark.interpreter
 @pytest.mark.parametrize("initial_value, expected", [(1, True), (0, False)])
-def test_atomic_poll_timeout(initial_value, expected, device):
+@pytest.mark.parametrize("num_warps", [1, 4])
+def test_atomic_poll_timeout(initial_value, expected, num_warps, device):
 
     @triton.jit
     def kernel(flag, out, timeout_ns):
@@ -1999,7 +2000,7 @@ def test_atomic_poll_timeout(initial_value, expected, device):
 
     flag = torch.full((1, ), initial_value, dtype=torch.int32, device=device)
     out = torch.empty(1, dtype=torch.bool, device=device)
-    compiled = kernel[(1, )](flag, out, 0, num_warps=4)
+    compiled = kernel[(1, )](flag, out, 0, num_warps=num_warps)
 
     assert out.item() == expected
     if is_cuda():
@@ -2008,6 +2009,7 @@ def test_atomic_poll_timeout(initial_value, expected, device):
         fence_sem = "acq_rel" if torch.cuda.get_device_capability()[0] < 9 else "acquire"
         assert ptx.count(f"fence.{fence_sem}.gpu;") == 1
         assert ptx.count("%globaltimer") == 2
+        assert_no_collectives_in_ptx_loop(ptx)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires CUDA")
@@ -8913,7 +8915,8 @@ def test_thread_regions_poll_acquire(result_width, num_ctas, device, fresh_knobs
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA thread region lowering")
 @pytest.mark.parametrize("abort", [False, True])
-def test_thread_regions_conditional_poll(abort, device, fresh_knobs):
+@pytest.mark.parametrize("num_warps", [1, 4])
+def test_thread_regions_conditional_poll(abort, num_warps, device, fresh_knobs):
     fresh_knobs.compilation.instrumentation_mode = ""
 
     @triton.jit
@@ -8937,7 +8940,7 @@ def test_thread_regions_conditional_poll(abort, device, fresh_knobs):
 
     flags = torch.zeros(2, dtype=torch.int32, device=device)
     out = torch.empty(2, dtype=torch.int32, device=device)
-    compiled = kernel[(2, )](flags, out, abort, num_warps=4)
+    compiled = kernel[(2, )](flags, out, abort, num_warps=num_warps)
     assert out.tolist() == ([0, 1] if abort else [7, 0])
     assert compiled.metadata.shared == 0
     assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])

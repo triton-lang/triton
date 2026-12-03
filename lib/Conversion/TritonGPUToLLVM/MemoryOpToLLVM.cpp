@@ -550,10 +550,15 @@ private:
     rewriter.setInsertionPointToEnd(pollLoopBlock);
     Value loaded = targetInfo.loadRelaxed(
         rewriter, loc, ptr, expected.getType(), threadPred, op.getScope());
-    // Inactive replicas leave the loop without accessing memory. Use select
-    // so their unspecified load result cannot affect the loop condition.
+    bool warpUniform = targetInfo.isCuda() &&
+                       !isa<RankedTensorType>(op.getType()) &&
+                       shouldKeepPollWarpUniform(op);
     Value pollMatched = b.icmp_eq(loaded, expected);
-    pollMatched = b.select(threadPred, pollMatched, b.true_val());
+    if (warpUniform)
+      pollMatched = targetInfo.shuffleIdx(rewriter, loc, pollMatched, 0);
+    else
+      // Inactive replicas leave without using their unspecified load result.
+      pollMatched = b.select(threadPred, pollMatched, b.true_val());
     if (timeout) {
       LLVM::CondBrOp::create(rewriter, loc, pollMatched, pollSuccessBlock,
                              timeoutCheckBlock);
@@ -561,6 +566,9 @@ private:
       rewriter.setInsertionPointToEnd(timeoutCheckBlock);
       Value elapsed = b.sub(targetInfo.getGlobalTimer(rewriter, loc), start);
       Value timedOut = b.icmp_uge(elapsed, timeout);
+      // Lanes can observe different timer values.
+      if (warpUniform)
+        timedOut = targetInfo.shuffleIdx(rewriter, loc, timedOut, 0);
       LLVM::CondBrOp::create(rewriter, loc, timedOut, doneBlock,
                              ValueRange{b.false_val()}, pollLoopBlock,
                              ValueRange{});
