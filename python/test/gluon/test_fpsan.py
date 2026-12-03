@@ -2830,14 +2830,17 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, n, reint
 
 
 @pytest.mark.skipif(not is_blackwell_ultra(), reason="Requires SM103 native FPSan products")
-@pytest.mark.parametrize("k, observe_steps", [(64, True), (128, True), (256, True), (512, True), (256, False)])
-def test_tcgen05_partition_publication(device, fresh_knobs, k, observe_steps):
+@pytest.mark.parametrize("k, reader", [(64, "each"), (128, "each"), (256, "each"), (512, "each"), (256, "final"),
+                                       (256, "relay")])
+def test_tcgen05_partition_publication(device, fresh_knobs, k, reader):
     _require_cuda_backend(device)
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
     M = gl.constexpr(64)
     K = gl.constexpr(k)
     STEPS = gl.constexpr(5)
+    observe_steps = reader != "final"
     OBSERVE = gl.constexpr(observe_steps)
+    RELAY = gl.constexpr(reader == "relay")
 
     @gluon.jit
     def produce(a, acc, ready, ack):
@@ -2848,6 +2851,14 @@ def test_tcgen05_partition_publication(device, fresh_knobs, k, observe_steps):
             mbarrier.wait(ack if OBSERVE else ready, phase=i % 2)
         if not OBSERVE:
             tcgen05_commit(ack)
+
+    # This worker makes an intermediate result observable even when the
+    # default partition never touches the issuer's completion barrier.
+    @gluon.jit
+    def relay(ready, forwarded):
+        for i in range(STEPS):
+            mbarrier.wait(ready, phase=i % 2)
+            mbarrier.arrive(forwarded, count=1)
 
     @gluon.jit
     def consume(out, acc, ready, ack):
@@ -2872,7 +2883,14 @@ def test_tcgen05_partition_publication(device, fresh_knobs, k, observe_steps):
         ack = mbarrier.allocate_mbarrier()
         mbarrier.init(ready, count=1)
         mbarrier.init(ack, count=1)
-        gl.warp_specialize([(consume, (out, acc, ready, ack)), (produce, (a, acc, ready, ack))], [1])
+        if RELAY:
+            forwarded = mbarrier.allocate_mbarrier()
+            mbarrier.init(forwarded, count=1)
+            gl.warp_specialize([(consume, (out, acc, forwarded, ack)), (produce, (a, acc, ready, ack)),
+                                (relay, (ready, forwarded))], [1, 1])
+            mbarrier.invalidate(forwarded)
+        else:
+            gl.warp_specialize([(consume, (out, acc, ready, ack)), (produce, (a, acc, ready, ack))], [1])
         mbarrier.invalidate(ready)
         mbarrier.invalidate(ack)
 
@@ -2890,6 +2908,9 @@ def test_tcgen05_partition_publication(device, fresh_knobs, k, observe_steps):
     out = torch.empty((STEPS.value if observe_steps else 1, M.value, M.value), device=device, dtype=torch.int32)
     compiled = kernel[(1, )](torch.tensor(a, device=device).view(torch.float16), out.view(torch.float32))
     assert "ttng.tc_gen5_mma " in compiled.asm["ttgir"]
+    partition = compiled.asm["ttgir"].split("partition0(", 1)[1]
+    grouped = partition.index("ttng.tmem_alloc") < partition.index("scf.for")
+    assert grouped == (not observe_steps)
     expected = None
     for i in range(STEPS.value):
         expected = _mm_payload_bits(a, a.T, expected, "f16", "f16", "f32")
