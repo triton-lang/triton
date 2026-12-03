@@ -1,5 +1,6 @@
 # ruff: noqa: F821
 import itertools
+import re
 import numpy as np
 import pytest
 import torch
@@ -4298,6 +4299,45 @@ def test_fpsan_grouped_dot(device, fresh_knobs, dtype, load_init, stages):
         assert compiled.asm["ttgir"].count("ttng.tc_gen5_mma ") == 4
         expected = _mm_payload_bits(a[:, :k], b[:, :k].T, initial if load_init else None, dtype, dtype, "f32")
         _assert_payload_equal(raw.view(torch.float32), expected)
+
+
+@pytest.mark.skipif(not is_blackwell_ultra(), reason="SM103 exact scaled products")
+@pytest.mark.parametrize("type_a,type_b", [("e2m1", "e2m1"), ("e4m3", "e5m2"), ("e2m1", "e4m3"), ("e5m2", "e2m1")])
+def test_fpsan_grouped_scaled_dot(device, fresh_knobs, type_a, type_b):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(A, B, SA, SB, Out, K: tl.constexpr, TA: tl.constexpr, TB: tl.constexpr):
+        PA: tl.constexpr = 2 if TA == "e2m1" else 1
+        PB: tl.constexpr = 2 if TB == "e2m1" else 1
+        row = tl.arange(0, 128)
+        offsets = row[:, None] * 128 + row[None, :]
+        acc = tl.load(Out + offsets)
+        for i in range(0, K, 128):
+            ka = i // PA + tl.arange(0, 128 // PA)
+            kb = i // PB + tl.arange(0, 128 // PB)
+            groups = row[:, None] * (K // 32) + i // 32 + tl.arange(0, 4)[None, :]
+            a = tl.load(A + row[:, None] * (K // PA) + ka[None, :])
+            b = tl.load(B + row[None, :] * (K // PB) + kb[:, None])
+            acc = tl.dot_scaled(a, tl.load(SA + groups), TA, b, tl.load(SB + groups), TB, acc)
+        tl.store(Out + offsets, acc)
+
+    rng = np.random.RandomState(379)
+    k = 1152
+    pa, pb = [2 if t == "e2m1" else 1 for t in (type_a, type_b)]
+    a, b, sa, sb = [rng.randint(256, size=(128, cols), dtype=np.uint8) for cols in (k // pa, k // pb, k // 32, k // 32)]
+    initial = rng.randint(-(2**31), 2**31, size=(128, 128), dtype=np.int32)
+    out = torch.tensor(initial, device=device).view(torch.float32)
+    inputs = [torch.tensor(x, device=device) for x in (a, b, sa, sb)]
+    compiled = kernel.warmup(*inputs, out, k, type_a, type_b, grid=(1, ), num_stages=1)
+    ir = compiled.asm["ttgir"]
+    assert ir.count("ttng.tc_gen5_mma ") == 4
+    # Check the loop scope before launching. Invalidating inside the scale
+    # loop with initialization outside can hang on the next iteration.
+    assert re.search(r"^( +)ttng.init_barrier (\S+),.*?^\1ttng.inval_barrier \2 ", ir, re.M | re.S)
+    kernel[(1, )](*inputs, out, k, type_a, type_b, num_stages=1)
+    expected = _mm_scaled_payload_u32(a, b.T, sa, sb, initial, pa, pb, type_a, type_b)
+    _assert_payload_equal(out, expected)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="TCGen5 accumulator promotion")

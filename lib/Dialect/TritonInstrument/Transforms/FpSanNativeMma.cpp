@@ -23,7 +23,8 @@ struct PrivateBarrier {
   ttng::InvalBarrierOp end;
 };
 
-std::optional<PrivateBarrier> matchPrivateBarrier(ttng::TCGen5MMAOp mma) {
+template <typename Op>
+std::optional<PrivateBarrier> matchPrivateBarrier(Op mma) {
   if (!mma.getIsAsync() || mma.getBarriers().size() != 1 ||
       mma.getBarrierPreds().size() != 1 ||
       !matchPattern(mma.getBarrierPreds()[0], m_One()))
@@ -134,13 +135,14 @@ ttg::LocalAllocOp inputStorage(Value input, Block *body) {
   return alloc;
 }
 
-ttg::MemDescType sharedType(RankedTensorType type, ArrayRef<unsigned> order) {
+ttg::MemDescType sharedType(RankedTensorType type, ArrayRef<unsigned> order,
+                            bool mut = false) {
   auto ctx = type.getContext();
   auto cga = ttg::getCGALayout(type.getEncoding());
   auto shared = ttg::NVMMASharedEncodingAttr::get(
       ctx, type.getShape(), order, cga, type.getElementType(), false);
   return ttg::MemDescType::get(type.getShape(), type.getElementType(), shared,
-                               ttg::SharedMemorySpaceAttr::get(ctx), true);
+                               ttg::SharedMemorySpaceAttr::get(ctx), mut);
 }
 
 struct Digits {
@@ -151,7 +153,7 @@ struct Digits {
 Digits prepareDigits(OpBuilder &b, Location loc, Value payload,
                      ArrayRef<unsigned> order) {
   auto type = cast<RankedTensorType>(payload.getType());
-  return {sharedType(type.clone(b.getF16Type()), order),
+  return {sharedType(type.clone(b.getF16Type()), order, true),
           getDigits(b, loc, payload)};
 }
 
@@ -300,7 +302,59 @@ std::optional<Inputs> matchInputs(ttng::TCGen5MMAOp mma, int64_t m, int64_t n) {
   return Inputs{k, wide ? 4u : 1u};
 }
 
-std::optional<Inputs> matchTile(ModuleOp mod, ttng::TCGen5MMAOp mma) {
+bool isPrivateTmemInput(ttng::TMEMAllocOp alloc, Block *body) {
+  return alloc && alloc->getBlock() == body && alloc.getSrc() &&
+         !alloc.getToken() && alloc->hasOneUse() &&
+         !alloc.getResult().getType().getMutableMemory() &&
+         alloc->getDiscardableAttrs().empty();
+}
+
+bool isMXOperand(ttg::MemDescType type, ScaleDotElemType format, int64_t rows,
+                 int64_t k, bool lhs) {
+  int64_t width = format == ScaleDotElemType::E2M1 ? k / 2 : k;
+  SmallVector<int64_t> shape = lhs ? SmallVector<int64_t>{rows, width}
+                                   : SmallVector<int64_t>{width, rows};
+  if (type.getShape() != ArrayRef<int64_t>(shape))
+    return false;
+  Type elem = type.getElementType();
+  switch (format) {
+  case ScaleDotElemType::E2M1:
+    return elem.isInteger(8);
+  case ScaleDotElemType::E4M3:
+    return isa<Float8E4M3FNType>(elem);
+  case ScaleDotElemType::E5M2:
+    return isa<Float8E5M2Type>(elem);
+  default:
+    return false;
+  }
+}
+
+std::optional<Inputs> matchInputs(ttng::TCGen5MMAScaledOp mma, int64_t m,
+                                  int64_t n) {
+  int64_t k = mma.getBlockK();
+  Block *body = mma->getBlock();
+  auto validScale = [&](Value value, int64_t rows) {
+    auto type = cast<ttg::MemDescType>(value.getType());
+    return type.getElementType().isInteger(8) &&
+           type.getShape() == ArrayRef<int64_t>({rows, k / 32}) &&
+           isPrivateTmemInput(value.getDefiningOp<ttng::TMEMAllocOp>(), body);
+  };
+  auto a = mma.getA(), b = mma.getB();
+  if (k < 32 || k > 128 || !llvm::isPowerOf2_64(k) ||
+      !isMXOperand(a.getType(), mma.getAType(), m, k, true) ||
+      !isMXOperand(b.getType(), mma.getBType(), n, k, false) ||
+      !validScale(mma.getAScale(), m) || !validScale(mma.getBScale(), n) ||
+      !(isPrivateInput(a.getDefiningOp<ttg::LocalAllocOp>(), body) ||
+        isPrivateTmemInput(a.getDefiningOp<ttng::TMEMAllocOp>(), body)) ||
+      !isPrivateInput(b.getDefiningOp<ttg::LocalAllocOp>(), body))
+    return {};
+  return Inputs{k, 4};
+}
+
+// Restrict this path to one private, full TMEM tile. Four such products
+// fit in 512 columns. The backend checks peak storage after rewriting.
+template <typename Op> std::optional<Inputs> matchTile(ModuleOp mod, Op mma) {
+
   auto type = mma.getD().getType();
   auto enc = dyn_cast<ttng::TensorMemoryEncodingAttr>(type.getEncoding());
   auto shape = type.getShape();
@@ -407,12 +461,67 @@ SmallVector<Value> issuePrivate(PatternRewriter &rw, ttng::TCGen5MMAOp mma,
                    rhs, more);
 }
 
-} // namespace
+Value selectScale(PatternRewriter &rw, Location loc, Value input, Value group,
+                  bool lhs) {
+  Value raw = input.getDefiningOp<ttng::TMEMAllocOp>().getSrc();
+  auto type = cast<RankedTensorType>(raw.getType());
+  auto shape = type.getShape();
+  unsigned groups = shape[1];
+  auto layout = ttg::BlockedEncodingAttr::get(rw.getContext(), shape,
+                                              {1, groups}, {1, 0}, 4, 32, 1);
+  auto row = RankedTensorType::get({shape[0], 1}, rw.getI8Type(), layout);
+  raw = ttg::ConvertLayoutOp::create(rw, loc, type.cloneWithEncoding(layout),
+                                     raw);
+  Value indices = SplatOp::create(rw, loc, row.clone(rw.getI32Type()), group);
+  Value scale = GatherOp::create(rw, loc, row, raw, indices, 1, true);
+  if (!lhs)
+    scale = TransOp::create(rw, loc, scale, {1, 0});
+  return scale;
+}
 
-SmallVector<Value> tryLowerNativeMma(PatternRewriter &rw, ttng::TCGen5MMAOp mma,
-                                     ttng::TMEMStoreOp init,
-                                     ttng::TMEMLoadOp load) {
-  auto mod = mma->getParentOfType<ModuleOp>();
+SmallVector<Value> issuePrivate(PatternRewriter &rw,
+                                ttng::TCGen5MMAScaledOp mma,
+                                const Products &products, Value more) {
+  Location loc = mma.getLoc();
+
+  Value a = mma.getA();
+  if (auto alloc = a.getDefiningOp<ttng::TMEMAllocOp>()) {
+    auto ty = cast<RankedTensorType>(alloc.getSrc().getType());
+    a = ttg::LocalAllocOp::create(rw, loc, sharedType(ty, {1, 0}),
+                                  alloc.getSrc());
+  }
+  Value zero = i32(rw, loc, 0);
+  auto loop = scf::ForOp::create(
+      rw, loc, zero, i32(rw, loc, mma.getBlockK() / 32), i32(rw, loc, 1));
+  rw.setInsertionPointToStart(loop.getBody());
+  Value group = loop.getInductionVar();
+  Value next =
+      arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::ne, group, zero);
+  more = arith::OrIOp::create(rw, loc, more, next);
+  auto prepare = [&](Value desc, Value scales, bool lhs) {
+    unsigned axis = lhs ? 1 : 0;
+    SmallVector<unsigned> order{axis, 1 - axis}, size(2, 1);
+    size[axis] = 32;
+    SmallVector<int64_t> shape(
+        cast<ttg::MemDescType>(desc.getType()).getShape());
+    shape[axis] = 32;
+    auto layout = ttg::BlockedEncodingAttr::get(rw.getContext(), shape, size,
+                                                order, 4, 32, 1);
+    auto type = RankedTensorType::get(shape, rw.getI16Type(), layout);
+    Value scale = selectScale(rw, loc, scales, group, lhs);
+    Value payload =
+        loadScaledPayload(rw, mma, lhs, desc, zero, group, type, scale);
+    return prepareDigits(rw, loc, payload, order);
+  };
+  auto lhs = prepare(a, mma.getAScale(), true);
+  auto rhs = prepare(mma.getB(), mma.getBScale(), false);
+  return issueLoop(rw, loc, loop, products, lhs, rhs, more);
+}
+
+template <typename Op>
+SmallVector<Value> lowerLoop(PatternRewriter &rw, Op mma,
+                             ttng::TMEMStoreOp init, ttng::TMEMLoadOp load) {
+  auto mod = mma->template getParentOfType<ModuleOp>();
   auto loop = dyn_cast<scf::ForOp>(mma->getParentOp());
   if (!loop || ttg::lookupNumWarps(mma->getParentRegion()) != 4 ||
       mma.getTwoCtas() || mma.getMulticast() ||
@@ -494,6 +603,18 @@ SmallVector<Value> tryLowerNativeMma(PatternRewriter &rw, ttng::TCGen5MMAOp mma,
                                                     groups.getResults().back());
   rw.eraseOp(init);
   return native;
+}
+
+} // namespace
+
+SmallVector<Value> tryLowerNativeMma(PatternRewriter &rw, Operation *op,
+                                     ttng::TMEMStoreOp init,
+                                     ttng::TMEMLoadOp load) {
+  if (auto mma = dyn_cast<ttng::TCGen5MMAOp>(op))
+    return lowerLoop(rw, mma, init, load);
+  if (auto mma = dyn_cast<ttng::TCGen5MMAScaledOp>(op))
+    return lowerLoop(rw, mma, init, load);
+  return {};
 }
 
 } // namespace mlir::triton::instrument
