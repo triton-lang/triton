@@ -626,6 +626,8 @@ def tcgen05_sparse_mma(a, b, acc, sparsity_metadata, *, use_acc=True, pred=True,
                        mbarrier_preds=None, a_type=None, b_type=None, _semantic=None):
     """Emit native 2:4 MMA with logical K=32 for FP16/BF16 or K=64 for FP8.
 
+    Supported on SM100 and SM103 with one CTA and M = blockM = 128.
+    All tensor memory operands must start at row zero.
     A stores half of K. B is dense. For each group of four, store the two selected A values in
     increasing position order. Bits 0–1 and 2–3 of each selector give their respective positions.
     For FP8, supply [128, 2] int32 words in tensor memory, eight selectors per word, low nibble first.
@@ -707,6 +709,8 @@ def tcgen05_sparse_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, spars
                               pred=True, multicast=False, mbarriers=None, mbarrier_preds=None, _semantic=None):
     """Issue an asynchronous Blackwell sparse scaled MMA into an FP32 accumulator.
 
+    Supported on SM100 and SM103 with one CTA and M = blockM = 128.
+    All tensor memory operands must start at row zero.
     A stores half of K and B is dense. Each selector encodes two increasing positions as in
     tcgen05_sparse_mma. For NVFP4 × NVFP4, each position selects a pair of adjacent values
     from a group of eight. Use K=128 and one E4M3 scale per 32 logical K values on both sides.
@@ -714,7 +718,12 @@ def tcgen05_sparse_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, spars
     Supply one E8M0 scale per 32 stored A values and one per 64 dense B values.
     Pass both scale operands in tensor memory.
     For MXFP8 A in tensor memory, use the matching E4M3 or E5M2 element type.
-    Use fp4_padded on the FP4 operand of mixed MX instructions. Pack FP4 along K.
+    Pack NVFP4 and shared-memory MXFP4 along K, two codes per byte. For shared MXFP4,
+    use an NVMMASharedLayout with fp4_padded=True.
+    For MXFP4 A in tensor memory, store each code in bits 5–2 of its own byte (code << 2).
+    Reinterpret the [128, 32] bytes as [128, 16] uint8 with fp4_padded=True. Reinterpret
+    does not convert the data. Tensor memory A must start on a four-column boundary.
+    The accumulator, metadata and scales must each start on a two-column boundary.
     Pass [128, 2] int32 selectors in tensor memory, eight nibbles per word, low nibble first.
     Signal completion with mbarriers or a later tcgen05_commit, as for tcgen05_mma_scaled.
     """

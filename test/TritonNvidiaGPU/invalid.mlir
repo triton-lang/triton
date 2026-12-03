@@ -2656,9 +2656,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !bbf16 = !ttg.memdesc<32x128xbf16, #s16, #ttg.shared_memory>
 !bfp6 = !ttg.memdesc<64x128xi8, #fp6, #ttg.shared_memory>
 !e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
+!large_a = !ttg.memdesc<128x1024xf8E4M3FN, #t, #ttng.tensor_memory>
+!large_b = !ttg.memdesc<2048x32xf8E4M3FN, #s, #ttg.shared_memory>
+!small_d = !ttg.memdesc<128x32xf32, #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1>, #ttng.tensor_memory, mutable>
 !wide_a = !ttg.memdesc<128x64xf8E4M3FN, #s, #ttg.shared_memory>
 !wide_b = !ttg.memdesc<128x128xf8E4M3FN, #s, #ttg.shared_memory>
 module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @oversized_sparse_tmem_a(%a: !large_a, %b: !large_b, %d: !small_d, %e: !e, %pred: i1) {
+    // expected-error @below {{sparse MMA requires A to fit in one packed 128-row TMEM tile}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !large_a, !large_b, !small_d
+    tt.return
+  }
   tt.func @short_sparsity_metadata_subview(%a: !a, %b: !b, %d: !d, %e: !one_word, %pred: i1) {
     // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
     ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !one_word {is_async} : !a, !b, !d

@@ -561,7 +561,8 @@ matchesTMemInstructionLayout(MemDescType type,
 static bool isPackedTMemTile(MemDescType type, bool fp4Padded = false) {
   auto enc = dyn_cast<TensorMemoryEncodingAttr>(type.getEncoding());
 
-  if (!enc || enc.getFp4Padded() != fp4Padded || getNumCTAs(enc) != 1)
+  if (!enc || enc.getFp4Padded() != fp4Padded || getNumCTAs(enc) != 1 ||
+      type.getDimSize(1) > kMaxTMemBlockN)
     return false;
 
   auto packed = TensorMemoryEncodingAttr::get(
@@ -671,7 +672,7 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
     if (isa<TensorMemorySpaceAttr>(aType.getMemorySpace()) &&
         !isPackedTMemTile(aType, padA))
       return op->emitOpError(
-          "sparse MMA requires packed 128-row TMEM storage for A");
+          "sparse MMA requires A to fit in one packed 128-row TMEM tile");
     if (!metaType.getElementType().isInteger(32) ||
         metaType.getShape() != ArrayRef<int64_t>({128, wordsPerRow}) ||
         !isPackedTMemTile(metaType))

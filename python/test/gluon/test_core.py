@@ -9360,13 +9360,17 @@ def test_tcgen05_sparse_mma(a_dtype, b_dtype, acc_dtype, tmem_a, device):
 def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
 
     @gluon.jit
-    def kernel(A, B, E, SA, SB, Out, AF: ttgl.constexpr, BF: ttgl.constexpr):
+    def kernel(A, B, E, SA, SB, Out, AF: ttgl.constexpr, BF: ttgl.constexpr, SHARED_A: ttgl.constexpr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
         nvfp4: ttgl.constexpr = AF == "e2m1" and BF == "e2m1"
-        a = allocate_tensor_memory(A.dtype.element_ty, [128, 32], TensorMemoryLayout([128, 32], 1))
-        a.store(_sparse_mma_load_rows(A, 32, a.get_reg_layout()))
-        if AF == "e2m1" and not nvfp4:
-            a = a.reinterpret(ttgl.uint8, [128, 16], TensorMemoryLayout([128, 16], 1, fp4_padded=True))
+        if SHARED_A:
+            a_layout: ttgl.constexpr = ttgl.NVMMASharedLayout(32, 8, fp4_padded=True)
+            a = ttgl.allocate_shared_memory(ttgl.uint8, [128, 16], a_layout, _sparse_mma_load_rows(A, 16, layout))
+        else:
+            a = allocate_tensor_memory(A.dtype.element_ty, [128, 32], TensorMemoryLayout([128, 32], 1))
+            a.store(_sparse_mma_load_rows(A, 32, a.get_reg_layout()))
+            if AF == "e2m1" and not nvfp4:
+                a = a.reinterpret(ttgl.uint8, [128, 16], TensorMemoryLayout([128, 16], 1, fp4_padded=True))
         pad_b: ttgl.constexpr = BF == "e2m1" and not nvfp4
         bk: ttgl.constexpr = 32 if pad_b else 64
         b_layout: ttgl.constexpr = ttgl.NVMMASharedLayout(64, 8, transposed=True, fp4_padded=pad_b)
@@ -9379,7 +9383,7 @@ def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
         sb = allocate_tensor_memory(SB.dtype.element_ty, [128, cols], TensorMemoryScalesLayout())
         sa.store(_sparse_mma_load_rows(SA, cols, sa.get_reg_layout()))
         sb.store(_sparse_mma_load_rows(SB, cols, sb.get_reg_layout()))
-        d = allocate_tensor_memory(ttgl.float32, [128, 128], TensorMemoryLayout([128, 128], 1))
+        d = allocate_tensor_memory(ttgl.float32, [128, 128], TensorMemoryLayout([128, 64 if SHARED_A else 128], 1))
         bar = ttgl.allocate_shared_memory(ttgl.int64, [1], mbarrier.MBarrierLayout())
         mbarrier.init(bar, count=1)
         blackwell.fence_async_shared()
@@ -9404,7 +9408,9 @@ def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
         return packed, x.float() * 0.5
 
     pairs, words = _sparse_selectors(16, device)
-    a, a_ref = values(a_fmt, k // 2, padded=not nvfp4)
+    # Exercise shared MXFP4 A and two MMA instructions along N in one mixed-format case.
+    shared_a = a_fmt == "e2m1" and b_fmt == "e5m2"
+    a, a_ref = values(a_fmt, k // 2, padded=not nvfp4 and not shared_a)
     b, b_ref = values(b_fmt, k)
     if nvfp4:
         # Each NVFP4 selector chooses two adjacent pairs out of four.
@@ -9415,7 +9421,7 @@ def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
         sa, sb = [torch.randint(125, 130, (128, 1), device=device, dtype=torch.uint8) for _ in range(2)]
         a_scale, b_scale = [torch.exp2(s.float() - 127) for s in (sa, sb)]
     out = torch.empty((128, 128), device=device)
-    kernel[(1, )](a, b, words, sa, sb, out, a_fmt, b_fmt)
+    kernel[(1, )](a, b, words, sa, sb, out, a_fmt, b_fmt, shared_a)
     if is_compile_warmup():
         return
     dense = torch.zeros((128, 16, k // 16), device=device).scatter_(2, pairs, a_ref.reshape(pairs.shape))
@@ -9425,7 +9431,7 @@ def test_tcgen05_sparse_mma_scaled(a_fmt, b_fmt, device):
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
                     reason="requires sparse MMA on SM100 or SM103")
-@pytest.mark.parametrize("operand,alignment", [("A", 4), ("sparsity metadata", 2)])
+@pytest.mark.parametrize("operand,alignment", [("A", 4), ("accumulator", 2), ("sparsity metadata", 2)])
 def test_tcgen05_sparse_mma_misaligned_subview(operand, alignment, capfd):
 
     @gluon.jit
