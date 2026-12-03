@@ -37,11 +37,54 @@ using mlir::triton::gpu::ElementwiseOpConversionBase;
 using mlir::triton::gpu::MultipleOperandsRange;
 using triton::amdgpu::TargetFeatures;
 
+namespace {
+
+//===----------------------------------------------------------------------===//
+// Conversion rules
+//===----------------------------------------------------------------------===//
+
+// Target feature that gates a rule. Rules are selected only through these
+// features, never through the ISA family, so supporting a new architecture
+// only requires describing its features in TargetFeatures.
+using FpCvtFeature = bool (TargetFeatures::*)() const;
+
+// Rounding modes accepted by a rule.
+enum class CvtRounding {
+  RTNE,
+  RTZ,
+  // Any rounding mode; used by exact conversions.
+  Any,
+};
+
+// Converts a fixed number of values, given by the numElements of the rule that
+// uses it.
+using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
+                                       const SmallVector<Value> &);
+
+// One way of lowering a (src, dst, rounding) conversion. The rules themselves
+// are listed in getFpCvtRules, after the conversion routines they use.
+struct FpCvtRule {
+  TypeID srcTy;
+  TypeID dstTy;
+  CvtRounding rounding;
+  // Target feature this rule requires, or nullptr if it requires none and is
+  // therefore available on every target.
+  FpCvtFeature feature;
+  // Number of values converted by one call of `convert`.
+  size_t numElements;
+  // Only use the rule if a thread holds at least `numElements` contiguous
+  // values. Rules are always correct with fewer values, since missing inputs
+  // are padded with undef and their outputs dropped. Set this only for rules
+  // that are profitable just when fully filled and are followed by a cheaper
+  // rule for fewer values.
+  bool needsContiguousElements;
+  CvtImpl convert;
+};
+
 //===----------------------------------------------------------------------===//
 // Common utilities
 //===----------------------------------------------------------------------===//
 
-namespace {
 template <typename FPType> struct FPTypeInfo {
   FPTypeInfo(Location loc, ConversionPatternRewriter &rewriter)
       : loc(loc), rewriter(rewriter), b(loc, rewriter) {}
@@ -203,9 +246,8 @@ template <typename FPType> struct FPTypeInfo {
   ConversionPatternRewriter &rewriter;
   TritonLLVMOpBuilder b;
 };
-} // namespace
 
-static Value checkIsNan(TritonLLVMOpBuilder &builder, Value v) {
+Value checkIsNan(TritonLLVMOpBuilder &builder, Value v) {
   Location loc = builder.loc;
   OpBuilder &rewriter = *builder.builder;
 
@@ -214,26 +256,22 @@ static Value checkIsNan(TritonLLVMOpBuilder &builder, Value v) {
   return LLVM::IsFPClass::create(rewriter, loc, i1_ty, v, controlBits);
 }
 
-// Fp16 -> Fp32
-static Value Fp16ToFp32OneValue(Location loc,
-                                ConversionPatternRewriter &rewriter,
-                                const Value &v) {
+Value Fp16ToFp32OneValue(Location loc, ConversionPatternRewriter &rewriter,
+                         const Value &v) {
 
   TritonLLVMOpBuilder b(loc, rewriter);
   return b.fpext(f32_ty, v);
 }
 
-static Value Fp32ToFp16rtneOneValue(Location loc, RewriterBase &rewriter,
-                                    const Value &v) {
+Value Fp32ToFp16rtneOneValue(Location loc, RewriterBase &rewriter,
+                             const Value &v) {
   return LLVM::FPTruncOp::create(rewriter, loc, f16_ty, v);
 }
 
-// Fp16/Bf16 -> Fp32
 template <typename SrcFPType>
   requires llvm::is_one_of<SrcFPType, Float16Type, BFloat16Type>::value
-static SmallVector<Value> extToFp32(Location loc,
-                                    ConversionPatternRewriter &rewriter,
-                                    const SmallVector<Value> &v) {
+SmallVector<Value> extToFp32(Location loc, ConversionPatternRewriter &rewriter,
+                             const SmallVector<Value> &v) {
   SmallVector<Value> result;
   for (Value x : v) {
     if constexpr (std::is_same_v<SrcFPType, Float16Type>)
@@ -244,11 +282,6 @@ static SmallVector<Value> extToFp32(Location loc,
   return result;
 }
 
-// Converts a fixed number of values, given by the numElements of the rule that
-// uses it (see FpCvtRule).
-using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
-                                       const SmallVector<Value> &);
-
 //===----------------------------------------------------------------------===//
 // Fp8 upcasts: hardware
 //===----------------------------------------------------------------------===//
@@ -257,9 +290,9 @@ using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
 // v_cvt_scale_pk8_* (unit scale). Currently used on CDNA5 targets that support
 // it (see TargetFeatures::supportsCvtPkScalePk8Upcast).
 template <typename ConvertOp>
-static SmallVector<Value>
-scalePk8UpcastFromFp8(Location loc, ConversionPatternRewriter &rewriter,
-                      const SmallVector<Value> &v) {
+SmallVector<Value> scalePk8UpcastFromFp8(Location loc,
+                                         ConversionPatternRewriter &rewriter,
+                                         const SmallVector<Value> &v) {
   assert(v.size() == 8);
   const size_t inSize = v.size();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -317,9 +350,9 @@ scalePk8UpcastFromFp8(Location loc, ConversionPatternRewriter &rewriter,
 // v_cvt_scalef32_pk_* (two values per instruction, unit scale). Currently used
 // on CDNA4 (see TargetFeatures::supportsCvtPkScalePk2).
 template <typename ConvertOp>
-static SmallVector<Value>
-scalePk4UpcastFromFp8(Location loc, ConversionPatternRewriter &rewriter,
-                      const SmallVector<Value> &v) {
+SmallVector<Value> scalePk4UpcastFromFp8(Location loc,
+                                         ConversionPatternRewriter &rewriter,
+                                         const SmallVector<Value> &v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x4VecTy = vec_ty(i8_ty, 4);
@@ -361,9 +394,9 @@ scalePk4UpcastFromFp8(Location loc, ConversionPatternRewriter &rewriter,
 // (v_cvt_pk_f32_{fp8,bf8}). The target decides the fp8 format; currently used
 // only for FNUZ formats on CDNA3 (see TargetFeatures::supportsCvtFp8Fnuz).
 template <typename ConvertOp>
-static SmallVector<Value> Pk4F8ToFp32(Location loc,
-                                      ConversionPatternRewriter &rewriter,
-                                      const SmallVector<Value> &v) {
+SmallVector<Value> Pk4F8ToFp32(Location loc,
+                               ConversionPatternRewriter &rewriter,
+                               const SmallVector<Value> &v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x4VecTy = vec_ty(i8_ty, 4);
@@ -398,9 +431,8 @@ static SmallVector<Value> Pk4F8ToFp32(Location loc,
 // Bf8; currently used for OCP formats on RDNA4 (see
 // TargetFeatures::supportsCvtFp8Ocp).
 template <typename ConvertOp>
-static SmallVector<Value> F8x4ToFp32(Location loc,
-                                     ConversionPatternRewriter &rewriter,
-                                     const SmallVector<Value> &v) {
+SmallVector<Value> F8x4ToFp32(Location loc, ConversionPatternRewriter &rewriter,
+                              const SmallVector<Value> &v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x4VecTy = vec_ty(i8_ty, 4);
@@ -415,43 +447,41 @@ static SmallVector<Value> F8x4ToFp32(Location loc,
   return ret;
 }
 
-// Fp8/Bf8 -> Fp32 via the unscaled cvt. FNUZ formats use the packed form, OCP
-// formats one byte per instruction (see TargetFeatures::supportsCvtFp8Ocp).
-// The packed v_cvt_pk_f32_{fp8,bf8} is avoided for OCP formats because LLVM
-// currently selects its word-0 form as a fake16 VOP1 that the true16 assembler
-// rejects for VGPR sources.
+// FNUZ formats use the packed unscaled cvt, OCP formats one byte per
+// instruction (see TargetFeatures::supportsCvtFp8Ocp). The packed
+// v_cvt_pk_f32_{fp8,bf8} is avoided for OCP formats because LLVM currently
+// selects its word-0 form as a fake16 VOP1 that the true16 assembler rejects
+// for VGPR sources.
 template <typename SrcFPType>
-static SmallVector<Value> unscaledFp8ToFp32(Location loc,
-                                            ConversionPatternRewriter &rewriter,
-                                            const SmallVector<Value> &v) {
+  requires llvm::is_one_of<SrcFPType, Float8E4M3FNUZType, Float8E5M2FNUZType,
+                           Float8E4M3FNType, Float8E5M2Type>::value
+SmallVector<Value> unscaledFp8ToFp32(Location loc,
+                                     ConversionPatternRewriter &rewriter,
+                                     const SmallVector<Value> &v) {
   if constexpr (std::is_same_v<SrcFPType, Float8E4M3FNUZType>)
     return Pk4F8ToFp32<ROCDL::CvtPkF32Fp8Op>(loc, rewriter, v);
   else if constexpr (std::is_same_v<SrcFPType, Float8E5M2FNUZType>)
     return Pk4F8ToFp32<ROCDL::CvtPkF32Bf8Op>(loc, rewriter, v);
   else if constexpr (std::is_same_v<SrcFPType, Float8E4M3FNType>)
     return F8x4ToFp32<ROCDL::CvtF32Fp8Op>(loc, rewriter, v);
-  else {
-    static_assert(std::is_same_v<SrcFPType, Float8E5M2Type>);
+  else
     return F8x4ToFp32<ROCDL::CvtF32Bf8Op>(loc, rewriter, v);
-  }
 }
 
-// Fp8/Bf8 -> Fp16 via the unscaled cvt
 template <typename SrcFPType>
-static SmallVector<Value> unscaledFp8ToFp16(Location loc,
-                                            ConversionPatternRewriter &rewriter,
-                                            const SmallVector<Value> &v) {
+SmallVector<Value> unscaledFp8ToFp16(Location loc,
+                                     ConversionPatternRewriter &rewriter,
+                                     const SmallVector<Value> &v) {
   SmallVector<Value> ret = unscaledFp8ToFp32<SrcFPType>(loc, rewriter, v);
   for (Value &x : ret)
     x = Fp32ToFp16rtneOneValue(loc, rewriter, x);
   return ret;
 }
 
-// Fp8/Bf8 -> Bf16 via the unscaled cvt
 template <typename SrcFPType>
-static SmallVector<Value> unscaledFp8ToBf16(Location loc,
-                                            ConversionPatternRewriter &rewriter,
-                                            const SmallVector<Value> &v) {
+SmallVector<Value> unscaledFp8ToBf16(Location loc,
+                                     ConversionPatternRewriter &rewriter,
+                                     const SmallVector<Value> &v) {
   SmallVector<Value> ret = unscaledFp8ToFp32<SrcFPType>(loc, rewriter, v);
   for (Value &x : ret)
     x = AMD::convertFp32ToBf16(loc, rewriter, x, RoundingMode::RTZ);
@@ -462,9 +492,8 @@ static SmallVector<Value> unscaledFp8ToBf16(Location loc,
 // Fp8 upcasts: software
 //===----------------------------------------------------------------------===//
 
-static Value Fp8E4M3fnuzToFp16OneValue(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       Value v) {
+Value Fp8E4M3fnuzToFp16OneValue(Location loc,
+                                ConversionPatternRewriter &rewriter, Value v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x2VecTy = vec_ty(i8_ty, 2);
   Value a = b.undef(fp8x2VecTy);
@@ -513,9 +542,9 @@ static Value Fp8E4M3fnuzToFp16OneValue(Location loc,
   return a;
 }
 
-static SmallVector<Value>
-Fp8E4M3fnuzToFp16SW(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+SmallVector<Value> Fp8E4M3fnuzToFp16SW(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
   assert(v.size() == 4);
   SmallVector<Value> result(4);
   for (size_t i = 0; i < 4; i++)
@@ -523,10 +552,9 @@ Fp8E4M3fnuzToFp16SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-// OCP Fp8 -> Fp16
-static SmallVector<Value> Fp8E4M3fnToFp16SW(Location loc,
-                                            ConversionPatternRewriter &rewriter,
-                                            const SmallVector<Value> &v) {
+SmallVector<Value> Fp8E4M3fnToFp16SW(Location loc,
+                                     ConversionPatternRewriter &rewriter,
+                                     const SmallVector<Value> &v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x4VecTy = vec_ty(i8_ty, 4);
@@ -576,9 +604,8 @@ static SmallVector<Value> Fp8E4M3fnToFp16SW(Location loc,
   return results;
 }
 
-static Value Fp8E5M2fnuzToFp16OneValue(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       Value v) {
+Value Fp8E5M2fnuzToFp16OneValue(Location loc,
+                                ConversionPatternRewriter &rewriter, Value v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x2VecTy = vec_ty(i8_ty, 2);
   Value a = b.undef(fp8x2VecTy);
@@ -615,9 +642,9 @@ static Value Fp8E5M2fnuzToFp16OneValue(Location loc,
   return b.bitcast(o, f16_ty);
 }
 
-static SmallVector<Value>
-Fp8E5M2fnuzToFp16SW(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+SmallVector<Value> Fp8E5M2fnuzToFp16SW(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
   assert(v.size() == 4);
   SmallVector<Value> result(4);
   for (size_t i = 0; i < 4; i++)
@@ -625,10 +652,9 @@ Fp8E5M2fnuzToFp16SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-// OCP Bf8 -> Fp16
-static SmallVector<Value> Fp8E5M2ToFp16SW(Location loc,
-                                          ConversionPatternRewriter &rewriter,
-                                          const SmallVector<Value> &v) {
+SmallVector<Value> Fp8E5M2ToFp16SW(Location loc,
+                                   ConversionPatternRewriter &rewriter,
+                                   const SmallVector<Value> &v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x4VecTy = vec_ty(i8_ty, 4);
   Value a0 = b.undef(fp8x4VecTy);
@@ -654,12 +680,11 @@ static SmallVector<Value> Fp8E5M2ToFp16SW(Location loc,
           b.extract_element(f16_ty, fp16x2Vec1, b.i32_val(1))};
 }
 
-// OCP Bf8/Fp8 -> Bf16
 template <typename SrcFPType>
   requires llvm::is_one_of<SrcFPType, Float8E4M3FNType, Float8E5M2Type>::value
-static SmallVector<Value> OcpF8ToBf16SW(Location loc,
-                                        ConversionPatternRewriter &rewriter,
-                                        const SmallVector<Value> &v) {
+SmallVector<Value> OcpF8ToBf16SW(Location loc,
+                                 ConversionPatternRewriter &rewriter,
+                                 const SmallVector<Value> &v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x4VecTy = vec_ty(i8_ty, 4);
   Value a0 = b.undef(fp8x4VecTy);
@@ -729,9 +754,9 @@ static SmallVector<Value> OcpF8ToBf16SW(Location loc,
           b.extract_element(bf16_ty, out1, b.i32_val(1))};
 }
 
-static SmallVector<Value>
-Fp8E4M3fnuzToBf16SW(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+SmallVector<Value> Fp8E4M3fnuzToBf16SW(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x4VecTy = vec_ty(i8_ty, 4);
   // Create a packed representation of both fp8 values:
@@ -787,9 +812,9 @@ Fp8E4M3fnuzToBf16SW(Location loc, ConversionPatternRewriter &rewriter,
   return {b.select(isNan0, bf16Nan, r0), b.select(isNan1, bf16Nan, r1)};
 }
 
-static SmallVector<Value>
-Fp8E5M2fnuzToBf16SW(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+SmallVector<Value> Fp8E5M2fnuzToBf16SW(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
   assert(v.size() == 4);
   SmallVector<Value> fp16Vec = Fp8E5M2fnuzToFp16SW(loc, rewriter, v);
   SmallVector<Value> result(4);
@@ -800,11 +825,10 @@ Fp8E5M2fnuzToBf16SW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-// Fp8/Bf8 -> Fp32 through a software Fp8/Bf8 -> Fp16 conversion
 template <CvtImpl ToFp16>
-static SmallVector<Value> fp8ToFp32ViaFp16(Location loc,
-                                           ConversionPatternRewriter &rewriter,
-                                           const SmallVector<Value> &v) {
+SmallVector<Value> fp8ToFp32ViaFp16(Location loc,
+                                    ConversionPatternRewriter &rewriter,
+                                    const SmallVector<Value> &v) {
   SmallVector<Value> result = ToFp16(loc, rewriter, v);
   for (Value &x : result)
     x = Fp16ToFp32OneValue(loc, rewriter, x);
@@ -815,12 +839,11 @@ static SmallVector<Value> fp8ToFp32ViaFp16(Location loc,
 // Fp32 -> Fp16/Bf16 downcasts
 //===----------------------------------------------------------------------===//
 
-// Fp32 -> Fp16/Bf16 (RTNE). Two values are converted with a <2 x f32> fptrunc,
-// which CDNA4 and later lower to the packed v_cvt_pk_[b]f16_f32; one value with
-// a scalar fptrunc.
-static SmallVector<Value>
-convertFp32ToFp16rtne(Location loc, ConversionPatternRewriter &rewriter,
-                      ArrayRef<Value> v, Type outElemTy) {
+// Two values are converted with a <2 x f32> fptrunc, which CDNA4 and later
+// lower to the packed v_cvt_pk_[b]f16_f32; one value with a scalar fptrunc.
+SmallVector<Value> convertFp32ToFp16rtne(Location loc,
+                                         ConversionPatternRewriter &rewriter,
+                                         ArrayRef<Value> v, Type outElemTy) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   if (v.size() == 1)
     return {b.fptrunc(outElemTy, v.front())};
@@ -840,30 +863,26 @@ convertFp32ToFp16rtne(Location loc, ConversionPatternRewriter &rewriter,
   return ret;
 }
 
-// Fp32 -> Fp16 (RTNE), one value at a time
-static SmallVector<Value> Fp32ToFp16rtne(Location loc,
-                                         ConversionPatternRewriter &rewriter,
-                                         const SmallVector<Value> &v) {
+SmallVector<Value> Fp32ToFp16rtne(Location loc,
+                                  ConversionPatternRewriter &rewriter,
+                                  const SmallVector<Value> &v) {
   SmallVector<Value> result;
   for (Value x : v)
     result.push_back(Fp32ToFp16rtneOneValue(loc, rewriter, x));
   return result;
 }
 
-// Fp32 -> Fp16/Bf16 (RTNE) with the packed v_cvt_pk_[b]f16_f32 (see
-// convertFp32ToFp16rtne)
 template <typename DstFPType>
-static SmallVector<Value>
-Fp32ToFp16Bf16rtnePacked(Location loc, ConversionPatternRewriter &rewriter,
-                         const SmallVector<Value> &v) {
+SmallVector<Value> Fp32ToFp16Bf16rtnePacked(Location loc,
+                                            ConversionPatternRewriter &rewriter,
+                                            const SmallVector<Value> &v) {
   Type dstTy = DstFPType::get(rewriter.getContext());
   return convertFp32ToFp16rtne(loc, rewriter, v, dstTy);
 }
 
-// Fp32 -> Fp16 (RTZ)
-static SmallVector<Value> Fp32ToFp16rtz(Location loc,
-                                        ConversionPatternRewriter &rewriter,
-                                        const SmallVector<Value> &v) {
+SmallVector<Value> Fp32ToFp16rtz(Location loc,
+                                 ConversionPatternRewriter &rewriter,
+                                 const SmallVector<Value> &v) {
   assert(v.size() == 2);
 
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -879,19 +898,18 @@ static SmallVector<Value> Fp32ToFp16rtz(Location loc,
   return ret;
 }
 
-// Fp32 -> Bf16, one value
 template <RoundingMode rounding>
-static SmallVector<Value>
-Fp32ToBf16OneValue(Location loc, ConversionPatternRewriter &rewriter,
-                   const SmallVector<Value> &v) {
+SmallVector<Value> Fp32ToBf16OneValue(Location loc,
+                                      ConversionPatternRewriter &rewriter,
+                                      const SmallVector<Value> &v) {
   assert(v.size() == 1);
   return {AMD::convertFp32ToBf16(loc, rewriter, v[0], rounding)};
 }
 
-// Fp32 -> Bf16 (RTZ), packing two results with v_perm_b32
-static SmallVector<Value>
-Fp32ToBf16rtzPacked(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+// Packs the two results with v_perm_b32.
+SmallVector<Value> Fp32ToBf16rtzPacked(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value f0 = b.bitcast(v[0], i32_ty);
   Value f1 = b.bitcast(v[1], i32_ty);
@@ -913,9 +931,9 @@ Fp32ToBf16rtzPacked(Location loc, ConversionPatternRewriter &rewriter,
 // v_cvt_scalef32_pk8_* (unit scale). Currently used on CDNA5 (see
 // TargetFeatures::supportsCvtPkScalePk8).
 template <typename ConvertOp>
-static SmallVector<Value>
-scalePk8DowncastToFp8(Location loc, ConversionPatternRewriter &rewriter,
-                      const SmallVector<Value> &v) {
+SmallVector<Value> scalePk8DowncastToFp8(Location loc,
+                                         ConversionPatternRewriter &rewriter,
+                                         const SmallVector<Value> &v) {
   const size_t inSize = 8;
   assert(v.size() == inSize);
 
@@ -973,9 +991,9 @@ scalePk8DowncastToFp8(Location loc, ConversionPatternRewriter &rewriter,
 // v_cvt_scalef32_pk_* (two values per instruction, unit scale). Currently used
 // on CDNA4 (see TargetFeatures::supportsCvtPkScalePk2).
 template <typename ConvertOp>
-static SmallVector<Value>
-scalePk4DowncastToFp8(Location loc, ConversionPatternRewriter &rewriter,
-                      const SmallVector<Value> &v) {
+SmallVector<Value> scalePk4DowncastToFp8(Location loc,
+                                         ConversionPatternRewriter &rewriter,
+                                         const SmallVector<Value> &v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
@@ -1023,9 +1041,9 @@ scalePk4DowncastToFp8(Location loc, ConversionPatternRewriter &rewriter,
 // decides the format: FNUZ on CDNA3, OCP on RDNA4 (see
 // TargetFeatures::supportsCvtFp8Fnuz and TargetFeatures::supportsCvtFp8Ocp).
 template <typename ConvertOp>
-static SmallVector<Value> Pk4Fp32ToF8(Location loc,
-                                      ConversionPatternRewriter &rewriter,
-                                      bool saturateInf, SmallVector<Value> v) {
+SmallVector<Value> Pk4Fp32ToF8(Location loc,
+                               ConversionPatternRewriter &rewriter,
+                               bool saturateInf, SmallVector<Value> v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
@@ -1063,11 +1081,10 @@ static SmallVector<Value> Pk4Fp32ToF8(Location loc,
   return ret;
 }
 
-// Fp32 -> Fp8/Bf8 via the unscaled cvt
 template <typename DstFPType>
-static SmallVector<Value> unscaledFp32ToFp8(Location loc,
-                                            ConversionPatternRewriter &rewriter,
-                                            const SmallVector<Value> &v) {
+SmallVector<Value> unscaledFp32ToFp8(Location loc,
+                                     ConversionPatternRewriter &rewriter,
+                                     const SmallVector<Value> &v) {
   using ConvertOp = std::conditional_t<
       llvm::is_one_of<DstFPType, Float8E4M3FNType, Float8E4M3FNUZType>::value,
       ROCDL::CvtPkFp8F32Op, ROCDL::CvtPkBf8F32Op>;
@@ -1076,11 +1093,10 @@ static SmallVector<Value> unscaledFp32ToFp8(Location loc,
   return Pk4Fp32ToF8<ConvertOp>(loc, rewriter, /*saturateInf=*/isOcp, v);
 }
 
-// Fp16/Bf16 -> Fp8/Bf8 via the unscaled cvt
 template <typename SrcFPType, typename DstFPType>
-static SmallVector<Value>
-unscaledToFp8ViaFp32(Location loc, ConversionPatternRewriter &rewriter,
-                     const SmallVector<Value> &v) {
+SmallVector<Value> unscaledToFp8ViaFp32(Location loc,
+                                        ConversionPatternRewriter &rewriter,
+                                        const SmallVector<Value> &v) {
   assert(v.size() == 4);
   return unscaledFp32ToFp8<DstFPType>(loc, rewriter,
                                       extToFp32<SrcFPType>(loc, rewriter, v));
@@ -1103,9 +1119,8 @@ template <typename SrcFPType, typename DstFPType>
                            BFloat16Type>::value &&
            llvm::is_one_of<DstFPType, Float8E4M3FNType, Float8E4M3FNUZType,
                            Float8E5M2FNUZType>::value
-static Value downcastToFp8rtneOneValue(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       Value v) {
+Value downcastToFp8rtneOneValue(Location loc,
+                                ConversionPatternRewriter &rewriter, Value v) {
   constexpr bool isFp8UZ =
       llvm::is_one_of<DstFPType, Float8E4M3FNUZType, Float8E5M2FNUZType>::value;
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -1256,11 +1271,10 @@ static Value downcastToFp8rtneOneValue(Location loc,
   return vFp8;
 }
 
-// Fp32/Fp16/Bf16 -> OCP Fp8 or FNUZ Fp8/Bf8 (RTNE), one value at a time
 template <typename SrcFPType, typename DstFPType>
-static SmallVector<Value> swDowncastToFp8(Location loc,
-                                          ConversionPatternRewriter &rewriter,
-                                          const SmallVector<Value> &v) {
+SmallVector<Value> swDowncastToFp8(Location loc,
+                                   ConversionPatternRewriter &rewriter,
+                                   const SmallVector<Value> &v) {
   SmallVector<Value> result;
   for (Value x : v)
     result.push_back(
@@ -1268,19 +1282,17 @@ static SmallVector<Value> swDowncastToFp8(Location loc,
   return result;
 }
 
-// Fp16 -> FNUZ Bf8 (RTNE)
-static SmallVector<Value>
-Fp16ToFp8E5M2fnuzSW(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+SmallVector<Value> Fp16ToFp8E5M2fnuzSW(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
   assert(v.size() == 2);
   return swDowncastToFp8<Float32Type, Float8E5M2FNUZType>(
       loc, rewriter, extToFp32<Float16Type>(loc, rewriter, v));
 }
 
-// Fp16 -> OCP Bf8 (RTNE)
-static SmallVector<Value>
-Fp16ToFp8E5M2rtneSW(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+SmallVector<Value> Fp16ToFp8E5M2rtneSW(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
 
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -1323,10 +1335,9 @@ Fp16ToFp8E5M2rtneSW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-// Bf16 -> OCP Bf8 (RTNE)
-static SmallVector<Value> Bf16ToFp8E5M2SW(Location loc,
-                                          ConversionPatternRewriter &rewriter,
-                                          const SmallVector<Value> &v) {
+SmallVector<Value> Bf16ToFp8E5M2SW(Location loc,
+                                   ConversionPatternRewriter &rewriter,
+                                   const SmallVector<Value> &v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
@@ -1400,10 +1411,9 @@ static SmallVector<Value> Bf16ToFp8E5M2SW(Location loc,
   return result;
 }
 
-// Fp32 -> OCP Bf8 (RTNE)
-static SmallVector<Value>
-Fp32ToFp8E5M2rtneSW(Location loc, ConversionPatternRewriter &rewriter,
-                    const SmallVector<Value> &v) {
+SmallVector<Value> Fp32ToFp8E5M2rtneSW(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       const SmallVector<Value> &v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
@@ -1478,10 +1488,9 @@ Fp32ToFp8E5M2rtneSW(Location loc, ConversionPatternRewriter &rewriter,
   return result;
 }
 
-// Fp16 -> OCP Bf8 (RTZ)
-static SmallVector<Value> Fp16ToFp8E5M2rtz(Location loc,
-                                           ConversionPatternRewriter &rewriter,
-                                           const SmallVector<Value> &v) {
+SmallVector<Value> Fp16ToFp8E5M2rtz(Location loc,
+                                    ConversionPatternRewriter &rewriter,
+                                    const SmallVector<Value> &v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp16x2VecTy = vec_ty(f16_ty, 2);
   Value fp16x2Vec0 = b.undef(fp16x2VecTy);
@@ -1504,10 +1513,9 @@ static SmallVector<Value> Fp16ToFp8E5M2rtz(Location loc,
           b.extract_element(i8_ty, a1, b.i32_val(3))};
 }
 
-// Fp32 -> OCP Bf8 (RTZ), through Fp16 (RTZ)
-static SmallVector<Value> Fp32ToFp8E5M2rtz(Location loc,
-                                           ConversionPatternRewriter &rewriter,
-                                           const SmallVector<Value> &v) {
+SmallVector<Value> Fp32ToFp8E5M2rtz(Location loc,
+                                    ConversionPatternRewriter &rewriter,
+                                    const SmallVector<Value> &v) {
   assert(v.size() == 4);
   SmallVector<Value> lo = Fp32ToFp16rtz(loc, rewriter, {v[0], v[1]});
   SmallVector<Value> hi = Fp32ToFp16rtz(loc, rewriter, {v[2], v[3]});
@@ -1515,45 +1523,11 @@ static SmallVector<Value> Fp32ToFp8E5M2rtz(Location loc,
 }
 
 //===----------------------------------------------------------------------===//
-// Conversion rules
+// Conversion rule table
 //===----------------------------------------------------------------------===//
 
-namespace {
-// Target feature that gates a rule. Rules are selected only through these
-// features, never through the ISA family, so supporting a new architecture
-// only requires describing its features in TargetFeatures.
-using FpCvtFeature = bool (TargetFeatures::*)() const;
-
-// Rounding modes accepted by a rule.
-enum class CvtRounding {
-  RTNE,
-  RTZ,
-  // Any rounding mode; used by exact conversions.
-  Any,
-};
-
-// One way of lowering a (src, dst, rounding) conversion.
-struct FpCvtRule {
-  TypeID srcTy;
-  TypeID dstTy;
-  CvtRounding rounding;
-  // Target feature this rule requires, or nullptr if it requires none and is
-  // therefore available on every target.
-  FpCvtFeature feature;
-  // Number of values converted by one call of `convert`.
-  size_t numElements;
-  // Only use the rule if a thread holds at least `numElements` contiguous
-  // values. Rules are always correct with fewer values, since missing inputs
-  // are padded with undef and their outputs dropped. Set this only for rules
-  // that are profitable just when fully filled and are followed by a cheaper
-  // rule for fewer values.
-  bool needsContiguousElements;
-  CvtImpl convert;
-};
-} // namespace
-
-static bool acceptsRounding(CvtRounding accepted,
-                            std::optional<RoundingMode> rounding) {
+bool acceptsRounding(CvtRounding accepted,
+                     std::optional<RoundingMode> rounding) {
   switch (accepted) {
   case CvtRounding::RTNE:
     return rounding == RoundingMode::RTNE;
@@ -1569,7 +1543,7 @@ static bool acceptsRounding(CvtRounding accepted,
 // so the conversion never rounds. Unlike APFloat::isRepresentableBy, this
 // accounts for source normals that land in the destination's subnormal range
 // (e.g. f8E5M2FNUZ -> f16).
-[[maybe_unused]] static bool isExactConversion(Type srcTy, Type dstTy) {
+bool isExactConversion(Type srcTy, Type dstTy) {
   const llvm::fltSemantics &src = cast<FloatType>(srcTy).getFloatSemantics();
   const llvm::fltSemantics &dst = cast<FloatType>(dstTy).getFloatSemantics();
   // Exponent of the smallest subnormal.
@@ -1585,9 +1559,8 @@ static bool acceptsRounding(CvtRounding accepted,
 }
 
 template <typename SrcFPType, typename DstFPType>
-static FpCvtRule rule(CvtRounding rounding, FpCvtFeature feature,
-                      size_t numElements, CvtImpl convert,
-                      bool needsContiguousElements = false) {
+FpCvtRule rule(CvtRounding rounding, FpCvtFeature feature, size_t numElements,
+               CvtImpl convert, bool needsContiguousElements = false) {
   return {TypeID::get<SrcFPType>(),
           TypeID::get<DstFPType>(),
           rounding,
@@ -1597,11 +1570,7 @@ static FpCvtRule rule(CvtRounding rounding, FpCvtFeature feature,
           convert};
 }
 
-// All supported conversions. For a given (src, dst, rounding) the first rule
-// whose feature is available on the target is used, so rules are listed from
-// most to least preferred and every conversion ends with a rule that is always
-// available.
-static const SmallVector<FpCvtRule> &getFpCvtRules() {
+const SmallVector<FpCvtRule> &getFpCvtRules() {
   using F32 = Float32Type;
   using F16 = Float16Type;
   using BF16 = BFloat16Type;
@@ -1624,6 +1593,10 @@ static const SmallVector<FpCvtRule> &getFpCvtRules() {
   constexpr FpCvtFeature PkFp32ToFp16 =
       &TargetFeatures::supportsCvtPkFp32ToFp16Bf16;
 
+  // The order of the rules matters: for a given (src, dst, rounding) the first
+  // rule whose feature is available on the target is used (see selectRule).
+  // Rules are therefore listed from most to least preferred, and every
+  // conversion ends with a rule that is always available.
   static const SmallVector<FpCvtRule> rules = {
       // Fp8 -> Fp16
       rule<Fp8Fnuz, F16>(Exact, FnuzHW, 4, unscaledFp8ToFp16<Fp8Fnuz>),
@@ -1757,7 +1730,6 @@ static const SmallVector<FpCvtRule> &getFpCvtRules() {
 // FpToFpOp lowering
 //===----------------------------------------------------------------------===//
 
-namespace {
 struct FpToFpOpConversion
     : public ElementwiseOpConversionBase<triton::FpToFpOp, FpToFpOpConversion> {
   explicit FpToFpOpConversion(LLVMTypeConverter &typeConverter,
@@ -1888,6 +1860,7 @@ struct FpToFpOpConversion
 private:
   TargetFeatures targetFeatures;
 };
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -1935,7 +1908,6 @@ Value convertFp32ToBf16(Location loc, ConversionPatternRewriter &rewriter,
   return b.bitcast(truncated, bf16_ty);
 }
 
-// Fp32ToF16/Bf16 RTNE
 SmallVector<Value> convertFp32ToF16rtne(Location loc,
                                         ConversionPatternRewriter &rewriter,
                                         Type inElemTy, Type outElemTy,
