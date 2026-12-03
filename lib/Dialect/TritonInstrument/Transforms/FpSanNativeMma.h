@@ -6,12 +6,16 @@
 
 namespace mlir::triton::instrument {
 
-// On success return the new TMEM allocations whose arithmetic is already
-// exact. The ordinary emulation patterns must leave these buffers intact.
-SmallVector<Value> tryLowerNativeMma(PatternRewriter &rw,
-                                     nvidia_gpu::TCGen5MMAOp mma,
+// Given a private accumulator initialized before a loop and read once after
+// it, try to implement the payload dot exactly on tensor cores. Return the
+// new TMEM allocations to exclude from software emulation, or none on failure.
+SmallVector<Value> tryLowerNativeMma(PatternRewriter &rewriter, Operation *mma,
                                      nvidia_gpu::TMEMStoreOp init,
                                      nvidia_gpu::TMEMLoadOp load);
+
+Value loadScaledPayload(PatternRewriter &rw, nvidia_gpu::TCGen5MMAScaledOp mma,
+                        bool lhs, Value desc, Value offset, Value group,
+                        RankedTensorType logical, Value scale);
 
 } // namespace mlir::triton::instrument
 
