@@ -17,6 +17,7 @@ import functools
 import os
 import time
 import copy
+import threading
 
 # - ^\s*tt\.func\s+ : match the start of the string, any leading whitespace, the keyword func,
 #    and any following whitespace
@@ -451,6 +452,8 @@ class CompiledKernel:
         self._module_pid = None
         self.function = None
         self._run = None
+        self._init_lock = threading.RLock()
+        self._launcher = None
 
     def __del__(self):
 
@@ -465,8 +468,20 @@ class CompiledKernel:
             self._module_pid = None
 
     def _init_handles(self):
-        if self.module is not None:
-            return
+        if self._run is not None:
+            return self._run
+        with self._init_lock:
+            if self._run is None:
+                # A load hook on the initializing thread can inspect the launcher.
+                if self._launcher is not None:
+                    return self._launcher
+                try:
+                    self._load_handles()
+                finally:
+                    self._launcher = None
+            return self._run
+
+    def _load_handles(self):
 
         def raise_(err):
             # clone the exception object so that the one saved in the closure
@@ -480,9 +495,9 @@ class CompiledKernel:
 
         device = driver.active.get_current_device()
         # create launcher
-        self._run = driver.active.launcher_cls(self.src, self.metadata)
+        self._launcher = driver.active.launcher_cls(self.src, self.metadata)
         # Backends may reserve additional shared memory at launch time.
-        shared = getattr(self._run, "shared", self.metadata.shared)
+        shared = getattr(self._launcher, "shared", self.metadata.shared)
         # not enough shared memory to run the kernel
         max_shared = max_shared_mem(device)
         if shared > max_shared:
@@ -503,13 +518,18 @@ class CompiledKernel:
         warp_size = self.metadata.warp_size
         if self.metadata.num_warps * warp_size > self.n_max_threads:
             raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
-        if knobs.runtime.kernel_load_end_hook is not None:
-            knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group, self.hash)
+        try:
+            if knobs.runtime.kernel_load_end_hook is not None:
+                knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group,
+                                                   self.hash)
+        finally:
+            # Publish the launcher only after the handles are usable, even if an observer raised.
+            self._run = self._launcher
 
     @property
     def run(self):
         if self._run is None:
-            self._init_handles()
+            return self._init_handles()
         return self._run
 
     def launch_metadata(self, grid, stream, *args):
