@@ -181,8 +181,7 @@ public:
   }
 
 private:
-  const SMemWarpLayout *getWarpLayout(Operation *op,
-                                      const MemoryAccess &access);
+  const SMemWarpLayout *getWarpLayout(Operation *op);
   bool isRegionLocal(Value value);
   bool mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses);
   ThreadEffects getThreadEffects(Operation *op, bool hasScratch,

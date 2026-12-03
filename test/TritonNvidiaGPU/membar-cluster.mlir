@@ -36,10 +36,27 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 #blockedSplitM = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1], CGALayout = [[1, 0]]}>
 #blockedSplitN = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1], CGALayout = [[0, 1]]}>
+#readSplitN = #ttg.blocked<{sizePerThread = [2, 16], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [0, 1], CGALayout = [[0, 1]]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CTA n/64, warp m/32 writes and reads (m, n) in CTA m/64.
+  // Only the final rendezvous needs to keep the peer's storage live.
+  // CHECK-LABEL: @same_warp_remote_storage
+  // CHECK: ttg.local_store
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  // CHECK-NEXT: ttng.cluster_barrier
+  // CHECK-NEXT: tt.return
+  tt.func @same_warp_remote_storage(%value: tensor<128x128xf16, #blockedSplitN>) -> tensor<128x128xf16, #readSplitN> {
+    %tile = ttg.local_alloc : () -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+    ttng.cluster_barrier
+    ttg.local_store %value, %tile : tensor<128x128xf16, #blockedSplitN> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+    %result = ttg.local_load %tile : !ttg.memdesc<128x128xf16, #shared, #smem, mutable> -> tensor<128x128xf16, #readSplitN>
+    tt.return %result : tensor<128x128xf16, #readSplitN>
+  }
+
   // CHECK-LABEL: @convert_layout_cluster_barrier
   // CHECK: ttg.convert_layout
   // CHECK-NEXT: ttng.cluster_barrier

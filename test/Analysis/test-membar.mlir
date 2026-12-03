@@ -2414,13 +2414,13 @@ tt.func @shared_subslice_shifted_source(%input: tensor<64xi32, #writer>) -> tens
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.num-ctas" = 2 : i32} {
 
-// With the same register and descriptor types, the load reads its local
-// replica but the store writes both CTAs' replicas.
+// The load reads its local replica. The store writes both replicas, but
+// the same warp issues every conflicting access within each CTA.
 // CHECK-LABEL: @shared_replica_load_then_store
 // CHECK: ttg.local_alloc
 // CHECK-NEXT: ttg.barrier warp local
 // CHECK-NEXT: {{.*}}ttg.local_load
-// CHECK-NEXT: ttg.barrier local
+// CHECK-NEXT: ttg.barrier warp local
 // CHECK-NEXT: ttg.local_store
 tt.func @shared_replica_load_then_store(%initial: tensor<256xi32, #writer>, %update: tensor<256xi32, #sharded>) -> tensor<256xi32, #sharded> {
   %slot = ttg.local_alloc %initial : (tensor<256xi32, #writer>) -> !replicas
