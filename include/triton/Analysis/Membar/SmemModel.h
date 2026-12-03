@@ -35,7 +35,7 @@
 // Relative coordinates can prove disjointness within one SSA binding.
 // A null index or subslice disables only that proof.
 // ThreadEffects combines issuer masks (Thread0, WarpLeaders, Warp0Leader)
-// with SharedCompletion, FullCompletion and PeerWait.
+// with SharedCompletion, GlobalCompletion and PeerWait.
 
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferIndexAnalysis.h"
@@ -64,9 +64,9 @@ struct ThreadEffects {
     Warp0Leader = 1 << 2,             // Elected lane of the first warp.
     // Use all issuer bits when the issuing lanes are unknown.
     AnyIssuer = WarpLeaders | Warp0Leader,
-    SharedCompletion = 1 << 3, // May overlap independent global reads.
-    FullCompletion = 1 << 4,   // Must also finish before reads and kernel exit.
-    Completions = SharedCompletion | FullCompletion,
+    SharedCompletion = 1 << 3, // Join before shared accesses and global writes.
+    GlobalCompletion = 1 << 4, // Join before global accesses and kernel exit.
+    Completions = SharedCompletion | GlobalCompletion,
     PeerWait = 1 << 5,   // A peer notification can advance the counter phase.
     PeerInit = 1 << 6,   // Publish the hardware counter before a peer signal.
     ShadowInit = 1 << 7, // Publish GSan's global shadow before a peer arrival.

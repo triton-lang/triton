@@ -838,6 +838,37 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.return
   }
 
+  // Publish the global descriptor acquire and the local initialization
+  // together, before signaling the counter.
+  // CHECK-LABEL: @acquire_before_local_init
+  // CHECK: ttng.tensormap_fenceproxy_acquire
+  // CHECK-NEXT: ttng.init_barrier
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.arrive_barrier
+  tt.func @acquire_before_local_init(%desc: !tt.ptr<i8>) {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !barrier
+    ttng.tensormap_fenceproxy_acquire %desc : !tt.ptr<i8>
+    ttng.init_barrier %bar, 1 : !barrier
+    ttng.arrive_barrier %bar, 1 : !barrier
+    ttng.wait_barrier %bar, %phase : !barrier
+    ttng.inval_barrier %bar : !barrier
+    tt.return
+  }
+
+  // The conversion only touches shared scratch. Its internal rendezvous
+  // publishes the descriptor acquire before the global load.
+  // CHECK-LABEL: @acquire_before_scratch
+  // CHECK: ttng.tensormap_fenceproxy_acquire
+  // CHECK-NEXT: {{.*}} = ttg.convert_layout
+  // CHECK-NEXT: {{.*}} = tt.load
+  tt.func private @acquire_before_scratch(%desc: !tt.ptr<i8>, %src: !tt.ptr<i32>, %input: !row_tile) -> (!col_tile, i32) {
+    ttng.tensormap_fenceproxy_acquire %desc : !tt.ptr<i8>
+    %converted = ttg.convert_layout %input : !row_tile -> !col_tile
+    %value = tt.load %src : !tt.ptr<i32>
+    tt.return %converted, %value : !col_tile, i32
+  }
+
   // Publish an external completion before entering the loop, so its first
   // load does not acquire a rendezvous on every iteration.
   // CHECK-LABEL: @completion_before_loop
