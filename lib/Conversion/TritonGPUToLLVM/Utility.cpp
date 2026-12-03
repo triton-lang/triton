@@ -658,7 +658,7 @@ materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,
   auto [affineOffset, affineBlockOffset] =
       smemObj.getShmemOffsetAndBlock(loc, rewriter, memDescTy);
   bool hasAffineBlock =
-      SharedMemoryObject::getMaskSpanOffsetsAndBlocks(memDescTy).second != 0;
+      triton::gpu::getSharedSubviewMasks(memDescTy).block != 0;
   auto bitwidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
   SmallVector<LocalSharedMemoryAddress> addrs;
   addrs.reserve(offsetAndBlock.size());
@@ -1042,7 +1042,7 @@ lowerLocalLdSt(Location loc, MLIRContext *ctx,
   auto [affineOffset, affineBlockOffset] =
       smemObj.getShmemOffsetAndBlock(loc, rewriter, srcTy);
   auto [maskSpanAffineOffset, maskSpanAffineBlock] =
-      smemObj.getMaskSpanOffsetsAndBlocks(srcTy);
+      triton::gpu::getSharedSubviewMasks(srcTy);
 
   // Extract padding info from padded encoding (standalone or inside
   // partitioned)
@@ -1540,62 +1540,20 @@ SmallVector<Type> SharedMemoryObject::getTypes() const {
   return types;
 }
 
-std::pair<uint64_t, uint64_t> SharedMemoryObject::getMaskSpanOffsetsAndBlocks(
-    triton::gpu::MemDescType srcTy) {
-  auto ctx = srcTy.getContext();
-  auto encoding = srcTy.getEncoding();
-  auto shape = triton::gpu::dropPipeliningDim(srcTy.getShape(), encoding);
-  auto allocShape =
-      triton::gpu::dropPipeliningDim(srcTy.getAllocShape(), encoding);
-
-  // Early exist when there is no subview
-  if (allocShape == shape) {
-    return {0, 0};
-  }
-  auto totalLl = triton::gpu::toLinearLayoutIgnoringPadding(
-      allocShape, srcTy.getEncoding());
-  // Map from dimNames to offset, block
-  auto invLl = totalLl.pseudoinvert();
-  SmallVector<std::pair<StringAttr, int32_t>> logicalOffsets;
-  for (auto dim : standardOutDimNames(ctx, shape.size())) {
-    logicalOffsets.push_back({dim, 0});
-  }
-
-  uint64_t offsetMask = 0;
-  uint64_t blockMask = 0;
-  for (auto [dim, shapes] : llvm::enumerate(llvm::zip(shape, allocShape))) {
-    auto [shape, allocShape] = shapes;
-    for (int j = llvm::Log2_32(shape); j < llvm::Log2_32(allocShape); ++j) {
-      logicalOffsets[dim].second = 1 << j;
-      auto offsetAndBlock = invLl.apply(logicalOffsets);
-      offsetMask |= offsetAndBlock[0].second;
-      blockMask |= offsetAndBlock[1].second;
-    }
-    // Reset the offset for the next dimension
-    logicalOffsets[dim].second = 0;
-  }
-  return {offsetMask, blockMask};
-}
-
-uint64_t
-SharedMemoryObject::getMaskSpanOffsets(triton::gpu::MemDescType srcTy) {
-  return getMaskSpanOffsetsAndBlocks(srcTy).first;
-}
-
 std::pair<Value, Value> SharedMemoryObject::getShmemOffsetAndBlock(
     Location loc, RewriterBase &rewriter,
     triton::gpu::MemDescType srcTy) const {
   auto ctx = srcTy.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-  // If it did not have a memdesc_subslice we don't need to compute the offset
-  // as it is zero
-  if (!isAffineSharedMemoryAccess(srcTy)) {
+  // Slicing the pipeline prefix already advanced the base pointer. Only a
+  // slice along a layout dimension can contribute an affine offset here.
+  auto encoding = srcTy.getEncoding();
+  if (triton::gpu::dropPipeliningDim(srcTy.getShape(), encoding) ==
+      triton::gpu::dropPipeliningDim(srcTy.getAllocShape(), encoding))
     return {b.i32_val(0), b.i32_val(0)};
-  }
 
-  // We return the offset without the padding. The padding will be added in the
-  // lowering
+  // Return the unpadded element offset. The caller handles padding.
   LinearLayout ll = triton::gpu::toLinearLayoutIgnoringPadding(srcTy);
 
   auto layoutOffsets =
@@ -1606,9 +1564,10 @@ std::pair<Value, Value> SharedMemoryObject::getShmemOffsetAndBlock(
     logicalOffsets.push_back({dim, offset});
   }
 
-  auto offsetAndBlock =
-      applyLinearLayout(loc, rewriter, ll.pseudoinvert(), logicalOffsets);
-  return {offsetAndBlock[0].second, offsetAndBlock[1].second};
+  auto inverse = ll.pseudoinvert();
+  auto address = applyLinearLayout(loc, rewriter, inverse, logicalOffsets);
+  return {address[inverse.getOutDimIndex(str_attr("offset"))].second,
+          address[inverse.getOutDimIndex(str_attr("block"))].second};
 }
 
 Value SharedMemoryObject::getShmemOffset(Location loc, RewriterBase &rewriter,

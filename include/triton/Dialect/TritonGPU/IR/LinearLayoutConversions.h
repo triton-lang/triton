@@ -69,6 +69,14 @@ LinearLayout toLinearLayoutIgnoringPadding(MemDescType type);
 LinearLayout toLinearLayoutIgnoringPadding(ArrayRef<int64_t> shape,
                                            Attribute encoding);
 
+// Bits of the unpadded element offset and CTA rank that a subview origin
+// can change. The access layout describes the coordinates within the view.
+struct SharedSubviewMasks {
+  uint32_t offset = 0;
+  uint32_t block = 0;
+};
+SharedSubviewMasks getSharedSubviewMasks(MemDescType type);
+
 // Convert the shared encoding of a tensor with `nvmma_shared` layout to a
 // LinearLayout that maps from a linear shared memory offset to tensor index.
 //
