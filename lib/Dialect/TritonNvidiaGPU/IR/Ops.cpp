@@ -1360,10 +1360,6 @@ bool TCGen5MMAOp::verifyDims() {
   return getSparsityMetadata() ? 2 * aK == bK : aK == bK;
 }
 
-static bool isSparseFp8(Type type) {
-  return isa<Float8E4M3FNType, Float8E5M2Type>(type);
-}
-
 LogicalResult TCGen5MMAOp::verify() {
   if (failed(verifyTcgen05Target(getOperation(), bool(getSparsityMetadata()))))
     return failure();
@@ -1397,7 +1393,8 @@ LogicalResult TCGen5MMAOp::verify() {
 
   if (getSparsityMetadata()) {
     bool matching16Bit = kind == MMADTypeKind::f16 && atype == btype;
-    bool bothFp8 = isSparseFp8(atype) && isSparseFp8(btype);
+    bool bothFp8 = isa<Float8E4M3FNType, Float8E5M2Type>(atype) &&
+                   isa<Float8E4M3FNType, Float8E5M2Type>(btype);
 
     if (!matching16Bit && !bothFp8)
       return emitOpError(
@@ -1718,7 +1715,7 @@ LogicalResult TCGen5MMAScaledOp::verify() {
     Type elem = mem.getElementType();
     bool matches = fp4 ? isa<PackedFloat4E2M1Type>(elem) : elem == expected;
 
-    if (!fp4 && !isSparseFp8(expected))
+    if (!fp4 && !isa<Float8E4M3FNType, Float8E5M2Type>(expected))
       return emitOpError("sparse scaled MMA supports only E2M1, E4M3 and E5M2");
     if (!elem.isInteger(8) && !matches)
       return emitOpError("sparse MMA operand storage must match its format");
