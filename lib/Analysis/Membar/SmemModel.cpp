@@ -214,6 +214,11 @@ bool isOpaqueCall(Operation *op) {
          !isMemoryEffectFree(op);
 }
 
+bool completesTransactions(Operation *op) {
+  using namespace nvidia_gpu;
+  return isa<AsyncLoadOpInterface, CLCTryCancelOp, AsyncSharedStoreOp>(op);
+}
+
 // A peer can advance the phase of a counter we are still waiting on.
 // Even a notification through a different counter or a global atomic can
 // tell the peer to proceed.

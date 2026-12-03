@@ -63,14 +63,10 @@ bool NVIDIA::canSkipBarSync(const membar::SMemAccess &source,
       isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(after))
     return true;
 
-  auto completesTransactions = [](Operation *op) {
-    return isa<ttng::AsyncLoadOpInterface, ttng::CLCTryCancelOp,
-               ttng::AsyncSharedStoreOp>(op);
-  };
   // A transaction must complete before its destination is reused or dies,
   // including in a callee. Completion makes the write visible to the generic
   // proxy. Keep hazards when another allocation reuses the same bytes.
-  if (!source.isMBarrier && completesTransactions(before))
+  if (!source.isMBarrier && membar::completesTransactions(before))
     return !mayOverlap(source.footprint, sink.footprint,
                        std::not_fn(BufferRegionView::sameAllocation));
 
