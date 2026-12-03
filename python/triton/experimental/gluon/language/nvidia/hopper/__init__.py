@@ -143,7 +143,9 @@ def warpgroup_sparse_mma(a, b, acc, sparsity_metadata, *, use_acc=True, max_num_
     Supply A in registers or shared memory and dense B in shared memory.
     Use one CTA with warps along M and one logical K tile. The MMA layout uses
     the stored K of A. Matching FP16/BF16 inputs use K=32. FP8 inputs use K=64
-    and may independently be E4M3 or E5M2.
+    and may independently be E4M3 or E5M2. FP8 shared operands must be K-major.
+    For FP8, leave max_num_imprecise_acc unset for native accumulation or set it
+    to 64 to add the instruction result to the initial accumulator in FP32.
 
     Pass [M, K // 32] int32 or uint32 metadata in registers. Each nibble encodes
     the first position in bits 0–1 and the second in bits 2–3, low nibble first.
@@ -176,7 +178,7 @@ def _warpgroup_mma(a, b, acc, use_acc, precision, max_num_imprecise_acc, is_asyn
 
     precision = _semantic._str_to_dot_input_precision(precision)
 
-    K = a.type.shape[-1] * (2 if metadata is not None else 1)
+    K = b.type.shape[-2]
     max_num_imprecise_acc = _core._unwrap_if_constexpr(max_num_imprecise_acc)
     if max_num_imprecise_acc is None:
         if a.dtype.is_fp8() and b.dtype.is_fp8():

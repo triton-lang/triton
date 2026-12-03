@@ -409,6 +409,7 @@ public:
     auto opB = op.getOpB();
     auto m = op.getM();
     auto n = op.getN();
+    // The shape checks below use stored A width. PTX uses logical K.
     auto k = op.getK() / (op.getSparsityMetadata() ? 2 : 1);
     auto eltTypeC = op.getEltTypeC();
     auto eltTypeA = op.getEltTypeA();
@@ -517,12 +518,10 @@ public:
       args += ", " + std::to_string(transB);
     }
 
-    auto ptxAsm = std::string(op.getSparsityMetadata() ? "wgmma.mma_async.sp"
-                                                       : "wgmma.mma_async") +
-                  ".sync.aligned"
-                  ".m" +
-                  std::to_string(m) + "n" + std::to_string(n) + "k" +
-                  std::to_string(op.getK()) + "." +
+    std::string opcode =
+        op.getSparsityMetadata() ? "wgmma.mma_async.sp" : "wgmma.mma_async";
+    auto ptxAsm = opcode + ".sync.aligned.m" + std::to_string(m) + "n" +
+                  std::to_string(n) + "k" + std::to_string(op.getK()) + "." +
                   stringifyEnum(eltTypeC).str() + "." +
                   stringifyEnum(eltTypeA).str() + "." +
                   stringifyEnum(eltTypeB).str() + " " + args + ";";
