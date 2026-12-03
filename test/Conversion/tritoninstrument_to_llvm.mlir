@@ -172,16 +172,42 @@ tt.func private @experimental_memory_offset_to_i32_tensor() -> i32 {
 
 // -----
 
+#pair = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+// Choose both signed multipliers from the original halfword signs.
+// CHECK-LABEL: @fpsan_embed_pair
+// CHECK: llvm.inline_asm
+// CHECK-SAME: prmt.b32 {{.*}}0xbb99
+// CHECK-SAME: lop3.b32
+// CHECK-SAME: mul.lo.u32
+// CHECK-SAME: mul.lo.u32
+// CHECK-SAME: prmt.b32
+tt.func private @fpsan_embed_pair(%arg: tensor<256xbf16, #pair>) -> tensor<256xi16, #pair> {
+  %0 = tti.experimental_fpsan_embed %arg : (tensor<256xbf16, #pair>) -> tensor<256xi16, #pair>
+  tt.return %0 : tensor<256xi16, #pair>
+}
+
 // CHECK-LABEL: @experimental_fpsan_embed
 // CHECK-NOT: tti.experimental_fpsan_embed
 // CHECK: %[[RAW:.*]] = llvm.bitcast %arg0 : f32 to i32
-// CHECK-NOT: llvm.inline_asm
-// CHECK: llvm.mul %[[RAW]],
-// CHECK: llvm.xor
+// CHECK: llvm.inline_asm
+// CHECK-SAME: mul.lo.u32
+// CHECK-SAME: lop3.b32
+// CHECK-SAME: %[[RAW]] : (i32) -> i32
 tt.func private @experimental_fpsan_embed(%arg0: f32) -> i32 {
   %0 = tti.experimental_fpsan_embed %arg0 : (f32) -> i32
   tt.return %0 : i32
+}
+
+// A single byte takes the scalar path. Both sign multipliers must
+// fit the seven magnitude bits, including the modular negative.
+// CHECK-LABEL: @fpsan_embed_byte
+// CHECK-DAG: llvm.mlir.constant(19 : i8)
+// CHECK-DAG: llvm.mlir.constant(109 : i8)
+// CHECK: llvm.select
+tt.func private @fpsan_embed_byte(%arg0: f8E5M2) -> i8 {
+  %0 = tti.experimental_fpsan_embed %arg0 : (f8E5M2) -> i8
+  tt.return %0 : i8
 }
 }
 
@@ -190,8 +216,9 @@ tt.func private @experimental_fpsan_embed(%arg0: f32) -> i32 {
 module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
 // CHECK-LABEL: @experimental_fpsan_unembed
 // CHECK-NOT: tti.experimental_fpsan_unembed
-// CHECK: llvm.mul %arg0,
-// CHECK: llvm.xor
+// CHECK: llvm.inline_asm
+// CHECK-SAME: lop3.b32
+// CHECK-SAME: mul.lo.u32
 // CHECK: llvm.bitcast %{{.*}} : i32 to f32
 tt.func private @experimental_fpsan_unembed(%arg0: i32) -> f32 {
   %0 = tti.experimental_fpsan_unembed %arg0 : (i32) -> f32

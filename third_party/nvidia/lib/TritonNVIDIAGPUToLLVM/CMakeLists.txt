@@ -17,6 +17,7 @@ add_triton_library(TritonNVIDIAGPUToLLVM
     ClusterOpsToLLVM.cpp
     PTXAsmFormat.cpp
     Utility.cpp
+    FpSanToLLVM.cpp
     Fp4ToFpOpToLLVM.cpp
     TargetInfo.cpp
     Allocation.cpp

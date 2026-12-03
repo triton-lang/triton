@@ -105,17 +105,23 @@ void populateInstrumentationToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                            RewritePatternSet &patterns,
                                            const TargetInfoBase &targetInfo);
 
-// Optional target operation for copying bit 31 from one i32 into another.
-using FpSanCopySign = Value (*)(ConversionPatternRewriter &, Location, Value,
-                                Value);
-struct FpSanLoweringOptions {
-  FpSanCopySign copySign = nullptr;
-  bool packNarrowPayloads = false;
+// For the inverse permutation mulA and mulB are already inverted.
+struct FpSanMix {
+  unsigned width;
+  unsigned shift;
+  uint64_t mulA;
+  uint64_t mulB;
+  bool inverse;
 };
+
+// A target can mix batches of packed i32 words. The portable lowering
+// handles any remaining elements and widths other than 8, 16 and 32.
+using FpSanMixWords = void (*)(ConversionPatternRewriter &, Location,
+                               const FpSanMix &, MutableArrayRef<Value>);
 
 void populateFpSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  RewritePatternSet &patterns,
-                                 FpSanLoweringOptions options = {});
+                                 FpSanMixWords mixWords = nullptr);
 
 void populateGSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                 RewritePatternSet &patterns,
