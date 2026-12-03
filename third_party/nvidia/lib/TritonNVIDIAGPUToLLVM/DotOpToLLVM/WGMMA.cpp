@@ -251,6 +251,9 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
   }
   bool transB = !bLoader->getDescriptor().transposed;
 
+  if (metadata && logicalK == 64 && (transA || transB))
+    return mlir::emitError(loc, "sparse FP8 WGMMA requires K-major operands");
+
   SmallVector<Value> meta;
   if (metadata)
     meta =

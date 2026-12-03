@@ -380,8 +380,11 @@ LogicalResult WarpGroupDotOp::verify() {
     int logicalK = fp8 ? 64 : 32;
     if (getNumCTAs(nvmmaEnc) != 1 || nvmmaEnc.getWarpsPerCTA()[1] != 1)
       return emitOpError("sparse WGMMA requires one CTA with warps along M");
-    if (getB().getType().getDimSize(0) != logicalK ||
-        nvmmaEnc.getInstrShape()[2] != logicalK / 2)
+    auto instr = nvmmaEnc.getInstrShape();
+    if (instr.size() != 3 || instr[0] != 16 || instr[1] < 8 || instr[1] > 256 ||
+        instr[1] % 8 || resTy.getDimSize(1) % instr[1])
+      return emitOpError("invalid sparse WGMMA instruction shape");
+    if (getB().getType().getDimSize(0) != logicalK || instr[2] != logicalK / 2)
       return emitOpError("sparse WGMMA requires one K tile of ") << logicalK;
     if (fp8 && getMaxNumImpreciseAcc() < 64)
       return emitOpError(
