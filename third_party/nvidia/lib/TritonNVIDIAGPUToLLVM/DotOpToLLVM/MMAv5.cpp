@@ -493,7 +493,7 @@ struct DotConversion {
     return kOffsets.empty() ? k * mmaSizeK : kOffsets[k];
   }
 
-  unsigned getACoordinate(unsigned logicalK) const {
+  unsigned getStoredKForA(unsigned logicalK) const {
     return sparsityMetadata ? logicalK / 2 : logicalK;
   }
 
@@ -571,7 +571,7 @@ LogicalResult convertDotImpl(const LLVMTypeConverter &typeConverter,
   // In A * B = C
   // For M=64 twoCTAs, B and C have the same split and A has a split half of C
   // along M.
-  SmallVector<unsigned> aOperandShape = {mmaSizeM, op.getACoordinate(mmaSizeK)};
+  SmallVector<unsigned> aOperandShape = {mmaSizeM, op.getStoredKForA(mmaSizeK)};
   // For M=128 twoCTAs, A and C have the same split and B has a split half of C
   // along N.
   SmallVector<unsigned> bOperandShape = {mmaSizeK,
@@ -688,8 +688,8 @@ LogicalResult convertDotImpl(const LLVMTypeConverter &typeConverter,
     MemDescOperand accAddress =
         dLoader.tmemLoad(m * mmaSizeM, n * mmaSizeN, rewriter, loc);
     MemDescOperand a = aLoader->memLoad(
-        m * aOperandShape[0], op.getACoordinate(op.getKOffset(k)), rewriter,
-        loc, op.getACoordinate(op.getKSize(k)));
+        m * aOperandShape[0], op.getStoredKForA(op.getKOffset(k)), rewriter,
+        loc, op.getStoredKForA(op.getKSize(k)));
     Value b = bLoader->smemLoad(op.getKOffset(k), n * bOperandShape[1],
                                 rewriter, loc, op.getKSize(k));
     Value useInitAcc = k == 0 ? useDFlag : tb.i1_val(1);
@@ -911,7 +911,7 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
   // For mxf8f6f4 the K-size bit and scale count describe stored A.
   // Sparse K=64 consumes 32 stored A values and one scale on each side.
   int descriptorK = mxfpInstKind == mxfpKind::mxf8f6f4
-                        ? dot.getACoordinate(dot.mmaSizeK)
+                        ? dot.getStoredKForA(dot.mmaSizeK)
                         : dot.mmaSizeK;
   int mmasPerScaleWord =
       4 / getScaleFactorColsPerSet(mxfpInstKind, op, descriptorK);
