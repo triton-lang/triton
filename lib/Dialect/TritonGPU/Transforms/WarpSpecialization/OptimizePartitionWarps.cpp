@@ -151,7 +151,8 @@ static unsigned getTensorNumI32Regs(RankedTensorType ty) {
 
 static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
                                                WarpSpecializeOp wsOp,
-                                               RunPipelineFn runPipeline) {
+                                               RunPipelineFn runPipeline,
+                                               bool emulateMma) {
   // Extremely rough estimate of the number of registers needed per partition.
   // For each partition, get the number of i32 registers used by the largest
   // tensor value.
@@ -192,11 +193,24 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
   SmallVector<int32_t> partitionNumWarps =
       llvm::to_vector(wsOp.getPartitionNumWarps());
 
+  // A single warp is enough to issue a hardware MMA. Software emulation
+  // distributes the accumulator over the partition, so preserve a warp
+  // group when the original partitioning already fits in a CTA.
+  bool reserveComputeWarps =
+      emulateMma && defaultNumWarps + wsOp.getTotalPartitionWarps() <= 32;
+  DenseSet<Region *> computePartitions;
+
   // Determine if a partition has a lower limit on the number of warps.
   SmallVector<int32_t> minWarpsForPartition(partitionNumWarps.size(), 1);
   for (auto [minWarps, region] :
        llvm::zip(minWarpsForPartition, wsOp.getPartitionRegions())) {
-    region->walk([minWarps = &minWarps](Operation *op) {
+    region->walk([&, minWarps = &minWarps](Operation *op) {
+      if (reserveComputeWarps) {
+        auto mma = dyn_cast<ttng::MMAv5OpInterface>(op);
+        if (mma &&
+            isa<FloatType>(mma.getAccumulator().getType().getElementType()))
+          computePartitions.insert(region);
+      }
       // Some instructions have critical throughput if have low register usage.
       // Make sure there are enough warps for these ops to execute quickly.
       // TMAStoreLikeOps stay in the main partition, so they should not appear
@@ -207,6 +221,8 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
       else if (isa<ttng::TMEMLoadOp, ttng::TMEMStoreOp, ttng::TMEMAllocOp>(op))
         *minWarps = 4;
     });
+    if (computePartitions.contains(region))
+      minWarps = std::max(minWarps, 4);
   }
 
   bool changed;
@@ -257,7 +273,8 @@ static LogicalResult optimizePartitionNumWarps(ModuleAxisInfoAnalysis &axisInfo,
        llvm::zip(wsOp.getPartitionRegions(), partitionNumWarps,
                  wsOp.getPartitionNumWarps(), maxTensorRegs, estRegUsage)) {
     // "Guess" the register usage for each partition.
-    estRegs = tensorRegs ? 88 : 24;
+    estRegs =
+        computePartitions.contains(partition) ? 144 : (tensorRegs ? 88 : 24);
 
     // Layouts need to be reassigned if the number of warps changed and there
     // are tensor computations.
@@ -311,7 +328,8 @@ void OptimizePartitionWarps::runOnOperation() {
   };
 
   for (auto wsOp : wsOps) {
-    if (failed(optimizePartitionNumWarps(axisInfo, wsOp, runPipelineFn))) {
+    if (failed(optimizePartitionNumWarps(axisInfo, wsOp, runPipelineFn,
+                                         emulateMma))) {
       return signalPassFailure();
     }
   }
