@@ -229,7 +229,7 @@ def TTNG_CLCGetProgramIdOp : TTNG_Op<"clc_get_program_id", [Pure]> {
 class DenseWarpGroupDotBuilder<dag result, string prefix, bit attrs>
     : OpBuilder<!con(result, (ins "Value":$a, "Value":$b, "Value":$c, "Value":$useC),
         !if(attrs, (ins "::mlir::triton::InputPrecisionAttr":$precision,
-                        "IntegerAttr":$limit, "BoolAttr":$async),
+                        CArg<"IntegerAttr", "nullptr">:$limit, CArg<"BoolAttr", "nullptr">:$async),
                    (ins CArg<"::mlir::triton::InputPrecision", "::mlir::triton::InputPrecision::IEEE">:$precision,
                         CArg<"uint32_t", "0">:$limit, CArg<"bool", "false">:$async))),
         "build($_builder, $_state, " # prefix # "a, b, c, useC, precision, limit, async, Value());">;
