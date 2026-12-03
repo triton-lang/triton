@@ -11,11 +11,13 @@ namespace {
 using FenceCFG = MembarCFG<AsyncFenceFacts>;
 using Event = AsyncFenceFacts::Event;
 
+// A new counter can reuse an old counter's bytes. Waiting on the new counter
+// cannot observe a copy that signaled the old one.
 bool mayObserveBarrier(const AsyncFenceFacts &facts,
                        ArrayRef<const BufferRegionFootprint *> barriers) {
   return facts.event == Event::WaitBarrier &&
          llvm::any_of(barriers, [&](const auto *barrier) {
-           return mayOverlap(barrier, facts.completionBarrier);
+           return mayOverlap(barrier, facts.completionBarrier, sameAllocation);
          });
 }
 
