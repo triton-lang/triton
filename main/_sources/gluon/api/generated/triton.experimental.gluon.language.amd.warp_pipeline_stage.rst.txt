@@ -25,5 +25,8 @@
    
       ~warp_pipeline_stage.label
       ~warp_pipeline_stage.priority
+      ~warp_pipeline_stage.schedule_hint
+      ~warp_pipeline_stage.delay
+      ~warp_pipeline_stage.SCHEDULE_HINTS
    
    

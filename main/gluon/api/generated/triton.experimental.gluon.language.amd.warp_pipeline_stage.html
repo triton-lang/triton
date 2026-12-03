@@ -129,7 +129,7 @@
 <h1>triton.experimental.gluon.language.amd.warp_pipeline_stage<a class="headerlink" href="#triton-experimental-gluon-language-amd-warp-pipeline-stage" title="Link to this heading"></a></h1>
 <dl class="py class">
 <dt class="sig sig-object py" id="triton.experimental.gluon.language.amd.warp_pipeline_stage">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.amd.</span></span><span class="sig-name descname"><span class="pre">warp_pipeline_stage</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">self</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">priority</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">_internal</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.amd.warp_pipeline_stage" title="Link to this definition"></a></dt>
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.amd.</span></span><span class="sig-name descname"><span class="pre">warp_pipeline_stage</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">self</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">priority</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">schedule_hint</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">delay</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">_internal</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.amd.warp_pipeline_stage" title="Link to this definition"></a></dt>
 <dd><p>Marks a warp-pipeline stage inside a Gluon kernel.</p>
 <p>Within a <code class="docutils literal notranslate"><span class="pre">&#64;gluon.jit</span></code> kernel, each <code class="docutils literal notranslate"><span class="pre">with</span> <span class="pre">gl.amd.warp_pipeline_stage(...)</span></code>
 block defines a distinct stage of a warp pipeline. All operations inside
@@ -147,6 +147,21 @@ N.B., This is a performance hint to the hardware scheduler. Its effect
 depends on the dynamic interaction between warp instruction streams
 across different warps. It is optional and should be used judiciously,
 only when explicit scheduling guidance is beneficial.</p>
+<p><code class="docutils literal notranslate"><span class="pre">schedule_hint</span></code> asks the compiler to schedule the instructions of this
+stage. The only recognized value is <code class="docutils literal notranslate"><span class="pre">&quot;mfma-valu&quot;</span></code> (gfx950 only): the
+stage’s MFMAs are interleaved with its VALU and transcendental work so
+that the vector work issues in the shadow of the matrix instructions.
+The compiler checks that the stage qualifies: it must be register-only
+(no loads, stores or shared-memory scratch), straight-line, and its VALU
+work must not depend on the stage’s own dot results or feed its dot
+operands. A stage that fails a check is scheduled normally and the hint
+is dropped with a compiler warning that names the offending op (Triton
+prints MLIR warnings when <code class="docutils literal notranslate"><span class="pre">MLIR_ENABLE_DIAGNOSTICS=warnings</span></code> is set).
+Other architectures ignore the hint.</p>
+<p><code class="docutils literal notranslate"><span class="pre">delay</span></code> inserts that many idle cycles (<code class="docutils literal notranslate"><span class="pre">s_nop</span></code>) at the head of the
+stage, after the cluster barrier. It is a phase-tuning knob for two-wave
+pipelines: delaying one wave’s memory stage slightly keeps its LDS
+traffic from colliding with the other wave’s, so it is set empirically.</p>
 <p>The following schematic shows the stage boundaries; it is not intended as
 an optimal kernel.</p>
 <p><strong>Example</strong></p>
@@ -177,13 +192,13 @@ an optimal kernel.</p>
 </div>
 <dl class="py method">
 <dt class="sig sig-object py" id="triton.experimental.gluon.language.amd.warp_pipeline_stage.__init__">
-<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">self</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">priority</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">_internal</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.amd.warp_pipeline_stage.__init__" title="Link to this definition"></a></dt>
+<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">self</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">priority</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">schedule_hint</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">delay</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><span class="pre">None</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">_internal</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.amd.warp_pipeline_stage.__init__" title="Link to this definition"></a></dt>
 <dd></dd></dl>
 
 <p class="rubric">Methods</p>
 <table class="autosummary longtable docutils align-default">
 <tbody>
-<tr class="row-odd"><td><p><a class="reference internal" href="#triton.experimental.gluon.language.amd.warp_pipeline_stage.__init__" title="triton.experimental.gluon.language.amd.warp_pipeline_stage.__init__"><code class="xref py py-obj docutils literal notranslate"><span class="pre">__init__</span></code></a>(self[, label, priority])</p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#triton.experimental.gluon.language.amd.warp_pipeline_stage.__init__" title="triton.experimental.gluon.language.amd.warp_pipeline_stage.__init__"><code class="xref py py-obj docutils literal notranslate"><span class="pre">__init__</span></code></a>(self[, label, priority, ...])</p></td>
 <td><p></p></td>
 </tr>
 </tbody>
@@ -195,6 +210,15 @@ an optimal kernel.</p>
 <td><p></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">priority</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">schedule_hint</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">delay</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">SCHEDULE_HINTS</span></code></p></td>
 <td><p></p></td>
 </tr>
 </tbody>

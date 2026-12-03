@@ -140,7 +140,8 @@
 that will be copied to shared memory with padding. Must have an
 AMDMFMALayout v4 (CDNA4) parent.</p></li>
 <li><p><strong>shape</strong> (<em>List</em><em>[</em><em>int</em><em>]</em>) – Shared memory tile shape for the dot operand —
-<code class="docutils literal notranslate"><span class="pre">[BM,</span> <span class="pre">BK]</span></code> for operand A or <code class="docutils literal notranslate"><span class="pre">[BK,</span> <span class="pre">BN]</span></code> for operand B.</p></li>
+<code class="docutils literal notranslate"><span class="pre">[BM,</span> <span class="pre">BK]</span></code> for operand A or <code class="docutils literal notranslate"><span class="pre">[BK,</span> <span class="pre">BN]</span></code> for operand B. Each
+dimension must be a power of two.</p></li>
 <li><p><strong>dtype</strong> (<em>dtype</em>) – Element type of the tensor that will live in this
 shared memory allocation (e.g. <code class="docutils literal notranslate"><span class="pre">ttgl.float16</span></code>, <code class="docutils literal notranslate"><span class="pre">ttgl.float8e4nv</span></code>).
 Only types with bitwidth in {4, 8, 16} are supported. For packed
@@ -154,6 +155,13 @@ fp4 (two values per byte), pass <code class="docutils literal notranslate"><span
 Common reasons for <code class="docutils literal notranslate"><span class="pre">None</span></code>: <code class="docutils literal notranslate"><span class="pre">k_width</span></code> not in {4, 8, 16}; element
 bitwidth not in {4, 8, 16}; or an MFMA instruction shape or kWidth
 combination not handled by the underlying algorithm.</p>
+</dd>
+<dt class="field-odd">Raises<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>TypeError</strong> – if a <code class="docutils literal notranslate"><span class="pre">shape</span></code> dimension is not an integer.</p></li>
+<li><p><strong>ValueError</strong> – if a <code class="docutils literal notranslate"><span class="pre">shape</span></code> dimension is not a power of two, or the
+    shape exceeds Triton’s maximum tensor size.</p></li>
+</ul>
 </dd>
 </dl>
 </dd></dl>
