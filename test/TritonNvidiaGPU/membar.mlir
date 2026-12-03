@@ -36,6 +36,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 #writer = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 #reader = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+#vec = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 
@@ -51,6 +52,38 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     %hist = tt.histogram %input : tensor<64xi32, #writer> -> tensor<2xi32, #writer>
     %loaded = ttg.local_load %mem : !ttg.memdesc<64xi32, #shared, #smem> -> tensor<64xi32, #reader>
     tt.return %hist, %loaded : tensor<2xi32, #writer>, tensor<64xi32, #reader>
+  }
+
+  // One warp reads the scratch before reusing it for the second conversion.
+  // CHECK-LABEL: @single_warp_scratch
+  // CHECK: ttg.convert_layout
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: {{.*}}ttg.convert_layout
+  tt.func @single_warp_scratch(%a: tensor<256xi32, #writer>, %b: tensor<256xi32, #writer>) -> (tensor<256xi32, #vec>, tensor<256xi32, #vec>) {
+    %x = ttg.convert_layout %a : tensor<256xi32, #writer> -> tensor<256xi32, #vec>
+    %y = ttg.convert_layout %b : tensor<256xi32, #writer> -> tensor<256xi32, #vec>
+    tt.return %x, %y : tensor<256xi32, #vec>, tensor<256xi32, #vec>
+  }
+
+  // The first warp barrier joins the initializer with lane zero. The second
+  // arrival must also publish the intervening stores from the other lanes.
+  // FOLD-LABEL: @single_warp_scalar_publication
+  // FOLD: ttng.init_barrier {{.*}}, 2 :
+  // FOLD-NEXT: ttg.barrier warp local
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 1 :
+  // FOLD-NEXT: tt.store
+  // FOLD-NEXT: ttg.barrier warp local
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 1 :
+  tt.func @single_warp_scalar_publication(%ptrs: tensor<64x!tt.ptr<i32>, #writer>, %values: tensor<64xi32, #writer>) {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.init_barrier %bar, 2 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttg.barrier warp local
+    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    tt.store %ptrs, %values : tensor<64x!tt.ptr<i32>, #writer>
+    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    ttng.wait_barrier %bar, %phase : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    tt.return
   }
 }
 
