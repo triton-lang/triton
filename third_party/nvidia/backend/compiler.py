@@ -184,6 +184,25 @@ class CUDAOptions:
         return is_enabled(self, "iisan")
 
 
+def _ptxas_options(opt, capability, tmem_size):
+    extra = opt.ptx_options.split(" ") if opt.ptx_options else []
+    if knobs.nvidia.disable_ptxas_opt:
+        return extra
+    # -Ofc mid can miscompile large ConSan kernels. Preserve its -O1
+    # workaround when both sanitizers are enabled.
+    if is_enabled(opt, "consan"):
+        return [*extra, "--opt-level", "1"]
+    if not is_enabled(opt, "fpsan"):
+        return extra
+    # An explicit -O or -Ofc takes precedence. Some fast-compile levels
+    # are incompatible with -O2 and ptxas rejects the combination.
+    if any(arg.startswith(("-O", "--opt-level", "--Ofast-compile")) for arg in extra):
+        return extra
+    # Extra scheduling pays off for SM103 kernels that retain tensor memory.
+    level = 2 if capability == 103 and tmem_size else 1
+    return [*extra, "--opt-level", str(level)]
+
+
 class CUDABackend(BaseBackend):
 
     @staticmethod
@@ -650,13 +669,7 @@ class CUDABackend(BaseBackend):
             # Disable ptxas optimizations if requested
             disable_opt = ['--opt-level', '0'] if knobs.nvidia.disable_ptxas_opt else []
 
-            # Accept more ptxas options if provided
-            ptx_extra_options = opt.ptx_options.split(" ") if opt.ptx_options else []
-
-            # -Ofc mid miscompiles some large ConSan kernels into invalid global
-            # accesses; -O1 keeps compile time reasonable without that ptxas bug.
-            if (not knobs.nvidia.disable_ptxas_opt and any(is_enabled(opt, mode) for mode in ["consan", "fpsan"])):
-                ptx_extra_options += ["--opt-level", "1"]
+            ptx_extra_options = _ptxas_options(opt, capability, metadata.get("tmem_size"))
 
             # Add --regAllocOptLevel=2 to work around ptxas 13.x bug
             reg_alloc = ['--regAllocOptLevel=2']

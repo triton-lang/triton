@@ -477,6 +477,31 @@ def test_mir_swap_knobs_invalidate_cache_key(monkeypatch):
     assert len(keys) == 4
 
 
+@pytest.mark.skipif(is_hip(), reason="Requires the NVIDIA backend")
+@pytest.mark.parametrize("arch, mode, columns, extra, disable, expected", [
+    (103, "", 128, "", False, []),
+    (100, "fpsan", 128, "", False, ["--opt-level", "1"]),
+    (103, "fpsan", 0, "", False, ["--opt-level", "1"]),
+    (103, "fpsan", 128, "", False, ["--opt-level", "2"]),
+    (103, "fpsan", 128, "-Ofc=mid", False, ["-Ofc=mid"]),
+    (103, "fpsan", 128, "--Ofast-compile max", False, ["--Ofast-compile", "max"]),
+    (103, "fpsan", 128, "-O3", False, ["-O3"]),
+    (103, "fpsan", 128, "--opt-level=0", False, ["--opt-level=0"]),
+    (103, "fpsan", 128, "--opt-level 1", False, ["--opt-level", "1"]),
+    (103, "fpsan,consan", 128, "", False, ["--opt-level", "1"]),
+    (103, "fpsan", 128, "-O=2", False, ["-O=2"]),
+    (103, "fpsan", 128, "", True, []),
+])
+def test_nvidia_fpsan_ptxas_options(fresh_knobs, arch, mode, columns, extra, disable, expected):
+    from triton.backends.compiler import GPUTarget
+    from triton.backends.nvidia import compiler
+
+    backend = compiler.CUDABackend(GPUTarget("cuda", arch, 32))
+    options = backend.parse_options({"instrumentation_mode": mode, "ptx_options": extra})
+    fresh_knobs.nvidia.disable_ptxas_opt = disable
+    assert compiler._ptxas_options(options, arch, columns) == expected
+
+
 def _loop_strength_reduction_kernel():
     from triton.backends.compiler import GPUTarget
     from triton.backends.nvidia import compiler
