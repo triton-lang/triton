@@ -367,6 +367,8 @@ public:
 
   /// Return an immutable footprint covering every possible view, owned by this
   /// analysis. Call after solver convergence. Return null for unknown geometry.
+  /// Each value has its own stable non-null footprint when known. Pointer
+  /// equality then identifies the same SSA value, even for multi-view sets.
   /// Views retain their original allocation frames.
   const BufferRegionFootprint *getFootprint(Value value);
 

@@ -71,11 +71,11 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
     }
 
     if (auto need = out.tensor.firstAction())
-      walkEdges(
-          cfg, producer, 0u,
-          [&](unsigned sink, unsigned state, bool) {
+      walkEdges<TMemData::State>(
+          cfg, producer, TMemData::State::Pending,
+          [&](unsigned sink, TMemData::State state, bool) {
             const auto &in = cfg.nodes[sink].effects;
-            auto scope = out.tensor.observe(in.tensor);
+            auto scope = out.tensor.observe(in.tensor, state);
             if (scope != TMemData::Scope::None) {
               Demand demand{source, sink, *need};
               if (scope == TMemData::Scope::Region &&
@@ -86,7 +86,12 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
             return std::optional(state);
           },
           // A TMEM wait can still need a later cross-warp rendezvous.
-          bit(*need) & fullBarrier);
+          bit(*need) & fullBarrier,
+          [&](Edge edge, unsigned, TMemData::State &state) {
+            if (state == TMemData::State::Pending &&
+                cfg.invalidatesIteration(edge, source))
+              state = TMemData::State::Rebound;
+          });
   }
   coalesceDemands(demands.required);
   coalesceDemands(demands.optional);
