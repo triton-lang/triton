@@ -14,6 +14,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/bit.h"
@@ -180,6 +181,9 @@ struct ScratchInfo {
   Value ptr;
   RankedTensorType tensorType;
   ttg::MemDescType scaleSourceType;
+  // Only for reinterpreted scale descriptors. Map logical (row, group)
+  // through the TMEM byte address to the allocation's compact scratch offset.
+  std::optional<LinearLayout> scaleOffsets;
 };
 
 struct MmaOperandSource {
@@ -277,6 +281,40 @@ static FpSanMmaKind getFpSanMmaKind(ttng::TCGen5MMAOp mma) {
   if (!aIsFloat && !bIsFloat && !dIsFloat)
     return FpSanMmaKind::Integer;
   return FpSanMmaKind::Mixed;
+}
+
+// A scale view aliases TMEM bytes, not the column-major scratch array.
+// Invert the view's physical layout, then apply the producer's layout at
+// the same (row, column byte, CTA). For example, [64, 8] aliases the
+// first four groups of [128, 8]: group 4 starts at row 64, group 0.
+// All replicas must name the same byte or compact scratch cannot model it.
+static std::optional<LinearLayout>
+getScaleViewOffsets(ttg::MemDescType src, ttg::MemDescType dst,
+                    const std::optional<LinearLayout> &parent) {
+  auto shape = ttg::dropPipeliningDim(src.getAllocShape(), src.getEncoding());
+  auto base = ttg::toLinearLayout(shape, src.getEncoding());
+  auto view = ttg::toLinearLayout(dst);
+  // Indexing advances by one compact stage. Don't silently change that
+  // stride when reinterpreting a multi-stage destination.
+  if (dst.getRank() == 3 &&
+      product(dst.getShape().take_back(2)) != product(shape))
+    return std::nullopt;
+  for (StringAttr dim : view.getInDimNames()) {
+    if (view.getInDimSize(dim) > base.getInDimSize(dim))
+      return std::nullopt;
+    base = base.resizeInDim(dim, view.getInDimSize(dim));
+  }
+  auto logical = view.pseudoinvert().compose(base);
+  if (!logical.isInjective() || view.compose(logical) != base)
+    return std::nullopt;
+  auto offsets = parent ? logical.compose(*parent) : logical.flattenOuts();
+  // The address emitter adds the row and group contributions. This is
+  // valid for a bit permutation (injective, with one set bit per basis).
+  for (const auto &[dim, bases] : offsets.getBases())
+    for (const auto &basis : bases)
+      if (!llvm::isPowerOf2_32(basis.front()))
+        return std::nullopt;
+  return offsets;
 }
 
 class TmemScratchManager {
@@ -415,21 +453,33 @@ public:
       // slice and any following column slices retain the original stride.
       auto layoutShape = ttg::dropPipeliningDim(baseInfo->tensorType.getShape(),
                                                 baseTy.getEncoding());
-      int64_t stride =
-          subslice.getDim() == baseTy.getRank() - 1 ? layoutShape.front() : 1;
-      if (baseTy.getRank() == 3 && subslice.getDim() == 0)
-        stride = product(layoutShape);
       int64_t offset = subslice.getOffset();
-      auto offsetVal = arith::ConstantOp::create(
+      if (baseTy.getRank() == 3 && subslice.getDim() == 0) {
+        offset *= product(layoutShape);
+      } else if (baseInfo->scaleOffsets) {
+        // Translate the origin as well as the indices within the slice.
+        // A carry into another basis would not distribute over this sum.
+        if (offset % memTy.getDimSize(subslice.getDim()) != 0) {
+          subslice.emitError("FPSan does not support unaligned slices of "
+                             "reinterpreted TMEM scales");
+          return std::nullopt;
+        }
+        const auto &map = *baseInfo->scaleOffsets;
+        auto dims = llvm::to_vector(map.getInDimNames());
+        bool isRow = subslice.getDim() == baseTy.getRank() - 2;
+        offset = map.apply({{dims[0], isRow ? offset : 0},
+                            {dims[1], isRow ? 0 : offset}})
+                     .front()
+                     .second;
+      } else if (subslice.getDim() == baseTy.getRank() - 1) {
+        offset *= layoutShape.front();
+      }
+      auto offsetEls = arith::ConstantOp::create(
           rewriter, loc, rewriter.getI32IntegerAttr(offset));
-      auto strideVal = arith::ConstantOp::create(
-          rewriter, loc, rewriter.getI32IntegerAttr(stride));
-      auto offsetEls = arith::MulIOp::create(
-          rewriter, loc, rewriter.getI32Type(), offsetVal, strideVal);
       Value ptr = tt::AddPtrOp::create(rewriter, loc, baseInfo->ptr.getType(),
                                        baseInfo->ptr, offsetEls);
       ptr = remapToScope(ptr, rewriter, scope, loc);
-      ScratchInfo info{ptr, baseInfo->tensorType};
+      ScratchInfo info{ptr, baseInfo->tensorType, {}, baseInfo->scaleOffsets};
       return info;
     }
 
@@ -460,7 +510,7 @@ public:
       auto tensorTy = RankedTensorType::get(memTy.getShape(),
                                             memTy.getElementType(), layout);
 
-      ScratchInfo info{ptr, tensorTy};
+      ScratchInfo info{ptr, tensorTy, {}, baseInfo->scaleOffsets};
       return info;
     }
 
@@ -474,7 +524,8 @@ public:
       if (isa<ttng::TensorMemoryScalesEncodingAttr>(baseTy.getEncoding()) &&
           !isa<ttng::TensorMemoryScalesEncodingAttr>(memTy.getEncoding())) {
         Value ptr = remapToScope(baseInfo->ptr, rewriter, scope, view.getLoc());
-        return ScratchInfo{ptr, baseInfo->tensorType, baseTy};
+        return ScratchInfo{ptr, baseInfo->tensorType, baseTy,
+                           baseInfo->scaleOffsets};
       }
       if (baseInfo->scaleSourceType) {
         if (isa<ttng::TensorMemoryScalesEncodingAttr>(memTy.getEncoding()))
@@ -500,6 +551,19 @@ public:
                                             memTy.getElementType(), layout);
 
       ScratchInfo info{ptr, tensorTy};
+      if (isa<ttng::TensorMemoryScalesEncodingAttr>(baseTy.getEncoding())) {
+        info.scaleOffsets =
+            getScaleViewOffsets(baseTy, memTy, baseInfo->scaleOffsets);
+        if (!info.scaleOffsets) {
+          view.emitError("FPSan cannot represent this TMEM scale reinterpret "
+                         "in compact scratch");
+          return std::nullopt;
+        }
+        // Keep the usual strided path when the view preserves scratch order.
+        auto flat = info.scaleOffsets->flattenIns();
+        if (flat.isIdentityOnOutDim(*flat.getOutDimNames().begin()))
+          info.scaleOffsets.reset();
+      }
       return info;
     }
 
@@ -1055,37 +1119,86 @@ Value fpsanVariadicTagged(PatternRewriter &rewriter, Location loc,
   return unembedToFloat(rewriter, loc, outI, resultTy);
 }
 
-static Value createPointerTensorStrided2D(PatternRewriter &rewriter,
-                                          Location loc, Value base,
-                                          RankedTensorType resultTy,
+static Value
+createScratchPointers(PatternRewriter &rw, Location loc, Value base,
+                      RankedTensorType ty,
+                      llvm::function_ref<Value(int, Value)> offsetForAxis) {
+  auto offsetsTy = ty.clone(rw.getI32Type());
+  auto ptrTy = ty.clone(base.getType());
+  Value ptrs = tt::SplatOp::create(rw, loc, ptrTy, base);
+  for (int axis : {0, 1}) {
+    auto rangeTy = getSlicedTensorType(offsetsTy, {axis}, rw.getI32Type());
+    Value index =
+        tt::MakeRangeOp::create(rw, loc, rangeTy, 0, ty.getDimSize(axis));
+    Value offset = offsetForAxis(axis, index);
+    offset = reshapeAndBroadcast(rw, loc, offset, {axis}, offsetsTy);
+    ptrs = tt::AddPtrOp::create(rw, loc, ptrTy, ptrs, offset);
+  }
+  return ptrs;
+}
+
+static Value createPointerTensorStrided2D(PatternRewriter &rw, Location loc,
+                                          Value base, RankedTensorType ty,
                                           int64_t stride0, int64_t stride1) {
-  auto shape = resultTy.getShape();
-  auto encoding = cast<ttg::DistributedEncodingTrait>(resultTy.getEncoding());
-  auto ptrTy = base.getType();
-  auto ptrTensorTy = RankedTensorType::get(shape, ptrTy, encoding);
-  Value ptrTensor = tt::SplatOp::create(rewriter, loc, ptrTensorTy, base);
-  auto i32Ty = rewriter.getI32Type();
-  auto offsetsTy = RankedTensorType::get(shape, i32Ty, encoding);
+  return createScratchPointers(
+      rw, loc, base, ty, [&](int axis, Value index) -> Value {
+        Value stride = getIntConstantLike(rw, loc, index.getType(),
+                                          axis == 0 ? stride0 : stride1);
+        return arith::MulIOp::create(rw, loc, index, stride);
+      });
+}
 
-  auto dim0Ty = getSlicedTensorType(offsetsTy, {0}, i32Ty);
-  auto range0 = tt::MakeRangeOp::create(rewriter, loc, dim0Ty, 0, shape[0]);
-  auto stride0Const = createConstIntTensor(rewriter, loc, stride0, dim0Ty);
-  auto off0 =
-      arith::MulIOp::create(rewriter, loc, dim0Ty, range0, stride0Const);
-  auto off0Exp = reshapeAndBroadcast(rewriter, loc, off0, {0}, offsetsTy);
-  ptrTensor =
-      tt::AddPtrOp::create(rewriter, loc, ptrTensorTy, ptrTensor, off0Exp);
+// Scale layouts permute index bits. Group bits with the same shift so
+// adjacent rows remain a single contiguous range whenever possible.
+static Value scaleOffset(PatternRewriter &rw, Location loc, Value index,
+                         const LinearLayout &map, StringAttr dim) {
+  llvm::SmallMapVector<int, int32_t, 4> masks;
+  for (int bit = 0; bit < map.getInDimSizeLog2(dim); ++bit) {
+    unsigned basis = map.getBasis(dim, bit).front();
+    masks[int(llvm::Log2_32(basis)) - bit] |= 1 << bit;
+  }
+  auto constant = [&](int x) {
+    return getIntConstantLike(rw, loc, index.getType(), x);
+  };
+  Value offset = constant(0);
+  for (auto [shift, mask] : masks) {
+    Value bits = arith::AndIOp::create(rw, loc, index, constant(mask));
+    if (shift > 0)
+      bits = arith::ShLIOp::create(rw, loc, bits, constant(shift));
+    else if (shift < 0)
+      bits = arith::ShRUIOp::create(rw, loc, bits, constant(-shift));
+    offset = arith::OrIOp::create(rw, loc, offset, bits);
+  }
+  return offset;
+}
 
-  auto dim1Ty = getSlicedTensorType(offsetsTy, {1}, i32Ty);
-  auto range1 = tt::MakeRangeOp::create(rewriter, loc, dim1Ty, 0, shape[1]);
-  auto stride1Const = createConstIntTensor(rewriter, loc, stride1, dim1Ty);
-  auto off1 =
-      arith::MulIOp::create(rewriter, loc, dim1Ty, range1, stride1Const);
-  auto off1Exp = reshapeAndBroadcast(rewriter, loc, off1, {1}, offsetsTy);
-  ptrTensor =
-      tt::AddPtrOp::create(rewriter, loc, ptrTensorTy, ptrTensor, off1Exp);
+static Value scaleViewPointers(PatternRewriter &rw, Location loc, Value base,
+                               RankedTensorType ty, const LinearLayout &map,
+                               Value row = {}, Value group = {},
+                               bool transpose = false) {
+  auto dims = llvm::to_vector(map.getInDimNames());
+  return createScratchPointers(rw, loc, base, ty, [&](int axis, Value index) {
+    int d = transpose ? 1 - axis : axis;
+    if (Value start = d == 0 ? row : group) {
+      Value origin = tt::SplatOp::create(rw, loc, index.getType(), start);
+      index = arith::AddIOp::create(rw, loc, index, origin);
+    }
+    return scaleOffset(rw, loc, index, map, dims[d]);
+  });
+}
 
-  return ptrTensor;
+static Value getTmemPointers(PatternRewriter &rw, Location loc,
+                             const ScratchInfo &info, RankedTensorType ty) {
+  if (info.scaleOffsets)
+    return scaleViewPointers(rw, loc, info.ptr, ty, *info.scaleOffsets);
+  return createPointerTensorStrided2D(rw, loc, info.ptr, ty, 1,
+                                      info.tensorType.getShape().front());
+}
+
+static Value loadScratchPointers(PatternRewriter &rw, Location loc, Value ptrs,
+                                 RankedTensorType ty) {
+  Value stored = tt::LoadOp::create(rw, loc, ptrs);
+  return isFloatLike(ty) ? unembedToFloat(rw, loc, stored, ty) : stored;
 }
 
 static Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc,
@@ -1094,10 +1207,7 @@ static Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc,
   auto storageTy = getScratchStorageType(tensorTy);
   auto ptrTensor = createPointerTensorStrided2D(rewriter, loc, base, storageTy,
                                                 stride0, stride1);
-  Value stored = tt::LoadOp::create(rewriter, loc, ptrTensor);
-  if (isFloatLike(tensorTy))
-    return unembedToFloat(rewriter, loc, stored, tensorTy);
-  return stored;
+  return loadScratchPointers(rewriter, loc, ptrTensor, tensorTy);
 }
 
 static Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc,
@@ -1427,6 +1537,8 @@ struct DotScaleConfig {
   RankedTensorType bScaleTileTy;
   int64_t aScaleStride = 0;
   int64_t bScaleStride = 0;
+  const LinearLayout *aScaleOffsets = nullptr;
+  const LinearLayout *bScaleOffsets = nullptr;
   int64_t aKPackFactor = 1;
   int64_t bKPackFactor = 1;
   int64_t aScaleFactor = 0;
@@ -1436,24 +1548,29 @@ struct DotScaleConfig {
   FloatType computeElem;
 };
 
-Value loadScaleSlice(PatternRewriter &rewriter, Location loc, bool isLhs,
-                     const DotScaleConfig &scale, Value tileIdx, Value kI32) {
+Value loadScaleTile(PatternRewriter &rw, Location loc, bool isLhs,
+                    const DotScaleConfig &scale, Value tileIdx, Value kI32,
+                    RankedTensorType tileTy) {
   Value ptr = isLhs ? scale.aScalePtr : scale.bScalePtr;
-  int64_t sFactor = isLhs ? scale.aScaleFactor : scale.bScaleFactor;
-  int64_t sStride = isLhs ? scale.aScaleStride : scale.bScaleStride;
-  int64_t loadStride = isLhs ? scale.aScaleStride : 1;
-  auto tileTy = isLhs ? scale.aScaleTileTy : scale.bScaleTileTy;
-  Value tilePtr =
-      tt::AddPtrOp::create(rewriter, loc, ptr.getType(), ptr, tileIdx);
-  Value sFactorConst = arith::ConstantOp::create(
-      rewriter, loc, rewriter.getI32IntegerAttr(sFactor));
-  Value kGrp = arith::DivUIOp::create(rewriter, loc, kI32, sFactorConst);
-  Value sStrideConst = arith::ConstantOp::create(
-      rewriter, loc, rewriter.getI32IntegerAttr(sStride));
-  Value offset = arith::MulIOp::create(rewriter, loc, kGrp, sStrideConst);
-  Value slicePtr =
-      tt::AddPtrOp::create(rewriter, loc, ptr.getType(), tilePtr, offset);
-  return loadScratchStrided2D(rewriter, loc, slicePtr, tileTy, loadStride);
+  auto *map = isLhs ? scale.aScaleOffsets : scale.bScaleOffsets;
+  if (!map)
+    ptr = tt::AddPtrOp::create(rw, loc, ptr.getType(), ptr, tileIdx);
+  int64_t factor = isLhs ? scale.aScaleFactor : scale.bScaleFactor;
+  Value divisor =
+      arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(factor));
+  Value group = arith::DivUIOp::create(rw, loc, kI32, divisor);
+  if (map) {
+    Value ptrs =
+        scaleViewPointers(rw, loc, ptr, tileTy, *map, tileIdx, group, !isLhs);
+    return loadScratchPointers(rw, loc, ptrs, tileTy);
+  }
+  int64_t stride = isLhs ? scale.aScaleStride : scale.bScaleStride;
+  Value pitch =
+      arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(stride));
+  Value offset = arith::MulIOp::create(rw, loc, group, pitch);
+  Value slicePtr = tt::AddPtrOp::create(rw, loc, ptr.getType(), ptr, offset);
+  return loadScratchStrided2D(rw, loc, slicePtr, tileTy, isLhs ? 1 : stride,
+                              isLhs ? stride : 1);
 }
 
 Value getMmaOperandPayload(PatternRewriter &rw, Location loc, Value raw,
@@ -1575,7 +1692,6 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
     return Value();
 
   int64_t scaleFactor = isLhs ? scale.aScaleFactor : scale.bScaleFactor;
-  int64_t scaleStride = isLhs ? scale.aScaleStride : scale.bScaleStride;
   auto scaleTileTy = isLhs ? scale.aScaleTileTy : scale.bScaleTileTy;
   int64_t groups = scaleFactor < kI8MmaK ? kI8MmaK / scaleFactor : 1;
   int64_t repeat = kI8MmaK / groups;
@@ -1592,19 +1708,8 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
   auto compactLoadTy = RankedTensorType::get(
       compactShape, scaleTileTy.getElementType(), compactLoadLayout);
 
-  Value tilePtr =
-      tt::AddPtrOp::create(rewriter, loc, ptr.getType(), ptr, tileIdx);
-  Value factor = arith::ConstantOp::create(
-      rewriter, loc, rewriter.getI32IntegerAttr(scaleFactor));
-  Value groupIdx = arith::DivUIOp::create(rewriter, loc, kI32, factor);
-  Value stride = arith::ConstantOp::create(
-      rewriter, loc, rewriter.getI32IntegerAttr(scaleStride));
-  Value groupOffset = arith::MulIOp::create(rewriter, loc, groupIdx, stride);
-  Value groupPtr =
-      tt::AddPtrOp::create(rewriter, loc, ptr.getType(), tilePtr, groupOffset);
-  Value compact = loadScratchStrided2D(rewriter, loc, groupPtr, compactLoadTy,
-                                       /*stride0=*/isLhs ? 1 : scaleStride,
-                                       /*stride1=*/isLhs ? scaleStride : 1);
+  Value compact =
+      loadScaleTile(rewriter, loc, isLhs, scale, tileIdx, kI32, compactLoadTy);
   compact = getMmaScalePayload(rewriter, loc, compact, scale,
                                targetTy.getElementType());
 
@@ -1941,13 +2046,13 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
       bSlice = unpackPackedFp4Slice(rewriter, loc, bSlice, kI32);
     Value aScaleSlice;
     if (scale.aScalePtr) {
-      aScaleSlice =
-          loadScaleSlice(rewriter, loc, /*isLhs=*/true, scale, mIdxI32, kI32);
+      aScaleSlice = loadScaleTile(rewriter, loc, /*isLhs=*/true, scale, mIdxI32,
+                                  kI32, scale.aScaleTileTy);
     }
     Value bScaleSlice;
     if (scale.bScalePtr) {
-      bScaleSlice =
-          loadScaleSlice(rewriter, loc, /*isLhs=*/false, scale, nIdxI32, kI32);
+      bScaleSlice = loadScaleTile(rewriter, loc, /*isLhs=*/false, scale,
+                                  nIdxI32, kI32, scale.bScaleTileTy);
     }
     Value aPayload =
         getMmaOperandPayload(rewriter, loc, aSlice, aSource, true, scale);
@@ -2676,8 +2781,9 @@ struct TMEMLoadPattern : public OpRewritePattern<ttng::TMEMLoadOp> {
 
       // Reconstruct the scale-copy hardware representation from the latest
       // compact shadow at the point where the raw TMEM alias is consumed.
-      result = createLoadScratchMemory(rewriter, loc, info->ptr,
-                                       getScratchStorageType(info->tensorType));
+      Value ptrs = getTmemPointers(rewriter, loc, *info,
+                                   getScratchStorageType(info->tensorType));
+      result = tt::LoadOp::create(rewriter, loc, ptrs);
       SmallVector<int64_t> shape = {rows / 32, 32, cols / 4, 4};
       result = tt::ReshapeOp::create(rewriter, loc, shape, result);
       result = tt::TransOp::create(rewriter, loc, result, {1, 2, 0, 3});
@@ -2694,8 +2800,9 @@ struct TMEMLoadPattern : public OpRewritePattern<ttng::TMEMLoadOp> {
       if (isFloatLike(resultTy))
         result = unembedToFloat(rewriter, loc, result, resultTy);
     } else {
-      result = loadScratchStrided2D(rewriter, loc, info->ptr, resultTy,
-                                    info->tensorType.getShape().front());
+      Value ptrs = getTmemPointers(rewriter, loc, *info,
+                                   getScratchStorageType(resultTy));
+      result = loadScratchPointers(rewriter, loc, ptrs, resultTy);
     }
 
     if (!result)
@@ -2769,18 +2876,16 @@ struct TMEMStorePattern : public OpRewritePattern<ttng::TMEMStoreOp> {
     if (!srcTy.getEncoding())
       return emitFpSanUnsupported(op.getOperation());
     auto storageTy = getScratchStorageType(srcTy);
-    int64_t stride = info->tensorType.getShape().front();
     Value stored = embedToInt(rewriter, loc, op.getSrc());
+    Value ptrs = getTmemPointers(rewriter, loc, *info, storageTy);
     if (!matchPattern(op.getPred(), m_One())) {
-      Value previous =
-          loadScratchStrided2D(rewriter, loc, info->ptr, storageTy, stride);
+      Value previous = tt::LoadOp::create(rewriter, loc, ptrs);
       Value pred = castScalarIntToIntLike(
           rewriter, loc, op.getPred(), storageTy.clone(rewriter.getI1Type()));
       stored = arith::SelectOp::create(rewriter, loc, pred, stored, previous);
     }
-    if (!storeScratchStrided2D(rewriter, loc, info->ptr, stored, storageTy,
-                               /*stride0=*/1, stride, /*ignoreCTA=*/true))
-      return emitFpSanCodegenError(op.getOperation());
+    tt::StoreOp::create(rewriter, loc, ptrs, stored, Value(),
+                        /*ignoreCTA=*/true);
 
     createGlobalScratchBarrier(rewriter, loc,
                                scratch->usesSharedClusterState());
@@ -2834,11 +2939,11 @@ struct TMEMCopyPattern : public OpRewritePattern<ttng::TMEMCopyOp> {
       Value srcReg = ttg::LocalLoadOp::create(rewriter, loc, srcRegTy,
                                               op.getSrc(), Value())
                          .getResult();
-      if (!storeScratchStrided2D(rewriter, loc, info->ptr, srcReg, srcRegTy,
-                                 /*stride0=*/1,
-                                 info->tensorType.getShape().front(),
-                                 /*ignoreCTA=*/true))
-        return emitFpSanCodegenError(op.getOperation());
+      Value ptrs = getTmemPointers(rewriter, loc, *info,
+                                   getScratchStorageType(srcRegTy));
+      Value stored = embedToInt(rewriter, loc, srcReg);
+      tt::StoreOp::create(rewriter, loc, ptrs, stored, Value(),
+                          /*ignoreCTA=*/true);
     }
 
     createGlobalScratchBarrier(rewriter, loc,
@@ -3225,8 +3330,12 @@ struct TCGen5MMAScaledPattern
         {tileM, 1}, aScaleMemTy.getElementType(), accTileLayout);
     scale.bScaleTileTy = RankedTensorType::get(
         {1, tileN}, bScaleMemTy.getElementType(), accTileLayout);
-    scale.aScaleStride = aScaleShape[0];
-    scale.bScaleStride = bScaleShape[0];
+    scale.aScaleStride = aScaleScratch->tensorType.getShape().front();
+    scale.bScaleStride = bScaleScratch->tensorType.getShape().front();
+    if (aScaleScratch->scaleOffsets)
+      scale.aScaleOffsets = &*aScaleScratch->scaleOffsets;
+    if (bScaleScratch->scaleOffsets)
+      scale.bScaleOffsets = &*bScaleScratch->scaleOffsets;
     scale.aKPackFactor = aKPackFactor;
     scale.bKPackFactor = bKPackFactor;
     scale.aScaleFactor = *aScaleFactor;
