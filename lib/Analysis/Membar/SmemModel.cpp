@@ -15,7 +15,6 @@
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "llvm/ADT/SmallPtrSet.h"
-#include "llvm/ADT/TypeSwitch.h"
 
 namespace ttng = mlir::triton::nvidia_gpu;
 
@@ -212,29 +211,30 @@ bool SMemModel::isRegionLocal(Value value) {
          });
 }
 
-bool SMemModel::mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses) {
-  namespace tt = triton;
-  namespace ttg = triton::gpu;
-  namespace tti = triton::instrument;
+// Impure assembly and externs can hide a wait or a notification to a peer.
+bool isOpaqueCall(Operation *op) {
+  return isa<ElementwiseInlineAsmOp, gpu::InlineAsmOp, ExternElementwiseOp>(
+             op) &&
+         !isMemoryEffectFree(op);
+}
 
-  // We may just notify a different WS partition with barriers or global atomics
-  return llvm::TypeSwitch<Operation *, bool>(op)
-      // Atomic loads and polls model a write to prevent elimination.
-      .Case<tt::AtomicLoadOp, tt::AtomicPollOp,
-            tti::ExperimentalGSanAtomicLoadOp>([](auto) { return false; })
-      // Pure inline assembly and extern calls have no payload to publish.
-      .Case<tt::AtomicOpInterface, tt::GridDependencyLaunchDependentsOp,
-            tt::ElementwiseInlineAsmOp, ttg::InlineAsmOp,
-            tt::ExternElementwiseOp>([](auto) { return true; })
-      .Case<ttg::LocalAtomicScatterRMWOp>(
-          [&](auto atomic) { return !isRegionLocal(atomic.getDst()); })
-      .Case<ttg::MBarrierOpInterface>([&](auto) {
-        return llvm::any_of(accesses, [&](const MemoryAccess &access) {
-          return access.isShared(ttg::SharedKind::Barrier) &&
-                 !isRegionLocal(access.value);
-        });
-      })
-      .Default(false);
+// A peer can advance the phase of a counter we are still waiting on.
+// Even a notification through a different counter or a global atomic can
+// tell the peer to proceed.
+bool SMemModel::mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses) {
+  // Atomic loads and polls model a write to prevent elimination.
+  if (isa<AtomicLoadOp, AtomicPollOp, instrument::ExperimentalGSanAtomicLoadOp>(
+          op))
+    return false;
+  if (auto atomic = dyn_cast<gpu::LocalAtomicScatterRMWOp>(op))
+    return !isRegionLocal(atomic.getDst());
+  if (isa<AtomicOpInterface, GridDependencyLaunchDependentsOp>(op) ||
+      isOpaqueCall(op))
+    return true;
+  return llvm::any_of(accesses, [&](const MemoryAccess &access) {
+    return access.isShared(gpu::SharedKind::Barrier) &&
+           !isRegionLocal(access.value);
+  });
 }
 
 static bool scratchBufferUsesWarpSync(Operation *op) {
@@ -385,11 +385,6 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   return threads;
 }
 
-bool isImpureInlineAsm(Operation *op) {
-  return isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
-         !isMemoryEffectFree(op);
-}
-
 static void describeClusterEffects(Operation *op, SMemData &data,
                                    BufferRegionAnalysis &regions) {
   using namespace nvidia_gpu;
@@ -398,7 +393,8 @@ static void describeClusterEffects(Operation *op, SMemData &data,
   if ((dot && !dot.getIsAsync()) ||
       isa<gpu::WarpYieldOp, gpu::WarpReturnOp>(op)) {
     data.threads.pending |= ThreadEffects::SharedCompletion;
-  } else if (isImpureInlineAsm(op)) {
+  } else if (isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
+             !isMemoryEffectFree(op)) {
     // Impure assembly may wait for a transfer or signal a peer.
     data.threads.pending |= ThreadEffects::SharedCompletion;
     data.threads.joins |= ThreadEffects::PeerInit;

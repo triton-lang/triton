@@ -167,10 +167,8 @@ void MembarModel::describe(Node<Facts> &node) {
     bool accessesTMem = llvm::any_of(accesses, [](const MemoryAccess &access) {
       return !access.isShared();
     });
-    auto ext = dyn_cast<triton::ExternElementwiseOp>(op);
-    effects.mayObserveTMem = accessesTMem ||
-                             isa<nvidia_gpu::WaitBarrierOp>(op) ||
-                             isImpureInlineAsm(op) || (ext && !ext.getPure());
+    effects.mayObserveTMem =
+        accessesTMem || isa<nvidia_gpu::WaitBarrierOp>(op) || isOpaqueCall(op);
   }
   effects.shared = models.at(function).describe(op, fixed, accesses);
   // Both graphs compare accesses across calls, including callee scratch.

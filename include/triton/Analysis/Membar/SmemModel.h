@@ -160,7 +160,7 @@ struct SMemData {
 
 bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
-bool isImpureInlineAsm(Operation *op);
+bool isOpaqueCall(Operation *op);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {

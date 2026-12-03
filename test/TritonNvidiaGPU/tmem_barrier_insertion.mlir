@@ -1589,8 +1589,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 !data = tensor<128x1xi32, #blocked>
 !tile = !ttg.memdesc<128x1xi32, #tmem, #ttng.tensor_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
-  // The first release lets the worker read. The second lets the producer overwrite.
+  // Broadcasting the relaxed atomic result stays within the producer.
+  // Both stores can share one wait before the first release lets the worker
+  // read the tile. The worker's release lets the producer overwrite it.
   // GUARD-LABEL: @peer_handoff
+  // GUARD: ttng.tmem_store
+  // GUARD-NOT: ttng.tmem_wait
+  // GUARD: ttg.thread_handoff
+  // GUARD-NOT: ttng.tmem_wait
   // GUARD: ttng.tmem_store
   // GUARD-NEXT: ttng.tmem_wait store
   // GUARD-NEXT: ttg.barrier all
@@ -1602,7 +1608,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // GUARD-NEXT: ttg.barrier all
   // GUARD-NEXT: {{.*}}ttg.thread_predicate
   // GUARD: tt.atomic_rmw add, release
-  tt.func public @peer_handoff(%flag: !tt.ptr<i32>) {
+  tt.func public @peer_handoff(%flag: !tt.ptr<i32>, %counter: !tt.ptr<i32>) {
     %tile = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tile
     ttg.warp_specialize(%tile, %flag)
     default {
@@ -1612,6 +1618,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       %a = arith.constant dense<1> : !data
       %b = arith.constant dense<2> : !data
       ttng.tmem_store %a, %tile, %true : !data -> !tile
+      %ticket = tt.atomic_rmw add, relaxed, cta, %counter, %one : (!tt.ptr<i32>, i32) -> i32
+      %replace = arith.cmpi eq, %ticket, %one : i32
+      ttng.tmem_store %b, %tile, %replace : !data -> !tile
       %old = tt.atomic_rmw exch, release, cta, %flag, %one : (!tt.ptr<i32>, i32) -> i32
       %done = tt.atomic_poll acquire, cta, %flag, %two : !tt.ptr<i32>, i32 -> i1
       ttng.tmem_store %b, %tile, %true : !data -> !tile
