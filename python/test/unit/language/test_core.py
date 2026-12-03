@@ -2875,6 +2875,35 @@ def test_cast_fp8_rounding(dtype_x, dtype_z, device):
         torch.testing.assert_close(y, expected.to(dtype=y.dtype), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("dtype_z", ["float8_e5m2", "float8_e4m3fn"])
+def test_cast_fp8_store_row_major_and_transposed(dtype_z, device):
+    check_type_supported(dtype_z, device)
+    if is_cuda() and torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("Packed FP8 conversions require compute capability >= 90")
+    if is_hip() and dtype_z == "float8_e4m3fn" and not (is_hip_cdna3() or is_hip_cdna4() or is_hip_rdna4()
+                                                        or is_hip_cdna5()):
+        pytest.skip("float8e4nv requires CDNA3, RDNA4 or newer")
+
+    # The converted tile is stored in its own layout and, after a layout
+    # conversion, transposed. ptxas before 13.0.88 corrupted the second use.
+    @triton.jit
+    def kernel(X, ROW_MAJOR, TRANSPOSED, M: tl.constexpr, N: tl.constexpr):
+        rows = tl.arange(0, M)[:, None]
+        cols = tl.arange(0, N)[None, :]
+        z = tl.load(X + rows * N + cols).to(ROW_MAJOR.dtype.element_ty)
+        tl.store(TRANSPOSED + cols * M + rows, z)
+        tl.store(ROW_MAJOR + rows * N + cols, z)
+
+    M, N = 32, 64
+    x = torch.randn((M, N), dtype=torch.float32, device=device) * 4
+    expected = x.to(getattr(torch, dtype_z)).view(torch.uint8)
+    row_major = torch.empty((M, N), dtype=getattr(torch, dtype_z), device=device)
+    transposed = torch.empty((N, M), dtype=getattr(torch, dtype_z), device=device)
+    kernel[(1, )](x, row_major, transposed, M, N)
+    assert torch.equal(row_major.view(torch.uint8), expected)
+    assert torch.equal(transposed.view(torch.uint8), expected.T)
+
+
 @pytest.mark.interpreter
 @pytest.mark.parametrize("dtype_str, num_warps",
                          [(dtype_str, num_warps) for dtype_str in int_dtypes + float_dtypes for num_warps in [4, 8]])

@@ -184,6 +184,33 @@ define ptx_kernel void @abs_kernel(ptr addrspace(1) %input, ptr addrspace(1) %ou
         assert "and.b32" not in ptx
 
 
+@pytest.mark.parametrize("cuda_version, rewritten", [("12.9", True), ("13.0", True), ("13.1", False)])
+def test_compile_only_nvptx_i16x2_pack_ptxas_workaround(cuda_version, rewritten, monkeypatch):
+    from triton import knobs
+    from triton._C.libtriton import llvm
+    from triton.backends.nvidia import compiler
+
+    monkeypatch.setattr(compiler, "get_ptxas", lambda arch: knobs.NvidiaTool("ptxas", cuda_version))
+    llvm.init_targets()
+    backend = compiler.CUDABackend(GPUTarget("cuda", 90, 32))
+    options = backend.parse_options({"ptx_version": 87})
+    source = """
+target triple = "nvptx64-nvidia-cuda"
+define ptx_kernel void @pack_kernel(i16 %lo, i16 %hi, i32 %bias, ptr addrspace(1) %output) {
+  %first = insertelement <2 x i16> poison, i16 %lo, i32 0
+  %pair = insertelement <2 x i16> %first, i16 %hi, i32 1
+  %word = bitcast <2 x i16> %pair to i32
+  %sum = add i32 %word, %bias
+  store i32 %sum, ptr addrspace(1) %output, align 4
+  ret void
+}
+"""
+    ptx = backend.make_ptx(source, {}, options, 90)
+    packs = re.findall(r"mov\.b32\s+%r\d+,\s*\{%rs\d+,\s*%rs\d+\};", ptx)
+    shifts = re.findall(r"shl\.b32\s+%pack_hi, %pack_hi, 16;", ptx)
+    assert (len(packs), len(shifts)) == ((0, 1) if rewritten else (1, 0))
+
+
 @pytest.mark.parametrize("dtype, suffix", [("half", "f16"), ("bfloat", "bf16")])
 @pytest.mark.parametrize("lanes", [1, 4])
 @pytest.mark.parametrize("instrumentation_mode", ["", "fpsan"])

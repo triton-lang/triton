@@ -85,6 +85,26 @@ def get_ptx_version_from_options(options, arch: int):
     return ptx_version
 
 
+_PACK_I16X2_RE = re.compile(r"mov\.b32\s+(%r\d+),\s*\{(%rs\d+),\s*(%rs\d+)\};")
+
+
+def rewrite_i16x2_packs(ptx: str, cuda_version: str) -> str:
+    """
+    Work around a ptxas miscompile of `mov.b32 %r, {%rsA, %rsB}`.
+
+    ptxas before 13.0.88 folds a packed FP8 conversion into this pack and then
+    reads the low 16-bit register uninitialized at its other uses. Spell the
+    pack as zext/shl/or instead, which those versions assemble correctly.
+    Only major.minor is known here, so every release before 13.1 is rewritten.
+    """
+    major, minor = map(int, cuda_version.split('.')[:2])
+    if (major, minor) >= (13, 1):
+        return ptx
+    return _PACK_I16X2_RE.sub(
+        r"{ .reg .b32 %pack_lo, %pack_hi; cvt.u32.u16 %pack_lo, \2; cvt.u32.u16 %pack_hi, \3; "
+        r"shl.b32 %pack_hi, %pack_hi, 16; or.b32 \1, %pack_lo, %pack_hi; }", ptx)
+
+
 def get_llvm_flags():
     """LLVM command line flags used throughout NVIDIA LLVM lowering."""
     return ["nvptx-mad-wide-opt"]
@@ -569,6 +589,7 @@ class CUDABackend(BaseBackend):
             # Note: if this flag is removed, the source var name and type info will be lost when ptx was compiled into cubin
             #           and we may not be able to see them in cuda-gdb
             ret = re.sub(r",\s*debug|debug,\s*", "", ret)
+        ret = rewrite_i16x2_packs(ret, get_ptxas(self.target.arch).version)
         if knobs.nvidia.dump_nvptx:
             print("// -----// NVPTX Dump //----- //")
             print(ret)
