@@ -118,7 +118,7 @@ struct SMemAccess {
   bool isMBarrier = false;
   // A synchronous access can have a unique issuing warp for each element.
   const SMemWarpLayout *warpLayout = nullptr;
-  // Only the backend barrier filter should inspect this operation.
+  // Null for implicit scratch, which is synchronous.
   Operation *issuer = nullptr;
   // The footprint covers every possible origin across loop iterations,
   // retaining the memory space, CTA, partition, subview and padding.
@@ -132,6 +132,7 @@ struct SMemAccess {
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
                                    RelativeAddress relative);
   bool sameWarp(const SMemAccess &sink, bool rebound) const;
+  bool mayCompleteLater() const;
   bool hasStorageHazard(const SMemAccess &sink, ViewFilter filter = {},
                         Operation *sourceAllocation = nullptr) const;
   bool conflicts(const SMemAccess &sink, const MembarFilterFn &filter,

@@ -73,6 +73,19 @@ SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
           .relative = relative};
 }
 
+bool SMemAccess::mayCompleteLater() const {
+  using namespace nvidia_gpu;
+  if (!issuer)
+    return false;
+  if (auto dot = dyn_cast<WarpGroupDotOp>(issuer))
+    return dot.getIsAsync();
+  // Track both the payload and any asynchronous update to its counter.
+  return completesTransactions(issuer) || isOpaqueCall(issuer) ||
+         isa<gpu::AsyncCopyGlobalToLocalOp, AsyncCopyMbarrierArriveOp,
+             AsyncStoreOpInterface, MMAv5OpInterface, TMEMCopyOp,
+             TCGen5CommitOp>(issuer);
+}
+
 bool SMemAccess::hasStorageHazard(const SMemAccess &sink, ViewFilter filter,
                                   Operation *sourceAllocation) const {
   return exit != None && (exit == Write || sink.entry == Write) &&
@@ -331,11 +344,7 @@ static uint8_t joinedCompletions(Operation *op) {
 
 ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
                                           ArrayRef<MemoryAccess> accesses) {
-  // Wait dependencies only keep allocations live. Even a wait local to one
-  // warp group or CTA can complete accesses before peer reuse.
   ThreadEffects threads{.pending = ThreadEffects::AnyIssuer};
-  if (mode == Mode::Cluster)
-    threads.pending |= ThreadEffects::SharedCompletion;
   if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op)) {
     // Finish waiting before a notification lets a peer advance the phase.
     // Storage hazards already order updates to private counters.
@@ -356,8 +365,6 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
       threads.pending |= ThreadEffects::SharedCompletion;
     return threads;
   }
-  if (mode == Mode::Cluster)
-    return {};
   if (isa<ttng::FenceAsyncSharedOp>(op))
     return threads;
   if (isa<ttng::TensormapFenceproxyAcquireOp>(op)) {
@@ -392,13 +399,14 @@ static void describeClusterEffects(Operation *op, SMemData &data,
   using namespace nvidia_gpu;
   data.allocates = isa<gpu::LocalAllocOp>(op);
   auto dot = dyn_cast<WarpGroupDotOp>(op);
+  // Even a local wait can complete an access before a peer reuses storage.
   if ((dot && !dot.getIsAsync()) ||
-      isa<gpu::WarpYieldOp, gpu::WarpReturnOp>(op)) {
-    data.threads.pending |= ThreadEffects::SharedCompletion;
-  } else if (isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
-             !isMemoryEffectFree(op)) {
-    // Impure assembly may wait for a transfer or signal a peer.
-    data.threads.pending |= ThreadEffects::SharedCompletion;
+      isa<WaitBarrierOp, gpu::MemWaitOpInterface, WarpGroupDotWaitOp,
+          gpu::WarpYieldOp, gpu::WarpReturnOp>(op)) {
+    data.threads.pending = ThreadEffects::SharedCompletion;
+  } else if (isOpaqueCall(op)) {
+    // Assembly and externs may wait for a transfer or signal a peer.
+    data.threads.pending = ThreadEffects::SharedCompletion;
     data.threads.joins |= ThreadEffects::PeerInit;
   } else if (isa<InitBarrierOp>(op)) {
     data.threads.pending = ThreadEffects::PeerInit | ThreadEffects::ShadowInit;
@@ -447,7 +455,10 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
     return {};
 
   SMemData data;
-  data.threads = getThreadEffects(op, hasScratch, accesses);
+  if (cluster)
+    describeClusterEffects(op, data, regions);
+  else
+    data.threads = getThreadEffects(op, hasScratch, accesses);
   // Only the lead CTA waits on a paired load. Its peer must rendezvous
   // before reusing even a CTA-local destination.
   auto tma = dyn_cast<ttng::AsyncLoadOpInterface>(op);
@@ -488,8 +499,6 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
          .exit = fixed.inside ? SMemAccess::Read : SMemAccess::Write,
          .exitCrossCTA = bool(fixed.inside & bit(SyncKind::ClusterBarrier)),
          .footprint = regions.getScratchFootprint(op)});
-  if (cluster)
-    describeClusterEffects(op, data, regions);
   return data;
 }
 
