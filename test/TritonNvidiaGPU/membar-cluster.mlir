@@ -1426,8 +1426,44 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #sharedCommit = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, CGALayout = [[0, 0]]}>
 #barrierCommit = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
 #smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1, CGALayout = [[0, 0]]>
+#regs = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1], CGALayout = [[0, 0]]}>
+!lhs = !ttg.memdesc<128x128xf16, #tmem, #ttng.tensor_memory, mutable>
+!rhs = !ttg.memdesc<128x128xf16, #sharedCommit, #smem, mutable>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!counter = !ttg.memdesc<2xi64, #barrierCommit, #smem, mutable>
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // The commit uses A's layout to multicast completion. Each MMA reads
+  // its own A, so the store can wait until after the local arrival.
+  // CHECK-LABEL: @multicast_commit_keeps_lhs_local
+  // CHECK: ttng.tmem_alloc
+  // CHECK-NOT: ttng.tmem_wait store
+  // CHECK: ttng.arrive_barrier
+  // CHECK: ttng.tmem_wait store
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_mma
+  // CHECK: ttng.tc_gen5_commit
+  tt.func @multicast_commit_keeps_lhs_local() {
+    %true = arith.constant true
+    %false = arith.constant false
+    %c0 = arith.constant 0 : i32
+    %input = arith.constant dense<1.0> : tensor<128x128xf16, #regs>
+    %b = ttg.local_alloc %input : (tensor<128x128xf16, #regs>) -> !rhs
+    ttng.fence_async_shared {bCluster = false}
+    %done = ttg.local_alloc : () -> !counter
+    // One local arrival and a commit from each CTA.
+    ttng.init_barrier %done, 3 : !counter
+    ttng.cluster_barrier
+    %acc = ttng.tmem_alloc : () -> !acc
+    %a = ttng.tmem_alloc %input : (tensor<128x128xf16, #regs>) -> !lhs
+    ttng.arrive_barrier %done, 1 : !counter
+    ttng.tc_gen5_mma %a, %b, %acc, %false, %true {is_async} : !lhs, !rhs, !acc
+    ttng.tc_gen5_commit %done descs %a : !counter, !lhs
+    ttng.wait_barrier %done, %c0 deps %a, %b, %acc : !counter, !lhs, !rhs, !acc
+    tt.return
+  }
+
   // A commit with multicast descriptors can complete per-CTA barriers on
   // other CTAs even when this is not a two-CTA MMA kernel.
   // CHECK-LABEL: @cluster_tc_gen5_commit_multicast_with_per_cta_barrier
@@ -1465,7 +1501,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NOT: ttng.tmem_wait store
   // CHECK: ttng.arrive_barrier
   // CHECK: ttng.tmem_wait store
-  // CHECK: ttng.tc_gen5_mma
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_mma
   tt.func @independent_mmas_keep_accumulator_local() {
     %true = arith.constant true
     %c0 = arith.constant 0 : i32

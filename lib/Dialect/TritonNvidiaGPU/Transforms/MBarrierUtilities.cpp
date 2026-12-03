@@ -54,7 +54,8 @@ static bool isCrossCTA(AsyncSharedStoreOp store) {
 }
 
 bool mayHaveCrossCTAAccess(Operation *op) {
-  if (isa<TMEMAllocOp, TMEMLoadOp, TMEMStoreOp, WarpGroupDotOp,
+  // tc_gen5_commit uses descriptor layouts only to route mbarrier arrivals.
+  if (isa<TCGen5CommitOp, TMEMAllocOp, TMEMLoadOp, TMEMStoreOp, WarpGroupDotOp,
           AsyncStoreOpInterface, CLCLoadResultOp, ttg::AsyncCopyGlobalToLocalOp,
           ttg::LocalDeallocOp>(op))
     return false;
