@@ -106,6 +106,8 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
         });
   ADD_PASS_WRAPPER_0("add_concurrency_sanitizer",
                      createTritonInstrumentConcurrencySanitizer);
+  ADD_PASS_OPTION_WRAPPER_1("add_prepare_fp_san",
+                            createTritonInstrumentPrepareFpSan, int);
   m.def(
       "add_fp_sanitizer",
       [](PassManager &pm, bool casts, bool extraStorage) {

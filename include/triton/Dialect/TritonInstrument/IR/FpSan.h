@@ -12,6 +12,10 @@ inline bool preferFpSanHalfProducts(ModuleOp module) {
   return target && target.getValue() == "cuda:103";
 }
 
+// Products of two integer digits in [-128, 128] accumulate exactly in
+// f32, in any order, up to and including this reduction length.
+inline constexpr int64_t maxExactK = (1 << 24) / (128 * 128);
+
 } // namespace mlir::triton::instrument
 
 #endif

@@ -1,3 +1,4 @@
+#include "FpSanNativeMma.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Diagnostics.h"
@@ -8,6 +9,7 @@
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/FpSan.h"
@@ -32,6 +34,7 @@ namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 namespace ttng = mlir::triton::nvidia_gpu;
 
+#define GEN_PASS_DEF_TRITONINSTRUMENTPREPAREFPSAN
 #define GEN_PASS_DEF_TRITONINSTRUMENTFPSANITIZER
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h.inc"
 
@@ -305,6 +308,12 @@ static Value getFpSanTmemSource(Value value) {
   return {};
 }
 
+static Value getTmemRoot(Value value) {
+  while (Value source = getFpSanTmemSource(value))
+    value = source;
+  return value;
+}
+
 static bool hasTwoCTAMma(ModuleOp module) {
   bool twoCTAs = false;
   module.walk([&](ttng::MMAv5OpInterface mma) { twoCTAs |= mma.getTwoCtas(); });
@@ -438,6 +447,10 @@ class TmemScratchManager {
 public:
   explicit TmemScratchManager(bool sharedClusterState)
       : sharedClusterState(sharedClusterState) {}
+
+  // Only the products created by the native rewrite bypass emulation.
+  void keepNative(Value acc) { native.insert(acc); }
+  bool isNative(Value acc) const { return native.contains(getTmemRoot(acc)); }
 
   bool usesSharedClusterState() const { return sharedClusterState; }
 
@@ -707,6 +720,7 @@ private:
   }
 
   DenseMap<Value, ScratchState> scratchMap;
+  DenseSet<Value> native;
   bool sharedClusterState;
 };
 
@@ -3143,6 +3157,8 @@ struct TMEMLoadPattern : public OpRewritePattern<ttng::TMEMLoadOp> {
 
   LogicalResult matchAndRewrite(ttng::TMEMLoadOp op,
                                 PatternRewriter &rewriter) const override {
+    if (scratch->isNative(op.getSrc()))
+      return failure();
     Region *scope = getScratchScopeRegion(op);
     std::optional<ScratchInfo> info =
         scratch->getOrCreate(op.getSrc(), rewriter, scope);
@@ -3872,6 +3888,8 @@ struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
 
   LogicalResult matchAndRewrite(ttng::TCGen5MMAOp op,
                                 PatternRewriter &rewriter) const override {
+    if (scratch->isNative(op.getD()))
+      return failure();
     return rewrite(op, rewriter, false, false);
   }
 
@@ -4616,6 +4634,71 @@ static void widenMmaPartitions(ttg::WarpSpecializeOp ws) {
     ws.setRequestedRegisters(regs);
 }
 
+// Keep a single copy of the payload arithmetic in the loop. For large
+// products, prefetch just the raw tiles. Giving the loads explicit latency
+// leaves the MMA in the consumer stage, without peeling another copy.
+static tt::LoadOp getDirectLoad(Value operand, scf::ForOp loop) {
+  auto alloc = operand.getDefiningOp<ttg::LocalAllocOp>();
+  if (!alloc || !alloc.getSrc() || !alloc->hasOneUse())
+    return {};
+  auto load = alloc.getSrc().getDefiningOp<tt::LoadOp>();
+  if (!load || load->getBlock() != loop.getBody() || !load->hasOneUse() ||
+      load.getIsVolatile())
+    return {};
+  return load;
+}
+
+static bool shouldPrefetch(ttng::TCGen5MMAOp dot, scf::ForOp loop) {
+  auto a = dot.getA().getType(), b = dot.getB().getType();
+  if (a.getRank() != 2 || b.getRank() != 2 || a.getShape()[0] != 128 ||
+      b.getShape()[1] != 128 || a.getShape()[1] > 64 ||
+      !(a.getElementType().isF16() || a.getElementType().isBF16()) ||
+      b.getElementType() != a.getElementType())
+    return false;
+  // For short loops the extra shared-memory traffic brings little benefit.
+  auto trips = loop.getStaticTripCount();
+  return !trips ||
+         trips->getLimitedValue(maxExactK + 1) * a.getShape()[1] > maxExactK;
+}
+
+struct PrepareFpSanPass
+    : impl::TritonInstrumentPrepareFpSanBase<PrepareFpSanPass> {
+  using impl::TritonInstrumentPrepareFpSanBase<
+      PrepareFpSanPass>::TritonInstrumentPrepareFpSanBase;
+  void runOnOperation() override {
+    if (!preferFpSanHalfProducts(getOperation()) ||
+        ttg::lookupNumCTAs(getOperation()) != 1)
+      return;
+    getOperation().walk([&](scf::ForOp loop) {
+      if (loop->hasAttr(tt::kNumStagesAttrName) ||
+          loop->hasAttr(tt::kWarpSpecializeAttrName))
+        return;
+      auto dots = loop.getOps<ttng::TCGen5MMAOp>();
+      if (!llvm::hasSingleElement(dots))
+        return;
+      auto dot = *dots.begin();
+      auto lhs = getDirectLoad(dot.getA(), loop);
+      auto rhs = getDirectLoad(dot.getB(), loop);
+      if (!isPlainFloatingMma(dot) || !lhs || !rhs)
+        return;
+      auto latency =
+          tt::TritonDialect::getLoaded(getOperation())->getLatencyAttrHelper();
+      if (llvm::any_of(*loop.getBody(), [&](Operation &op) {
+            return bool(latency.getAttr(&op));
+          }))
+        return;
+      Builder b(&getContext());
+      if (defaultNumStages > 1 && shouldPrefetch(dot, loop)) {
+        auto attr = b.getI32IntegerAttr(std::min(2, defaultNumStages - 1));
+        latency.setAttr(lhs, attr);
+        latency.setAttr(rhs, attr);
+      } else {
+        loop->setAttr(tt::kNumStagesAttrName, b.getI32IntegerAttr(1));
+      }
+    });
+  }
+};
+
 // Gluon helpers can capture an entire pipeline even when they only compute
 // indices. Drop unused private TMEM parameters so dead emulated allocations
 // can be reclaimed before allocating native products. Keep the calls intact.
@@ -4702,24 +4785,45 @@ public:
 
     PatternRewriter rw(&getContext());
     DenseSet<Value> embedded;
-    getOperation().walk([&](ttng::AsyncTMACopyGlobalToLocalOp copy) {
-      embedTmaOperand(rw, copy, embedded);
-    });
-    getOperation().walk([&](ttg::LocalAllocOp alloc) {
-      embedPipelineOperand(rw, alloc, embedded);
-    });
-    // Replacing a loop invalidates the walk, so collect its allocations first.
+    // Promotion can replace loops. Collect allocations before rewriting.
     SmallVector<ttng::TMEMAllocOp> allocs;
     getOperation().walk([&](ttng::TMEMAllocOp op) { allocs.push_back(op); });
-    for (auto alloc : allocs) {
-      auto accesses = getAccumulatorAccesses(alloc);
-      if (!accesses.empty())
-        promoteMmaAccumulator(rw, alloc, accesses, embedded, extraMmaStorage);
-    }
-
-    // MMA emulation can redistribute accumulator elements across all CTAs.
     bool sharedClusterState = ttg::lookupNumCTAs(getOperation()) > 1;
     TmemScratchManager scratch(sharedClusterState);
+    SmallVector<Value> native;
+    if (extraMmaStorage && preferFpSanHalfProducts(getOperation())) {
+      for (auto alloc : allocs) {
+        auto accesses = getAccumulatorAccesses(alloc);
+        if (accesses.size() != 3)
+          continue;
+        auto init = cast<ttng::TMEMStoreOp>(accesses[0]);
+        auto load = dyn_cast<ttng::TMEMLoadOp>(accesses[2]);
+        if (!load || load->getBlock() != init->getBlock())
+          continue;
+        native = tryLowerNativeMma(rw, cast<ttng::TCGen5MMAOp>(accesses[1]),
+                                   init, load);
+        if (!native.empty())
+          break;
+      }
+    }
+    if (!native.empty()) {
+      getOperation()->setAttr("tti.fpsan_extra_mma_storage", rw.getUnitAttr());
+      for (Value storage : native)
+        scratch.keepNative(storage);
+    } else {
+      getOperation().walk([&](ttng::AsyncTMACopyGlobalToLocalOp copy) {
+        embedTmaOperand(rw, copy, embedded);
+      });
+      getOperation().walk([&](ttg::LocalAllocOp alloc) {
+        embedPipelineOperand(rw, alloc, embedded);
+      });
+      for (auto alloc : allocs) {
+        auto accesses = getAccumulatorAccesses(alloc);
+        if (!accesses.empty())
+          promoteMmaAccumulator(rw, alloc, accesses, embedded, extraMmaStorage);
+      }
+    }
+
     // Consume the private buffers before greedy folding can replace their
     // descriptors. Only the exact MMA operands checked above carry payloads.
     if (!embedded.empty()) {
