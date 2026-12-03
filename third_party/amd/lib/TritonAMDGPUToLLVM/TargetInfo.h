@@ -227,9 +227,6 @@ public:
   bool supportsCvtPkScalePk2() const {
     return targetFeatures.supportsCvtPkScalePk2();
   }
-  bool supportsHwScaledUpcast() const {
-    return targetFeatures.supportsHwScaledUpcast();
-  }
   bool supportsHwScaledDowncast() const {
     return targetFeatures.supportsHwScaledDowncast();
   }
