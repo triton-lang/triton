@@ -791,7 +791,7 @@ void FunctionBuilder::createSetWaitingCall(ImplicitLocOpBuilder &b, Value mbar,
   Value waitingVal = auxData.waiting.at(insertPoint).value;
   auto waitingType =
       cast<RankedTensorType>(auxData.waiting.at(insertPoint).type);
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset, lengthVal,   threadVal, phase,
@@ -895,7 +895,7 @@ void FunctionBuilder::createClearWaitingCall(ImplicitLocOpBuilder &b,
   auto waitingType =
       cast<RankedTensorType>(auxData.waiting.at(insertPoint).type);
 
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset, lengthVal,   threadVal,
@@ -1243,7 +1243,7 @@ void FunctionBuilder::createVerifyBarrierCanInitCall(ImplicitLocOpBuilder &b,
   createVerifyBarrierStateCall(
       b, "Barrier re-initialized without prior invalidation",
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
-      arith::ConstantIntOp::create(b, getMemDescLength(mbar), 32), pred,
+      arith::ConstantIntOp::create(b, getSharedBytesPerCTA(mbar), 32), pred,
       auxData.barriers.at(insertPoint), auxData.barrierStates.at(insertPoint),
       recipientCTAs, /*initialized=*/false);
 }
@@ -1258,7 +1258,7 @@ void FunctionBuilder::createVerifyBarrierInitializedCall(
   createVerifyBarrierStateCall(
       b, "Barrier used before initialization or after invalidation",
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
-      arith::ConstantIntOp::create(b, getMemDescLength(mbar), 32), pred,
+      arith::ConstantIntOp::create(b, getSharedBytesPerCTA(mbar), 32), pred,
       auxData.barriers.at(insertPoint), auxData.barrierStates.at(insertPoint),
       recipientCTAs, /*initialized=*/true);
 }
@@ -1313,7 +1313,7 @@ void FunctionBuilder::createInitBarrierStateCall(ImplicitLocOpBuilder &b,
   Value barrierStatesVal = auxData.barrierStates.at(insertPoint).value;
   auto barrierStatesType =
       cast<RankedTensorType>(auxData.barrierStates.at(insertPoint).type);
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset, lengthVal,   countVal,
@@ -1371,7 +1371,7 @@ void FunctionBuilder::createInvalidateBarrierStateCall(ImplicitLocOpBuilder &b,
                                                        Operation *insertPoint) {
   Value descriptor = createBufferDescriptor(
       b, tti::ExperimentalMemDescToI32Op::create(b, mbar),
-      arith::ConstantIntOp::create(b, getMemDescLength(mbar), 32));
+      arith::ConstantIntOp::create(b, getSharedBytesPerCTA(mbar), 32));
   Value selectedBarriers = createCmpIntTensorScalar(
       b, auxData.barriers.at(insertPoint).value, descriptor);
   createInvalidateBarrierStateCallImpl(b, selectedBarriers, pred, insertPoint,
@@ -1607,7 +1607,7 @@ void FunctionBuilder::createVerifyAndUpdateBarrierStateCall(
   Value barrierStatesVal = auxData.barrierStates.at(insertPoint).value;
   auto barrierStatesType =
       cast<RankedTensorType>(auxData.barrierStates.at(insertPoint).type);
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset,       lengthVal,    countVal,
@@ -2377,7 +2377,7 @@ void FunctionBuilder::createTrackVisibleAccessesCall(
   auto barriersType = cast<RankedTensorType>(barriers.type);
   ValueType barrierStates = auxData.barrierStates.at(insertPoint);
   auto barrierStatesType = cast<RankedTensorType>(barrierStates.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   SmallVector<Value> args = {
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
       arith::ConstantIntOp::create(b, mbarLength, 32),
@@ -2666,7 +2666,7 @@ void FunctionBuilder::createTrackBarrierWriteForBufferCall(
   Value barrierStatesVal = auxData.barrierStates.at(insertPoint).value;
   auto barrierStatesType =
       cast<RankedTensorType>(auxData.barrierStates.at(insertPoint).type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value mbarLengthVal = arith::ConstantIntOp::create(b, mbarLength, 32);
   SmallVector<Value> args = {mbarOffset,       mbarLengthVal, pred,
@@ -2811,7 +2811,7 @@ void FunctionBuilder::createTransferVisibleAccessesCall(
   Value threadMaskVal = arith::ConstantIntOp::create(b, threadMask, 64);
   ValueType barriers = waitBarriers(b, auxData, insertPoint);
   auto barriersType = cast<RankedTensorType>(barriers.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   SmallVector<Value> args = {
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
       arith::ConstantIntOp::create(b, mbarLength, 32),
@@ -3798,7 +3798,7 @@ void FunctionBuilder::createTrackProxyAccessesCallImpl(
   auto barrierStatesType = cast<RankedTensorType>(barrierStates.type);
   auto visibilityType = cast<RankedTensorType>(visibility.type);
   auto trackingType = cast<RankedTensorType>(tracking.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   bool sliceBarrierTracking =
       hasUniqueBarrierDescriptors(barriers.value, mbarLength);
   SmallVector<Value> args = {tti::ExperimentalMemDescToI32Op::create(b, mbar),
@@ -3987,7 +3987,7 @@ void FunctionBuilder::createCompleteBarrierWaitCall(ImplicitLocOpBuilder &b,
   auto barriersType = cast<RankedTensorType>(barriers.type);
   auto visibilityType = cast<RankedTensorType>(visibility.type);
   auto trackingType = cast<RankedTensorType>(tracking.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   SmallVector<Value> args = {tti::ExperimentalMemDescToI32Op::create(b, mbar),
                              arith::ConstantIntOp::create(b, mbarLength, 32),
                              phase,

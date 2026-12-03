@@ -472,6 +472,35 @@ def test_async_shared_store_expect_bytes(BLOCK, EXPECT_DELTA, device, run_wrappe
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
+@pytest.mark.parametrize("paired", [False, True])
+def test_async_shared_store_interleaved_ctas(paired, device):
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def kernel(out, PAIRED: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0], cga_layout=[[1]])
+        # Each CTA sends 16 words to each destination. The zero offset basis
+        # reserves storage but contributes no bytes to the transaction.
+        shared: ttgl.constexpr = ttgl.SharedLinearLayout([[2], [4], [8], [16], [32], [0]], [[1]])
+        dst = ttgl.allocate_shared_memory(ttgl.int32, [64], shared)
+        bar = mbarrier.allocate_mbarrier(two_ctas=PAIRED)
+        mbarrier.init(bar, count=1)
+        mbarrier.expect(bar, 128)
+        offsets = ttgl.arange(0, 64, layout=layout)
+        hopper.async_store(dst, offsets, bar)
+        mbarrier.wait(bar, 0, deps=[dst])
+        ttgl.barrier(cluster=True)
+        ttgl.store(out + offsets, dst.load(layout))
+        mbarrier.invalidate(bar)
+
+    out = torch.empty(64, dtype=torch.int32, device=device)
+    kernel[(1, )](out, paired, num_warps=1, num_ctas=2)
+    if is_compile_warmup():
+        return
+    torch.testing.assert_close(out, torch.arange(64, dtype=torch.int32, device=device))
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
 @pytest.mark.parametrize("WAIT", [True, False], ids=["wait", "no-wait"])
 def test_async_shared_store_completion(WAIT, device, run_wrapper, monkeypatch, num_ctas):
     if num_ctas == 1:

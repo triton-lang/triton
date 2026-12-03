@@ -1,5 +1,6 @@
 #include "triton/Analysis/Allocation.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/Transforms/ConSanTargetHooks.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
@@ -35,6 +36,24 @@ uint32_t getBlockBroadcastMask(Type type) {
   auto kBlock = StringAttr::get(type.getContext(), "block");
   return toLinearLayoutIgnoringPadding(memDescTy).getFreeVariableMasks().lookup(
       kBlock);
+}
+
+int getAsyncStoreBytesPerBarrier(AsyncSharedStoreOp store) {
+  auto block = StringAttr::get(store.getContext(), "block");
+  auto access = tti::getSharedMemoryAccess(store);
+  assert(access && "expected a shared store layout");
+  auto writes = ttg::getLayoutWithinBlock(access->conversion);
+  auto targets =
+      writes.sublayout(llvm::to_vector(writes.getInDimNames()), {block});
+  auto barrier =
+      ttg::toLinearLayoutIgnoringPadding(store.getMbarrier().getType());
+  auto counters = targets.compose(
+      barrier.sublayout({block}, llvm::to_vector(barrier.getOutDimNames())));
+
+  // For one issuing CTA, each target counter receives the same number of
+  // distinct writes. Several target CTAs can share a counter.
+  int elems = 1 << (writes.getImageSizeLog2() - counters.getImageSizeLog2());
+  return elems * store.getDst().getType().getElementTypeBitWidth() / 8;
 }
 
 } // namespace
@@ -226,7 +245,7 @@ public:
     if (auto loadOp = dyn_cast<ttng::TMALoadLikeOpInterface>(op)) {
       info->pred = loadOp.getPred();
       auto resultTy = cast<ttg::MemDescType>(loadOp.getResult().getType());
-      int txCount = tti::getMemDescLength(loadOp.getResult());
+      int txCount = tti::getSharedBytesPerCTA(loadOp.getResult());
       // Packed FP6 completes 12 payload bytes per 16-byte shared memory group.
       if (ttg::NVMMASharedEncodingAttr::isPackedFp6(resultTy.getEncoding()))
         txCount = txCount * 3 / 4;
@@ -254,15 +273,14 @@ public:
       info->barriers.push_back(
           {storeOp.getBarrier(), nullptr, /*count=*/0,
            MemEffectsOpInfo::BarrierTrackingMode::EffectWrites,
-           /*txCount=*/
-           -static_cast<int>(tti::getMemDescLength(storeOp.getDst()))});
+           /*txCount=*/-getAsyncStoreBytesPerBarrier(storeOp)});
     }
     if (auto tryCancelOp = dyn_cast<ttng::CLCTryCancelOp>(op)) {
+      int bytes = tti::getSharedBytesPerCTA(tryCancelOp.getResult());
       info->barriers.push_back(
           {tryCancelOp.getMbarrier(), nullptr, /*count=*/0,
            MemEffectsOpInfo::BarrierTrackingMode::EffectWrites,
-           /*txCount=*/
-           -static_cast<int>(tti::getMemDescLength(tryCancelOp.getResult()))});
+           /*txCount=*/-bytes});
     }
     if (isa<ttng::AsyncStoreOpInterface>(op)) {
       info->trackingKind = MemEffectsOpInfo::TrackingKind::CommitCount;
