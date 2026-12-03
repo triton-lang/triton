@@ -7,7 +7,6 @@
 #include "llvm/ADT/DenseMap.h"
 #include <compare>
 #include <memory>
-#include <vector>
 
 namespace mlir {
 
@@ -53,8 +52,8 @@ struct RelativeAddress {
 ///      only when -1 <= base < N is proven.
 ///
 /// This is a per-function analysis. It owns dominance information used to
-/// detect cf-form loop backedges and interns the analyzed expressions whose
-/// pointers are stored in `RelativeAddress`. The select/cmpi recurrence base
+/// detect cf-form loop backedges and caches slot expressions by the SSA
+/// result of `ttg.memdesc_index`. The select/cmpi recurrence base
 /// must be provably in `[-1, N)`, which is checked from the loop-header block
 /// argument's incoming operands.
 ///
@@ -95,7 +94,7 @@ private:
   DominanceInfo dominanceInfo;
   mutable DenseMap<Region *, std::unique_ptr<CFGLoopInfo>> loops;
   bool hasReducibleCFG;
-  std::vector<std::unique_ptr<BufferIndexExpr>> expressions;
+  DenseMap<Value, std::unique_ptr<BufferIndexExpr>> expressions;
   DenseMap<Value, std::unique_ptr<Subslice>> subslices;
 };
 
