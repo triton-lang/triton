@@ -370,6 +370,12 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
         valueElemTy.getIntOrFloatBitWidth() >= 8)
       return lowerWithLLVM(op, ptrElems, valueElemTy, vec, rewriter);
 
+    // Scalar loads in a warp scope must agree even when their result controls
+    // a branch. Elect one reader per participating warp, including in clusters.
+    auto scope = op->getParentOfType<ttg::ThreadScopeOp>();
+    Value reader;
+    if (scope && scope.getWarp() && !isa<RankedTensorType>(op.getType()))
+      reader = b.icmp_eq(getLaneId(rewriter, loc), b.i32_val(0));
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
       // TODO: optimization when ptr is GEP with constant offset
       const size_t runStart = vecStart - vecStart % scalarizedContiguousRun;
@@ -400,6 +406,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                         : IntegerType::get(getContext(), width);
 
       Value pred = mask ? maskElems[vecStart] : Value{};
+      if (reader)
+        pred = ttg::maybeAnd(rewriter, loc, pred, reader);
 
       PTXBuilder ptxBuilder;
 
@@ -511,6 +519,9 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       }
     } // end vec
 
+    if (reader)
+      loadedVals.front() =
+          targetInfo.shuffleIdx(rewriter, loc, loadedVals.front(), 0);
     Value resultStruct = packUniqueTensorElements(
         loc, typeConverter, loadedVals, rewriter, op.getType());
     rewriter.replaceOp(op, {resultStruct});

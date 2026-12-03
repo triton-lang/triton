@@ -75,14 +75,16 @@ def TTG_ThreadScopeOp : TTG_Op<"thread_scope", [
   RecursiveMemoryEffects,
   DeclareOpInterfaceMethods<RegionBranchOpInterface, ["getSuccessorInputs"]>
 ]> {
-  let summary = "preserve a compiler-generated single-thread scope during lowering";
+  let summary = "preserve a compiler-generated thread or warp scope during lowering";
   let description = [{
-    The body executes unconditionally within an enclosing guard that selects
-    the canonical thread of each participating CTA. Entry/exit synchronization
-    remains outside the guard.
+    The body executes on the canonical thread, or with `warp`, on all lanes
+    of the canonical warp of each participating CTA. In a warp scope scalar
+    memory accesses elect lane zero and broadcast their results. Entry/exit
+    synchronization remains outside the scope.
     This wrapper survives control-flow lowering so memory operations can query
     their enclosing scope, and is inlined after memory operations are lowered.
   }];
+  let arguments = (ins UnitAttr:$warp);
   let results = (outs Variadic<AnyType>:$results);
   let regions = (region MinSizedRegion<1>:$body);
   let assemblyFormat = "(`->` `(` type($results)^ `)`)? $body attr-dict";
@@ -91,7 +93,7 @@ def TTG_ThreadScopeOp : TTG_Op<"thread_scope", [
 def TTG_ThreadYieldOp : TTG_Op<"thread_yield", [
   Pure, Terminator, ReturnLike, HasParent<"ThreadScopeOp">
 ]> {
-  let summary = "yield results from a single-thread scope";
+  let summary = "yield results from a thread or warp scope";
   let arguments = (ins Variadic<AnyType>:$values);
   let assemblyFormat = "($values^)? attr-dict (`:` type($values)^)?";
 }

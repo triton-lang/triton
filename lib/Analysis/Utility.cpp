@@ -1361,8 +1361,10 @@ bool shouldKeepPollWarpUniform(Operation *op) {
 }
 
 std::optional<int32_t> getAtomicResultShuffleMask(Value result) {
-  if (result.use_empty() ||
-      result.getDefiningOp()->getParentOfType<gpu::ThreadScopeOp>())
+  if (result.use_empty())
+    return 0;
+  auto scope = result.getDefiningOp()->getParentOfType<gpu::ThreadScopeOp>();
+  if (scope && !scope.getWarp())
     return 0;
 
   int32_t laneMask, warpMask, blockMask;
@@ -1380,7 +1382,8 @@ std::optional<int32_t> getAtomicResultShuffleMask(Value result) {
     warpMask = gpu::lookupNumWarps(op) - 1;
     blockMask = gpu::lookupNumCTAs(op) - 1;
   }
-  if (warpMask || blockMask)
+  // Inside a warp scope the caller handles any cross-warp or CTA handoff.
+  if (!scope && (warpMask || blockMask))
     return std::nullopt;
   return laneMask;
 }

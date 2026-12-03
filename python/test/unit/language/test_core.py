@@ -19,6 +19,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
+    count_ptx_loop_instructions,
     integral_dtypes,
     int_dtypes,
     str_to_triton_dtype,
@@ -8780,9 +8781,11 @@ def test_thread_regions_scalar_consumers(width, atomic, dtype, device, fresh_kno
     expected = a + 1 if width == 1 else a.expand(width)
     torch.testing.assert_close(b, expected)
     if width <= 32:
+        ptx = compiled.asm["ptx"]
         assert compiled.metadata.shared == 0
-        assert "bar.sync" not in compiled.asm["ptx"]
-        assert ("shfl.sync" in compiled.asm["ptx"]) == (width == 32)
+        assert "bar.sync" not in ptx
+        assert re.search(r"@%p\d+\s+ld(?:\.relaxed\.gpu)?\.global\.", ptx)
+        assert "shfl.sync.idx" in ptx
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA thread region lowering")
@@ -8905,7 +8908,9 @@ def test_thread_regions_poll_acquire(result_width, num_ctas, device, fresh_knobs
     compiled = kernel[(2, )](flag, payload, out, result_width, num_warps=4, num_ctas=num_ctas)
     if num_ctas == 1:
         assert (compiled.metadata.shared > 0) == (result_width > 32)
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") > 0
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
     torch.testing.assert_close(out[:128], torch.arange(128, device=device, dtype=torch.int32) + 17)
     if result_width:
         torch.testing.assert_close(out[128:], torch.arange(result_width, device=device, dtype=torch.int32) + 7)
@@ -8943,4 +8948,6 @@ def test_thread_regions_conditional_poll(abort, num_warps, device, fresh_knobs):
     compiled = kernel[(2, )](flags, out, abort, num_warps=num_warps)
     assert out.tolist() == ([0, 1] if abort else [7, 0])
     assert compiled.metadata.shared == 0
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") > 0
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)

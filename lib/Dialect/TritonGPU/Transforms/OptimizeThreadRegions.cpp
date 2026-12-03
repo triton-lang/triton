@@ -9,7 +9,6 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/ADT/SetVector.h"
 
-#include <array>
 #include <optional>
 
 namespace mlir::triton::gpu {
@@ -22,10 +21,9 @@ using Domain = ThreadDomainAttr;
 Domain fullDomain(MLIRContext *ctx) { return Domain::get(ctx, 0, 0, 0); }
 
 Domain ownerDomain(Operation *op, bool atomicDependent = false) {
-  return Domain::get(
-      op->getContext(),
-      TritonGPUDialect::getThreadsPerWarp(op->getParentOfType<ModuleOp>()) - 1,
-      lookupNumWarps(op) - 1, atomicDependent ? lookupNumCTAs(op) - 1 : 0);
+  // A zero lane mask keeps every lane of warp zero on the same path.
+  return Domain::get(op->getContext(), /*lane=*/0, lookupNumWarps(op) - 1,
+                     atomicDependent ? lookupNumCTAs(op) - 1 : 0);
 }
 
 Domain guardDomain(Operation *op) {
@@ -103,12 +101,6 @@ std::optional<RegionEffects> getScalarRegionEffects(Operation *root) {
     effects.needsBarrierAfter |= loop || barrier;
     effects.needsBarrierBefore |= barrier;
     if (atomic) {
-      // Keep the loop outside the guard. Its body can still issue the atomic
-      // on one lane and hand the result back to the warp before the branch.
-      if (auto whileOp = op->getParentOfType<scf::WhileOp>();
-          whileOp && root->isAncestor(whileOp) && !op->use_empty() &&
-          shouldKeepPollWarpUniform(whileOp))
-        return WalkResult::interrupt();
       effects.hasAtomic = true;
       auto stages = getAtomicBarrierStages(atomic.getMemSemantic(),
                                            /*hasResultBarrier=*/false);
@@ -177,14 +169,6 @@ struct TensorTail {
   Domain domain;
 };
 
-std::array<uint32_t, 3> getTensorThreadMasks(RankedTensorType type) {
-  auto masks = toLinearLayout(type).getFreeVariableMasks();
-  auto *ctx = type.getContext();
-  return {uint32_t(masks.lookup(StringAttr::get(ctx, "lane"))),
-          uint32_t(masks.lookup(StringAttr::get(ctx, "warp"))),
-          uint32_t(masks.lookup(StringAttr::get(ctx, "block")))};
-}
-
 // Collect escaping values, rejecting full-domain handoffs when disallowed.
 std::optional<SmallVector<Value>>
 getEscapingValues(ArrayRef<Operation *> ops, const TensorTail &tail,
@@ -220,7 +204,7 @@ getEscapingValues(ArrayRef<Operation *> ops, const TensorTail &tail,
 TensorTail findTensorTail(Operation *first, Domain owner) {
   assert(first && "expected an operation following the scalar region");
   TensorTail tail;
-  uint32_t lane = owner.getLane(), warp = owner.getWarp();
+  uint32_t warp = owner.getWarp();
   uint32_t block = owner.getBlock();
   for (Operation *op = first; isTensorTailOperation(op);
        op = op->getNextNode()) {
@@ -228,18 +212,13 @@ TensorTail findTensorTail(Operation *first, Domain owner) {
     for (Type type :
          llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes())) {
       if (auto tensor = dyn_cast<RankedTensorType>(type)) {
-        auto [laneMask, warpMask, blockMask] = getTensorThreadMasks(tensor);
-        lane &= laneMask;
-        warp &= warpMask;
-        block &= blockMask;
+        auto masks = toLinearLayout(tensor).getFreeVariableMasks();
+        warp &= masks.lookup(StringAttr::get(owner.getContext(), "warp"));
+        block &= masks.lookup(StringAttr::get(owner.getContext(), "block"));
       }
     }
   }
-  // The shuffle's member mask includes every lane in the warp. Keep all lanes
-  // participating even when the tensor needs fewer than 32.
-  if (lane != owner.getLane())
-    lane = 0;
-  tail.domain = Domain::get(owner.getContext(), lane, warp, block);
+  tail.domain = Domain::get(owner.getContext(), /*lane=*/0, warp, block);
   if (tail.domain.isFull())
     return {};
   for (Operation *op : tail.ops)
@@ -290,28 +269,32 @@ void wrapScalarRegion(ArrayRef<Operation *> ops, const RegionEffects &effects,
   };
   if (effects.needsBarrierBefore)
     emitBarrier();
-  auto scope = ThreadScopeOp::create(b, loc, outputs.getTypes());
+  auto scope = ThreadScopeOp::create(b, loc, outputs.getTypes(), /*warp=*/true);
   Block *body = b.createBlock(&scope.getBody());
   for (Operation *op : ops)
     op->moveBefore(body, body->end());
   ThreadYieldOp::create(b, loc, outputs);
   scope.walk([](BarrierOp barrier) { barrier.erase(); });
-  auto guard = wrapThreadRegion({scope}, scope.getResults(), owner);
+  Operation *region = scope;
+  if (!owner.isFull())
+    region = wrapThreadRegion({scope}, scope.getResults(), owner);
   if (!tail.ops.empty())
     wrapThreadRegion(tail.ops.getArrayRef(), {}, tail.domain);
-  b.setInsertionPointAfter(guard);
+  b.setInsertionPointAfter(region);
   // Kernel completion joins all threads, so no exit barrier is needed.
-  auto ret = dyn_cast<ReturnOp>(guard->getNextNode());
+  auto ret = dyn_cast<ReturnOp>(region->getNextNode());
   bool exitsKernel = ret && isKernel(ret->getParentOfType<FuncOp>());
   if (effects.needsBarrierAfter && !exitsKernel)
     emitBarrier();
   // Cross-warp and cross-CTA handoffs require the full region's participants.
   // Sinking narrows handoffs whose users share a compatible guard.
-  for (auto [output, result] : llvm::zip_equal(outputs, guard.getResults())) {
-    Value value = ThreadHandoffOp::create(b, loc, result, owner,
-                                          fullDomain(owner.getContext()));
+  for (auto [output, result] : llvm::zip_equal(outputs, region->getResults())) {
+    Value value = result;
+    if (!owner.isFull())
+      value = ThreadHandoffOp::create(b, loc, result, owner,
+                                      fullDomain(owner.getContext()));
     output.replaceUsesWithIf(value, [&](OpOperand &use) {
-      return !guard->isProperAncestor(use.getOwner());
+      return !region->isProperAncestor(use.getOwner());
     });
   }
 }
@@ -373,12 +356,12 @@ Region *findSinkRegion(Operation *op) {
 //
 // Sink handoffs into compatible thread guards and narrow their destinations.
 //
-// value = handoff(thread_0_result, destination=all_128_threads)
+// value = handoff(warp_0_result, destination=all_128_threads)
 // if warp_id == 0:
 //     consume(value)
 // ===>
 // if warp_id == 0:
-//     value = handoff(thread_0_result, destination=warp_0)
+//     value = handoff(warp_0_result, destination=warp_0)
 //     consume(value)
 void sinkRegionInputs(ModuleOp mod) {
   // Process users before producers to propagate sinking without a worklist.
@@ -442,10 +425,14 @@ void optimizeBlock(Block *block) {
         continue;
       allowFullDomainHandoff = false;
     }
+    Domain owner = ownerDomain(ops.front(), atomicDependent);
+    // A single warp needs no restriction. Keep a scope around atomics to
+    // move their ordering barriers outside scalar loops.
+    if (owner.isFull() && !effects.hasAtomic)
+      continue;
     hoistMovableArithmetic(ops);
     if (ops.empty())
       continue;
-    Domain owner = ownerDomain(ops.front(), atomicDependent);
     // Keep CTA-0 atomic-dependent work out of a preceding per-CTA region.
     auto tail = !atomicDependent && atomicDependencies.contains(next)
                     ? TensorTail{}
@@ -477,7 +464,8 @@ public:
     auto tensorCallbackOps = getTensorCallbackOps(mod);
     SmallVector<ThreadHandoffOp> handoffs;
     mod.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
-      if (tensorCallbackOps.contains(op) || guardDomain(op))
+      if (tensorCallbackOps.contains(op) || guardDomain(op) ||
+          isa<ThreadScopeOp>(op))
         return WalkResult::skip();
       for (Region &region : op->getRegions())
         for (Block &block : region)

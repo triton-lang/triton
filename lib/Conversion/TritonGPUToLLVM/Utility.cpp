@@ -314,9 +314,13 @@ Value emitRedundantThreadPredicate(
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo) {
-  if (op->getParentOfType<ThreadScopeOp>()) {
+  if (auto scope = op->getParentOfType<ThreadScopeOp>()) {
     auto block = StringAttr::get(op->getContext(), "block");
     llvm::MapVector<StringAttr, int32_t> residualMasks;
+    if (scope.getWarp()) {
+      auto lane = StringAttr::get(op->getContext(), "lane");
+      residualMasks[lane] = freeVarMasks.lookup(lane);
+    }
     residualMasks[block] = freeVarMasks.lookup(block) & (lookupNumCTAs(op) - 1);
     return emitRedundantThreadPredicate(residualMasks, rewriter, op->getLoc(),
                                         targetInfo);
