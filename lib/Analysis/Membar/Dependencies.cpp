@@ -39,25 +39,28 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
           cfg, producer, 0,
           [&](unsigned sink, unsigned state, bool) -> std::optional<unsigned> {
             const auto &in = cfg.nodes[sink].effects;
-            bool join = shared.threads.pending & in.shared.threads.joins;
-            auto conflict =
-                join && in.arrivalMode == ArrivalMode::Scalar
-                    ? Conflict::Always
-                    : shared.conflict(in.shared, sharedFilter, allocation);
-            bool rebound =
-                (state & carried) && conflict == Conflict::AfterRebind;
-            if (conflict == Conflict::Always || rebound) {
-              demands.required.push_back(
-                  {source, sink, SyncKind::RegionBarrier,
-                   rebound ? Path::LoopCarried : Path::Any});
-              return std::nullopt;
-            }
-            // Lane zero in each warp can issue consecutive direct
-            // notifications in order. A warp rendezvous leaves the producer
-            // live for other warps until a region rendezvous.
-            if (join)
+            if (shared.threads.pending & in.shared.threads.joins) {
               addDemand(demands, in.arrivalMode,
                         {source, sink, SyncKind::RegionBarrier});
+              if (in.arrivalMode == ArrivalMode::Scalar)
+                return std::nullopt;
+            }
+            // A warp rendezvous leaves the producer live for other warps.
+            for (const auto &a : shared.accesses)
+              for (const auto &b : in.shared.accesses) {
+                auto conflict = a.conflict(b, sharedFilter, allocation);
+                bool rebound = conflict == Conflict::AfterRebind;
+                if (conflict == Conflict::None ||
+                    (rebound && !(state & carried)))
+                  continue;
+                bool warp = a.sameWarp(b);
+                demands.required.push_back(
+                    {source, sink,
+                     warp ? SyncKind::WarpBarrier : SyncKind::RegionBarrier,
+                     rebound ? Path::LoopCarried : Path::Any});
+                if (!warp)
+                  return std::nullopt;
+              }
             return state;
           },
           bit(SyncKind::RegionBarrier),

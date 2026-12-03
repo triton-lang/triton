@@ -60,16 +60,11 @@ std::optional<bool> hasCrossCTASharedAccess(Operation *op) {
           ttng::TMALoadLikeOpInterface>(op) &&
       ttg::lookupNumCTAs(op) == 1)
     return false;
-  if (auto load = dyn_cast<ttg::LocalLoadOp>(op))
-    return isCrossCTALoadStore(load.getSrc().getType(), load.getType());
-  if (auto store = dyn_cast<ttg::LocalStoreOp>(op))
-    return isCrossCTALoadStore(store.getDst().getType(),
-                               store.getSrc().getType(),
-                               /*isStore=*/true);
-  if (auto alloc = dyn_cast<ttg::LocalAllocOp>(op))
-    return alloc.getSrc() &&
-           isCrossCTALoadStore(alloc.getType(), alloc.getSrc().getType(),
-                               /*isStore=*/true);
+  if (auto transfer = ttg::LocalLoadStore::create(op))
+    return isCrossCTALoadStore(transfer->memTy, transfer->regTy,
+                               transfer->isStore);
+  if (isa<ttg::LocalAllocOp>(op))
+    return false;
   if (auto gather = dyn_cast<ttg::LocalGatherOp>(op))
     return isCrossCTAGatherScatter(gather.getSrc().getType(), gather.getType(),
                                    gather.getAxis());

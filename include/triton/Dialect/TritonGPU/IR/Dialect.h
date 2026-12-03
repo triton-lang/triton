@@ -96,6 +96,17 @@ using LinearEncodingCache = Cache<CacheKey, LinearEncodingAttr>;
 #include "triton/Dialect/TritonGPU/IR/Ops.h.inc"
 
 namespace mlir::triton::gpu {
+// A synchronous transfer preserves logical coordinates between registers
+// and shared memory. Stores can also write replicas in other CTAs.
+struct LocalLoadStore {
+  MemDescType memTy;
+  RankedTensorType regTy;
+  bool isStore;
+
+  static std::optional<LocalLoadStore> create(Operation *op);
+  bool operator==(const LocalLoadStore &) const = default;
+};
+
 struct SharedMemory : public SideEffects::Resource::Base<SharedMemory> {
   StringRef getName() const final { return "<SharedMemory>"; }
   SideEffects::Resource *getParent() const override { return nullptr; }

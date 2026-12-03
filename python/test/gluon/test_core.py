@@ -1890,10 +1890,12 @@ def test_mbarrier_automatic_warp_arrivals(producer_warps, num_ctas):
 
     ptx = compiled.asm["ptx"]
     init_counts = re.findall(r"mbarrier\.init\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
-    # Each empty slot counts four consumer warps. One producer lane signals ready.
+    # Each empty slot counts four consumer warps. Producers can signal per warp
+    # when each warp owns its writes. Replicated writes require a region join.
+    ready_count = producer_warps if block >= num_ctas * producer_warps * 32 else 1
     actual_inits = Counter(map(int, init_counts))
     # Warp-specialization cluster barriers can introduce additional mbarriers.
-    assert Counter([4, 4, 1, 1]) <= actual_inits
+    assert Counter([4, 4, ready_count, ready_count]) <= actual_inits
     arrive_counts = re.findall(r"mbarrier\.arrive\.shared::(?:cta|cluster)\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?;", ptx)
     # The launch rendezvous covers both scalar bootstrap arrivals. Each
     # contributes four credits. The two loop arrivals contribute one per issuer.

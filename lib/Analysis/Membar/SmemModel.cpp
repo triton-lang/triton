@@ -2,7 +2,6 @@
 #include "triton/Analysis/Membar/CFGBuilder.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
-#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
@@ -45,18 +44,42 @@ void SMemData::merge(const SMemData &other) {
   threads.merge(other.threads);
 }
 
-Conflict SMemData::conflict(const SMemData &sink, const MembarFilterFn &filter,
-                            Allocation &allocation) const {
-  auto result = Conflict::None;
-  for (const SMemAccess &before : accesses)
-    for (const SMemAccess &after : sink.accesses) {
-      auto pair = before.conflict(after, filter, allocation);
-      if (pair == Conflict::Always)
-        return pair;
-      if (pair == Conflict::AfterRebind)
-        result = pair;
+bool SMemAccess::sameWarp(const SMemAccess &sink) const {
+  if (!warpLayout || !sink.warpLayout ||
+      warpLayout->descriptor != sink.warpLayout->descriptor ||
+      warpLayout->elementToWarp != sink.warpLayout->elementToWarp)
+    return false;
+  if (!footprint || !sink.footprint || footprint->regionInfo.views.empty() ||
+      sink.footprint->regionInfo.views.empty())
+    return false;
+  // Equal layouts and origins map each common byte to the same element.
+  // Padding can map several offsets to that element, all with the same owner.
+  for (const auto &a : footprint->regionInfo.views)
+    for (const auto &b : sink.footprint->regionInfo.views) {
+      if (a.allocationFrame != b.allocationFrame)
+        return false;
+      if (!a.hasSameOrigin(b) && a.region.intersects(b.region))
+        return false;
     }
-  return result;
+  return true;
+}
+
+const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op,
+                                               const MemoryAccess &access) {
+  auto transfer = gpu::LocalLoadStore::create(op);
+  if (!transfer)
+    return nullptr;
+  auto [it, inserted] = warpLayouts.try_emplace(*transfer);
+  if (!inserted)
+    return it->second.get();
+  if (mayCrossCTA(op, access))
+    return nullptr;
+  // Matrix instructions only permute within a warp.
+  auto owners = getWarpOwners(gpu::toLinearLayout(transfer->regTy));
+  if (owners)
+    it->second =
+        std::make_unique<SMemWarpLayout>(transfer->memTy, std::move(*owners));
+  return it->second.get();
 }
 
 SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
@@ -440,6 +463,8 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
       access.exitCrossCTA = access.entryCrossCTA || paired;
       if (access.isMBarrier && !isRegionLocal(effect.value))
         data.threads.joins |= ThreadEffects::PeerInit;
+    } else {
+      access.warpLayout = getWarpLayout(op, effect);
     }
     data.accesses.push_back(access);
   }
