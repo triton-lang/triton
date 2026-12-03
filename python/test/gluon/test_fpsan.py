@@ -2806,6 +2806,56 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_tcgen05_partition_tma_reuse(device, fresh_knobs):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan,consan"
+    M = gl.constexpr(64)
+    K = gl.constexpr(64)
+    layout = gl.NVMMASharedLayout.get_default_for([M.value, K.value], gl.float16)
+
+    @gluon.jit
+    def fill(desc, a, ready, done):
+        for i in range(2):
+            mbarrier.expect(ready, M * K * 2)
+            hopper.tma.async_load(desc, [i * M, 0], ready, a)
+            mbarrier.wait(done, phase=i)
+
+    @gluon.jit
+    def multiply(a, acc, ready, done):
+        for i in range(2):
+            mbarrier.wait(ready, phase=i)
+            # Hardware reads A through the async proxy. FPSan's generic
+            # reads must be fenced before the other partition refills A.
+            tcgen05_mma(a, a.permute((1, 0)), acc, use_acc=i != 0, mbarriers=[done])
+
+    @gluon.jit
+    def kernel(desc, out):
+        a = gl.allocate_shared_memory(gl.float16, [M, K], desc.layout)
+        acc = allocate_tensor_memory(gl.float32, [M, M], layout=TensorMemoryLayout((M, M), col_stride=1))
+        ready = mbarrier.allocate_mbarrier()
+        done = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(done, count=1)
+        # Two worker warps exercise the software tile loop even on SM103.
+        gl.warp_specialize([(fill, (desc, a, ready, done)), (multiply, (a, acc, ready, done))], [2])
+        mbarrier.invalidate(ready)
+        mbarrier.invalidate(done)
+        row = gl.arange(0, M)[:, None]
+        col = gl.arange(0, M)[None, :]
+        gl.store(out + row * M + col, acc.load())
+
+    bits = np.random.RandomState(0).randint(0, 65536, size=(2 * M.value, K.value), dtype=np.uint16)
+    x = torch.tensor(bits, device=device).view(torch.float16)
+    desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(x, [M.value, K.value], layout)
+    out = torch.empty((M.value, M.value), device=device, dtype=torch.int32)
+    kernel[(1, )](desc, out.view(torch.float32))
+    expected = None
+    for a in np.split(bits, 2):
+        expected = _mm_payload_bits(a, a.T, expected, "f16", "f16", "f32")
+    _assert_payload_equal(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("num_ctas", [1, 2, 4])
 def test_tcgen05_mma_independent_ctas(device, num_ctas, fresh_knobs):
     _require_cuda_backend(device)
