@@ -160,6 +160,9 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
 bool isOpaqueCall(Operation *op);
 
+/// Completion decrements the transaction count in bytes.
+bool completesTransactions(Operation *op);
+
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {
 public:
