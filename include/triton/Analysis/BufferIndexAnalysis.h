@@ -71,7 +71,7 @@ public:
   explicit BufferIndexAnalysis(FunctionOpInterface funcOp);
   ~BufferIndexAnalysis();
 
-  /// Obtain direct subslice coordinates and the slot selected through views.
+  /// Find the nearest subslice and slot through descriptor views.
   RelativeAddress getRelativeAddress(Value value);
 
   /// Returns true if `successor` may revisit definitions from `terminator`'s
@@ -89,8 +89,6 @@ public:
   const CFGLoopInfo *getLoopInfo(Region *region) const;
 
 private:
-  const BufferIndexExpr *getIndexExpr(Value value);
-
   DominanceInfo dominanceInfo;
   mutable DenseMap<Region *, std::unique_ptr<CFGLoopInfo>> loops;
   bool hasReducibleCFG;

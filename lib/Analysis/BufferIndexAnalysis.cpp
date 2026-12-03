@@ -206,34 +206,6 @@ BufferIndexExpr analyzeSlot(triton::gpu::MemDescIndexOp index,
   return expr;
 }
 
-triton::gpu::MemDescIndexOp extractBufferIndex(Value value) {
-  // MemDescIndexOp selects a whole slot of a multi-buffered allocation; its
-  // index operand identifies the slot. MemDescViewTrait producers (trans,
-  // reshape, reinterpret, subslice) are slot-preserving, so we can walk
-  // through them to find the underlying MemDescIndexOp.
-  // Stop at block arguments, which may carry a different slot on each edge.
-  while (auto *def = value.getDefiningOp()) {
-    if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def))
-      return index;
-    if (def->hasTrait<OpTrait::MemDescViewTrait>()) {
-      value = def->getOperand(0);
-      continue;
-    }
-    // AMD's ConvertWarpPipeline checks for conflicts before SCF-to-CF.
-    // Follow the yield of a single-block scf.execute_region to recover
-    // the slot of a descriptor passed from one stage to another.
-    auto stage = dyn_cast<scf::ExecuteRegionOp>(def);
-    if (!stage || !stage.getRegion().hasOneBlock())
-      break;
-    auto yield =
-        dyn_cast<scf::YieldOp>(stage.getRegion().front().getTerminator());
-    if (!yield)
-      break;
-    value = yield.getOperand(cast<OpResult>(value).getResultNumber());
-  }
-  return {};
-}
-
 } // namespace
 
 BufferIndexAnalysis::BufferIndexAnalysis(FunctionOpInterface funcOp)
@@ -252,15 +224,47 @@ BufferIndexAnalysis::BufferIndexAnalysis(FunctionOpInterface funcOp)
 BufferIndexAnalysis::~BufferIndexAnalysis() = default;
 
 RelativeAddress BufferIndexAnalysis::getRelativeAddress(Value value) {
-  auto *index = getIndexExpr(value);
-  auto view = value.getDefiningOp<triton::gpu::MemDescSubsliceOp>();
-  if (!view)
-    return {index};
-  auto &coords = subslices[value];
-  if (!coords)
-    coords = std::make_unique<Subslice>(
-        Subslice{view.getSrc(), view.getOffsets(), view.getType().getShape()});
-  return {index, coords.get()};
+  // memdesc_index selects a whole slot of a multi-buffered allocation.
+  // Transpose, reshape, reinterpret and subslice stay within their source,
+  // including its allocation padding. Walk through them to recover the
+  // enclosing slot and slice. Stop at block arguments, which can carry
+  // different views on different incoming edges.
+  RelativeAddress address;
+  while (auto *def = value.getDefiningOp()) {
+    if (def->hasTrait<OpTrait::MemDescViewTrait>()) {
+      // In an irreducible CFG a cycle can rebind the index without crossing
+      // a dominance backedge that invalidates the proof.
+      if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def);
+          hasReducibleCFG && index && !address.index) {
+        auto &expr = expressions[value];
+        if (!expr)
+          expr = std::make_unique<BufferIndexExpr>(
+              analyzeSlot(index, dominanceInfo));
+        address.index = expr.get();
+      }
+      if (auto view = dyn_cast<triton::gpu::MemDescSubsliceOp>(def);
+          view && !address.subslice) {
+        auto &coords = subslices[value];
+        if (!coords)
+          coords = std::make_unique<Subslice>(Subslice{
+              view.getSrc(), view.getOffsets(), view.getType().getShape()});
+        address.subslice = coords.get();
+      }
+      value = def->getOperand(0);
+      continue;
+    }
+    // AMD's ConvertWarpPipeline checks for conflicts before SCF-to-CF.
+    // Follow descriptors passed between stages through scf.execute_region.
+    auto stage = dyn_cast<scf::ExecuteRegionOp>(def);
+    if (!stage || !stage.getRegion().hasOneBlock())
+      break;
+    auto yield =
+        dyn_cast<scf::YieldOp>(stage.getRegion().front().getTerminator());
+    if (!yield)
+      break;
+    value = yield.getOperand(cast<OpResult>(value).getResultNumber());
+  }
+  return address;
 }
 
 bool RelativeAddress::disjoint(RelativeAddress other) const {
@@ -289,20 +293,6 @@ const CFGLoopInfo *BufferIndexAnalysis::getLoopInfo(Region *region) const {
   if (!info)
     info = std::make_unique<CFGLoopInfo>(dominanceInfo.getDomTree(region));
   return info.get();
-}
-
-const BufferIndexExpr *BufferIndexAnalysis::getIndexExpr(Value value) {
-  // In irreducible CFGs, a cycle can rebind an index without a dominance
-  // backedge that invalidates the proof.
-  if (!hasReducibleCFG)
-    return nullptr;
-  auto index = extractBufferIndex(value);
-  if (!index)
-    return nullptr;
-  auto &expr = expressions[index.getResult()];
-  if (!expr)
-    expr = std::make_unique<BufferIndexExpr>(analyzeSlot(index, dominanceInfo));
-  return expr.get();
 }
 
 bool BufferIndexAnalysis::isBackedgeSuccessor(Operation *terminator,
