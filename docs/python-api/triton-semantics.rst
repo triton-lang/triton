@@ -157,6 +157,15 @@ When deciding whether to enable fallback, check how the pairs interact.
   within the pair, including transfers used by layout conversions,
   reductions, and broadcasts of atomic results.
 
+Cluster launch control
+~~~~~~~~~~~~~~~~~~~~~~
+
+With cluster launch control (CLC), a fallback pair can cancel a pair that
+owns a different slice of a tile. ``clc_result.program_id(0)`` identifies
+the tile but omits the slice. The :doc:`multi-CTA matmul example
+</getting-started/examples/gluon/matmul-multicta>` lets full clusters
+steal whole tiles. Each fallback pair computes its original slice and exits.
+
 Launch requirements
 ~~~~~~~~~~~~~~~~~~~
 
