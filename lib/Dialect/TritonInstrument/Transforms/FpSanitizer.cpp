@@ -1253,9 +1253,9 @@ LogicalResult setProbabilityFormats(Operation *op, Type a, Type b, Type d,
 Value loadMmaOperand(PatternRewriter &rewriter, Location loc,
                      const MmaOperandSource &source, RankedTensorType resultTy,
                      bool isLhs, Value tileOffset, Value kOffset) {
+  Value rowOffset = isLhs ? tileOffset : kOffset;
+  Value colOffset = isLhs ? kOffset : tileOffset;
   if (!source.isShared()) {
-    Value rowOffset = isLhs ? tileOffset : kOffset;
-    Value colOffset = isLhs ? kOffset : tileOffset;
     Value rowStride = arith::ConstantOp::create(
         rewriter, loc, rewriter.getI32IntegerAttr(source.rowStride));
     Value stride = arith::ConstantOp::create(
@@ -1270,25 +1270,19 @@ Value loadMmaOperand(PatternRewriter &rewriter, Location loc,
   }
 
   Value shared = source.sharedMemdesc;
-  unsigned tileAxis = isLhs ? 0 : 1;
-  unsigned kAxis = 1 - tileAxis;
-  ArrayRef<int64_t> loadShape = resultTy.getShape();
-  auto indicesTy = resultTy.clone(rewriter.getI32Type());
-  auto kTy = getSlicedTensorType(resultTy, {static_cast<int>(kAxis)},
-                                 rewriter.getI32Type());
-  Value indices =
-      tt::MakeRangeOp::create(rewriter, loc, kTy, 0, loadShape[kAxis]);
-  Value kSplat = tt::SplatOp::create(rewriter, loc, kTy, kOffset);
-  indices = arith::AddIOp::create(rewriter, loc, indices, kSplat);
-  indices = reshapeAndBroadcast(rewriter, loc, indices,
-                                {static_cast<int>(kAxis)}, indicesTy);
-  Value zero =
-      arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
-  SmallVector<Value> offsets(2, zero);
-  offsets[tileAxis] = tileOffset;
-  return ExperimentalLocalGatherOp::create(rewriter, loc, resultTy, shared,
-                                           indices, offsets,
-                                           rewriter.getI32IntegerAttr(kAxis));
+  auto shape = resultTy.getShape();
+  if (cast<ttg::MemDescType>(shared.getType()).getShape() == shape)
+    return ttg::LocalLoadOp::create(rewriter, loc, resultTy, shared);
+
+  auto tileIndex = [&](Value offset, int64_t extent) -> Value {
+    Value size = arith::ConstantOp::create(rewriter, loc,
+                                           rewriter.getI32IntegerAttr(extent));
+    return arith::DivUIOp::create(rewriter, loc, offset, size);
+  };
+  return ExperimentalLocalLoadTileOp::create(
+      rewriter, loc, resultTy, shared,
+      ValueRange{tileIndex(rowOffset, shape[0]),
+                 tileIndex(colOffset, shape[1])});
 }
 
 Value unpackPackedFp4Slice(PatternRewriter &rewriter, Location loc,
