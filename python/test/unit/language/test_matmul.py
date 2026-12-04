@@ -1442,27 +1442,29 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
 
 
 @triton.jit
-def rhs_scaled_n_packed_fp4_matmul(A, B, BS, C):
+def rhs_scaled_n_packed_fp4_matmul(A, B, BS, C, NORMAL_TYPE: tl.constexpr):
     a = tl.load(A + tl.arange(0, 128)[:, None] * 32 + tl.arange(0, 32)[None, :])
     b = tl.load(B + tl.arange(0, 32)[:, None] * 64 + tl.arange(0, 64)[None, :])
     bs = tl.load(BS + tl.arange(0, 128)[:, None])
-    c = tl.dot_scaled(a, None, "bf16", b, bs, "e2m1", rhs_k_pack=False)
+    c = tl.dot_scaled(a, None, NORMAL_TYPE, b, bs, "e2m1", rhs_k_pack=False)
     tl.store(C + tl.arange(0, 128)[:, None] * 128 + tl.arange(0, 128)[None, :], c)
 
 
-def test_dot_scaled_unscaled_lhs_fp4_rhs(device):
+# The fp16 case exercises the FP4->FP16 fallback on pre-Blackwell GPUs (e.g. A100).
+@pytest.mark.parametrize("normal_type,torch_dtype", [("bf16", torch.bfloat16), ("fp16", torch.float16)])
+def test_dot_scaled_unscaled_lhs_fp4_rhs(normal_type, torch_dtype, device):
     if not is_cuda() or torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("Requires NVIDIA compute capability >= 8")
 
     M, N, K = 128, 128, 32
     torch.manual_seed(42)
-    a = torch.randn((M, K), dtype=torch.bfloat16, device=device)
+    a = torch.randn((M, K), dtype=torch_dtype, device=device)
     b_mxfp4 = MXFP4Tensor(size=(K, N), device=device).random()
     b = b_mxfp4.to_packed_tensor(dim=1)
     b_scale = MXScaleTensor(size=(N, K // 32), device=device).random(low=0.5, high=2.0)
     output = torch.empty((M, N), dtype=torch.float32, device=device)
 
-    rhs_scaled_n_packed_fp4_matmul[(1, )](a, b, b_scale.data, output)
+    rhs_scaled_n_packed_fp4_matmul[(1, )](a, b, b_scale.data, output, NORMAL_TYPE=normal_type)
     if is_compile_warmup():
         return
 
