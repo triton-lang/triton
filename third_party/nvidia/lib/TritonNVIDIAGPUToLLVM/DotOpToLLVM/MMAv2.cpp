@@ -514,11 +514,10 @@ LogicalResult convertMMAWithType(DotOpInterface op, Value llvmA, Value llvmB,
                                             getMmaPtxType(bElemTy)};
   std::optional<NVVM::MMAIntOverflow> intOverflow;
   if (aElemTy.isInteger(8))
-    intOverflow = NVVM::MMAIntOverflow::satfinite;
+    intOverflow = NVVM::MMAIntOverflow::wrapped;
   if (auto dotI8 = dyn_cast<triton::instrument::DotI8Op>(op.getOperation())) {
     ptxTypes = {dotI8.getASigned() ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8,
                 dotI8.getBSigned() ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8};
-    intOverflow = NVVM::MMAIntOverflow::wrapped;
   }
   std::array<int64_t, 3> shape = {aElemTy.isF64() ? 8 : 16, 8,
                                   256 / aElemTy.getIntOrFloatBitWidth()};

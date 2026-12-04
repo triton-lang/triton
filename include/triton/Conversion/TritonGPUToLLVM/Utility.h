@@ -468,21 +468,6 @@ public:
 
   SmallVector<Type> getTypes() const;
 
-  // Returns a mask representing all the bits of the memdesc offsets that
-  // may be modified by an affine offset coming from a memdesc_subslice.
-  // The offsets are considered to be in the type of the memdesc.
-  // For padded layouts, we return the offsets without padding.
-  static uint64_t getMaskSpanOffsets(triton::gpu::MemDescType srcTy);
-  static std::pair<uint64_t, uint64_t>
-  getMaskSpanOffsetsAndBlocks(triton::gpu::MemDescType srcTy);
-
-  // Returns whether the shared memory access had a memdesc_subslice
-  // that is rank-preserving (soon to be called memdesc_slice)
-  static bool isAffineSharedMemoryAccess(triton::gpu::MemDescType srcTy) {
-    auto [offsetMask, blockMask] = getMaskSpanOffsetsAndBlocks(srcTy);
-    return offsetMask != 0 || blockMask != 0;
-  }
-
   Value getShmemOffset(Location loc, RewriterBase &rewriter,
                        triton::gpu::MemDescType srcTy) const;
   std::pair<Value, Value>

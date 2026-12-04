@@ -68,16 +68,23 @@ auto MembarCFGBuilder<Model>::getBlockWeight(Block *block) -> BlockWeight {
   // their shares at joins. Price each block once, before backedges contribute.
   for (Block *b : llvm::ReversePostOrderTraversal<Region *>(region)) {
     auto *loop = loops ? loops->getLoopFor(b) : nullptr;
-    unsigned depth = loop ? loop->getLoopDepth() : 0;
+    unsigned successors = b->getNumSuccessors();
+    bool exitsLoop = successors > 1 && loop && loop->isLoopExiting(b);
     Fraction share = incoming[b];
     Fraction cost = share;
-    for (unsigned i = 0; i < depth; ++i)
-      cost *= 4;
-    blockWeights[b] = {cost, entry.loopDepth + depth};
+    unsigned depth = entry.loopDepth;
+    for (; loop; loop = loop->getParentLoop()) {
+      // The header tests once more on exit unless it is also the latch.
+      bool headerTest =
+          exitsLoop && b == loop->getHeader() && !loop->isLoopLatch(b);
+      cost *= 4 + headerTest;
+      ++depth;
+    }
+    blockWeights[b] = {cost, depth};
     // The loop body and its continuation can both execute. The depth factor
     // already accounts for their relative frequency.
-    if (b->getNumSuccessors() > 1 && !(loop && loop->isLoopExiting(b)))
-      share /= b->getNumSuccessors();
+    if (successors > 1 && !exitsLoop)
+      share /= successors;
     for (Block *succ : b->getSuccessors())
       incoming[succ] += share;
   }
@@ -110,7 +117,9 @@ static Block *getThreadGuardThenBlock(Operation *op) {
 MembarModel::MembarModel(ModuleAllocation &allocation,
                          BufferRegionAnalysis &regions, SMemModel::Mode mode,
                          TMemModel *tmem)
-    : regions(regions), tmem(tmem) {
+    : regions(regions), tmem(tmem),
+      trackPairedTMem(mode == SMemModel::Mode::Cluster &&
+                      nvidia_gpu::getModuleTwoCTAs(allocation.getModuleOp())) {
   // Graph accesses borrow index expressions from the issuing function.
   for (auto function : allocation.getModuleOp().getOps<FunctionOpInterface>())
     models.try_emplace(function, *allocation.getFuncData(function), regions,
@@ -144,14 +153,25 @@ void MembarModel::describe(Node<Facts> &node) {
   if (isa<triton::ReturnOp>(op)) {
     if (isKernel(function)) {
       effects.tensor.boundary = TMemData::Boundary::WaitAll;
-      // A kernel return has no subsequent CTA-local consumer. Only full
-      // completions need a SHMEM rendezvous at exit.
-      effects.shared.threads.joins = ThreadEffects::FullCompletion;
+      // A kernel return has no subsequent CTA-local consumer. Publish any
+      // pending global completion before exit.
+      effects.shared.threads.joins = ThreadEffects::GlobalCompletion;
     }
     return;
   }
 
   auto accesses = getMemoryAccesses(op);
+  // MMA and TMEM copies complete through mbarriers. Assembly and externs
+  // can hide both the access and the wait.
+  if (trackPairedTMem) {
+    bool accessesTMem = llvm::any_of(accesses, [](const MemoryAccess &access) {
+      return !access.isShared();
+    });
+    auto ext = dyn_cast<triton::ExternElementwiseOp>(op);
+    effects.mayObserveTMem = accessesTMem ||
+                             isa<nvidia_gpu::WaitBarrierOp>(op) ||
+                             isImpureInlineAsm(op) || (ext && !ext.getPure());
+  }
   effects.shared = models.at(function).describe(op, fixed, accesses);
   // Both graphs compare accesses across calls, including callee scratch.
   // Express every possible allocation origin in kernel coordinates.
@@ -258,7 +278,7 @@ void MembarCFGBuilder<Model>::appendWithCallees(MembarCFG<Facts> &cfg,
     next = {callee.entry, true};
   }
   for (auto &node : MutableArrayRef(cfg.nodes).drop_front(entry)) {
-    node.inWorker = roleExit && roleExit->warp == WarpEdge::ExitWorker;
+    node.inWorker = roleExit && roleExit->exitsWorker;
     if (isa<triton::ReturnOp>(node.op))
       node.next = callees.at(node.op->getParentRegion()).continuations;
     else if (roleExit && isa<ttg::WarpYieldOp, ttg::WarpReturnOp>(node.op))
@@ -284,11 +304,9 @@ auto MembarCFGBuilder<Model>::build(Region &root, bool expandWarpRoles)
       // The launch is a non-terminator with one fallthrough edge.
       Edge continuation = cfg.nodes[id].next.pop_back_val();
       for (Region *region : roles) {
-        bool worker = region != roles.front();
         unsigned entry = cfg.nodes.size();
-        cfg.nodes[id].next.push_back(
-            {entry, false, worker ? WarpEdge::EnterWorker : WarpEdge::None});
-        continuation.warp = worker ? WarpEdge::ExitWorker : WarpEdge::None;
+        cfg.nodes[id].next.push_back({entry});
+        continuation.exitsWorker = region != roles.front();
         appendWithCallees(cfg, *region, continuation);
       }
     }

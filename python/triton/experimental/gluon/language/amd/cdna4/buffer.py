@@ -10,11 +10,13 @@ from ..._core import builtin
 from .. import _buffer
 from ..cdna3._cache_policy import CachePolicy as _CachePolicy
 from ..cdna3.buffer import (buffer_descriptor, buffer_descriptor_type, make_buffer_descriptor, load, store, atomic_load,
-                            atomic_store)
+                            atomic_store, atomic_add, atomic_min, atomic_max, atomic_and, atomic_or, atomic_xor,
+                            atomic_xchg, atomic_cas)
 
 __all__ = [
     "buffer_descriptor", "buffer_descriptor_type", "make_buffer_descriptor", "load", "store", "atomic_load",
-    "atomic_store", "load_to_shared"
+    "atomic_store", "atomic_add", "atomic_min", "atomic_max", "atomic_and", "atomic_or", "atomic_xor", "atomic_xchg",
+    "atomic_cas", "load_to_shared"
 ]
 
 
