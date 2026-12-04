@@ -385,6 +385,11 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   return threads;
 }
 
+bool isImpureInlineAsm(Operation *op) {
+  return isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
+         !isMemoryEffectFree(op);
+}
+
 static void describeClusterEffects(Operation *op, SMemData &data,
                                    BufferRegionAnalysis &regions) {
   using namespace nvidia_gpu;
@@ -393,8 +398,7 @@ static void describeClusterEffects(Operation *op, SMemData &data,
   if ((dot && !dot.getIsAsync()) ||
       isa<gpu::WarpYieldOp, gpu::WarpReturnOp>(op)) {
     data.threads.pending |= ThreadEffects::SharedCompletion;
-  } else if (isa<gpu::InlineAsmOp, ElementwiseInlineAsmOp>(op) &&
-             !isMemoryEffectFree(op)) {
+  } else if (isImpureInlineAsm(op)) {
     // Impure assembly may wait for a transfer or signal a peer.
     data.threads.pending |= ThreadEffects::SharedCompletion;
     data.threads.joins |= ThreadEffects::PeerInit;
@@ -426,10 +430,16 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   }
 
   bool hasScratch = allocation.getBufferId(op) != Allocation::InvalidBufferId;
-  fixed = cluster ? FixedSync::fromStages(ttng::getClusterBarrierStages(op),
-                                          coverage(SyncKind::ClusterBarrier))
-                  : FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
-                                          fullBarrier);
+  if (cluster) {
+    // Only explicit strong phases drain native TMEM transfers before joining.
+    auto kind = isa<ttng::ClusterBarrierOp>(op) ? SyncKind::ClusterTMemBarrier
+                                                : SyncKind::ClusterBarrier;
+    fixed = FixedSync::fromStages(ttng::getClusterBarrierStages(op),
+                                  coverage(kind));
+  } else {
+    fixed = FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
+                                  fullBarrier);
+  }
   if (mode == Mode::SynchronizationOnly)
     return {};
 

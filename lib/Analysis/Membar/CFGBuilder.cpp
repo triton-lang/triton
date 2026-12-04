@@ -117,7 +117,9 @@ static Block *getThreadGuardThenBlock(Operation *op) {
 MembarModel::MembarModel(ModuleAllocation &allocation,
                          BufferRegionAnalysis &regions, SMemModel::Mode mode,
                          TMemModel *tmem)
-    : regions(regions), tmem(tmem) {
+    : regions(regions), tmem(tmem),
+      trackPairedTMem(mode == SMemModel::Mode::Cluster &&
+                      nvidia_gpu::getModuleTwoCTAs(allocation.getModuleOp())) {
   // Graph accesses borrow index expressions from the issuing function.
   for (auto function : allocation.getModuleOp().getOps<FunctionOpInterface>())
     models.try_emplace(function, *allocation.getFuncData(function), regions,
@@ -159,6 +161,17 @@ void MembarModel::describe(Node<Facts> &node) {
   }
 
   auto accesses = getMemoryAccesses(op);
+  // MMA and TMEM copies complete through mbarriers. Assembly and externs
+  // can hide both the access and the wait.
+  if (trackPairedTMem) {
+    bool accessesTMem = llvm::any_of(accesses, [](const MemoryAccess &access) {
+      return !access.isShared();
+    });
+    auto ext = dyn_cast<triton::ExternElementwiseOp>(op);
+    effects.mayObserveTMem = accessesTMem ||
+                             isa<nvidia_gpu::WaitBarrierOp>(op) ||
+                             isImpureInlineAsm(op) || (ext && !ext.getPure());
+  }
   effects.shared = models.at(function).describe(op, fixed, accesses);
   // Both graphs compare accesses across calls, including callee scratch.
   // Express every possible allocation origin in kernel coordinates.

@@ -1,5 +1,8 @@
 #include "triton/Analysis/Membar/Dependencies.h"
+#include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "triton/Analysis/Membar/TmemModel.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/ADT/STLExtras.h"
 #include <tuple>
 
@@ -208,6 +211,32 @@ void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
         });
 }
 
+// Paired deallocation must follow a cluster phase after the last possible
+// TMEM use on each path. Allocation itself runs before the first CFG point.
+void discoverTMemExitDemands(MembarCFG<OpModel> &cfg,
+                             FunctionOpInterface kernel,
+                             SmallVectorImpl<Demand> &demands) {
+  if (!isKernel(kernel) || !nvidia_gpu::getModuleTwoCTAs(kernel))
+    return;
+  unsigned entry = cfg.nodes.size();
+  cfg.nodes.push_back(
+      {.op = kernel.getOperation(), .next = {{0}}, .insertionPointId = entry});
+  walkEdges(cfg, cfg.nodes[entry], entry,
+            [&](unsigned id, unsigned last, bool &canExitWorker) {
+              const auto &node = cfg.nodes[id];
+              bool returns = node.op->hasTrait<OpTrait::ReturnLike>();
+              if (returns && !node.body) {
+                demands.push_back({last, id, SyncKind::ClusterTMemBarrier});
+              } else if (returns || node.effects.mayObserveTMem) {
+                // A helper or role can join fewer warps than deallocation
+                // requires. Start again at its return.
+                last = id;
+                canExitWorker = node.inWorker;
+              }
+              return std::optional(last);
+            });
+}
+
 } // namespace
 
 SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
@@ -234,7 +263,6 @@ SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
                            demands);
     }
   }
-  coalesceDemands(demands);
 
   // Open helper sites only for conflicts between private operations.
   // ConSan can then summarize CTA-local scratch helpers at their calls.
@@ -249,6 +277,8 @@ SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
   for (auto &node : cfg.nodes)
     if (!eligible.contains(function(node)))
       node.insertionCost = 0;
+  discoverTMemExitDemands(cfg, kernel, demands);
+  coalesceDemands(demands);
   return demands;
 }
 

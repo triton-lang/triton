@@ -643,6 +643,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 #sharedB = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16, CGALayout = [[0, 1]]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
 #smem = #ttg.shared_memory
+#barTeardown = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!aTile = !ttg.memdesc<256x32xf16, #sharedA, #smem, mutable>
+!bTile = !ttg.memdesc<32x128xf16, #sharedB, #smem, mutable>
+!accTile = !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!counter = !ttg.memdesc<2xi64, #barTeardown, #smem, mutable>
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.two-ctas" = true, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @end_cluster_barrier_for_mma_with_tmem_teardown
@@ -659,6 +664,74 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
        !ttg.memdesc<256x32xf16, #sharedA, #smem, mutable>,
        !ttg.memdesc<32x128xf16, #sharedB, #smem, mutable>,
        !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
+
+  // The TMA store reads shared memory, so the strong barrier still covers
+  // paired teardown. The relaxed barrier on the other path is insufficient.
+  // CHECK-LABEL: @paired_teardown_two_exits
+  // CHECK: cf.cond_br
+  // CHECK: ttng.cluster_barrier{{$}}
+  // CHECK: ttng.inval_barrier
+  // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+  // CHECK-NEXT: tt.return
+  // CHECK: ttng.cluster_barrier {relaxed = true}
+  // CHECK: ttng.cluster_barrier{{$}}
+  // CHECK-NEXT: tt.return
+  tt.func @paired_teardown_two_exits(%pred: i1, %out: !tt.tensordesc<256x32xf16, #sharedA>) {
+    %true = arith.constant true
+    %false = arith.constant false
+    %c0 = arith.constant 0 : i32
+    %a = ttg.local_alloc : () -> !aTile
+    %b = ttg.local_alloc : () -> !bTile
+    %acc = ttng.tmem_alloc : () -> !accTile
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 1 : !counter
+    %first = ttng.tc_gen5_mma %a, %b, %acc[], %false, %true, %bar[%true] {is_async, two_ctas, multicast} : !aTile, !bTile, !accTile, !counter
+    ttng.wait_barrier %bar, %c0 deps %a, %b : !counter, !aTile, !bTile
+    cf.cond_br %pred, ^ordered, ^pending
+  ^ordered:
+    ttng.cluster_barrier
+    ttng.inval_barrier %bar : !counter
+    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %a : !tt.tensordesc<256x32xf16, #sharedA>, !aTile
+    tt.return
+  ^pending:
+    ttng.cluster_barrier {relaxed = true}
+    tt.return
+  }
+
+  // The second MMA can still be running at the cluster barrier before its wait.
+  // CHECK-LABEL: @paired_teardown_after_late_use
+  // CHECK: ttng.wait_barrier
+  // CHECK: ttng.cluster_barrier{{$}}
+  // CHECK: cf.cond_br
+  // CHECK: ttng.tc_gen5_mma
+  // CHECK: ttng.cluster_barrier{{$}}
+  // CHECK: ttng.wait_barrier
+  // CHECK: ttng.cluster_barrier{{$}}
+  // CHECK-NEXT: cf.br
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: tt.return
+  tt.func @paired_teardown_after_late_use(%pred: i1) {
+    %true = arith.constant true
+    %false = arith.constant false
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a = ttg.local_alloc : () -> !aTile
+    %b = ttg.local_alloc : () -> !bTile
+    %acc = ttng.tmem_alloc : () -> !accTile
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 1 : !counter
+    %first = ttng.tc_gen5_mma %a, %b, %acc[], %false, %true, %bar[%true] {is_async, two_ctas, multicast} : !aTile, !bTile, !accTile, !counter
+    ttng.wait_barrier %bar, %c0 deps %a, %b : !counter, !aTile, !bTile
+    ttng.cluster_barrier
+    cf.cond_br %pred, ^again, ^exit
+  ^again:
+    %second = ttng.tc_gen5_mma %a, %b, %acc[], %true, %true, %bar[%true] {is_async, two_ctas, multicast} : !aTile, !bTile, !accTile, !counter
+    ttng.cluster_barrier
+    ttng.wait_barrier %bar, %c1 deps %a, %b : !counter, !aTile, !bTile
+    cf.br ^exit
+  ^exit:
     tt.return
   }
 }

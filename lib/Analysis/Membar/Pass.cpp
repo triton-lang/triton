@@ -5,7 +5,6 @@
 #include "triton/Analysis/Membar/Dependencies.h"
 #include "triton/Analysis/Membar/Solver.h"
 #include "triton/Analysis/Membar/TmemModel.h"
-#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/Support/Debug.h"
@@ -35,6 +34,7 @@ placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
     OpBuilder builder(before);
     auto loc = before->getLoc();
     switch (action) {
+    case SyncKind::ClusterTMemBarrier:
     case SyncKind::ClusterBarrier:
     case SyncKind::ClusterFenceMbarInit: {
       // The specialized release must run on the thread that issued the init.
@@ -100,20 +100,10 @@ LogicalResult placeClusterBarriers(ModuleAllocation &allocation,
   if (gpu::TritonGPUDialect::getNumCTAs(module) == 1)
     return success();
 
-  // freeTMAlloc relies on a whole-cluster rendezvous at each kernel return
-  // before tcgen05.dealloc.cta_group::2. Give the solver credit for it.
-  if (nvidia_gpu::getModuleTwoCTAs(module))
-    module.walk([](RegionBranchTerminatorOpInterface ret) {
-      auto fn = dyn_cast<FunctionOpInterface>(ret->getParentOp());
-      if (fn && isKernel(fn)) {
-        OpBuilder builder(ret);
-        nvidia_gpu::ClusterBarrierOp::create(builder, ret.getLoc());
-      }
-    });
   MembarModel model(allocation, regions, SMemModel::Mode::Cluster);
   return placeAcrossRoles(
       allocation, model, discoverClusterDemands,
-      {SyncKind::ClusterBarrier, SyncKind::ClusterFenceMbarInit});
+      {SyncKind::ClusterTMemBarrier, SyncKind::ClusterFenceMbarInit});
 }
 
 LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
