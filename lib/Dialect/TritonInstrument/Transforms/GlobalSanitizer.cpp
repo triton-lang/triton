@@ -445,6 +445,10 @@ class GlobalSanitizerPass
 public:
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    if (ttng::getModuleClusterFallback(module)) {
+      module.emitError("GSan does not support cluster_fallback=True");
+      return signalPassFailure();
+    }
     OpBuilder builder(module);
     Type gsanStatePtrTy = tt::PointerType::get(builder.getI8Type());
     Type launchTablePtrTy = tt::PointerType::get(builder.getI8Type());

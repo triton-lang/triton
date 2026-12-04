@@ -1160,11 +1160,10 @@ cleanup:
 
 static void _launch(int gridX, int gridY, int gridZ, int num_warps,
                     int num_ctas, int launch_cooperative_grid, int launch_pdl,
-                    int shared_memory, CUstream stream, CUfunction function,
-                    void **params) {
+                    int cluster_fallback, int shared_memory, CUstream stream,
+                    CUfunction function, void **params) {
   if (gridX * gridY * gridZ > 0) {
-    // 4 attributes that we can currently pass maximum
-    CUlaunchAttribute launchAttr[4];
+    CUlaunchAttribute launchAttr[6];
     static cuLaunchKernelEx_t cuLaunchKernelExHandle = NULL;
     if (cuLaunchKernelExHandle == NULL) {
       cuLaunchKernelExHandle = getLaunchKernelExHandle();
@@ -1210,13 +1209,18 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
     }
 
     if (num_ctas != 1) {
-      CUlaunchAttribute clusterAttr = {};
-      clusterAttr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
-      clusterAttr.value.clusterDim.x = num_ctas;
-      clusterAttr.value.clusterDim.y = 1;
-      clusterAttr.value.clusterDim.z = 1;
-      launchAttr[num_attrs] = clusterAttr;
-      ++num_attrs;
+      CUlaunchAttribute *cluster = &launchAttr[num_attrs++];
+      *cluster =
+          (CUlaunchAttribute){.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                              .value = {.clusterDim = {num_ctas, 1, 1}}};
+#if CUDA_VERSION >= 12080
+      if (cluster_fallback && num_ctas > 2) {
+        cluster->value.clusterDim.x = 2;
+        launchAttr[num_attrs++] = (CUlaunchAttribute){
+            .id = CU_LAUNCH_ATTRIBUTE_PREFERRED_CLUSTER_DIMENSION,
+            .value = {.preferredClusterDim = {num_ctas, 1, 1}}};
+      }
+#endif
 
       CUlaunchAttribute clusterSchedulingAttr = {};
       clusterSchedulingAttr.id =
@@ -1618,6 +1622,7 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
   uint64_t _function;
   int launch_cooperative_grid;
   int launch_pdl;
+  int cluster_fallback;
   int num_warps, num_ctas, shared_memory;
   PyObject *launch_metadata = NULL;
   PyObject *launch_enter_hook = NULL;
@@ -1627,12 +1632,12 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
   PyObject *arg_annotations = NULL;
   Py_buffer signature;
   PyObject *kernel_args = NULL;
-  if (!PyArg_ParseTuple(args, "iiiKKpp(iii)OOOOOOy*O", &gridX, &gridY, &gridZ,
-                        &_stream, &_function, &launch_cooperative_grid,
-                        &launch_pdl, &num_warps, &num_ctas, &shared_memory,
-                        &launch_metadata, &launch_enter_hook, &launch_exit_hook,
-                        &global_scratch_obj, &profile_scratch_obj,
-                        &arg_annotations, &signature, &kernel_args)) {
+  if (!PyArg_ParseTuple(
+          args, "iiiKKppp(iii)OOOOOOy*O", &gridX, &gridY, &gridZ, &_stream,
+          &_function, &launch_cooperative_grid, &launch_pdl, &cluster_fallback,
+          &num_warps, &num_ctas, &shared_memory, &launch_metadata,
+          &launch_enter_hook, &launch_exit_hook, &global_scratch_obj,
+          &profile_scratch_obj, &arg_annotations, &signature, &kernel_args)) {
     return NULL;
   }
 
@@ -1702,8 +1707,8 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
 
   Py_BEGIN_ALLOW_THREADS;
   _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid,
-          launch_pdl, shared_memory, (CUstream)_stream, (CUfunction)_function,
-          params);
+          launch_pdl, cluster_fallback, shared_memory, (CUstream)_stream,
+          (CUfunction)_function, params);
   Py_END_ALLOW_THREADS;
   if (PyErr_Occurred()) {
     goto cleanup;

@@ -151,6 +151,8 @@ class CUDAOptions:
     arch: str = None
     instrumentation_mode: str = ""
     fpsan_homomorphic_casts: bool = False
+    # Allow a logical cluster to run as independently scheduled CTA pairs.
+    cluster_fallback: bool = False
 
     def __post_init__(self):
         if self.max_occupancy is not None and (type(self.max_occupancy) is not int or self.max_occupancy <= 0):
@@ -240,6 +242,11 @@ class CUDABackend(BaseBackend):
 
         if args.get("clc", False) and capability < 100:
             raise ValueError(f"clc=True requires NVIDIA SM100+ (Blackwell); current target is sm_{capability}")
+
+        if args.get("cluster_fallback", False):
+            if args.get("launch_cooperative_grid", False):
+                raise ValueError("cluster_fallback=True is incompatible with launch_cooperative_grid=True")
+            args["cluster_fallback"] = capability >= 100 and args.get("num_ctas", 1) > 2
 
         if args.get("num_ctas", 1) > 1 and capability < 90:
             raise ValueError((f"num_ctas > 1 requires NVIDIA SM90+ (Hopper). "
@@ -428,6 +435,9 @@ class CUDABackend(BaseBackend):
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+
+        if options.cluster_fallback:
+            mod.set_attr("ttng.cluster-fallback", ir.builder(mod.context).get_bool_attr(True))
 
         if is_enabled(options, "gsan") or is_enabled(options, "gsan-profile"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.

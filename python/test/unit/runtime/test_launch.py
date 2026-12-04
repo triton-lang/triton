@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import triton
 import triton.language as tl
-from triton._internal_testing import is_cuda, is_hip, run_in_process
+from triton._internal_testing import is_blackwell, is_cuda, is_hip, run_in_process, skip_if_unsupported_cluster_size
 
 
 def test_metadata() -> None:
@@ -37,6 +37,37 @@ def test_metadata() -> None:
     kernel[(1, 3, 2)](6)
     triton.knobs.runtime.launch_enter_hook.remove(hook)
     assert used_hook
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_cluster_fallback_opt_in(device):
+    skip_if_unsupported_cluster_size(4)
+
+    @triton.jit
+    def kernel(out):
+        tl.atomic_add(out + tl.program_id(0), 1, sem="relaxed")
+
+    out = torch.zeros(16, device=device, dtype=torch.int32)
+    compiled = kernel[(16, )](out, num_ctas=4, cluster_fallback=True)
+    assert compiled.metadata.cluster_fallback
+    torch.testing.assert_close(out, torch.ones_like(out))
+
+    with pytest.raises(ValueError, match="cluster_fallback=True is incompatible with launch_cooperative_grid=True"):
+        kernel.warmup(out, grid=(16, ), num_ctas=4, cluster_fallback=True, launch_cooperative_grid=True)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("mode,sanitizer", [("consan", "ConSan"), ("gsan", "GSan"), ("gsan-profile", "GSan")])
+def test_cluster_fallback_unsupported_sanitizer(mode, sanitizer, fresh_knobs, capfd):
+
+    @triton.jit
+    def kernel():
+        pass
+
+    fresh_knobs.compilation.instrumentation_mode = mode
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        kernel.warmup(grid=(1, ), num_ctas=4, cluster_fallback=True)
+    assert f"{sanitizer} does not support cluster_fallback=True" in capfd.readouterr().err
 
 
 @pytest.mark.skipif(not is_cuda(), reason="max_occupancy requires CUDA")
@@ -92,7 +123,7 @@ def test_max_occupancy_launch(max_occupancy, num_warps, num_ctas, device, monkey
     original_launch = launcher.launch
 
     def launch(*args):
-        shared_sizes.append(args[7][2])
+        shared_sizes.append(args[8][2])
         return original_launch(*args)
 
     monkeypatch.setattr(launcher, "launch", launch)

@@ -47,6 +47,9 @@ Value permute(Location loc, RewriterBase &rewriter, Value a, Value b,
 Value llGetPid(Location loc, RewriterBase &rewriter, ModuleOp moduleOp,
                ProgramIDDim axis);
 
+// Rank within the logical program used for layout coordinates.
+Value getProgramCTAId(Location loc, RewriterBase &rewriter);
+
 /// Create a predicate with just single active thread.
 Value createElectPredicate(Location loc, OpBuilder &rewriter);
 Value createElectPredicateWarp0(Location loc, OpBuilder &rewriter);
@@ -82,8 +85,9 @@ Value getLeaderAddress(Location loc, ConversionPatternRewriter &rewriter,
                        Value barrierPtr,
                        mlir::triton::gpu::MemDescType barrierTy);
 
-/// Create a predicate where only the lead CTA is active for two CTA mode.
-Value createLeadCTAPredicate(Location loc, RewriterBase &rewriter);
+/// Elect the lowest physical CTA in each broadcast group (a pair by default).
+Value createLeadCTAPredicate(Location loc, RewriterBase &rewriter,
+                             uint32_t broadcastMask = 1);
 } // namespace NVIDIA
 } // namespace LLVM
 

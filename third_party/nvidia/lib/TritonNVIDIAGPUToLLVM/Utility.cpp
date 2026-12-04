@@ -100,6 +100,17 @@ Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, Value i) {
   return shuffleCommon(loc, rewriter, val, i, NVVM::ShflKind::idx);
 }
 
+Value getProgramCTAId(Location loc, RewriterBase &rewriter) {
+  auto mod =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (!triton::nvidia_gpu::getModuleClusterFallback(mod))
+    return nvgpu::ClusterCTAIdOp::create(rewriter, loc);
+
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value ctaId = NVVM::BlockIdXOp::create(rewriter, loc, i32_ty);
+  return b.urem(ctaId, b.i32_val(triton::gpu::lookupNumCTAs(mod)));
+}
+
 Value llGetPid(Location loc, RewriterBase &rewriter, ModuleOp moduleOp,
                ProgramIDDim axis) {
   assert(moduleOp);
@@ -159,14 +170,26 @@ Value createElectPredicateWarp0(Location loc, OpBuilder &rewriter) {
 
 Value createMulticastMask(Location loc, ConversionPatternRewriter &rewriter,
                           uint16_t broadcastBits, Value ctaId) {
-  int numCTAs = triton::gpu::lookupNumCTAs(rewriter);
+  ModuleOp moduleOp =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  int numCTAs = triton::gpu::lookupNumCTAs(moduleOp);
   auto encoding =
       triton::nvidia_gpu::getTMAMulticastMaskEncoding(numCTAs, broadcastBits);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   if (!ctaId)
     ctaId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
-  Value base = b.and_(ctaId, b.i32_val(encoding.fixedBits));
-  return b.shl(b.i32_val(encoding.pattern), base);
+  Value mask = b.i32_val(encoding.pattern);
+  if (encoding.fixedBits)
+    mask = b.shl(mask, b.and_(ctaId, b.i32_val(encoding.fixedBits)));
+  if (!triton::nvidia_gpu::getModuleClusterFallback(moduleOp))
+    return mask;
+
+  // In a pair, bit 0 either broadcasts to both CTAs or selects one of them.
+  Value pairMask = broadcastBits & 1
+                       ? b.i32_val(3)
+                       : b.shl(b.i32_val(1), b.and_(ctaId, b.i32_val(1)));
+  Value size = NVVM::ClusterDimBlocksXOp::create(rewriter, loc, i32_ty);
+  return b.select(b.icmp_eq(size, b.i32_val(2)), pairMask, mask);
 }
 
 uint32_t getCGABroadcastMask(mlir::triton::gpu::MemDescType barrierTy) {
@@ -177,14 +200,10 @@ uint32_t getCGABroadcastMask(mlir::triton::gpu::MemDescType barrierTy) {
 std::optional<Value>
 getLeaderCTAPredicate(Location loc, ConversionPatternRewriter &rewriter,
                       mlir::triton::gpu::MemDescType barrierTy) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
   uint32_t maskCGABroadcast = getCGABroadcastMask(barrierTy);
   if (!maskCGABroadcast)
     return std::nullopt;
-
-  Value ctaId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
-  Value ctaIdInGroup = b.and_(ctaId, b.i32_val(maskCGABroadcast));
-  return std::optional<Value>(b.icmp_eq(ctaIdInGroup, b.i32_val(0)));
+  return createLeadCTAPredicate(loc, rewriter, maskCGABroadcast);
 }
 
 Value getLeaderAddress(Location loc, ConversionPatternRewriter &rewriter,
@@ -202,12 +221,12 @@ Value getLeaderAddress(Location loc, ConversionPatternRewriter &rewriter,
   return b.inttoptr(barrierPtr.getType(), barrierInt);
 }
 
-Value createLeadCTAPredicate(Location loc, RewriterBase &rewriter) {
+Value createLeadCTAPredicate(Location loc, RewriterBase &rewriter,
+                             uint32_t broadcastMask) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value leftClusterId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
-  leftClusterId = b.and_(leftClusterId, b.i32_val(1));
-  Value cluster0 = b.icmp_eq(leftClusterId, b.i32_val(0));
-  return cluster0;
+  Value cta = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
+  Value rankInGroup = b.and_(cta, b.i32_val(broadcastMask));
+  return b.icmp_eq(rankInGroup, b.i32_val(0));
 }
 
 // Choose row reg bits to minimise bank conflicts, then preserve packed words.

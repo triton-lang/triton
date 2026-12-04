@@ -187,8 +187,16 @@ Value TargetInfo::getClusterCTAId(RewriterBase &rewriter, Location loc) const {
   if (triton::gpu::lookupNumCTAs(&rewriter.getInsertionBlock()->front()) == 1)
     return arith::ConstantIntOp::create(rewriter, loc, 0, 32);
 
-  return triton::nvgpu::ClusterCTAIdOp::create(rewriter, loc,
-                                               rewriter.getI32Type());
+  return LLVM::NVIDIA::getProgramCTAId(loc, rewriter);
+}
+
+Value TargetInfo::getPhysicalClusterCTAId(RewriterBase &rewriter,
+                                          Location loc) const {
+  auto mod =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (!triton::nvidia_gpu::getModuleClusterFallback(mod))
+    return getClusterCTAId(rewriter, loc);
+  return triton::nvgpu::ClusterCTAIdOp::create(rewriter, loc);
 }
 
 Value TargetInfo::ballot(RewriterBase &rewriter, Location loc, Type type,
@@ -239,16 +247,21 @@ static bool isConstantTruePred(Value pred) {
   return false;
 }
 
-static Value mapa(RewriterBase &rewriter, Location loc, Value ptr,
-                  Value ctaid) {
-  auto clusterPtrTy = ptr_ty(rewriter.getContext(), /*addrspace=*/7);
-  // Address translation is speculatable; the memory access keeps its predicate.
-  return NVVM::MapaOp::create(rewriter, loc, clusterPtrTy, ptr, ctaid);
-}
-
 Value TargetInfo::mapDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                             Value ctaId, Value /*pred*/) const {
-  return ctaId ? mapa(rewriter, loc, ptr, ctaId) : ptr;
+                             Value ctaId) {
+  if (!ctaId)
+    return ptr;
+
+  auto mod =
+      rewriter.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  if (triton::nvidia_gpu::getModuleClusterFallback(mod)) {
+    // mapa takes a physical rank. Both cluster sizes are powers of two.
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Value size = NVVM::ClusterDimBlocksXOp::create(rewriter, loc, i32_ty);
+    ctaId = b.and_(ctaId, b.sub(size, b.i32_val(1)));
+  }
+  auto clusterPtrTy = ptr_ty(rewriter.getContext(), /*addrspace=*/7);
+  return NVVM::MapaOp::create(rewriter, loc, clusterPtrTy, ptr, ctaId);
 }
 
 static std::string getConstraintForBitwidth(unsigned bitwidth) {
@@ -447,9 +460,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
   assert(vec * elemBitwidth <= 128);
 
   // Get pointer to remote shared memory if needed.
-  if (ctaId) {
-    ptr = mapa(rewriter, loc, ptr, ctaId);
-  }
+  ptr = mapDShared(rewriter, loc, ptr, ctaId);
 
   PTXBuilder builder;
   auto st = builder.create("st")
@@ -567,9 +578,7 @@ Value TargetInfo::loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
   assert(vec * elemBitwidth <= 128);
 
   // Get pointer to remote shared memory if needed.
-  if (ctaId) {
-    ptr = mapa(rewriter, loc, ptr, ctaId);
-  }
+  ptr = mapDShared(rewriter, loc, ptr, ctaId);
 
   PTXBuilder builder;
   auto ld = builder.create("ld")

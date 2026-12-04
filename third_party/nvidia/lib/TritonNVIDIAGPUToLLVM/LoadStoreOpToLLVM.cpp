@@ -1342,8 +1342,8 @@ struct AsyncBulkCopyGlobalToLocalOpConversion
     Value src = b.gep(adaptor.getSrc().getType(), i8_ty, adaptor.getSrc(),
                       sourceOffset);
     if (op.getMulticast()) {
-      Value leader = b.icmp_eq(b.and_(ctaId, b.i32_val(layout.broadcastMask)),
-                               b.i32_val(0));
+      Value leader = LLVM::NVIDIA::createLeadCTAPredicate(loc, rewriter,
+                                                          layout.broadcastMask);
       pred = b.and_(pred, leader);
     }
     Value barrierPtr = barrier.getBase();
@@ -1495,17 +1495,16 @@ struct AsyncTMACopyGlobalToLocalOpConversion
 
     auto kMsg = str_attr("msg");
     const auto numCopies = msgToOffset.getInDimSize(kMsg);
-    auto ctaId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
+    Value ctaId = LLVM::NVIDIA::getProgramCTAId(loc, rewriter);
     // We multicast if the flag is on and the block layout has broadcasting
     bool multicast = op.getMulticast();
     uint32_t maskCGABroadcast =
         smemLayout.getFreeVariableMasks().lookup(kBlock);
     Value barrierPtr = barrierMemObj.getBase();
     if (multicast) {
-      // If we multicast, we emit the full message from the representative CTA
-      // meaning the CTA with the lowest CTA id in a multicast group.
-      auto ctaIdInGroup = b.and_(ctaId, b.i32_val(maskCGABroadcast));
-      pred = b.and_(pred, b.icmp_eq(ctaIdInGroup, b.i32_val(0)));
+      Value leader =
+          LLVM::NVIDIA::createLeadCTAPredicate(loc, rewriter, maskCGABroadcast);
+      pred = b.and_(pred, leader);
     }
 
     uint32_t barrierMask =
@@ -1548,9 +1547,8 @@ struct AsyncTMACopyGlobalToLocalOpConversion
           loc, dstTy, dstMemObj, llvmElemTy,
           {{sharedAddress[0].second, sharedAddress[1].second}}, rewriter)[0];
       if (affineBlockMask) {
-        shMemPtr = NVVM::MapaOp::create(rewriter, loc,
-                                        ptr_ty(rewriter.getContext(), 7),
-                                        shMemPtr, targetCTA);
+        shMemPtr =
+            NVIDIA::TargetInfo::mapDShared(rewriter, loc, shMemPtr, targetCTA);
       }
       SmallVector<PTXBuilder::Operand *> operands = {
           ptxBuilderTMA.newOperand(boxPred, "b"),
@@ -1659,7 +1657,7 @@ convertTMAStoreLikeOp(Operation *op, const TypeConverter *typeConverter,
   auto kBlock = str_attr("block");
   auto numCopies = msgToOffset.getInDimSize(kMsg);
   auto zero = b.i32_val(0);
-  auto ctaId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
+  Value ctaId = LLVM::NVIDIA::getProgramCTAId(loc, rewriter);
   uint32_t maskCGABroadcast = smemLayout.getFreeVariableMasks().lookup(kBlock);
   if (maskCGABroadcast != 0) {
     // Stores and reductions operate from CTA-local shared memory, so if the
@@ -1821,7 +1819,7 @@ static void iterateGatherScatterIndices(
   bool crossCTA = ttg::getSharedSubviewMasks(smemType).block;
 
   Value warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
-  Value blockId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
+  Value blockId = LLVM::NVIDIA::getProgramCTAId(loc, rewriter);
   auto ctaOffsets = applyLinearLayout(
       loc, rewriter, msgToOffset, {{kMsg, b.i32_val(0)}, {kBlock, blockId}});
   assert(ctaOffsets.size() == 2 && ctaOffsets.back().first == kDim1);
@@ -1855,8 +1853,8 @@ static void iterateGatherScatterIndices(
           loc, smemType, smemObj, llvmElemTy,
           {{result.front().second, result.back().second}}, rewriter)[0];
       if (crossCTA) {
-        shMemPtr = NVVM::MapaOp::create(rewriter, loc, ptr_ty(ctx, 7), shMemPtr,
-                                        targetCTA);
+        shMemPtr =
+            NVIDIA::TargetInfo::mapDShared(rewriter, loc, shMemPtr, targetCTA);
       }
       Value yOffset = b.add(yOffsetValue, b.i32_val(msgId * msgSize));
 
@@ -1904,9 +1902,9 @@ LogicalResult AsyncTMAGatherOpConversion::matchAndRewrite(
     maskCGABroadcast = ttg::toLinearLayout(op.getResult().getType())
                            .getFreeVariableMasks()
                            .lookup(kBlock);
-    Value ctaId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
-    Value ctaIdInGroup = b.and_(ctaId, b.i32_val(maskCGABroadcast));
-    pred = b.and_(pred, b.icmp_eq(ctaIdInGroup, b.i32_val(0)));
+    Value leader =
+        LLVM::NVIDIA::createLeadCTAPredicate(loc, rewriter, maskCGABroadcast);
+    pred = b.and_(pred, leader);
   }
 
   Value barrierPtr = barrierMemObj.getBase();
@@ -2014,7 +2012,7 @@ LogicalResult AsyncTMAScatterOpConversion::matchAndRewrite(
   if (maskCGABroadcast != 0) {
     // `scatter4` only reads from the current CTA's shared memory, so if the
     // source is broadcast across CTAs only the lead CTA should issue it.
-    Value ctaId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
+    Value ctaId = LLVM::NVIDIA::getProgramCTAId(loc, rewriter);
     Value ctaIdInGroup = b.and_(ctaId, b.i32_val(maskCGABroadcast));
     pred = b.icmp_eq(ctaIdInGroup, b.i32_val(0));
   }

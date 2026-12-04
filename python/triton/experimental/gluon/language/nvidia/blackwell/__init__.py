@@ -703,7 +703,7 @@ def tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, *, use_acc=T
 
 
 @constexpr_function
-def tcgen05_mma_barrier_count(smems, multicast, two_ctas):
+def tcgen05_mma_barrier_count(smems, multicast, two_ctas, *, cluster_fallback=False):
     """
     Calculate the number of CTAs that will commit the tcgen05 MMA instruction.
 
@@ -711,6 +711,7 @@ def tcgen05_mma_barrier_count(smems, multicast, two_ctas):
         smems (Sequence[shared_memory_descriptor]): Shared memory descriptors used in the tcgen05 instruction.
         multicast (bool): Whether the tcgen05 instruction is multicast.
         two_ctas (bool): Whether the tcgen05 instruction uses cta_group::2.
+        cluster_fallback (bool): Count arrivals within a two-CTA fallback pair. Defaults to the full cluster.
 
     Returns:
         int: The number of CTAs that will commit the tcgen05 MMA instruction.
@@ -725,6 +726,8 @@ def tcgen05_mma_barrier_count(smems, multicast, two_ctas):
     num_cta_bits = len(smems[0].layout.cga_layout)
     for desc in smems[1:]:
         assert len(desc.layout.cga_layout) == num_cta_bits
+    if cluster_fallback:
+        num_cta_bits = min(num_cta_bits, 1)
 
     num_cta_commits = 0
     for cta in range(1 << num_cta_bits):

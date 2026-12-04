@@ -36,7 +36,15 @@ public:
 
   virtual bool supportMaximumMinimum() const = 0;
 
+  // Layouts and externally visible writes use the logical CTA rank.
   virtual Value getClusterCTAId(RewriterBase &rewriter, Location loc) const = 0;
+
+  // Work whose result is shared within the running cluster needs an owner
+  // in each physical cluster.
+  virtual Value getPhysicalClusterCTAId(RewriterBase &rewriter,
+                                        Location loc) const {
+    return getClusterCTAId(rewriter, loc);
+  }
 
   virtual Value ballot(RewriterBase &rewriter, Location loc, Type type,
                        Value cmp) const = 0;

@@ -1722,6 +1722,10 @@ class ConcurrencySanitizerPass
 public:
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    if (ttng::getModuleClusterFallback(module)) {
+      module.emitError("ConSan does not support cluster_fallback=True");
+      return signalPassFailure();
+    }
     auto targetAttr = module->getAttrOfType<StringAttr>(ttg::AttrTargetName);
     if (!targetAttr) {
       module.emitError("ConSan requires a ttg.target module attribute");

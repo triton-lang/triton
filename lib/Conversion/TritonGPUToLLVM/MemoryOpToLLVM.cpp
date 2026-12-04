@@ -472,8 +472,9 @@ struct AtomicPollOpConversion
     auto expected =
         unpackUniqueTensorElements(loc, adaptor.getExpected(), rewriter);
     auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
-    Value threadPred =
-        emitRedundantThreadPredicate(freeVarMasks, rewriter, loc, targetInfo);
+    Value ctaId = targetInfo.getPhysicalClusterCTAId(rewriter, loc);
+    Value threadPred = emitRedundantThreadPredicate(freeVarMasks, rewriter, loc,
+                                                    targetInfo, ctaId);
     if (!threadPred)
       threadPred = b.true_val();
 
@@ -608,8 +609,9 @@ struct AtomicLoadOpConversion
     Type valueElemTy =
         getTypeConverter()->convertType(getElementTypeOrSelf(resultTy));
     auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
-    Value threadPred =
-        ttg::emitMemoryThreadPredicate(op, freeVarMasks, rewriter, targetInfo);
+    Value ctaId = targetInfo.getPhysicalClusterCTAId(rewriter, loc);
+    Value threadPred = ttg::emitMemoryThreadPredicate(
+        op, freeVarMasks, rewriter, targetInfo, ctaId);
     SmallVector<Value> resultVals;
     resultVals.reserve(ptrElements.size());
 

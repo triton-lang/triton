@@ -826,7 +826,10 @@ def num_warps(_semantic=None, _generator=None):
 @builtin
 def num_ctas(_semantic=None):
     """
-    Returns the number of CTAs in the current kernel
+    Return the compile-time number of CTAs in a logical program.
+
+    With :ref:`cluster-fallback`, use ``hopper.cluster.num_ctas()`` to obtain the
+    number of CTAs in the running cluster.
     """
     return _semantic.num_ctas()
 

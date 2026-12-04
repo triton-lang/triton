@@ -4,6 +4,7 @@
 #include "triton/Conversion/MLIRTypes.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
 namespace {
 
@@ -79,20 +80,16 @@ struct FuncOpConversion : public ConvertOpToLLVMPattern<triton::FuncOp> {
             "ttg.total-num-warps"))
       numWarps = totalNumWarps.getInt();
 
-    int numCTAs = 1;
-    if (auto module = funcOp->getParentOfType<ModuleOp>()) {
-      if (auto moduleAttr =
-              module->getAttrOfType<IntegerAttr>(triton::gpu::AttrNumCTAsName))
-        numCTAs = moduleAttr.getInt();
-    }
-
     // Set `nvvm.maxnreg` if it was specified on the module.
     if (Attribute maxnregAttr =
             funcOp.getParentOp()->getAttr(triton::gpu::AttrMaxRegistersName))
       newFuncOp->setAttr(NVVM::NVVMDialect::getMaxnregAttrName(), maxnregAttr);
 
     // Do we want to do this for nCTAs == 1 whenever sm >= 90?
-    if (numCTAs > 1) {
+    auto module = funcOp->getParentOfType<ModuleOp>();
+    int numCTAs =
+        module ? triton::gpu::TritonGPUDialect::getNumCTAs(module) : 1;
+    if (numCTAs > 1 && !triton::nvidia_gpu::getModuleClusterFallback(module)) {
       // Request a specific number of CTAs per cluster in the generated PTX.
       newFuncOp->setAttr(NVVM::NVVMDialect::getClusterDimAttrName(),
                          rewriter.getDenseI32ArrayAttr(numCTAs));

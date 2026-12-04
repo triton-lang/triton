@@ -283,7 +283,7 @@ Value maybeAnd(OpBuilder &builder, Location loc, Value a, Value b) {
 Value emitRedundantThreadPredicate(
     const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, Location loc,
-    const TargetInfoBase &targetInfo) {
+    const TargetInfoBase &targetInfo, Value ctaId) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto ctx = rewriter.getContext();
   auto kLane = str_attr("lane");
@@ -294,13 +294,12 @@ Value emitRedundantThreadPredicate(
   Value laneId = zero, warpId = zero;
   if (freeVarMasks.lookup(kLane) || freeVarMasks.lookup(kWarp))
     std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
-  Value blockId = freeVarMasks.lookup(kBlock) == 0
-                      ? zero
-                      : targetInfo.getClusterCTAId(rewriter, loc);
+  if (!ctaId && freeVarMasks.lookup(kBlock))
+    ctaId = targetInfo.getClusterCTAId(rewriter, loc);
 
   Value pred;
   auto dimNames = {kLane, kWarp, kBlock};
-  auto dimIds = {laneId, warpId, blockId};
+  auto dimIds = {laneId, warpId, ctaId};
   for (auto [dimName, dimId] : llvm::zip(dimNames, dimIds)) {
     int32_t mask = freeVarMasks.lookup(dimName);
     if (mask != 0) {
@@ -313,16 +312,17 @@ Value emitRedundantThreadPredicate(
 
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
-    ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo) {
+    ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo,
+    Value ctaId) {
   if (op->getParentOfType<ThreadScopeOp>()) {
     auto block = StringAttr::get(op->getContext(), "block");
     llvm::MapVector<StringAttr, int32_t> residualMasks;
     residualMasks[block] = freeVarMasks.lookup(block) & (lookupNumCTAs(op) - 1);
     return emitRedundantThreadPredicate(residualMasks, rewriter, op->getLoc(),
-                                        targetInfo);
+                                        targetInfo, ctaId);
   }
   return emitRedundantThreadPredicate(freeVarMasks, rewriter, op->getLoc(),
-                                      targetInfo);
+                                      targetInfo, ctaId);
 }
 
 Value emitThreadPredicate(ThreadDomainAttr domain,
