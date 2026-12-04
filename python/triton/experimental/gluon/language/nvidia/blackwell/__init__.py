@@ -39,6 +39,8 @@ __all__ = [
     "mma_v2",
     "mul2",
     "sub2",
+    "tcgen05_sparse_mma",
+    "tcgen05_sparse_mma_scaled",
     "tensor_memory_descriptor",
     "tensor_memory_descriptor_type",
     "TensorMemoryLayout",
@@ -617,6 +619,34 @@ def tcgen05_mma(a, b, acc, *, use_acc=True, pred=True, multicast=False, mbarrier
         mbarriers (Sequence[shared_memory_descriptor], optional): Barriers to signal when the operation is complete. If empty or None, use ``tcgen05_commit`` to signal completion. Defaults to None.
         mbarrier_preds (Sequence[bool], optional): Predicates for barriers. Defaults to None.
     """
+    _tcgen05_mma(a, b, acc, None, use_acc, pred, multicast, mbarriers, mbarrier_preds, a_type, b_type, _semantic)
+
+
+@builtin
+def tcgen05_sparse_mma(a, b, acc, sparsity_metadata, *, use_acc=True, pred=True, multicast=False, mbarriers=None,
+                       mbarrier_preds=None, a_type=None, b_type=None, _semantic=None):
+    """Emit native 2:4 MMA with logical K=32 for FP16/BF16 or K=64 for FP8.
+
+    Supported on SM100 and SM103 with one CTA and M = blockM = 128.
+    All tensor memory operands must start at row zero.
+    A stores half of K. B is dense. For each group of four, store the two selected A values in
+    increasing position order. Bits 0–1 and 2–3 of each selector give their respective positions.
+    For FP8, supply [128, 2] int32 words in tensor memory, eight selectors per word, low nibble first.
+    For matching FP16 or BF16 inputs, supply [128, 1] int32 words in the selector-zero layout. For every
+    pair of rows r and r+8 with bit 3 of r clear, word r packs their first four selectors each.
+    Word r+8 packs their last four selectors each. In both words, row r occupies the low 16 bits.
+    In tensor memory, A must start on a four-column boundary and the accumulator and sparsity metadata
+    must each start on a two-column boundary. These alignments apply to descriptor subviews too.
+    Signal completion with mbarriers or a later tcgen05_commit, as for tcgen05_mma.
+    """
+    if not isinstance(sparsity_metadata, tensor_memory_descriptor):
+        raise ValueError("sparse MMA requires a tensor-memory sparsity metadata descriptor")
+    _tcgen05_mma(a, b, acc, sparsity_metadata.handle, use_acc, pred, multicast, mbarriers, mbarrier_preds, a_type,
+                 b_type, _semantic)
+
+
+def _tcgen05_mma(a, b, acc, sparsity_metadata, use_acc, pred, multicast, mbarriers, mbarrier_preds, a_type, b_type,
+                 _semantic):
     use_acc = _semantic.to_tensor(use_acc)
     pred = _semantic.to_tensor(pred)
 
@@ -641,8 +671,12 @@ def tcgen05_mma(a, b, acc, *, use_acc=True, pred=True, multicast=False, mbarrier
     lhs_type = _semantic._str_to_fp_type(lhs_format) if lhs_format is not None else None
     rhs_type = _semantic._str_to_fp_type(rhs_format) if rhs_format is not None else None
     builder = _semantic.builder
-    mma = builder.create_tcgen05_mma(a.handle, b.handle, acc.handle, use_acc.handle, pred.handle, mbarriers,
-                                     mbarrier_preds, acc.layout.two_ctas, multicast, lhs_type, rhs_type)
+    args = (a.handle, b.handle, acc.handle, use_acc.handle, pred.handle, mbarriers, mbarrier_preds, acc.layout.two_ctas,
+            multicast, lhs_type, rhs_type)
+    if sparsity_metadata is None:
+        mma = builder.create_tcgen05_mma(*args)
+    else:
+        mma = builder.create_tcgen05_sparse_mma(*args, sparsity_metadata)
     _tag_probability_operands(builder, mma, a_type, b_type)
 
 
@@ -667,6 +701,41 @@ def tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, *, use_acc=T
         mbarriers (Sequence[mbarrier], optional): Barriers to signal when the operation is complete. If empty or None, use ``tcgen05_commit`` to signal completion. Defaults to None.
         mbarrier_preds (Sequence[bool], optional): Predicates for barriers. Defaults to None.
     """
+    _tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, None, use_acc, pred, multicast, mbarriers,
+                        mbarrier_preds, _semantic)
+
+
+@builtin
+def tcgen05_sparse_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, sparsity_metadata, *, use_acc=True,
+                              pred=True, multicast=False, mbarriers=None, mbarrier_preds=None, _semantic=None):
+    """Issue an asynchronous Blackwell sparse scaled MMA into an FP32 accumulator.
+
+    Supported on SM100 and SM103 with one CTA and M = blockM = 128.
+    All tensor memory operands must start at row zero.
+    A stores half of K and B is dense. Each selector encodes two increasing positions as in
+    tcgen05_sparse_mma. For NVFP4 × NVFP4, each position selects a pair of adjacent values
+    from a group of eight. Use K=128 and one E4M3 scale per 32 logical K values on both sides.
+    For MXFP4 × MXFP8, MXFP8 × MXFP4 or MXFP8 × MXFP8, use K=64 and 2:4 selectors.
+    Supply one E8M0 scale per 32 stored A values and one per 64 dense B values.
+    Pass both scale operands in tensor memory.
+    For MXFP8 A in tensor memory, use the matching E4M3 or E5M2 element type.
+    Pack NVFP4 and shared-memory MXFP4 along K, two codes per byte. For shared MXFP4,
+    use an NVMMASharedLayout with fp4_padded=True.
+    For MXFP4 A in tensor memory, store each code in bits 5–2 of its own byte (code << 2).
+    Reinterpret the [128, 32] bytes as [128, 16] uint8 with fp4_padded=True. Reinterpret
+    does not convert the data. Tensor memory A must start on a four-column boundary.
+    The accumulator, metadata and scales must each start on a two-column boundary.
+    Pass [128, 2] int32 selectors in tensor memory, eight nibbles per word, low nibble first.
+    Signal completion with mbarriers or a later tcgen05_commit, as for tcgen05_mma_scaled.
+    """
+    if not isinstance(sparsity_metadata, tensor_memory_descriptor):
+        raise ValueError("sparse MMA requires a tensor-memory sparsity metadata descriptor")
+    _tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, sparsity_metadata.handle, use_acc, pred, multicast,
+                        mbarriers, mbarrier_preds, _semantic)
+
+
+def _tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, sparsity_metadata, use_acc, pred, multicast,
+                        mbarriers, mbarrier_preds, _semantic):
     use_acc = _semantic.to_tensor(use_acc)
     pred = _semantic.to_tensor(pred)
     assert isinstance(a_scale, tensor_memory_descriptor), "a_scale must be a tensor memory descriptor"
@@ -696,9 +765,12 @@ def tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, a_type, b_type, *, use_acc=T
     rhs_type = _semantic._str_to_fp_type(rhs_format)
     multicast = _unwrap_if_constexpr(multicast)
     builder = _semantic.builder
-    mma = builder.create_tcgen05_mma_scaled(a.handle, b.handle, acc.handle, a_scale.handle, b_scale.handle, lhs_type,
-                                            rhs_type, use_acc.handle, pred.handle, mbarriers, mbarrier_preds,
-                                            acc.layout.two_ctas, multicast)
+    args = (a.handle, b.handle, acc.handle, a_scale.handle, b_scale.handle, lhs_type, rhs_type, use_acc.handle,
+            pred.handle, mbarriers, mbarrier_preds, acc.layout.two_ctas, multicast)
+    if sparsity_metadata is None:
+        mma = builder.create_tcgen05_mma_scaled(*args)
+    else:
+        mma = builder.create_tcgen05_sparse_mma_scaled(*args, sparsity_metadata)
     _tag_probability_operands(builder, mma, a_type, b_type)
 
 

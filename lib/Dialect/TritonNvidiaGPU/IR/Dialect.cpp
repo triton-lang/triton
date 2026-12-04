@@ -536,6 +536,41 @@ unsigned getMMAv5InstructionN(MemDescType type) {
   return n;
 }
 
+static bool
+matchesTMemInstructionLayout(MemDescType type,
+                             TensorMemoryEncodingAttr instrEncoding) {
+  auto *ctx = type.getContext();
+  auto encoding = type.getEncoding();
+  auto allocShape = dropPipeliningDim(type.getAllocShape(), encoding);
+  if (type.getShape() == allocShape && encoding == instrEncoding)
+    return true;
+
+  auto dims = standardOutDimNames(ctx, 2);
+  SmallVector<int64_t> instrShape = {instrEncoding.getBlockM(),
+                                     instrEncoding.getBlockN()};
+  auto expected = ensureLayoutNotLargerThan(
+      toLinearLayout(type.getShape(), instrEncoding), dims, instrShape);
+  auto actual = ensureLayoutNotLargerThan(toLinearLayout(allocShape, encoding),
+                                          dims, instrShape);
+  // The allocation can have extra padding after the instruction tile.
+  auto col = StringAttr::get(ctx, "col");
+  return expected.getInDimSize(col) <= actual.getInDimSize(col) &&
+         expected.resizeInDim(col, actual.getInDimSize(col)) == actual;
+}
+
+static bool isPackedTMemTile(MemDescType type, bool fp4Padded = false) {
+  auto enc = dyn_cast<TensorMemoryEncodingAttr>(type.getEncoding());
+
+  if (!enc || enc.getFp4Padded() != fp4Padded || getNumCTAs(enc) != 1 ||
+      type.getDimSize(1) > kMaxTMemBlockN)
+    return false;
+
+  auto packed = TensorMemoryEncodingAttr::get(
+      type.getContext(), 128, type.getDimSize(1), /*colStride=*/1,
+      enc.getCGALayout(), /*twoCTAs=*/false, fp4Padded);
+  return matchesTMemInstructionLayout(type, packed);
+}
+
 bool areTMemRowsAligned(MemDescType lhs, MemDescType acc) {
   auto row = StringAttr::get(lhs.getContext(), "row");
   auto a = toLinearLayout(lhs);
@@ -624,6 +659,27 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
   int64_t nPerCTA = getShapePerCTA(dType)[1];
   auto scaled = dyn_cast<TCGen5MMAScaledOp>(op);
   bool bIsFp4 = scaled && scaled.getBType() == ScaleDotElemType::E2M1;
+  if (auto metadata = itf.getSparsityMetadata()) {
+    auto metaType = metadata.getType();
+    bool padA =
+        scaled && scaled.getAType() == ScaleDotElemType::E2M1 && !bIsFp4;
+    int64_t wordsPerRow = aType.getElementTypeBitWidth() == 16 ? 1 : 2;
+
+    if (dType.getDimSize(0) != 128 || encoding.getBlockM() != 128 ||
+        getNumCTAs(encoding) != 1)
+      return op->emitOpError("sparse MMA is currently implemented only for M = "
+                             "blockM = 128 and one CTA");
+    if (isa<TensorMemorySpaceAttr>(aType.getMemorySpace()) &&
+        !isPackedTMemTile(aType, padA))
+      return op->emitOpError(
+          "sparse MMA requires A to fit in one packed 128-row TMEM tile");
+    if (!metaType.getElementType().isInteger(32) ||
+        metaType.getShape() != ArrayRef<int64_t>({128, wordsPerRow}) ||
+        !isPackedTMemTile(metaType))
+      return op->emitOpError("sparsity metadata must be a packed 128x")
+             << wordsPerRow << " i32 TMEM tile";
+  }
+
   if (itf.getTwoCtas()) {
     // [Note: numRepN > 1 and two_ctas]
     // Consider, just as an example, num_ctas=16, and a huge tile of shape
@@ -708,22 +764,10 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
              << n;
   }
 
-  // Complete allocations already have the declared instruction layout.
-  auto allocShape = dropPipeliningDim(dType.getAllocShape(), encoding);
-  if (dType.getShape() == allocShape)
-    return success();
-
   auto instrEncoding = TensorMemoryEncodingAttr::get(
       ctx, encoding.getBlockM(), n, encoding.getColStride(),
       encoding.getCGALayout(), encoding.getTwoCTAs());
-  SmallVector<int64_t> instrShape = {encoding.getBlockM(), n};
-  auto expected = ensureLayoutNotLargerThan(
-      toLinearLayout(dType.getShape(), instrEncoding), dims, instrShape);
-  auto actual = ensureLayoutNotLargerThan(toLinearLayout(allocShape, encoding),
-                                          dims, instrShape);
-  auto col = StringAttr::get(ctx, "col");
-  if (expected.getInDimSize(col) > actual.getInDimSize(col) ||
-      expected.resizeInDim(col, actual.getInDimSize(col)) != actual)
+  if (!matchesTMemInstructionLayout(dType, instrEncoding))
     return op->emitOpError(
                "accumulator layout does not match MMA instruction N = ")
            << n;

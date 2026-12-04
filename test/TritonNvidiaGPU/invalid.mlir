@@ -216,7 +216,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @mma_missing_barrier_predicate(%a: !shared, %b: !transposed, %d: !d, %p: i1, %bar: !bar) {
     // expected-error @below {{expected one predicate per completion barrier}}
     "ttng.tc_gen5_mma"(%a, %b, %d, %p, %p, %bar)
-        <{is_async, operandSegmentSizes = array<i32: 1, 1, 1, 0, 1, 1, 1, 0>}>
+        <{is_async, operandSegmentSizes = array<i32: 1, 1, 1, 0, 1, 1, 1, 0, 0>}>
         : (!shared, !transposed, !d, i1, i1, !bar) -> ()
     tt.return
   }
@@ -2636,6 +2636,65 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @bulk_store_padded_view(%ptr: !tt.ptr<i32>, %smem: !src, %pred: i1) {
     // expected-error @below {{does not support padded shared-memory layouts}}
     ttng.async_bulk_copy_local_to_global %ptr, %smem, 16, %pred : !tt.ptr<i32>, !src
+    tt.return
+  }
+}
+
+// -----
+
+#s = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 8}>
+#t = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#interleaved = #ttng.tensor_memory_encoding<blockM = 64, blockN = 2, colStride = 1>
+#s16 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#fp6 = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 8, padding = "b6x16_p32"}>
+!a = !ttg.memdesc<128x32xf8E4M3FN, #s, #ttg.shared_memory>
+!b = !ttg.memdesc<64x128xf8E4M3FN, #s, #ttg.shared_memory>
+!d = !ttg.memdesc<128x128xf32, #t, #ttng.tensor_memory, mutable>
+!one_word = !ttg.memdesc<128x1xi32, #t, #ttng.tensor_memory, 128x2>
+!interleaved = !ttg.memdesc<128x2xi32, #interleaved, #ttng.tensor_memory>
+!af16 = !ttg.memdesc<128x16xf16, #s16, #ttg.shared_memory>
+!bbf16 = !ttg.memdesc<32x128xbf16, #s16, #ttg.shared_memory>
+!bfp6 = !ttg.memdesc<64x128xi8, #fp6, #ttg.shared_memory>
+!e = !ttg.memdesc<128x2xi32, #t, #ttng.tensor_memory>
+!large_a = !ttg.memdesc<128x1024xf8E4M3FN, #t, #ttng.tensor_memory>
+!large_b = !ttg.memdesc<2048x32xf8E4M3FN, #s, #ttg.shared_memory>
+!small_d = !ttg.memdesc<128x32xf32, #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1>, #ttng.tensor_memory, mutable>
+!wide_a = !ttg.memdesc<128x64xf8E4M3FN, #s, #ttg.shared_memory>
+!wide_b = !ttg.memdesc<128x128xf8E4M3FN, #s, #ttg.shared_memory>
+module attributes {ttg.target = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @oversized_sparse_tmem_a(%a: !large_a, %b: !large_b, %d: !small_d, %e: !e, %pred: i1) {
+    // expected-error @below {{sparse MMA requires A to fit in one packed 128-row TMEM tile}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !large_a, !large_b, !small_d
+    tt.return
+  }
+  tt.func @short_sparsity_metadata_subview(%a: !a, %b: !b, %d: !d, %e: !one_word, %pred: i1) {
+    // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !one_word {is_async} : !a, !b, !d
+    tt.return
+  }
+  tt.func @interleaved_sparsity_metadata(%a: !a, %b: !b, %d: !d, %e: !interleaved, %pred: i1) {
+    // expected-error @below {{sparsity metadata must be a packed 128x2 i32 TMEM tile}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !interleaved {is_async} : !a, !b, !d
+    tt.return
+  }
+  tt.func @sparse_fp8_uncompressed_a(%a: !wide_a, %b: !b, %d: !d, %e: !e, %pred: i1) {
+    // expected-error @below {{incompatible reduction dimensions}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !wide_a, !b, !d
+    tt.return
+  }
+  tt.func @sparse_fp8_wrong_k(%a: !wide_a, %b: !wide_b, %d: !d, %e: !e, %pred: i1) {
+    // expected-error @below {{sparse MMA requires logical K = 64}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {is_async} : !wide_a, !wide_b, !d
+    tt.return
+  }
+  tt.func @sparse_mixed_f16_bf16(%a: !af16, %b: !bbf16, %d: !d, %e: !one_word, %pred: i1) {
+    // expected-error @below {{sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !one_word {is_async} : !af16, !bbf16, !d
+    tt.return
+  }
+  tt.func @unsupported_sparse_fp6_rhs(%a: !a, %b: !bfp6, %d: !d, %e: !e, %pred: i1) {
+    // expected-error @below {{sparse MMA requires matching FP16 or BF16 inputs, or FP8 inputs}}
+    ttng.tc_gen5_mma %a, %b, %d, %pred, %pred sparsity_metadata %e : !e {b_type = 2 : i32, is_async} : !a, !bfp6, !d
     tt.return
   }
 }

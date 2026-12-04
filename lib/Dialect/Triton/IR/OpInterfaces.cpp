@@ -41,11 +41,8 @@ LogicalResult verifyTransposeOpInterface(Operation *op) {
   return success();
 }
 
-// A DotOpInterface operation should have at least three operands.
-// The first two operands should share a common dimension, and the result
-// should have the dimensions of the two operands that are not shared.
-// A DotOpInterface operation can be either 2d or 3d.
-// In the 3d case, the first dimension of operands is the batch dimension.
+// Packing and sparsity can change the stored dimensions, so each dot op
+// checks its logical reduction and output dimensions.
 LogicalResult verifyDotOpInterface(Operation *op) {
   DotOpInterface dotOp = cast<mlir::triton::DotOpInterface>(op);
 
@@ -63,24 +60,20 @@ LogicalResult verifyDotOpInterface(Operation *op) {
   if (aShape.size() != bShape.size() || aShape.size() != cShape.size())
     return dotOp->emitOpError("expected all operands to have the same rank");
 
-  // Check for valid A, B input shapes for dot
+  // A's last dimension and B's second-to-last must have the same logical K.
+  // Counting stored matrix values, dense dots require aK == bK. Sparse A stores
+  // half the values, so sparse dots require 2 * aK == bK.
   if (!dotOp.verifyDims())
-    return dotOp->emitOpError(
-        "expected the last dimension of the first operand "
-        "to be equal to the second-to-last dimension of "
-        "the second operand");
+    return dotOp->emitOpError("incompatible reduction dimensions");
 
   // Check the batch dimension
   if (aShape.size() == 3 && (aShape[0] != cShape[0] || bShape[0] != cShape[0]))
-    return dotOp->emitOpError("expected the first dimension of the first "
-                              "operand to be equal to the first dimension of "
-                              "the result");
+    return dotOp->emitOpError(
+        "expected matching batch dimensions for A, B and the result");
   // Check the output shape
   if (!dotOp.verifyOutputDims())
     return dotOp->emitOpError(
-        "expected the output shape to be the concatenation of the last "
-        "dimension of the first operand and the last dimension of the "
-        "second ");
+        "expected output dimensions to match logical M from A and N from B");
   return success();
 }
 
