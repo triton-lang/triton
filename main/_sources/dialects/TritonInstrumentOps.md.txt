@@ -540,6 +540,22 @@ Effects: `MemoryEffects::Effect{MemoryEffects::Read on ::mlir::triton::GlobalMem
 
 
 
+### `tti.experimental_gsan_fence_async_global` (triton::instrument::ExperimentalGSanFenceAsyncGlobalOp)
+
+_Copy the generic vector clock into this CTA's async proxy vector clock_
+
+Syntax:
+
+```
+operation ::= `tti.experimental_gsan_fence_async_global` attr-dict
+```
+
+Interfaces: `MemoryEffectOpInterface (MemoryEffectOpInterface)`
+
+Effects: `MemoryEffects::Effect{MemoryEffects::Read on ::mlir::triton::GlobalMemory, MemoryEffects::Write on ::mlir::triton::GlobalMemory}`
+
+
+
 ### `tti.experimental_gsan_grid_dependency_wait` (triton::instrument::ExperimentalGSanGridDependencyWaitOp)
 
 _Acquire completed predecessor clocks after a grid dependency wait_

@@ -167,6 +167,7 @@
 <li class="toctree-l4"><a class="reference internal" href="#id31">Operands:</a></li>
 </ul>
 </li>
+<li class="toctree-l3"><a class="reference internal" href="#tti-experimental-gsan-fence-async-global-triton-instrument-experimentalgsanfenceasyncglobalop"><code class="docutils literal notranslate"><span class="pre">tti.experimental_gsan_fence_async_global</span></code> (triton::instrument::ExperimentalGSanFenceAsyncGlobalOp)</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#tti-experimental-gsan-grid-dependency-wait-triton-instrument-experimentalgsangriddependencywaitop"><code class="docutils literal notranslate"><span class="pre">tti.experimental_gsan_grid_dependency_wait</span></code> (triton::instrument::ExperimentalGSanGridDependencyWaitOp)</a></li>
 <li class="toctree-l3"><a class="reference internal" href="#tti-experimental-gsan-indexed-tensordesc-access-triton-instrument-experimentalgsanindexedtensordescaccessop"><code class="docutils literal notranslate"><span class="pre">tti.experimental_gsan_indexed_tensordesc_access</span></code> (triton::instrument::ExperimentalGSanIndexedTensorDescAccessOp)</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#id32">Attributes:</a></li>
@@ -958,6 +959,16 @@ barrier. This operation is internal to GSan instrumentation.</p>
 </tbody>
 </table>
 </section>
+</section>
+<section id="tti-experimental-gsan-fence-async-global-triton-instrument-experimentalgsanfenceasyncglobalop">
+<h2><code class="docutils literal notranslate"><span class="pre">tti.experimental_gsan_fence_async_global</span></code> (triton::instrument::ExperimentalGSanFenceAsyncGlobalOp)<a class="headerlink" href="#tti-experimental-gsan-fence-async-global-triton-instrument-experimentalgsanfenceasyncglobalop" title="Link to this heading"></a></h2>
+<p><em>Copy the generic vector clock into this CTA’s async proxy vector clock</em></p>
+<p>Syntax:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `tti.experimental_gsan_fence_async_global` attr-dict
+</pre></div>
+</div>
+<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">MemoryEffectOpInterface</span> <span class="pre">(MemoryEffectOpInterface)</span></code></p>
+<p>Effects: <code class="docutils literal notranslate"><span class="pre">MemoryEffects::Effect{MemoryEffects::Read</span> <span class="pre">on</span> <span class="pre">::mlir::triton::GlobalMemory,</span> <span class="pre">MemoryEffects::Write</span> <span class="pre">on</span> <span class="pre">::mlir::triton::GlobalMemory}</span></code></p>
 </section>
 <section id="tti-experimental-gsan-grid-dependency-wait-triton-instrument-experimentalgsangriddependencywaitop">
 <h2><code class="docutils literal notranslate"><span class="pre">tti.experimental_gsan_grid_dependency_wait</span></code> (triton::instrument::ExperimentalGSanGridDependencyWaitOp)<a class="headerlink" href="#tti-experimental-gsan-grid-dependency-wait-triton-instrument-experimentalgsangriddependencywaitop" title="Link to this heading"></a></h2>

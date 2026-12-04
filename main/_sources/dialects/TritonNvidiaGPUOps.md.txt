@@ -719,6 +719,20 @@ Traits: `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
 
 
 
+### `ttng.fence_async_global` (triton::nvidia_gpu::FenceAsyncGlobalOp)
+
+_Order generic and async proxy accesses to global memory_
+
+Syntax:
+
+```
+operation ::= `ttng.fence_async_global` attr-dict
+```
+
+Traits: `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
+
+
+
 ### `ttng.fence_async_shared` (triton::nvidia_gpu::FenceAsyncSharedOp)
 
 _Fence proxy async_

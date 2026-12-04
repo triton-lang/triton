@@ -1,0 +1,6 @@
+triton.experimental.gluon.language.amd.rdna4.buffer.atomic\_cas
+===============================================================
+
+.. currentmodule:: triton.experimental.gluon.language.amd.rdna4.buffer
+
+.. autofunction:: atomic_cas

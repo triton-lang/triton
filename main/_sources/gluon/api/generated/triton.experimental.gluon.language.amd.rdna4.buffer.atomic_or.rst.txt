@@ -1,0 +1,6 @@
+triton.experimental.gluon.language.amd.rdna4.buffer.atomic\_or
+==============================================================
+
+.. currentmodule:: triton.experimental.gluon.language.amd.rdna4.buffer
+
+.. autofunction:: atomic_or

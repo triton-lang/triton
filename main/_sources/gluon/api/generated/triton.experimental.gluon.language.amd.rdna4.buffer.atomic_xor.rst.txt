@@ -1,0 +1,6 @@
+triton.experimental.gluon.language.amd.rdna4.buffer.atomic\_xor
+===============================================================
+
+.. currentmodule:: triton.experimental.gluon.language.amd.rdna4.buffer
+
+.. autofunction:: atomic_xor

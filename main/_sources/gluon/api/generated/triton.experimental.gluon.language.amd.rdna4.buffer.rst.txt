@@ -15,6 +15,14 @@
    make_buffer_descriptor
    load
    store
+   atomic_add
+   atomic_min
+   atomic_max
+   atomic_and
+   atomic_or
+   atomic_xor
+   atomic_xchg
+   atomic_cas
 
 
 
