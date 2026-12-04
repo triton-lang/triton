@@ -576,7 +576,7 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, std::string exclusive,
     OpBuilder b(ret);
     auto ctx = ret->getContext();
     auto loc = ret.getLoc();
-    // Multi-CTA kernels already synchronize the cluster before every return.
+    // Membar orders paired TMEM accesses before deallocation.
     if (!twoCTAs) {
       auto threads = func->getAttrOfType<DenseI32ArrayAttr>(
           NVVM::NVVMDialect::getReqntidAttrName());
@@ -685,7 +685,10 @@ public:
     patterns.add<ClusterCTAIdOpPattern, WGMMAOpPattern, LoadAcquireOpPattern,
                  WGMMAWaitGroupOpPattern, WarpIdOpPattern>(context);
 
-    if (applyPatternsGreedily(mod, std::move(patterns)).failed())
+    GreedyRewriteConfig config;
+    if (conSan)
+      config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    if (applyPatternsGreedily(mod, std::move(patterns), config).failed())
       signalPassFailure();
 
     lowerTensorMemoryAlloc(mod);

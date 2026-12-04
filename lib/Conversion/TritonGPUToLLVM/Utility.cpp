@@ -494,7 +494,7 @@ Value getLaneId(OpBuilder &rewriter, Location loc) {
 }
 
 // Helper function: applies linear layout vectorized over register indices
-static SmallVector<SmallVector<std::pair<StringAttr, Value>>>
+SmallVector<SmallVector<std::pair<StringAttr, Value>>>
 applyLinearLayoutVec(Location loc, RewriterBase &rewriter,
                      const LinearLayout &layout,
                      ArrayRef<std::pair<StringAttr, Value>> indices,
@@ -622,7 +622,8 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
   for (uint32_t i = 0; i < idxValues.size(); ++i)
     registerIndices.push_back(i);
   LinearLayout cvt = getGatherScatterLayout(sharedLayout, regLayout, axisDim);
-  bool crossCTA = !cvt.isIdentityOnOutDim(kBlock);
+  bool crossCTA = !cvt.isIdentityOnOutDim(kBlock) ||
+                  triton::gpu::getSharedSubviewMasks(memDescTy).block;
   bool blockAffectsOffset = !cvt.sublayoutIsZero({kBlock}, {kOffset});
 
   Value blockId = b.i32_val(0);
@@ -657,30 +658,19 @@ materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,
   // Get the subslice affine offset and target CTA.
   auto [affineOffset, affineBlockOffset] =
       smemObj.getShmemOffsetAndBlock(loc, rewriter, memDescTy);
-  bool hasAffineBlock =
-      SharedMemoryObject::getMaskSpanOffsetsAndBlocks(memDescTy).second != 0;
   auto bitwidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
   SmallVector<LocalSharedMemoryAddress> addrs;
   addrs.reserve(offsetAndBlock.size());
   for (auto [offset, blockId] : offsetAndBlock) {
-    // For subslices, the physical offset and target CTA are computed as:
-    //   physical_offset = L⁻¹(coords) ⊕ L⁻¹(subslice_logical_offset)
-    //   target_cta = block(L⁻¹(coords)) ⊕
-    //                block(L⁻¹(subslice_logical_offset))
-    //
-    // We use XOR for consistency with lowerLdSt. MemDescSubsliceOp::verify()
-    // enforces:
-    // 1. Subslice offsets must be multiples of the tile size
-    // 2. Subslice offsets must map to power-of-2 physical offsets
-    //
-    // These constraints ensure the bit ranges of L⁻¹(coords) and
-    // L⁻¹(subslice_offset) are disjoint, so XOR and addition are equivalent.
+    // MemDescSubsliceOp aligns the origin to the tile size, so the origin
+    // and the coordinates within the view use disjoint logical bits.
+    // For allocation layout L, combine their images as in lowerLdSt.
+    //   (offset, CTA) = L⁻¹(coords) ⊕ L⁻¹(origin)
+    // The physical bits can overlap. For example, the origin can flip the
+    // low CTA bit, giving issuingCTA ^ 1 even for an identity CTA mapping.
     offset = b.xor_(offset, affineOffset);
-    if (hasAffineBlock) {
-      if (!blockId)
-        blockId = b.i32_val(0);
+    if (blockId)
       blockId = b.xor_(blockId, affineBlockOffset);
-    }
 
     // Add padding offset for padded layouts (non-linear component)
     Value ptr;
@@ -837,7 +827,7 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
   auto kOffset = str_attr("offset");
   auto kPartition = str_attr("partition");
   auto bitwidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
-  bool crossCTA = !cvt.isIdentityOnOutDim(kBlock);
+  bool crossCTA = maskSpanAffineBlock || !cvt.isIdentityOnOutDim(kBlock);
 
   // Either we have multiple bases with a matching partition dimension,
   // or we have a single base.
@@ -899,12 +889,11 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
       LinearLayout::zeros1D(bitwidth / 8, kReg, kOffset, bitwidth / 8);
   auto i8AddrLayout = i8Tile * addrLayout;
 
-  bool layoutUsesBlockId = !reps.isTrivialOver({kBlock});
-  bool useBlockId = layoutUsesBlockId || maskSpanAffineBlock != 0;
-  Value blockId = b.i32_val(0);
-  if (layoutUsesBlockId) {
-    blockId = targetInfo.getClusterCTAId(rewriter, loc);
-  }
+  // An identity block mapping still needs the issuing CTA when the
+  // subview origin can change the destination.
+  Value blockId = maskSpanAffineBlock || !reps.isTrivialOver({kBlock})
+                      ? targetInfo.getClusterCTAId(rewriter, loc)
+                      : b.i32_val(0);
 
   auto baseI8AndCTA = applyLinearLayout(loc, rewriter, i8AddrLayout,
                                         {{kReg, b.i32_val(0)},
@@ -1042,7 +1031,7 @@ lowerLocalLdSt(Location loc, MLIRContext *ctx,
   auto [affineOffset, affineBlockOffset] =
       smemObj.getShmemOffsetAndBlock(loc, rewriter, srcTy);
   auto [maskSpanAffineOffset, maskSpanAffineBlock] =
-      smemObj.getMaskSpanOffsetsAndBlocks(srcTy);
+      triton::gpu::getSharedSubviewMasks(srcTy);
 
   // Extract padding info from padded encoding (standalone or inside
   // partitioned)
@@ -1540,62 +1529,20 @@ SmallVector<Type> SharedMemoryObject::getTypes() const {
   return types;
 }
 
-std::pair<uint64_t, uint64_t> SharedMemoryObject::getMaskSpanOffsetsAndBlocks(
-    triton::gpu::MemDescType srcTy) {
-  auto ctx = srcTy.getContext();
-  auto encoding = srcTy.getEncoding();
-  auto shape = triton::gpu::dropPipeliningDim(srcTy.getShape(), encoding);
-  auto allocShape =
-      triton::gpu::dropPipeliningDim(srcTy.getAllocShape(), encoding);
-
-  // Early exist when there is no subview
-  if (allocShape == shape) {
-    return {0, 0};
-  }
-  auto totalLl = triton::gpu::toLinearLayoutIgnoringPadding(
-      allocShape, srcTy.getEncoding());
-  // Map from dimNames to offset, block
-  auto invLl = totalLl.pseudoinvert();
-  SmallVector<std::pair<StringAttr, int32_t>> logicalOffsets;
-  for (auto dim : standardOutDimNames(ctx, shape.size())) {
-    logicalOffsets.push_back({dim, 0});
-  }
-
-  uint64_t offsetMask = 0;
-  uint64_t blockMask = 0;
-  for (auto [dim, shapes] : llvm::enumerate(llvm::zip(shape, allocShape))) {
-    auto [shape, allocShape] = shapes;
-    for (int j = llvm::Log2_32(shape); j < llvm::Log2_32(allocShape); ++j) {
-      logicalOffsets[dim].second = 1 << j;
-      auto offsetAndBlock = invLl.apply(logicalOffsets);
-      offsetMask |= offsetAndBlock[0].second;
-      blockMask |= offsetAndBlock[1].second;
-    }
-    // Reset the offset for the next dimension
-    logicalOffsets[dim].second = 0;
-  }
-  return {offsetMask, blockMask};
-}
-
-uint64_t
-SharedMemoryObject::getMaskSpanOffsets(triton::gpu::MemDescType srcTy) {
-  return getMaskSpanOffsetsAndBlocks(srcTy).first;
-}
-
 std::pair<Value, Value> SharedMemoryObject::getShmemOffsetAndBlock(
     Location loc, RewriterBase &rewriter,
     triton::gpu::MemDescType srcTy) const {
   auto ctx = srcTy.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-  // If it did not have a memdesc_subslice we don't need to compute the offset
-  // as it is zero
-  if (!isAffineSharedMemoryAccess(srcTy)) {
+  // Slicing the pipeline prefix already advanced the base pointer. Only a
+  // slice along a layout dimension can contribute an affine offset here.
+  auto encoding = srcTy.getEncoding();
+  if (triton::gpu::dropPipeliningDim(srcTy.getShape(), encoding) ==
+      triton::gpu::dropPipeliningDim(srcTy.getAllocShape(), encoding))
     return {b.i32_val(0), b.i32_val(0)};
-  }
 
-  // We return the offset without the padding. The padding will be added in the
-  // lowering
+  // Return the unpadded element offset. The caller handles padding.
   LinearLayout ll = triton::gpu::toLinearLayoutIgnoringPadding(srcTy);
 
   auto layoutOffsets =
@@ -1606,9 +1553,10 @@ std::pair<Value, Value> SharedMemoryObject::getShmemOffsetAndBlock(
     logicalOffsets.push_back({dim, offset});
   }
 
-  auto offsetAndBlock =
-      applyLinearLayout(loc, rewriter, ll.pseudoinvert(), logicalOffsets);
-  return {offsetAndBlock[0].second, offsetAndBlock[1].second};
+  auto inverse = ll.pseudoinvert();
+  auto address = applyLinearLayout(loc, rewriter, inverse, logicalOffsets);
+  return {address[inverse.getOutDimIndex(str_attr("offset"))].second,
+          address[inverse.getOutDimIndex(str_attr("block"))].second};
 }
 
 Value SharedMemoryObject::getShmemOffset(Location loc, RewriterBase &rewriter,

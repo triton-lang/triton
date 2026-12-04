@@ -352,6 +352,12 @@ void AddressSet::subtract(const AddressSet &other) {
 }
 
 bool AddressSet::intersects(const AddressSet &other) const {
+  // SparseBitVector scans from the first block. Reject disjoint ranges
+  // using its two endpoints before walking a potentially large tile.
+  if (uint32_t(addresses.find_last()) <
+          uint32_t(other.addresses.find_first()) ||
+      uint32_t(other.addresses.find_last()) < uint32_t(addresses.find_first()))
+    return false;
   return addresses.intersects(other.addresses);
 }
 
@@ -511,24 +517,23 @@ BufferStatePlan createBufferStatePlan(ArrayRef<BufferRegion> regions,
 }
 
 BufferRegionView
-BufferRegionAnalysis::getAllocView(Value allocation, uint32_t storageBase,
-                                   ArrayRef<uint32_t> partitionBases) {
-  Operation *op = allocation.getDefiningOp();
+BufferRegionAnalysis::getBaseView(Operation *op, ttg::MemDescType memory,
+                                  uint32_t storageBase,
+                                  ArrayRef<uint32_t> partitionBases) {
   // TMEM allocation assigns module-wide addresses; only shared allocations
   // need a per-function frame and translation by a call's shared-memory offset.
-  auto memory = cast<ttg::MemDescType>(allocation.getType());
   uint32_t allocationFrame =
       isa<ttng::TensorMemorySpaceAttr>(memory.getMemorySpace())
           ? getOperationId(op->getParentOfType<ModuleOp>())
           : getOperationId(op->getParentOfType<FunctionOpInterface>());
-  return getSubView(allocation.getType(), {{},
-                                           storageBase,
-                                           0,
-                                           llvm::to_vector<2>(partitionBases),
-                                           0,
-                                           0,
-                                           allocationFrame,
-                                           op});
+  return getSubView(memory, {{},
+                             storageBase,
+                             0,
+                             llvm::to_vector<2>(partitionBases),
+                             0,
+                             0,
+                             allocationFrame,
+                             op});
 }
 
 BufferRegionView
@@ -588,7 +593,8 @@ LogicalResult BufferRegionAnalysis::initialize(Operation *top) {
 }
 
 bool mayOverlap(const BufferRegionFootprint *lhs,
-                const BufferRegionFootprint *rhs, AllocationOrigin origin) {
+                const BufferRegionFootprint *rhs, AllocationOrigin origin,
+                Operation *lhsAllocation) {
   if (!lhs || !rhs || !lhs->memorySpace || !rhs->memorySpace)
     return true;
   if (lhs->memorySpace != rhs->memorySpace)
@@ -599,6 +605,8 @@ bool mayOverlap(const BufferRegionFootprint *lhs,
       right.kind != RegionInfo::Kind::Exact || right.views.empty())
     return true;
   return llvm::any_of(left.views, [&](const BufferRegionView &a) {
+    if (lhsAllocation && a.allocation != lhsAllocation)
+      return false;
     return llvm::any_of(right.views, [&](const BufferRegionView &b) {
       bool sameFrame =
           a.allocationFrame && a.allocationFrame == b.allocationFrame;
@@ -612,9 +620,7 @@ bool mayOverlap(const BufferRegionFootprint *lhs,
   });
 }
 
-const BufferRegionFootprint *
-BufferRegionAnalysis::getFootprint(Value value,
-                                   FunctionOpInterface allocationFrame) {
+const BufferRegionFootprint *BufferRegionAnalysis::getFootprint(Value value) {
   auto memory = dyn_cast<ttg::MemDescType>(value.getType());
   if (!memory)
     return nullptr;
@@ -625,13 +631,7 @@ BufferRegionAnalysis::getFootprint(Value value,
       it->second = std::make_unique<BufferRegionFootprint>(
           BufferRegionFootprint{memory.getMemorySpace(), info});
   }
-  const auto *footprint = it->second.get();
-  if (footprint && allocationFrame &&
-      llvm::any_of(footprint->regionInfo.views, [&](const auto &view) {
-        return view.allocationFrame != getOperationId(allocationFrame);
-      }))
-    return nullptr;
-  return footprint;
+  return it->second.get();
 }
 
 const BufferRegionFootprint *
@@ -708,8 +708,14 @@ Allocation *BufferRegionAnalysis::getAllocation(Operation *op) const {
 
 const BufferRegionFootprint *BufferRegionAnalysis::getKernelFootprint(
     const BufferRegionFootprint *footprint) {
-  if (!footprint)
-    return nullptr;
+  // Most accesses already use kernel coordinates. Reuse their sparse
+  // address sets instead of copying them into the translation cache.
+  if (!footprint ||
+      llvm::all_of(footprint->regionInfo.views, [&](const auto &view) {
+        return isKernel(
+            cast<FunctionOpInterface>(operationInterner[view.allocationFrame]));
+      }))
+    return footprint;
   auto [it, inserted] = kernelFootprints.try_emplace(footprint);
   if (inserted) {
     RegionInfo::ViewList views;
@@ -771,13 +777,13 @@ LogicalResult BufferRegionAnalysis::visitOperation(
     ArrayRef<uint32_t> partitionBases = offsets->size() > 1
                                             ? ArrayRef<uint32_t>(*offsets)
                                             : ArrayRef<uint32_t>();
-    regionInfo.views.insert(getAllocView(localAllocOp.getResult(),
-                                         offsets->front(), partitionBases));
+    regionInfo.views.insert(getBaseView(op, localAllocOp.getResult().getType(),
+                                        offsets->front(), partitionBases));
     return propagateRegions(regionInfo);
   }
   if (auto tmemAllocOp = dyn_cast<ttng::TMEMAllocOp>(op)) {
-    regionInfo.views.insert(getAllocView(tmemAllocOp.getResult(),
-                                         getAllocationOffset(tmemAllocOp)));
+    regionInfo.views.insert(getBaseView(op, tmemAllocOp.getResult().getType(),
+                                        getAllocationOffset(tmemAllocOp)));
     return propagateRegions(regionInfo);
   }
   if (auto memdescIndexOp = dyn_cast<ttg::MemDescIndexOp>(op)) {
@@ -843,8 +849,11 @@ LogicalResult BufferRegionAnalysis::visitOperation(
     const RegionInfo &in = operands[0]->getValue();
     if (in.isUnknown())
       return propagateRegions(in);
+    // Reinterpret starts a new layout at the physical base. Subsequent
+    // slices use its coordinates, including its own CTA mapping.
     for (const BufferRegionView &view : in.views)
-      regionInfo.views.insert(getSubView(reinterpretOp.getType(), view));
+      regionInfo.views.insert(getBaseView(
+          view.allocation, reinterpretOp.getType(), view.region.baseOffset));
     return propagateRegions(regionInfo);
   }
   if (isa<ttg::MemDescTransOp, ttg::MemDescReshapeOp>(op))
