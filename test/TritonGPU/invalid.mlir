@@ -1191,3 +1191,16 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#tile = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @oversized_shared_tile(%i: i32, %j: i32) {
+    %src = ttg.local_alloc : () -> !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable>
+    // expected-error @+1 {{tile dimensions must be powers of two dividing the source}}
+    %tile = tti.experimental_local_load_tile %src[%i, %j] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<16x128xi16, #tile>
+    tt.return
+  }
+}
