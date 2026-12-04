@@ -542,17 +542,9 @@ module attributes {"ttg.target" = "hip:gfx1260", "ttg.num-ctas" = 1 : i32, "ttg.
 
 #reg = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0], CGALayout = [[1, 0]]}>
 #shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [2, 0]], block = [[1, 0]]}, alignment = 16>
-#rows = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
 !parent = !ttg.memdesc<4x32xi32, #shared, #ttg.shared_memory, mutable>
 !tile = !ttg.memdesc<2x32xi32, #shared, #ttg.shared_memory, mutable, 4x32>
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
-  // CHECK-LABEL: @memdesc_reinterpret_local_origin
-  tt.func @memdesc_reinterpret_local_origin(%parent: !parent) {
-    %tile = ttg.memdesc_subslice %parent [2, 0] : !parent -> !tile
-    // CHECK: ttg.memdesc_reinterpret
-    %result = ttg.memdesc_reinterpret %tile : !tile -> !ttg.memdesc<2x32xi32, #rows, #ttg.shared_memory, mutable>
-    tt.return
-  }
   // CHECK-LABEL: @async_copy_local_origin
   tt.func @async_copy_local_origin(%ptrs: tensor<2x32x!tt.ptr<i32>, #reg>, %dst: !parent) {
     // Row 2 changes the offset within each CTA.
@@ -560,5 +552,24 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
     // CHECK: ttg.async_copy_global_to_local
     %token = ttg.async_copy_global_to_local %ptrs, %tile : tensor<2x32x!tt.ptr<i32>, #reg> -> !tile
     tt.return
+  }
+}
+
+// -----
+
+#parent = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [3, 0], [6, 0]], block = [[2, 0]]}, alignment = 16>
+#child = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [3, 0]], block = [[2, 0]]}, alignment = 16>
+!parent = !ttg.memdesc<8x128xi32, #parent, #ttg.shared_memory, mutable>
+!slice = !ttg.memdesc<4x128xi32, #parent, #ttg.shared_memory, mutable, 8x128>
+!child = !ttg.memdesc<4x128xi32, #child, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @reinterpret_resets_cta_offset
+  tt.func @reinterpret_resets_cta_offset(%buf: !parent) -> !child {
+    %view = ttg.memdesc_subslice %buf [4, 0] : !parent -> !slice
+    // Row 4 = 6 ^ 2 selects word 256 and flips the CTA bit. Reinterpret
+    // starts the child layout at word 256 in each CTA.
+    // CHECK: ttg.memdesc_reinterpret
+    %child = ttg.memdesc_reinterpret %view : !slice -> !child
+    tt.return %child : !child
   }
 }

@@ -1196,16 +1196,9 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
 
 #reg = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0], CGALayout = [[1, 0]]}>
 #shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [3, 0]], block = [[1, 0]]}, alignment = 16>
-#rows = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
 !parent = !ttg.memdesc<4x32xi32, #shared, #ttg.shared_memory, mutable>
 !tile = !ttg.memdesc<2x32xi32, #shared, #ttg.shared_memory, mutable, 4x32>
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
-  tt.func @memdesc_reinterpret_remote_origin(%parent: !parent) {
-    %tile = ttg.memdesc_subslice %parent [2, 0] : !parent -> !tile
-    // expected-error @below {{source subview may have an origin in another CTA}}
-    %result = ttg.memdesc_reinterpret %tile : !tile -> !ttg.memdesc<2x32xi32, #rows, #ttg.shared_memory, mutable>
-    tt.return
-  }
   tt.func @async_copy_remote_origin(%ptrs: tensor<2x32x!tt.ptr<i32>, #reg>, %dst: !parent) {
     // Within the tile each row maps to its issuing CTA. Row 2 = 3 XOR 1 flips the CTA.
     %tile = ttg.memdesc_subslice %dst [2, 0] : !parent -> !tile
