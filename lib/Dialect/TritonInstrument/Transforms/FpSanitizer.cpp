@@ -1696,6 +1696,11 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
     return DotI8Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
                            initialAccumulator, true, true);
 
+  if (aLimbs == 2 && bLimbs == 2 && accElem.getWidth() == 32 &&
+      ttg::lookupNumCTAs(rewriter.getInsertionBlock()->getParentOp()) == 1)
+    return DotI16Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
+                            initialAccumulator);
+
   // Peel register repetitions outside each native IMMA fragment from the
   // largest stride down, then reassemble them in the inverse order.
   SmallVector<std::pair<unsigned, int64_t>> fragmentSplits;
