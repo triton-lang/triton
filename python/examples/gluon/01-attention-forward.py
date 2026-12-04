@@ -634,6 +634,16 @@ def _subtiled_qk_load(config, s_tmem, use_tmem_red: gl.constexpr):
 
 
 @gluon.jit
+def _combine_add(a, b):
+    return a + b
+
+
+@gluon.jit
+def _mixed_precision_sum(x):
+    return gl.reduce(x.to(gl.float32), axis=1, combine_fn=_combine_add, in_thread_reduction="sequential")
+
+
+@gluon.jit
 def _combine_add2(a, b, c, d):
     parent: gl.constexpr = gl.BlockedLayout([1, 2], [1, 32], [1, gl.num_warps()], [1, 0],
                                             cga_layout=[[0, 0]] * (gl.num_ctas().bit_length() - 1))
@@ -695,8 +705,8 @@ def _softmax_inner_loop(tile_id: gl.constexpr, config, prog,  #
         p0, p1 = _split_n(p)
         if config.use_fp16_exp2:
             # Keep p in FP16 through exp2, then accumulate each denominator half in FP32.
-            p0 = gl.sum(p0.to(gl.float32), axis=1, in_thread_reduction="sequential")
-            p1 = gl.sum(p1.to(gl.float32), axis=1, in_thread_reduction="sequential")
+            p0 = _mixed_precision_sum(p0)
+            p1 = _mixed_precision_sum(p1)
         else:
             p0, p1 = gl.reduce((p0, p1), axis=1, combine_fn=_combine_add2)
         l_ij = gl.join(p0, p1)
