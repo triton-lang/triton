@@ -1,5 +1,4 @@
 #include "mlir/Analysis/SliceAnalysis.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/SymbolTable.h"
@@ -815,7 +814,17 @@ public:
       entryPoint.emitError("ConSan entrypoint must have a function body");
       return failure();
     }
-    if (failed(validateNonEntryFunctions()))
+    hasSplitClusterBarriers =
+        entryPoint
+            .walk([&](Operation *op) {
+              return hooks.isSplitClusterBarrierArrive(op) ||
+                             hooks.isSplitClusterBarrierWait(op)
+                         ? WalkResult::interrupt()
+                         : WalkResult::advance();
+            })
+            .wasInterrupted();
+    if (failed(validateNonEntryFunctions()) ||
+        failed(validateSplitClusterBarriers()))
       return failure();
 
     // Snapshot and modify the input program before ConSan creates helper
@@ -945,7 +954,8 @@ private:
         bool hasControlState =
             isa<ttg::WarpSpecializeOp, ttg::WarpSpecializePartitionsOp,
                 ttng::ClusterBarrierOp>(op) ||
-            hooks.hasUnsummarizableCalleeState(op);
+            hooks.hasUnsummarizableCalleeState(op) ||
+            getImplicitSplitClusterBarrierStages(op).hasBarrier();
         if (!hasUnsupportedAllocation && !hasOpaqueEffects &&
             !hasUnsupportedResource && !hasMemoryState && !hasBarrierState &&
             !hasAsyncState && !hasControlState && isCTALocalScratch(op))
@@ -962,6 +972,55 @@ private:
         return failure();
     }
     return success();
+  }
+
+  // Split cluster barriers inserted by lowering `op`, tracked only in kernels
+  // that also use explicit ones, where they can disrupt the pairing of the
+  // user's arrive and wait.
+  BarrierStages getImplicitSplitClusterBarrierStages(Operation *op) const {
+    return hasSplitClusterBarriers ? hooks.getSplitClusterBarrierStages(op)
+                                   : BarrierStages{};
+  }
+
+  LogicalResult validateSplitClusterBarriers() {
+    auto totalNumWarps =
+        module->getAttrOfType<IntegerAttr>("ttg.total-num-warps");
+    bool hasWorkerWarps = totalNumWarps && totalNumWarps.getInt() >
+                                               ttg::lookupNumWarps(entryPoint);
+    WalkResult result = entryPoint.walk([&](Operation *op) {
+      if (hasWorkerWarps &&
+          getImplicitSplitClusterBarrierStages(op).hasBarrier()) {
+        op->emitError("ConSan does not support ")
+            << op->getName()
+            << " in a warp-specialized kernel with split cluster barriers, "
+               "because its lowering emits an arrive at the split cluster "
+               "barrier, and a wait in another region can consume the "
+               "resulting completion instead of the intended one";
+        return WalkResult::interrupt();
+      }
+      if (!hooks.isSplitClusterBarrierWait(op))
+        return WalkResult::advance();
+      auto wsOp = op->getParentOfType<ttg::WarpSpecializeOp>();
+      if (!wsOp && hasWorkerWarps) {
+        op->emitError("ConSan does not support ")
+            << op->getName()
+            << " outside warp specialization in a warp-specialized kernel, "
+               "because only the default warps execute the wait and the "
+               "worker warps leave the barrier completion unconsumed";
+        return WalkResult::interrupt();
+      }
+      if (wsOp && wsOp.getNonEmptyPartitionRegions().size() !=
+                      wsOp.getPartitionRegions().size()) {
+        op->emitError("ConSan does not support ")
+            << op->getName()
+            << " in a warp_specialize op with empty partitions, including "
+               "those added by the compiler for padding; their warps receive "
+               "the barrier completion but do not execute a wait";
+        return WalkResult::interrupt();
+      }
+      return WalkResult::advance();
+    });
+    return failure(result.wasInterrupted());
   }
 
   void initializeAllocations() {
@@ -1008,6 +1067,27 @@ private:
       // A relaxed cluster barrier participates in deadlock detection only.
       if (stages.beforeMemoryEffects || isa<ttng::ClusterBarrierOp>(op))
         rendezvous();
+      if (hooks.isSplitClusterBarrierArrive(op))
+        funcBuilder.createClusterBarrierArriveCall(
+            b, *auxData.splitClusterBarrierSlot, baseThread, op);
+      if (hooks.isSplitClusterBarrierWait(op))
+        funcBuilder.createClusterBarrierWaitCall(
+            b, *auxData.splitClusterBarrierSlot, baseThread, op);
+
+      BarrierStages implicit = getImplicitSplitClusterBarrierStages(op);
+      int numImplicitBarriers = implicit.beforeMemoryEffects +
+                                implicit.betweenMemoryEffects +
+                                implicit.afterMemoryEffects;
+      for (int i = 0; i < numImplicitBarriers; ++i) {
+        std::string cause =
+            ("; the lowering of " + op->getName().getStringRef() +
+             " emits an arrive at the cluster barrier")
+                .str();
+        funcBuilder.createClusterBarrierArriveCall(
+            b, *auxData.splitClusterBarrierSlot, baseThread, op, cause);
+        funcBuilder.createClusterBarrierWaitCall(
+            b, *auxData.splitClusterBarrierSlot, baseThread, op);
+      }
 
       CriticalSectionListener listener;
       b.setListener(&listener);
@@ -1043,6 +1123,15 @@ private:
         // PTXAS-generated dynamic register allocation deadlock.
         wsOp->setAttr("tti.disable_setmaxregister", b.getUnitAttr());
         funcBuilder.createSetActiveMaskCall(b, getActiveMask(wsOp), op);
+        if (std::optional<int> slot = auxData.splitClusterBarrierSlot) {
+          funcBuilder.createEnterClusterBarrierScopeCall(
+              b, *slot, wsOp.getPartitionRegions().size() + 1, op);
+          b.setListener(nullptr);
+          b.setInsertionPointAfter(wsOp);
+          funcBuilder.createExitClusterBarrierScopeCall(b, *slot, op);
+          b.setInsertionPoint(wsOp);
+          b.setListener(&listener);
+        }
         auto partitionRegions = wsOp.getNonEmptyPartitionRegions();
         if (!partitionRegions.empty()) {
           uint64_t destMask = 0;
@@ -1706,6 +1795,7 @@ private:
   tt::FuncOp entryPoint;
   AuxDataMap auxData;
   const ConSanTargetHooks &hooks;
+  bool hasSplitClusterBarriers = false;
 };
 
 } // namespace
@@ -1720,6 +1810,12 @@ class ConcurrencySanitizerPass
     : public impl::TritonInstrumentConcurrencySanitizerBase<
           ConcurrencySanitizerPass> {
 public:
+  void getDependentDialects(DialectRegistry &registry) const override {
+    Base::getDependentDialects(registry);
+    for (const auto &entry : getHooksRegistry())
+      entry.second()->getDependentDialects(registry);
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     auto targetAttr = module->getAttrOfType<StringAttr>(ttg::AttrTargetName);
