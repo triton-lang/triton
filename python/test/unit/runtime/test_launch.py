@@ -1,5 +1,6 @@
 import gc
 import tracemalloc
+import weakref
 import pytest
 import pathlib
 import os
@@ -133,14 +134,9 @@ def test_max_occupancy_preserves_required_shared_memory(device):
     torch.testing.assert_close(out, inp)
 
 
-def test_launch_shared_memory_out_of_resources(device, fresh_triton_cache):
-    # Exceeding the device shared memory limit must raise OutOfResources at
-    # launch. On AMD, LLVM sees the oversized static LDS allocation and reports
-    # an error, but must not exit the process.
-    from triton.compiler import max_shared_mem
+def _make_shared_memory_out_of_resources_kernel():
     from triton.experimental import gluon
     from triton.experimental.gluon import language as gl
-    from triton.runtime.errors import OutOfResources
 
     @gluon.jit
     def kernel(out, NUM_BUFFERS: gl.constexpr, THREADS_PER_WARP: gl.constexpr):
@@ -151,6 +147,17 @@ def test_launch_shared_memory_out_of_resources(device, fresh_triton_cache):
         buffer.store(offsets.to(gl.float32))
         gl.store(out + offsets, buffer.load(layout))
 
+    return kernel
+
+
+def test_launch_shared_memory_out_of_resources(device, fresh_triton_cache):
+    # Exceeding the device shared memory limit must raise OutOfResources at
+    # launch. On AMD, LLVM sees the oversized static LDS allocation and reports
+    # an error, but must not exit the process.
+    from triton.compiler import max_shared_mem
+    from triton.runtime.errors import OutOfResources
+
+    kernel = _make_shared_memory_out_of_resources_kernel()
     driver = triton.runtime.driver.active
     max_shared = max_shared_mem(driver.get_current_device())
     num_buffers = triton.next_power_of_2(max_shared // 4096 + 1)
@@ -167,6 +174,44 @@ def test_launch_shared_memory_out_of_resources(device, fresh_triton_cache):
     assert exc_info.value.name == "shared memory"
     assert exc_info.value.required >= num_buffers * 4096
     assert exc_info.value.limit == max_shared
+
+
+class _Sentinel:
+    pass
+
+
+def test_launch_out_of_resources_frees_caller_frames(device, fresh_triton_cache):
+    # The first launch of a kernel that does not fit raises OutOfResources from
+    # CompiledKernel._init_handles. With gc disabled, the caller's frames and
+    # locals must be freed once the exception is handled.
+    from triton.compiler import max_shared_mem
+    from triton.runtime.errors import OutOfResources
+
+    kernel = _make_shared_memory_out_of_resources_kernel()
+    driver = triton.runtime.driver.active
+    max_shared = max_shared_mem(driver.get_current_device())
+    num_buffers = triton.next_power_of_2(max_shared // 4096 + 1)
+    threads_per_warp = driver.get_current_target().warp_size
+    out = torch.empty(1024, device=device)
+
+    compiled = kernel.warmup(out, num_buffers, threads_per_warp, grid=(1, ))
+    assert compiled._run is None
+
+    def launch(sentinel):
+        kernel[(1, )](out, num_buffers, threads_per_warp)
+
+    sentinel = _Sentinel()
+    sentinel_ref = weakref.ref(sentinel)
+    gc.disable()
+    try:
+        try:
+            launch(sentinel)
+        except OutOfResources:
+            pass
+        del sentinel
+        assert sentinel_ref() is None
+    finally:
+        gc.enable()
 
 
 def _check_memory_leak(device) -> None:
