@@ -5070,6 +5070,29 @@ def test_dp4a_s32_broadcast(acc):
 
 
 @gluon.jit
+def _pack_s8x4_kernel(X, Packed, Dot):
+    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    word = ttgl.nvidia.ampere.pack_s8x4(ttgl.load(X + i), ttgl.load(X + i + 128), -3, ttgl.load(X + i + 256))
+    ttgl.static_assert(word.dtype == ttgl.uint32)
+    ttgl.store(Packed + i, word)
+    ttgl.store(Dot + i, ttgl.nvidia.ampere.dp4a_s32(word, 0xfc03fe01, 7))
+
+
+@pytest.mark.skipif(not is_ampere_or_newer(), reason="Requires NVIDIA")
+def test_pack_s8x4_saturation_and_order():
+    assert hopper.pack_s8x4 is blackwell.pack_s8x4 is ttgl.nvidia.ampere.pack_s8x4
+    a = torch.tensor([-2**31, -129, -128, -1, 0, 127, 128, 2**31 - 1], dtype=torch.int32).repeat(16)
+    b, d = a.roll(1), a.roll(3)
+    packed = torch.empty(128, dtype=torch.uint32, device="cuda")
+    dot = torch.empty(128, dtype=torch.int32, device="cuda")
+    kernel = _pack_s8x4_kernel[(1, )](torch.stack([a, b, d]).cuda(), packed, dot)
+    assert kernel.asm["ptx"].count("cvt.pack.sat.s8.s32.b32") == 2
+    lanes = torch.stack([a, b, torch.full_like(a, -3), d], dim=1).clamp(-128, 127)
+    assert torch.equal(packed.cpu().view(torch.int8).reshape_as(lanes), lanes.to(torch.int8))
+    assert torch.equal(dot.cpu(), lanes @ torch.tensor([1, -2, 3, -4], dtype=torch.int32) + 7)
+
+
+@gluon.jit
 def _pack_e4m3x4_kernel(X, Out):
     i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
     a = ttgl.load(X + i)

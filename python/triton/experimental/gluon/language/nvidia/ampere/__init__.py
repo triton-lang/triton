@@ -10,7 +10,9 @@ from triton.experimental.gluon.language._layouts import DotOperandLayout, NVMMAD
 from ..._core import builtin, _unwrap_if_constexpr
 from . import async_copy, mbarrier
 
-__all__ = ["CachePolicy", "FractionalEvictionPolicy", "async_copy", "dp4a_s32", "mbarrier", "mma_v2", "prmt"]
+__all__ = [
+    "CachePolicy", "FractionalEvictionPolicy", "async_copy", "dp4a_s32", "mbarrier", "mma_v2", "pack_s8x4", "prmt"
+]
 
 _EVICTION_PRIORITIES = {
     "evict_normal",
@@ -155,3 +157,21 @@ def dp4a_s32(a, b, acc, _semantic=None):
     The 32-bit operands broadcast together. The int32 result wraps modulo ``2**32``.
     """
     return _word_intrinsic("llvm.nvvm.idp4a.s.s", [a, b, acc], ttgl.int32, _semantic)
+
+
+@builtin
+def pack_s8x4(a, b, c, d, _semantic=None):
+    """Clamp four broadcastable int32 values to [-128, 127] and pack them into uint32.
+
+    Signed bytes run from a (least significant) through d (most significant).
+    """
+    args = [_semantic.to_tensor(x) for x in (a, b, c, d)]
+    if any(x.dtype != ttgl.int32 for x in args):
+        raise TypeError("pack_s8x4 requires int32 operands")
+    # The second conversion shifts the first pair into the upper halfword.
+    return ttgl.inline_asm_elementwise(
+        """{
+            .reg .b32 hi;
+            cvt.pack.sat.s8.s32.b32 hi, $4, $3, 0;
+            cvt.pack.sat.s8.s32.b32 $0, $2, $1, hi;
+        }""", "=r,r,r,r,r", args, dtype=ttgl.uint32, is_pure=True, pack=1, _semantic=_semantic)
