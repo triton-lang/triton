@@ -34,7 +34,6 @@ rejected on unsupported targets before instrumentation and lowering.
     mma_v2
     mul2
     pack_e4m3x4
-    prmt
     sub2
     tensor_memory_descriptor
     tensor_memory_descriptor_type

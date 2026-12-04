@@ -36,7 +36,6 @@ NVIDIA Rubin
     mul2
     mul4
     pack_e4m3x4
-    prmt
     sub2
     sub4
     tensor_memory_descriptor

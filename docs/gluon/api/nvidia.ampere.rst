@@ -17,4 +17,3 @@ NVIDIA Ampere
 
     dp4a_s32
     mma_v2
-    prmt
