@@ -436,6 +436,9 @@ SmallVector<int64_t> getTMABlockShape(ArrayRef<int64_t> shapePerCTA,
 // Verify the types of operations that operate on memory.
 LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
                                   ShapedType dstTy);
+// For shared-memory operands, check that the subview origin cannot change CTAs.
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role);
 // Verify a memory allocation operation.
 LogicalResult verifyAllocOp(Operation *op, Value src, MemDescType dstTy);
 /// Returns the size in bytes of a scalar type when stored in shared memory.
