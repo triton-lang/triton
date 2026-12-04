@@ -1,6 +1,7 @@
 from __future__ import annotations
 from triton.compiler.code_generator import unflatten_ir_values
-from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
+from triton.language.core import extern_elementwise
+from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2, prmt
 from . import bulk, cluster, gdc, mbarrier, tma
 from ... import _core
 
@@ -15,11 +16,14 @@ __all__ = [
     "async_store",
     "bulk",
     "cluster",
+    "dp4a_s32",
     "fence_async_global",
     "fence_async_shared",
     "gdc",
     "mbarrier",
     "mma_v2",
+    "pack_e4m3x4",
+    "prmt",
     "tma",
     "warpgroup_mma",
     "warpgroup_mma_wait",
@@ -193,3 +197,27 @@ def warpgroup_mma_wait(num_outstanding=0, deps=None, _semantic=None):
     if len(deps) == 1:
         return next(results)
     return tuple(results)
+
+
+def _pack_e4m3x2(hi, lo, semantic):
+    hi, lo = semantic.to_tensor(hi), semantic.to_tensor(lo)
+    if hi.dtype != _core.float32 or lo.dtype != _core.float32:
+        raise TypeError("pack_e4m3x4 requires float32 operands")
+    return extern_elementwise("", "", [hi, lo, False], {
+        (_core.float32, _core.float32, _core.int1): ("llvm.nvvm.ff.to.e4m3x2.rn", _core.uint16),
+    }, is_pure=True, _semantic=semantic)
+
+
+@_core.builtin
+def pack_e4m3x4(a, b, c, d, _semantic=None):
+    """Round four broadcastable float32 operands to E4M3 and pack them into uint32.
+
+    Round to nearest with ties to even and saturate overflow and infinities to
+    the largest finite magnitude. Bytes run from ``a`` (least significant)
+    through ``d`` (most significant).
+    """
+    lo = _pack_e4m3x2(b, a, _semantic)
+    hi = _pack_e4m3x2(d, c, _semantic)
+    # mov.b32 lets ptxas merge the halves in the second conversion on Hopper.
+    return _core.inline_asm_elementwise("mov.b32 $0, {$1, $2};", "=r,h,h", [lo, hi], dtype=_core.uint32, is_pure=True,
+                                        pack=1, _semantic=_semantic)

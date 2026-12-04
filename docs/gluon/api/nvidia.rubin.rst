@@ -25,6 +25,7 @@ NVIDIA Rubin
     add4
     allocate_tensor_memory
     async_store
+    dp4a_s32
     fence_async_global
     fence_async_shared
     fma2
@@ -34,6 +35,8 @@ NVIDIA Rubin
     mma_v2
     mul2
     mul4
+    pack_e4m3x4
+    prmt
     sub2
     sub4
     tensor_memory_descriptor

@@ -5008,6 +5008,116 @@ def test_reduce_commutative_complex_product(n, order, warps_per_cta):
 
 
 @gluon.jit
+def _prmt_kernel(A, B, S, Out, SELECTOR: ttgl.constexpr):
+    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    selector = ttgl.load(S + i) if SELECTOR is None else SELECTOR
+    result = hopper.prmt(ttgl.load(A + i), ttgl.load(B + i), selector)
+    ttgl.static_assert(result.dtype == ttgl.uint32)
+    ttgl.store(Out + i, result)
+
+
+@pytest.mark.skipif(not is_ampere_or_newer(), reason="Requires NVIDIA")
+@pytest.mark.parametrize("selector", [0x3311, 0xbb99, 0x7654, 0xfedc, 0x1234a580])
+def test_prmt_constant_and_runtime(selector):
+    a = torch.tensor([0x3c00bc00, 0x807fff01], dtype=torch.uint32).repeat(64)
+    b = torch.tensor([0, 0xfe027e81], dtype=torch.uint32).repeat(64)
+    selectors = torch.full_like(a, selector)
+
+    def reference(x, y, s):
+        src = x.to_bytes(4, "little") + y.to_bytes(4, "little")
+        out = bytearray()
+        for shift in range(0, 16, 4):
+            nibble = (s >> shift) & 15
+            byte = src[nibble & 7]
+            out.append(255 * (byte >> 7) if nibble & 8 else byte)
+        return int.from_bytes(out, "little")
+
+    expected = [reference(x, y, selector) for x, y in zip(a.tolist(), b.tolist())]
+    if selector == 0x3311:
+        assert expected[0] == 0x3c3cbcbc
+    if selector == 0xbb99:
+        assert expected[0] == 0x0000ffff
+
+    a, b, selectors = a.cuda(), b.cuda(), selectors.cuda()
+    out = torch.empty_like(a)
+    for constant in (selector, None):
+        _prmt_kernel[(1, )](a, b, selectors, out, constant)
+        assert out.tolist() == expected
+
+
+@gluon.jit
+def _dp4a_kernel(A, B, Acc, Out):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [4, 8], [1, 4], [1, 0])
+    i = ttgl.arange(0, 4, layout=ttgl.SliceLayout(1, layout))
+    j = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
+    a = ttgl.load(A + i)
+    b = ttgl.load(B + j)
+    result = hopper.dp4a_s32(a[:, None], b[None, :], ttgl.load(Acc))
+    ttgl.static_assert(result.dtype == ttgl.int32)
+    ttgl.store(Out + i[:, None] * 32 + j[None, :], result)
+
+
+@pytest.mark.skipif(not is_ampere_or_newer(), reason="Requires NVIDIA")
+@pytest.mark.parametrize("acc", [17, 2**31 - 1, -2**31])
+def test_dp4a_s32_broadcast(acc):
+    a = torch.tensor([[-128, 1, -2, 127], [127, -3, 4, -128], [-128] * 4, [0] * 4], dtype=torch.int8)
+    b = torch.arange(-64, 64, dtype=torch.int8).reshape(32, 4)
+    out = torch.empty((4, 32), device="cuda", dtype=torch.int32)
+    _dp4a_kernel[(1, )](a.view(torch.uint32).cuda(), b.view(torch.int32).cuda(),
+                        torch.tensor(acc, dtype=torch.int32, device="cuda"), out)
+    expected = (a.long() @ b.long().T + acc).int()
+    torch.testing.assert_close(out.cpu(), expected)
+
+
+@gluon.jit
+def _pack_e4m3x4_kernel(X, Out):
+    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    a = ttgl.load(X + i)
+    b = ttgl.load(X + i + 128)
+    c = ttgl.load(X + i + 256)
+    d = ttgl.load(X + i + 384)
+    result = hopper.pack_e4m3x4(a, b, c, d)
+    ttgl.static_assert(result.dtype == ttgl.uint32)
+    ttgl.store(Out + i, result)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
+def test_pack_e4m3x4_rounding_and_order():
+    # Exercise each rounding tie and its two FP32 neighbors, including subnormals.
+    finite = torch.arange(127, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    mid = (finite[:-1] + finite[1:]) / 2
+    x = torch.stack([mid.nextafter(finite[:-1]), mid, mid.nextafter(finite[1:]), -mid], dim=1)
+    special = torch.tensor([[0., -0., 1.e30, -1.e30], [math.inf, -math.inf, math.nan, -math.nan]], dtype=torch.float32)
+    x = torch.cat([x, special])
+    out = torch.empty(128, dtype=torch.uint32, device="cuda")
+    _pack_e4m3x4_kernel[(1, )](x.T.contiguous().cuda(), out)
+    expected = x.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
+    actual = out.cpu().view(torch.uint8).reshape_as(x)
+    # Both signs encode NaN in E4M3.
+    mask = torch.where(x.isnan(), 0x7f, 0xff)
+    assert torch.equal(actual & mask, expected & mask)
+
+
+def test_nvidia_packed_ops_sm90_codegen():
+    signature = {"A": "*u32", "B": "*u32", "S": "*u32", "Out": "*u32"}
+    for selector in (None, 0xbb99):
+        src = gluon.GluonASTSource(_prmt_kernel, signature, {"SELECTOR": selector})
+        ptx = triton.compile(src, target=HOPPER_TARGET).asm["ptx"]
+        assert "prmt.b32" in ptx
+
+    src = gluon.GluonASTSource(_dp4a_kernel, {"A": "*u32", "B": "*i32", "Acc": "*i32", "Out": "*i32"}, {})
+    assert "dp4a.s32.s32" in triton.compile(src, target=HOPPER_TARGET).asm["ptx"]
+
+    src = gluon.GluonASTSource(_pack_e4m3x4_kernel, {"X": "*fp32", "Out": "*u32"}, {})
+    asm = triton.compile(src, target=HOPPER_TARGET).asm
+    assert asm["ptx"].count("cvt.rn.satfinite.e4m3x2.f32") == 2
+    sass = asm["sass"]
+    # The second conversion merges the first pair directly into its result.
+    assert sass.count("F2FP.SATFINITE.E4M3") == 2
+    assert "PRMT" not in sass
+
+
+@gluon.jit
 def _combine_add2(a, b, c, d):
     parent: ttgl.constexpr = ttgl.BlockedLayout([1, 2], [1, 32], [1, ttgl.num_warps()], [1, 0],
                                                 cga_layout=[[0, 0]] * (ttgl.num_ctas().bit_length() - 1))
