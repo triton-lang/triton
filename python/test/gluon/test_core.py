@@ -9961,3 +9961,27 @@ def test_pack_e4m3x4_rs_random_bits_and_order():
     assert "cvt.rs.satfinite.e4m3x4.f32" in kernel.asm["ptx"]
     # At a midpoint, all-one random bits round away from zero. The last byte saturates.
     assert out.tolist() == [0x7e48c038, 0x7e48c139, 0x7e49c038, 0x7e49c139] * 32
+
+
+@gluon.jit
+def _pack_e2m1x4_rs_kernel(R, Out):
+    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    a = ttgl.where(i < 64, 0.75, 1.e30)
+    d = ttgl.where(i < 64, -5., -1.e30)
+    result = blackwell.pack_e2m1x4_rs(a, -1.25, 2.5, d, ttgl.load(R + i))
+    ttgl.static_assert(result.dtype == ttgl.uint16)
+    ttgl.store(Out + i, result)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in [(10, 0), (10, 3), (10, 7)],
+                    reason="Requires Blackwell stochastic rounding")
+def test_pack_e2m1x4_rs_random_bits_and_order():
+    words = [0, 0xff, 0xff00, 0xff0000, 0xff000000, 0xff00ff, 0xff00ff00, 0xffffffff]
+    rbits = torch.tensor(words, dtype=torch.uint32, device="cuda").repeat(16)
+    out = torch.empty(128, dtype=torch.uint16, device="cuda")
+    kernel = _pack_e2m1x4_rs_kernel[(1, )](rbits, out)
+    assert "cvt.rs.satfinite.e2m1x4.f32" in kernel.asm["ptx"]
+    # At these midpoints, setting bytes 0, 1, 2, 3 rounds b, d, a, c away from zero.
+    ties = [0xe4a1, 0xe4b1, 0xf4a1, 0xe4a2, 0xe5a1, 0xe4b2, 0xf5a1, 0xf5b2]
+    saturated = [(word & 0x0ff0) | 0xf007 for word in ties]
+    assert out.tolist() == ties * 8 + saturated * 8

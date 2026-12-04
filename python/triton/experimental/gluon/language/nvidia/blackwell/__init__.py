@@ -39,6 +39,7 @@ __all__ = [
     "mma_v2",
     "mul2",
     "pack_e2m1x2",
+    "pack_e2m1x4_rs",
     "pack_e4m3x4",
     "pack_e4m3x4_rs",
     "sub2",
@@ -786,6 +787,29 @@ def pack_e2m1x2(a, b, _semantic=None):
     return _semantic.cast(packed, ttgl.uint8)
 
 
+def _stochastic_pack_inputs(a, b, c, d, rbits, semantic):
+    values = [semantic.to_tensor(x) for x in (d, c, b, a)]
+    rbits = semantic.to_tensor(rbits)
+    if any(x.dtype != ttgl.float32 for x in values):
+        raise TypeError("stochastic packing requires float32 values")
+    if rbits.dtype not in (ttgl.int32, ttgl.uint32):
+        raise TypeError("rbits must be int32 or uint32")
+    return [*values, rbits]
+
+
+@builtin
+def pack_e2m1x4_rs(a, b, c, d, rbits, _semantic=None):
+    """Stochastically round four float32 values to finite E2M1 and pack them into uint16.
+
+    Nibbles run from a (least significant) through d (most significant).
+    Bytes 0 and 2 of rbits supply randomness for a and b, bytes 1 and 3 for c and d.
+    All operands broadcast together. Requires sm_100a, sm_103a or sm_107a.
+    """
+    args = _stochastic_pack_inputs(a, b, c, d, rbits, _semantic)
+    return ttgl.inline_asm_elementwise("cvt.rs.satfinite.e2m1x4.f32 $0, {$1, $2, $3, $4}, $5;", "=h,f,f,f,f,r", args,
+                                       dtype=ttgl.uint16, is_pure=True, pack=1, _semantic=_semantic)
+
+
 @builtin
 def pack_e4m3x4_rs(a, b, c, d, rbits, _semantic=None):
     """Stochastically round four float32 values to finite E4M3 and pack them into uint32.
@@ -794,11 +818,6 @@ def pack_e4m3x4_rs(a, b, c, d, rbits, _semantic=None):
     The low 16 bits of rbits supply randomness for a and b, the high 16 for c and d.
     All operands broadcast together. Requires sm_100a, sm_103a or sm_107a.
     """
-    values = [_semantic.to_tensor(x) for x in (d, c, b, a)]
-    rbits = _semantic.to_tensor(rbits)
-    if any(x.dtype != ttgl.float32 for x in values):
-        raise TypeError("pack_e4m3x4_rs requires float32 values")
-    if rbits.dtype not in (ttgl.int32, ttgl.uint32):
-        raise TypeError("rbits must be int32 or uint32")
-    return ttgl.inline_asm_elementwise("cvt.rs.satfinite.e4m3x4.f32 $0, {$1, $2, $3, $4}, $5;", "=r,f,f,f,f,r",
-                                       [*values, rbits], dtype=ttgl.uint32, is_pure=True, pack=1, _semantic=_semantic)
+    args = _stochastic_pack_inputs(a, b, c, d, rbits, _semantic)
+    return ttgl.inline_asm_elementwise("cvt.rs.satfinite.e4m3x4.f32 $0, {$1, $2, $3, $4}, $5;", "=r,f,f,f,f,r", args,
+                                       dtype=ttgl.uint32, is_pure=True, pack=1, _semantic=_semantic)
