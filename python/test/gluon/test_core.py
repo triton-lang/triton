@@ -5121,6 +5121,55 @@ def test_pack_e4m3x4_rounding_and_order():
     assert torch.equal(actual & mask, expected & mask)
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
+def test_pack_e4m3x4_broadcast_pairs():
+
+    @gluon.jit
+    def kernel(Out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [4, 8], [1, 4], [1, 0])
+        i = ttgl.arange(0, 4, layout=ttgl.SliceLayout(1, layout))[:, None]
+        j = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))[None, :]
+        x = i.to(ttgl.float32) + 1.
+        y = j.to(ttgl.float32) + 8.
+        word = hopper.pack_e4m3x4(x, -x, y, -y)
+        ttgl.store(Out + i * 32 + j, word)
+
+    out = torch.empty((4, 32), dtype=torch.uint32, device="cuda")
+    kernel[(1, )](out)
+    x, y = torch.broadcast_tensors(torch.arange(1., 5.)[:, None], torch.arange(8., 40.)[None, :])
+    expected = torch.stack([x, -x, y, -y], dim=-1).to(torch.float8_e4m3fn).view(torch.uint8)
+    assert torch.equal(out.cpu().view(torch.uint8).reshape_as(expected), expected)
+
+
+@pytest.mark.parametrize(("op", "value", "rbits", "error"), [
+    ("s8x4", "u32", "u32", "pack_s8x4 requires int32 operands"),
+    ("e4m3x4", "fp16", "u32", "pack_e4m3x4 requires float32 operands"),
+    ("e2m1x2", "fp16", "u32", "pack_e2m1x2 requires float32 operands"),
+    ("e2m1x4_rs", "fp16", "u32", "stochastic packing requires float32 values"),
+    ("e4m3x4_rs", "fp16", "u32", "stochastic packing requires float32 values"),
+    ("e2m1x4_rs", "fp32", "u64", "rbits must be int32 or uint32"),
+    ("e4m3x4_rs", "fp32", "i64", "rbits must be int32 or uint32"),
+])
+def test_nvidia_packed_ops_invalid_dtype(op, value, rbits, error):
+
+    @gluon.jit
+    def kernel(x, r, OP: ttgl.constexpr):
+        if OP == "s8x4":
+            blackwell.pack_s8x4(1, 2, 3, x)
+        elif OP == "e4m3x4":
+            blackwell.pack_e4m3x4(1., 2., 3., x)
+        elif OP == "e2m1x2":
+            blackwell.pack_e2m1x2(1., x)
+        elif OP == "e2m1x4_rs":
+            blackwell.pack_e2m1x4_rs(1., 2., 3., x, r)
+        else:
+            blackwell.pack_e4m3x4_rs(1., 2., 3., x, r)
+
+    src = gluon.GluonASTSource(kernel, {"x": value, "r": rbits}, {"OP": op})
+    with pytest.raises(CompilationError, match=error):
+        triton.compile(src, target=BLACKWELL_TARGET)
+
+
 @pytest.mark.parametrize("target", [GPUTarget("cuda", 80, 32), HOPPER_TARGET])
 def test_nvidia_packed_ops_integer_codegen(target):
     signature = {"A": "*u32", "B": "*u32", "S": "*u32", "Out": "*u32"}
