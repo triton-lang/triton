@@ -131,7 +131,7 @@ struct SMemAccess {
   // The caller supplies physical storage in its own coordinate system.
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
                                    RelativeAddress relative);
-  bool sameWarp(const SMemAccess &sink) const;
+  bool sameWarp(const SMemAccess &sink, bool rebound) const;
   bool hasStorageHazard(const SMemAccess &sink, ViewFilter filter = {},
                         Operation *sourceAllocation = nullptr) const;
   bool conflicts(const SMemAccess &sink, const MembarFilterFn &filter,

@@ -58,12 +58,11 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
               for (const auto &b : in.shared.accesses) {
                 if (!a.conflicts(b, sharedFilter, allocation, rebound))
                   continue;
-                bool warp = a.sameWarp(b);
-                bool carriedOnly = rebound && a.relative.disjoint(b.relative);
+                bool warp = a.sameWarp(b, rebound);
                 demands.required.push_back(
                     {source, sink,
                      warp ? SyncKind::WarpBarrier : SyncKind::RegionBarrier,
-                     carriedOnly ? Path::LoopCarried : Path::Any});
+                     rebound ? Path::LoopCarried : Path::Any});
                 if (!warp)
                   return std::nullopt;
               }
