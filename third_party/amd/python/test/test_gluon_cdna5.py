@@ -2063,10 +2063,8 @@ def partitioned_piece_tdm_load_kernel(src, dst, INDEX: ttgl.constexpr, LAYOUT: t
                                                      block_shape=(1, 64, 256), layout=PIECE_LAYOUT)
     # Fill with a sentinel, TDM-load one piece, read the whole buffer back.
     buffer.store(ttgl.full([2, 64, 256], 0xEE, ttgl.uint8, blocked))
-    ttgl.barrier()
     ttgl.amd.cdna5.tdm.async_load(desc, [0, 0, 0], buffer.slice(INDEX, 1, 0), warp_used_hint=HINT)
     ttgl.amd.cdna5.tdm.async_wait(0)
-    ttgl.barrier()
     ttgl.store(dst + offs, buffer.load(blocked))
 
 
