@@ -2961,15 +2961,15 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("store_through_view", [False, True])
-def test_tcgen05_mma_scaled_reinterpret(device, fresh_knobs, store_through_view):
+@pytest.mark.parametrize("view_access", ["load", "store", "both"])
+def test_tcgen05_mma_scaled_reinterpret(device, fresh_knobs, view_access):
     _require_cuda_backend(device)
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
 
     @gluon.jit
-    def kernel(A, B, AS, BS, Out, STORE_VIEW: gl.constexpr):
-        N: gl.constexpr = 128 if STORE_VIEW else 64
-        G: gl.constexpr = 4 if STORE_VIEW else 8
+    def kernel(A, B, AS, BS, Out, VIEW_ACCESS: gl.constexpr):
+        N: gl.constexpr = 128 if VIEW_ACCESS == "store" else (32 if VIEW_ACCESS == "both" else 64)
+        G: gl.constexpr = 4 if VIEW_ACCESS == "store" else 8
         K: gl.constexpr = 32 * G
         layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [4, 1], [1, 0])
         m = gl.arange(0, 128, layout=gl.SliceLayout(1, layout))[:, None]
@@ -2983,13 +2983,10 @@ def test_tcgen05_mma_scaled_reinterpret(device, fresh_knobs, store_through_view)
         scales: gl.constexpr = TensorMemoryScalesLayout()
         sa = allocate_tensor_memory(gl.int8, [128, G], layout=scales)
         sb = allocate_tensor_memory(gl.int8, [128, G], layout=scales)
-        narrow = sb.reinterpret(shape=[64, 8])
-        if STORE_VIEW:
-            dst = narrow
-            operand = sb
-        else:
-            dst = sb
-            operand = narrow
+        rows: gl.constexpr = 32 if VIEW_ACCESS == "both" else 64
+        narrow = sb.reinterpret(shape=[rows, 8])
+        dst = sb if VIEW_ACCESS == "load" else narrow
+        operand = sb if VIEW_ACCESS == "store" else narrow
         la: gl.constexpr = sa.get_reg_layout()
         lb: gl.constexpr = dst.get_reg_layout()
         ar = gl.arange(0, 128, layout=gl.SliceLayout(1, la))[:, None]
@@ -3009,10 +3006,17 @@ def test_tcgen05_mma_scaled_reinterpret(device, fresh_knobs, store_through_view)
     # Each TMEM word packs four consecutive K groups. The second group
     # of four in the narrow view is rows 64:128 of the first four in the
     # wide view, not the next four groups of rows 0:64.
-    n, groups = (128, 4) if store_through_view else (64, 8)
     wide = np.random.RandomState(0).randint(125, 128, size=(128, 8), dtype=np.int8)
     narrow = np.concatenate([wide[:64, :4], wide[64:, :4]], axis=1)
-    stored, expected = (narrow, wide[:, :4]) if store_through_view else (wide, narrow)
+    if view_access == "store":
+        stored, expected = narrow, wide[:, :4]
+    elif view_access == "load":
+        stored, expected = wide, narrow
+    else:
+        # At 32 rows one logical byte has multiple physical copies. The wide
+        # descriptor is never accessed, so there is no cross-view ambiguity.
+        stored = expected = wide[:32]
+    n, groups = expected.shape
     # Select one scale group per row so that a permutation cannot cancel in the sum.
     a = np.zeros((128, 32 * groups), dtype=np.uint8)
     a[np.arange(128), 32 * (np.arange(128) % groups)] = 0x38
@@ -3021,7 +3025,7 @@ def test_tcgen05_mma_scaled_reinterpret(device, fresh_knobs, store_through_view)
     out = torch.empty((128, n), dtype=torch.float32, device=device)
     kernel[(1, )](torch.tensor(a, device=device).view(torch.float8_e4m3fn),
                   torch.tensor(b, device=device).view(torch.float8_e4m3fn), torch.tensor(sa, device=device),
-                  torch.tensor(stored, device=device), out, store_through_view)
+                  torch.tensor(stored, device=device), out, view_access)
     ref = _mm_scaled_payload_u32(a, b.T, sa, expected, type_a="e4m3", type_b="e4m3")
     _assert_payload_equal(out.view(torch.int32), ref)
 

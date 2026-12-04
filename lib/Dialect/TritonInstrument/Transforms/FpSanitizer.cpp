@@ -317,6 +317,40 @@ getScaleViewOffsets(ttg::MemDescType src, ttg::MemDescType dst,
   return offsets;
 }
 
+// An empty allocation accessed only through one scale type has no data in
+// the original layout to preserve. Use the common view as the scratch root.
+// This matters below 64 rows: a single scale is replicated at addresses
+// that would denote different logical scales in the wider allocation.
+// Do this before the greedy rewrites can erase evidence of mixed accesses.
+static void foldUnusedScaleLayouts(ModuleOp module) {
+  SmallVector<ttng::TMEMAllocOp> allocs;
+  module.walk([&](ttng::TMEMAllocOp alloc) {
+    if (!alloc.getSrc() && isa<ttng::TensorMemoryScalesEncodingAttr>(
+                               alloc.getType().getEncoding()))
+      allocs.push_back(alloc);
+  });
+  for (auto alloc : allocs) {
+    Value buffer = alloc.getResult();
+    while (!buffer.use_empty()) {
+      auto first = dyn_cast<ttg::MemDescReinterpretOp>(*buffer.user_begin());
+      if (!first || !isa<ttng::TensorMemoryScalesEncodingAttr>(
+                        first.getType().getEncoding()))
+        break;
+      auto type = first.getType();
+      if (!llvm::all_of(buffer.getUsers(), [&](Operation *user) {
+            auto view = dyn_cast<ttg::MemDescReinterpretOp>(user);
+            return view && view.getType() == type;
+          }))
+        break;
+      buffer.setType(type);
+      for (Operation *user : llvm::make_early_inc_range(buffer.getUsers())) {
+        user->getResult(0).replaceAllUsesWith(buffer);
+        user->erase();
+      }
+    }
+  }
+}
+
 class TmemScratchManager {
 public:
   explicit TmemScratchManager(bool sharedClusterState)
@@ -3642,6 +3676,7 @@ public:
           return failure();
         });
 
+    foldUnusedScaleLayouts(getOperation());
     bool twoCTAs = hasTwoCTAMma(getOperation());
 
     getOperation()->setAttr(ttng::AttrTwoCTAsName,
