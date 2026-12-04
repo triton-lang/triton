@@ -5052,7 +5052,7 @@ def _dp4a_kernel(A, B, Acc, Out):
     j = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
     a = ttgl.load(A + i)
     b = ttgl.load(B + j)
-    result = hopper.dp4a_s32(a[:, None], b[None, :], ttgl.load(Acc))
+    result = ttgl.nvidia.dp4a_s32(a[:, None], b[None, :], ttgl.load(Acc))
     ttgl.static_assert(result.dtype == ttgl.int32)
     ttgl.store(Out + i[:, None] * 32 + j[None, :], result)
 

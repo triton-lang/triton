@@ -20,7 +20,6 @@ NVIDIA Hopper
     :toctree: generated
     :nosignatures:
 
-    dp4a_s32
     fence_async_global
     fence_async_shared
     mma_v2

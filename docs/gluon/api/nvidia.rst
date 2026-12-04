@@ -12,6 +12,7 @@ Common APIs
     :toctree: generated
     :nosignatures:
 
+    dp4a_s32
     prmt
 
 GPU Generations

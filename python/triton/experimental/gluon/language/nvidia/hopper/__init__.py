@@ -1,7 +1,7 @@
 from __future__ import annotations
 from triton.compiler.code_generator import unflatten_ir_values
 from triton.language.core import extern_elementwise
-from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2
+from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
 from . import bulk, cluster, gdc, mbarrier, tma
 from ... import _core
 
@@ -16,7 +16,6 @@ __all__ = [
     "async_store",
     "bulk",
     "cluster",
-    "dp4a_s32",
     "fence_async_global",
     "fence_async_shared",
     "gdc",
@@ -210,6 +209,8 @@ def _pack_e4m3x2(hi, lo, semantic):
 @_core.builtin
 def pack_e4m3x4(a, b, c, d, _semantic=None):
     """Round four broadcastable float32 operands to E4M3 and pack them into uint32.
+
+    Requires compute capability 8.9 or higher.
 
     Round to nearest with ties to even and saturate overflow and infinities to
     the largest finite magnitude. Bytes run from ``a`` (least significant)

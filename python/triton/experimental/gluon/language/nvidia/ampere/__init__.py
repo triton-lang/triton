@@ -8,10 +8,9 @@ from triton.language.core import constexpr_type
 from triton.experimental.gluon.language import _core as ttgl
 from triton.experimental.gluon.language._layouts import DotOperandLayout, NVMMADistributedLayout
 from ..._core import builtin, _unwrap_if_constexpr
-from .._packed import dp4a_s32
 from . import async_copy, mbarrier
 
-__all__ = ["CachePolicy", "FractionalEvictionPolicy", "async_copy", "dp4a_s32", "mbarrier", "mma_v2"]
+__all__ = ["CachePolicy", "FractionalEvictionPolicy", "async_copy", "mbarrier", "mma_v2"]
 
 _EVICTION_PRIORITIES = {
     "evict_normal",
