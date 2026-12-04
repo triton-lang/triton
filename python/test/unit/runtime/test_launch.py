@@ -241,6 +241,29 @@ def test_concurrent_kernel_load() -> None:
     assert launchers == [launcher]
 
 
+def test_kernel_load_end_hook_failure() -> None:
+
+    @triton.jit
+    def kernel():
+        pass
+
+    modules = []
+
+    def on_load_end(module, *args):
+        modules.append(module)
+        raise ValueError("load hook failed")
+
+    hooks = triton.knobs.runtime.kernel_load_end_hook
+    hooks.add(on_load_end)
+    try:
+        for _ in range(2):
+            with pytest.raises(ValueError, match="load hook failed"):
+                kernel[(1, )]()
+    finally:
+        hooks.remove(on_load_end)
+    assert modules[0] == modules[1]
+
+
 def test_load_hook() -> None:
 
     used_start_hook = False

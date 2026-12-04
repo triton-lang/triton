@@ -471,14 +471,22 @@ class CompiledKernel:
         if self._run is not None:
             return self._run
         with self._init_lock:
-            if self._run is None:
-                # A load hook on the initializing thread can inspect the launcher.
-                if self._launcher is not None:
-                    return self._launcher
-                try:
+            if self._run is not None:
+                return self._run
+            # A load hook on the initializing thread can inspect the launcher.
+            if self._launcher is not None:
+                return self._launcher
+            self._launcher = driver.active.launcher_cls(self.src, self.metadata)
+            try:
+                # If the end hook failed, retry it without loading another module.
+                if self.module is None:
                     self._load_handles()
-                finally:
-                    self._launcher = None
+                if knobs.runtime.kernel_load_end_hook is not None:
+                    knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group,
+                                                       self.hash)
+                self._run = self._launcher
+            finally:
+                self._launcher = None
             return self._run
 
     def _load_handles(self):
@@ -494,8 +502,6 @@ class CompiledKernel:
             raise err
 
         device = driver.active.get_current_device()
-        # create launcher
-        self._launcher = driver.active.launcher_cls(self.src, self.metadata)
         # Backends may reserve additional shared memory at launch time.
         shared = getattr(self._launcher, "shared", self.metadata.shared)
         # not enough shared memory to run the kernel
@@ -518,13 +524,6 @@ class CompiledKernel:
         warp_size = self.metadata.warp_size
         if self.metadata.num_warps * warp_size > self.n_max_threads:
             raise_(OutOfResources(self.metadata.num_warps * warp_size, self.n_max_threads, "threads"))
-        try:
-            if knobs.runtime.kernel_load_end_hook is not None:
-                knobs.runtime.kernel_load_end_hook(self.module, self.function, self.name, self.metadata_group,
-                                                   self.hash)
-        finally:
-            # Publish the launcher only after the handles are usable, even if an observer raised.
-            self._run = self._launcher
 
     @property
     def run(self):
