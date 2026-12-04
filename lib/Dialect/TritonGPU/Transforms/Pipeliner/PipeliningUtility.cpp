@@ -179,6 +179,8 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
     return op;
   if (isa<LLVM::AssumeOp, ttng::FenceAsyncSharedOp>(op))
     return op;
+  if (isa<ttng::ClusterBarrierOp>(op))
+    return op;
   if (isa<ttg::AsyncCommitGroupOp, ttg::AsyncWaitOp>(op))
     return op;
   if (op->hasTrait<OpTrait::LocalLoadTrait>())
@@ -188,11 +190,29 @@ Operation *mlir::triton::predicateOp(RewriterBase &rewriter, Operation *op,
   if (isa<ttng::TMEMAllocOp, ttng::TMEMLoadOp>(op))
     return op;
   if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
-    rewriter.setInsertionPoint(op);
-    Value cnd = getPredMask(rewriter, ifOp.getCondition().getType(),
-                            ifOp.getCondition(), pred);
-    ifOp.getConditionMutable().assign(cnd);
-    return op;
+    auto isPureRegion = [](Region &region) {
+      return region.empty() ||
+             llvm::all_of(region.front().without_terminator(),
+                          [](Operation &op) { return isPure(&op); });
+    };
+    bool elseIsPure = isPureRegion(ifOp.getElseRegion());
+    if (elseIsPure || isPureRegion(ifOp.getThenRegion())) {
+      rewriter.setInsertionPoint(op);
+      Value cnd = ifOp.getCondition();
+      if (elseIsPure) {
+        // We can execute the else branch whenever cond && pred is false
+        cnd = getPredMask(rewriter, cnd.getType(), cnd, pred);
+      } else {
+        // We can execute the then branch whenever cond || !pred is true
+        Value vTrue =
+            arith::ConstantIntOp::create(rewriter, op->getLoc(), 1, 1);
+        Value inactivePred =
+            arith::XOrIOp::create(rewriter, op->getLoc(), pred, vTrue);
+        cnd = arith::OrIOp::create(rewriter, op->getLoc(), cnd, inactivePred);
+      }
+      ifOp.getConditionMutable().assign(cnd);
+      return op;
+    }
   }
   if (auto predicatedOp = dyn_cast<tt::PredicatedOpInterface>(op)) {
     rewriter.setInsertionPoint(op);
@@ -303,12 +323,13 @@ mlir::triton::getDefiningOpAndDistance(scf::ForOp forOp, Value value) {
 
 int mlir::triton::getCopyVecBytes(RankedTensorType registerTy,
                                   ttg::SharedEncodingTrait sharedEnc) {
-  auto shape = registerTy.getShape();
-  auto regLayout = triton::gpu::toLinearLayout(shape, registerTy.getEncoding());
-  // FIXME: Here we should pass a MemDescType instead of a SharedEncodingTrait!!
-  // This is currently broken for memdesc_subslice!
-  auto sharedLayout = triton::gpu::toLinearLayout(shape, sharedEnc);
+  auto regLayout = ttg::toLinearLayout(registerTy);
+  // The pipeliner allocates a full buffer of this shape for each stage.
+  auto sharedLayout = ttg::toLinearLayout(registerTy.getShape(), sharedEnc);
   auto regToSharedLayout = regLayout.invertAndCompose(sharedLayout);
+  auto kBlock = StringAttr::get(registerTy.getContext(), "block");
+  if (!regToSharedLayout.isTrivialOver(kBlock))
+    return 0;
   const int vecElems = regToSharedLayout.getNumConsecutiveInOut();
   return vecElems * getIntOrFloatOrPtrBitWidth(registerTy.getElementType()) / 8;
 }
@@ -369,28 +390,34 @@ DenseMap<Operation *, int> mlir::triton::deserializeLatencies(Operation *op) {
 }
 
 Value mlir::triton::createScalarAlloc(ImplicitLocOpBuilder &rewriter, Type type,
-                                      unsigned numBuffers) {
+                                      unsigned numBuffers, bool twoCTAs) {
+  unsigned numCTAs =
+      triton::gpu::lookupNumCTAs(rewriter.getBlock()->getParentOp());
   MLIRContext *ctx = rewriter.getContext();
-  unsigned numCTAs = triton::gpu::TritonGPUDialect::getNumCTAs(
-      rewriter.getBlock()->getParentOp()->getParentOfType<ModuleOp>());
-  Attribute sharedMemorySpace =
-      ttg::SharedMemorySpaceAttr::get(rewriter.getContext());
-  auto barrierCGALayout = ttg::CGAEncodingAttr::get1DLayout(ctx, numCTAs);
+  Attribute sharedMemorySpace = ttg::SharedMemorySpaceAttr::get(ctx);
+  auto kBlock = StringAttr::get(ctx, "block");
+  auto dim = tt::standardOutDimNames(ctx, /*rank=*/1)[0];
+  auto barrierCGALayout =
+      twoCTAs
+          ? ttg::CGAEncodingAttr::get(
+                ctx, tt::LinearLayout::zeros1D(2, kBlock, dim) *
+                         tt::LinearLayout::identity1D(numCTAs / 2, kBlock, dim))
+          : ttg::CGAEncodingAttr::get1DLayout(ctx, numCTAs);
   auto barrierEncoding =
       ttg::SwizzledSharedEncodingAttr::get(ctx, 1, 1, 1, {0}, barrierCGALayout);
+  int numBarrierSlots = twoCTAs ? numCTAs / 2 : numCTAs;
   ttg::MemDescType memDescType = ttg::MemDescType::get(
-      {numBuffers, numCTAs}, type, barrierEncoding, sharedMemorySpace,
+      {numBuffers, numBarrierSlots}, type, barrierEncoding, sharedMemorySpace,
       /*mutableMemory=*/true);
   return ttg::LocalAllocOp::create(rewriter, memDescType, Value());
 }
 
 // Create an allocation and init the mbarriers.
 Value mlir::triton::createBarrierAlloc(Operation *op, int numBarriers,
-                                       int arriveCount) {
+                                       int arriveCount, bool twoCTAs) {
   ImplicitLocOpBuilder rewriter(op->getLoc(), op);
-
   Value barrierAlloc =
-      createScalarAlloc(rewriter, rewriter.getI64Type(), numBarriers);
+      createScalarAlloc(rewriter, rewriter.getI64Type(), numBarriers, twoCTAs);
   for (unsigned i = 0; i < numBarriers; i++) {
     Value barrierView = createSingleBufferView(rewriter, barrierAlloc, i);
     ttng::InitBarrierOp::create(rewriter, barrierView, arriveCount);

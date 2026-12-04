@@ -49,6 +49,9 @@ class _AMDGPUCodegenOptions(ctypes.Structure):
         ("canonicalize_gep", ctypes.c_uint8),
         ("dump_ir", ctypes.c_uint8),
         ("enable_timing", ctypes.c_uint8),
+        # Read only by triton_amdgpu_translate_mir_to_asm.
+        ("enable_misched", ctypes.c_uint8),
+        ("emit_object", ctypes.c_uint8),
     ]
 
 
@@ -76,6 +79,26 @@ def _load_amd_codegen(path: str):
         ctypes.POINTER(ctypes.c_void_p),
     ]
     library.triton_amdgpu_assemble.restype = ctypes.c_int
+    library.triton_amdgpu_translate_to_mir.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_AMDGPUCodegenOptions),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.triton_amdgpu_translate_to_mir.restype = ctypes.c_int
+    library.triton_amdgpu_translate_mir_to_asm.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_AMDGPUCodegenOptions),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    library.triton_amdgpu_translate_mir_to_asm.restype = ctypes.c_int
     library.triton_amdgpu_free.argtypes = [ctypes.c_void_p]
     library.triton_amdgpu_free.restype = None
     library.triton_amdgpu_revision.argtypes = []
@@ -87,17 +110,20 @@ def get_amd_codegen_revision() -> str:
     return _load_amd_codegen(get_amd_codegen_path()).triton_amdgpu_revision().decode("utf-8")
 
 
-def compile_amdgpu(src: str, triple: str, processor: str, features: str, *, flags: list[str], enable_fp_fusion: bool,
-                   disable_optimization: bool, canonicalize_gep: bool, disabled_passes: str, dump_ir: bool,
-                   enable_timing: bool) -> str:
-    library = _load_amd_codegen(get_amd_codegen_path())
-    # Serialize with Triton's LLVM, adapting alias-scope domains to the format
-    # supported by the independently pinned AMD code generator.
+def _serialize_for_amd_codegen(src: str, enable_fp_fusion: bool) -> bytes:
     # Express fusion permission in the IR because newer LLVM versions no
     # longer honor TargetOptions::AllowFPOpFusion during code generation.
-    llvm_ir = llvm.to_bitcode(src, enable_fp_fusion, legacy_alias_scopes=True)
-    options = _AMDGPUCodegenOptions(
-        1,
+    return llvm.to_bitcode(src, enable_fp_fusion)
+
+
+def _codegen_options(triple: str, processor: str, features: str, *, flags: list[str], enable_fp_fusion: bool,
+                     disable_optimization: bool = False, canonicalize_gep: bool = False, disabled_passes: str = "",
+                     dump_ir: bool = False, enable_timing: bool = False, enable_misched: bool = False,
+                     emit_object: bool = False) -> _AMDGPUCodegenOptions:
+    return _AMDGPUCodegenOptions(
+        # Must match codegenABIVersion in
+        # third_party/amd/backend/codegen/amdgpu_codegen.cc.
+        2,
         triple.encode("utf-8"),
         processor.encode("utf-8"),
         features.encode("utf-8"),
@@ -109,6 +135,35 @@ def compile_amdgpu(src: str, triple: str, processor: str, features: str, *, flag
         canonicalize_gep,
         dump_ir,
         enable_timing,
+        enable_misched,
+        emit_object,
+    )
+
+
+def _raise_codegen_error(library, error: ctypes.c_void_p, fallback: str):
+    message = ctypes.string_at(error).decode("utf-8") if error.value else fallback
+    if error.value:
+        library.triton_amdgpu_free(error)
+    revision = library.triton_amdgpu_revision().decode("utf-8")
+    raise RuntimeError(f"AMD LLVM {revision}: {message}")
+
+
+def compile_amdgpu(src: str, triple: str, processor: str, features: str, *, flags: list[str], enable_fp_fusion: bool,
+                   disable_optimization: bool, canonicalize_gep: bool, disabled_passes: str, dump_ir: bool,
+                   enable_timing: bool) -> str:
+    library = _load_amd_codegen(get_amd_codegen_path())
+    llvm_ir = _serialize_for_amd_codegen(src, enable_fp_fusion)
+    options = _codegen_options(
+        triple,
+        processor,
+        features,
+        flags=flags,
+        enable_fp_fusion=enable_fp_fusion,
+        disable_optimization=disable_optimization,
+        canonicalize_gep=canonicalize_gep,
+        disabled_passes=disabled_passes,
+        dump_ir=dump_ir,
+        enable_timing=enable_timing,
     )
     assembly = ctypes.c_void_p()
     assembly_size = ctypes.c_size_t()
@@ -116,15 +171,94 @@ def compile_amdgpu(src: str, triple: str, processor: str, features: str, *, flag
     status = library.triton_amdgpu_compile(llvm_ir, len(llvm_ir), ctypes.byref(options), ctypes.byref(assembly),
                                            ctypes.byref(assembly_size), ctypes.byref(error))
     if status:
-        message = ctypes.string_at(error).decode("utf-8") if error.value else "unknown AMD code-generation failure"
-        if error.value:
-            library.triton_amdgpu_free(error)
-        revision = library.triton_amdgpu_revision().decode("utf-8")
-        raise RuntimeError(f"AMD LLVM {revision}: {message}")
+        _raise_codegen_error(library, error, "unknown AMD code-generation failure")
     try:
         return ctypes.string_at(assembly, assembly_size.value).decode("utf-8")
     finally:
         library.triton_amdgpu_free(assembly)
+
+
+# Separates the MIR body from the scheduling DAG in a dumped MIR file. The
+# marker is preceded by a bare `---`, which opens the YAML document the DAG text
+# occupies; neither belongs to the MIR.
+MIR_DAG_MARKER = "\n========== SCHEDULING DAG ==========\n"
+
+
+def _strip_dag_section(text: str) -> str:
+    """Return just the MIR body of a dumped MIR file."""
+    body = text.split(MIR_DAG_MARKER, 1)[0]
+    return body[:-len("---")] if body.endswith("---") else body
+
+
+def translate_to_mir(src: str, triple: str, processor: str, features: str, flags: list[str], enable_fp_fusion: bool,
+                     dump_file_id: str, dump_dir: str, disabled_passes: str, dump_ir: bool) -> str:
+    """Dump the pre-machine-scheduler MIR and its scheduling DAG.
+
+    Runs on the AMD code generator's LLVM, the same one that produces the
+    shipped AMDGCN, so the dumped MIR describes what actually gets compiled.
+    """
+    library = _load_amd_codegen(get_amd_codegen_path())
+    llvm_ir = _serialize_for_amd_codegen(src, enable_fp_fusion)
+    options = _codegen_options(triple, processor, features, flags=flags, enable_fp_fusion=enable_fp_fusion,
+                               disabled_passes=disabled_passes, dump_ir=dump_ir)
+    mir = ctypes.c_void_p()
+    mir_size = ctypes.c_size_t()
+    dag = ctypes.c_void_p()
+    dag_size = ctypes.c_size_t()
+    error = ctypes.c_void_p()
+    status = library.triton_amdgpu_translate_to_mir(llvm_ir, len(llvm_ir), ctypes.byref(options), ctypes.byref(mir),
+                                                    ctypes.byref(mir_size), ctypes.byref(dag), ctypes.byref(dag_size),
+                                                    ctypes.byref(error))
+    if status:
+        _raise_codegen_error(library, error, "unknown AMD MIR translation failure")
+    try:
+        mir_text = ctypes.string_at(mir, mir_size.value).decode("utf-8")
+        dag_text = ctypes.string_at(dag, dag_size.value).decode("utf-8")
+    finally:
+        library.triton_amdgpu_free(mir)
+        library.triton_amdgpu_free(dag)
+
+    dump_filename = os.path.join(dump_dir, dump_file_id + ".txt")
+    with open(dump_filename, "w") as dump_file:
+        dump_file.write(mir_text)
+        dump_file.write("---")
+        dump_file.write(MIR_DAG_MARKER)
+        dump_file.write(dag_text)
+    print(f"MIR dumped to: {dump_filename}", file=sys.stderr)
+    return mir_text
+
+
+def translate_mir_to_asm(mir_path: str, triple: str, processor: str, features: str, flags: list[str],
+                         enable_fp_fusion: bool, is_object: bool, enable_misched: bool, dump_ir: bool) -> str:
+    """Resume code generation from a dumped (and possibly rescheduled) MIR file."""
+    library = _load_amd_codegen(get_amd_codegen_path())
+    with open(mir_path, "r") as mir_file:
+        mir_text = mir_file.read()
+    # Drop the scheduling DAG section translate_to_mir appended; it is our own
+    # annotation, not MIR.
+    source = _strip_dag_section(mir_text).encode("utf-8")
+    options = _codegen_options(
+        triple,
+        processor,
+        features,
+        flags=flags,
+        enable_fp_fusion=enable_fp_fusion,
+        enable_misched=enable_misched,
+        emit_object=is_object,
+        dump_ir=dump_ir,
+    )
+    output = ctypes.c_void_p()
+    output_size = ctypes.c_size_t()
+    error = ctypes.c_void_p()
+    status = library.triton_amdgpu_translate_mir_to_asm(source, len(source), ctypes.byref(options),
+                                                        ctypes.byref(output), ctypes.byref(output_size),
+                                                        ctypes.byref(error))
+    if status:
+        _raise_codegen_error(library, error, "unknown AMD MIR code-generation failure")
+    try:
+        return ctypes.string_at(output, output_size.value).decode("utf-8")
+    finally:
+        library.triton_amdgpu_free(output)
 
 
 def assemble_amdgcn(assembly: str, processor: str, features: str) -> bytes:
@@ -175,10 +309,10 @@ def is_async_copy_enabled(base_arch):
     return (base_arch in ["gfx950", "gfx1250"]) if knobs.amd.use_async_copy is None else knobs.amd.use_async_copy
 
 
-def is_coexec_scheduler_enabled(arch):
+def is_coexec_scheduler_enabled(base_arch):
     if knobs.amd.use_coexec_scheduler is not None:
         return knobs.amd.use_coexec_scheduler
-    return arch == "gfx1250"
+    return base_arch == "gfx1250"
 
 
 def is_expert_scheduling_enabled(base_arch):
@@ -196,6 +330,11 @@ def get_llvm_flags(options):
     per-function LLVM attributes (see make_llir) whenever LLVM offers one.
     """
     flags = []
+    # InstCombine folds an extractelement/insertelement chain into a single
+    # shufflevector only if SimplifyDemandedVectorElts can walk the whole
+    # chain, and its depth limit defaults to 10. 32 covers the chain without
+    # deepening the recursion further than needed.
+    flags.append("instcombine-simplify-vector-elts-depth=32")
     # Discourage VGPR reuse that creates VALU-to-DS WAR hazards and requires
     # s_wait_alu va_vdst waits in expert scheduling mode.
     if options.arch == "gfx1250" and is_expert_scheduling_enabled(options.arch):
@@ -387,27 +526,14 @@ class HIPBackend(BaseBackend):
         amd.load_dialects(ctx)
         instrument(ctx, point="load-dialects")
 
-    # is_within_2gb() needs to check for a torch subobject and this var tracks torch
-    # availability state: None - not tested, True - torch is present. Anything else -
-    # no torch available. First call to is_within_2gb() checks torch availability
-    # and caches it.
-    _torch_available: None | bool = None
-
     @staticmethod
     def is_within_2gb(arg):
-        if HIPBackend._torch_available is None:
-            try:
-                import torch
-                HIPBackend._torch_available = True
-            except ImportError:
-                HIPBackend._torch_available = False
-        elif HIPBackend._torch_available:
-            import torch
-
         MAX_INT_32 = 2**31 - 1
         if hasattr(arg, "ptr_range"):
             return arg.ptr_range() <= MAX_INT_32
-        if HIPBackend._torch_available and isinstance(arg, torch.Tensor) and hasattr(arg, "untyped_storage"):
+        # Recognize torch.Tensor subclasses without importing torch during compilation.
+        is_torch_tensor = any(cls.__module__ == "torch" and cls.__qualname__ == "Tensor" for cls in type(arg).__mro__)
+        if is_torch_tensor and hasattr(arg, "untyped_storage"):
             return arg.untyped_storage().size() <= MAX_INT_32
         return False
 
@@ -482,7 +608,6 @@ class HIPBackend(BaseBackend):
         if is_in_thread_transpose_enabled(options.arch):
             amd.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
-        amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
         if use_block_pingpong and options.num_stages > 1:
             amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
@@ -653,7 +778,7 @@ class HIPBackend(BaseBackend):
         if options.waves_per_eu != 0:
             kernel_fn.add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu},{options.waves_per_eu}")
 
-        if is_coexec_scheduler_enabled(options.arch) and options.num_warps <= 4:
+        if is_coexec_scheduler_enabled(options.base_arch) and options.num_warps <= 4:
             kernel_fn.add_fn_attr("amdgpu-sched-strategy", "coexec")
 
         denormal_mode = "preserve-sign" if options.allow_flush_denorm else "ieee"
@@ -672,19 +797,36 @@ class HIPBackend(BaseBackend):
         # Hint the compiler that we'd like the firmware to set the kernel arguments
         # to user SGPRs so that the kernel does not need to s_load its arguments
         # from memory.
-        #
-        # TODO(tyb0807): Disabled when using MIR swap/dump because the value is
-        # not serializable to/from MIR YAML
-        if not (knobs.amd.swap_mir or knobs.amd.dump_mir):
-            amd.set_all_fn_arg_inreg(kernel_fn)
+        amd.set_all_fn_arg_inreg(kernel_fn)
+
+        # Builtin device libraries are compiled for a generic target, so give
+        # them the kernel's final target settings. User-provided attributes are
+        # applied to the kernel after linking, so honor their override here.
+        target_cpu = kernel_fn.get_fn_attr('target-cpu') or ''
+        target_features = kernel_fn.get_fn_attr('target-features') or ''
+        for name, value in options.llvm_fn_attrs:
+            if name == 'target-cpu':
+                target_cpu = value
+            elif name == 'target-features':
+                target_features = value
+        # An absent or empty per-function CPU uses the target-machine default.
+        target_cpu = target_cpu or options.arch
 
         if knobs.compilation.enable_asan:
-            paths = [get_amd_bitcode_path(name) for name in ("asanrtl", "ocml", "ockl")]
-            llvm.link_extern_libs(llvm_mod, paths)
-        elif options.extern_libs:
-            paths = [path for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
-            if len(paths) > 0:
-                llvm.link_extern_libs(llvm_mod, paths)
+            llvm.link_extern_libs(llvm_mod, [get_amd_bitcode_path("asanrtl")])
+            libraries = [(name, get_amd_bitcode_path(name)) for name in ("ocml", "ockl")]
+        else:
+            libraries = [(name, path) for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
+        bundled_libdir = Path(__file__).parent / 'lib'
+        for name, path in libraries:
+            # Only retarget the ocml/ockl bitcode that ships with Triton as it
+            # is built for a generic target, so it is safe to stamp the kernel's
+            # target-cpu/target-features onto it. Libraries from anywhere else
+            # are linked as-is, keeping their own target attributes.
+            if name in ('ocml', 'ockl') and Path(path).resolve() == (bundled_libdir / f'{name}.bc').resolve():
+                llvm.link_extern_libs(llvm_mod, [path], target_cpu=target_cpu, target_features=target_features)
+            else:
+                llvm.link_extern_libs(llvm_mod, [path])
 
         if is_expert_scheduling_enabled(options.base_arch):
             # LLVM reads this attribute per function. Apply it after linking so
@@ -716,7 +858,9 @@ class HIPBackend(BaseBackend):
 
         # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
         if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):
-            amd.add_mfma_schedule_pass(kernel_fn, options.arch)
+            amd.add_mfma_mem_schedule_pass(kernel_fn, options.arch)
+        if options.arch == "gfx950":
+            amd.add_mfma_valu_schedule_pass(kernel_fn)
 
         # Get some metadata
         metadata["num_warps"] = total_warps_num
@@ -749,26 +893,28 @@ class HIPBackend(BaseBackend):
         target_triple = amd.get_target_triple(options.arch)
         ir_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()
         dump_file_id = names[0] + '_' + ir_hash
+
+        disable_llvm_opt = knobs.getenv_bool("DISABLE_LLVM_OPT", False)
+        disabled_passes = ""
+        if not disable_llvm_opt:
+            requested_passes = os.environ.get("DISABLE_LLVM_OPT", "")
+            if requested_passes.lower() not in {"0", "false", "off"}:
+                disabled_passes = requested_passes
+        dump_llvm_ir = knobs.getenv_bool("LLVM_IR_ENABLE_DUMP", False)
+
         if knobs.amd.dump_mir:
             # translate_to_mir dumps both the pre-machine-scheduler MIR and, built
             # from that same MachineFunction, the scheduling DAG (a (bb, position)
             # edge list appended after the SCHEDULING DAG marker).
-            _ = llvm.translate_to_mir(src, target_triple, options.arch, features, flags, options.enable_fp_fusion,
-                                      dump_file_id)
+            _ = translate_to_mir(src, target_triple, options.arch, features, flags, options.enable_fp_fusion,
+                                 dump_file_id, knobs.amd.dump_mir, disabled_passes, dump_llvm_ir)
         if knobs.amd.swap_mir_enable_misched and not knobs.amd.swap_mir:
             raise ValueError("TRITON_SWAP_MIR_ENABLE_MISCHED requires TRITON_SWAP_MIR to be set")
         if knobs.amd.swap_mir:
-            amdgcn = llvm.translate_mir_to_asm(os.path.join(knobs.amd.swap_mir, dump_file_id + '.txt'), target_triple,
-                                               options.arch, features, flags, options.enable_fp_fusion, False,
-                                               knobs.amd.swap_mir_enable_misched)
+            amdgcn = translate_mir_to_asm(os.path.join(knobs.amd.swap_mir, dump_file_id + '.txt'), target_triple,
+                                          options.arch, features, flags, options.enable_fp_fusion, False,
+                                          knobs.amd.swap_mir_enable_misched, dump_llvm_ir)
         else:
-            disable_llvm_opt = knobs.getenv_bool("DISABLE_LLVM_OPT", False)
-            disabled_passes = ""
-            if not disable_llvm_opt:
-                requested_passes = os.environ.get("DISABLE_LLVM_OPT", "")
-                if requested_passes.lower() not in {"0", "false", "off"}:
-                    disabled_passes = requested_passes
-
             amdgcn = compile_amdgpu(
                 src,
                 target_triple,
@@ -779,7 +925,7 @@ class HIPBackend(BaseBackend):
                 disable_optimization=disable_llvm_opt,
                 canonicalize_gep=False,
                 disabled_passes=disabled_passes,
-                dump_ir=knobs.getenv_bool("LLVM_IR_ENABLE_DUMP", False),
+                dump_ir=dump_llvm_ir,
                 enable_timing=knobs.getenv_bool("LLVM_ENABLE_TIMING", False),
             )
         if knobs.amd.dump_amdgcn:

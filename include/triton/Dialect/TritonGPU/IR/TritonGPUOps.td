@@ -56,6 +56,65 @@ def TTG_InlineAsmOp : TTG_Op<"inline_asm", [
   let hasVerifier = 1;
 }
 
+// These operations are introduced after logical control flow has been assigned
+// a physical execution domain. They do not change tensor placement layouts.
+def TTG_ThreadPredicateOp : TTG_Op<"thread_predicate", [Pure]> {
+  let summary = "select the threads in a compiler-generated execution domain";
+  let description = [{
+    This operation marks entry into a restricted thread region and executes in
+    the enclosing domain before its branch. It returns whether the current
+    thread belongs to the specified domain.
+  }];
+  let arguments = (ins ThreadDomainAttr:$domain);
+  let results = (outs I1:$result);
+  let assemblyFormat = "$domain attr-dict";
+  let hasVerifier = 1;
+}
+
+def TTG_ThreadScopeOp : TTG_Op<"thread_scope", [
+  RecursiveMemoryEffects,
+  DeclareOpInterfaceMethods<RegionBranchOpInterface, ["getSuccessorInputs"]>
+]> {
+  let summary = "preserve a compiler-generated single-thread scope during lowering";
+  let description = [{
+    The body executes unconditionally within an enclosing guard that selects
+    the canonical thread of each participating CTA. Entry/exit synchronization
+    remains outside the guard.
+    This wrapper survives control-flow lowering so memory operations can query
+    their enclosing scope, and is inlined after memory operations are lowered.
+  }];
+  let results = (outs Variadic<AnyType>:$results);
+  let regions = (region MinSizedRegion<1>:$body);
+  let assemblyFormat = "(`->` `(` type($results)^ `)`)? $body attr-dict";
+}
+
+def TTG_ThreadYieldOp : TTG_Op<"thread_yield", [
+  Pure, Terminator, ReturnLike, HasParent<"ThreadScopeOp">
+]> {
+  let summary = "yield results from a single-thread scope";
+  let arguments = (ins Variadic<AnyType>:$values);
+  let assemblyFormat = "($values^)? attr-dict (`:` type($values)^)?";
+}
+
+def TTG_ThreadHandoffOp : TTG_Op<"thread_handoff", [SameOperandsAndResultType]> {
+  let summary = "distribute a scalar at the boundary of a thread region";
+  let description = [{
+    The source scalar is available in `source` and is copied to `destination`.
+    Lane and warp coordinates are relative to the enclosing warp-specialized
+    partition; CTA coordinates are relative to the cluster.
+    The destination may only widen the source domain. Lane transfers execute
+    with every lane of the destination warps participating. Cross-warp transfers
+    execute with all lanes and warps in each participating CTA. Cross-CTA
+    transfers broadcast from CTA zero to the full enclosing domain.
+    This operation may synchronize and must not be speculated or eliminated.
+  }];
+  let arguments = (ins AnyTypeOf<[TT_Int, TT_Float, TT_Ptr]>:$src, ThreadDomainAttr:$source,
+                       ThreadDomainAttr:$destination);
+  let results = (outs AnyTypeOf<[TT_Int, TT_Float, TT_Ptr]>:$result);
+  let assemblyFormat = "$src $source `->` $destination attr-dict `:` type($src)";
+  let hasVerifier = 1;
+}
+
 def TTG_ConvertLayoutOp : TTG_Op<"convert_layout",
                                  [SameOperandsAndResultShape,
                                   SameOperandsAndResultElementType,
@@ -72,18 +131,21 @@ def TTG_ConvertLayoutOp : TTG_Op<"convert_layout",
   let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
 }
 
-def TTG_AsyncWaitOp : TTG_Op<"async_wait", [MemWaitOpTrait]> {
+def TTG_AsyncWaitOp : TTG_Op<"async_wait", [MemWaitOpInterface]> {
   let summary = "Ensure all specified async_copy_* operations are complete.";
   let description = [{
     The `async_wait` op waits until at most "num" async copy groups are outstanding without synchronising CTA execution.
     It takes zero or more `asyncToken` plus an integer `num` that specifies how many async copy groups can remain
     outstanding after the `async_wait` op is completed. `num = 0` waits until all groups of async copies are complete.
+    Backends that use the same queue for async stores set `may_complete_global_writes`
+    when this wait may also complete a store.
 
     This operation does not provide any synchronization in the CTA, if synchronization is needed use `ttg.local_barrier`
     in addition to this operation.
   }];
 
-  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num);
+  let arguments = (ins Variadic<TTG_AsyncToken>:$asyncToken, I32Attr:$num,
+                       DefaultValuedAttr<BoolAttr, "false">:$may_complete_global_writes);
 
   let results = (outs TTG_AsyncToken:$retToken);
 
@@ -116,6 +178,7 @@ def TTG_AsyncCommitGroupOp : TTG_Op<"async_commit_group"> {
 }
 
 def TTG_AsyncCopyGlobalToLocalOp : TTG_Op<"async_copy_global_to_local", [
+  FoldTruePredicate,
   GlobalToLocalCopyTrait,
   AttrSizedOperandSegments,
   DeclareOpInterfaceMethods<PredicatedOpInterface>,
@@ -490,6 +553,7 @@ def TTG_LocalScatterOp : TTG_Op<"local_scatter"> {
 }
 
 def TTG_LocalAtomicScatterRMWOp : TTG_Op<"local_atomic_scatter_rmw", [
+  FoldTruePredicate,
   DeclareOpInterfaceMethods<InferTypeOpInterface>,
   TypesMatchWith<"result type matches values type", "values", "result", "$_self">,
   OptionalTypesMatchWith<"mask type matches values type",
@@ -640,7 +704,7 @@ def TTG_WarpSpecializeOp : TTG_Op<"warp_specialize", [
 
     The "default" region of the op represents the code executed by the currently
     executing warp group. This region is allowed to implicitly capture. The op
-    contains a number of "partition" regions that are isolated from above. They
+    contains one or more "partition" regions that are isolated from above. They
     must be isolated because these regions represent different layout domains,
     as the number of warps is different.
 
@@ -835,6 +899,7 @@ def TTG_WarpIdOp : TTG_Op<"warp_id", [Pure]> {
   let arguments = (ins UnitAttr:$omitUniformHint);
   let results = (outs I32:$result);
 
+  let hasCanonicalizeMethod = 1;
   let assemblyFormat = "attr-dict";
 }
 

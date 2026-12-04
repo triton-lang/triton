@@ -4,7 +4,6 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "triton/Conversion/MLIRTypes.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -37,6 +36,10 @@ public:
     });
     addConversion([&](TensorDescType type) -> std::optional<Type> {
       return convertTensorDescType(type);
+    });
+    // A buffer descriptor is the buffer resource the intrinsics take.
+    addConversion([ctx](amdgpu::BufferDescType type) -> std::optional<Type> {
+      return LLVM::LLVMPointerType::get(ctx, llvm::AMDGPUAS::BUFFER_RESOURCE);
     });
   }
 

@@ -56,6 +56,10 @@ lowerTMALoad(Operation *op, RankedTensorType tensorType, Value desc,
   createLoad(desc, barrierAlloc, alloc, pred);
   Value phase = arith::ConstantIntOp::create(rewriter, loc, 0, 32);
   WaitBarrierOp::create(rewriter, loc, barrierAlloc, phase);
+  // Conservatively synchronize CTAs for two-CTA MMA, since these completion
+  // barriers are per-CTA.
+  if (getModuleTwoCTAs(op))
+    ClusterBarrierOp::create(rewriter, loc);
   InvalBarrierOp::create(rewriter, loc, barrierAlloc);
   replaceUsesWithLocalLoad(rewriter, op->getResult(0), alloc);
   op->erase();
@@ -111,10 +115,10 @@ static void lowerTMAStore(Operation *op, mlir::TypedValue<RankedTensorType> src,
       tensorType.getShape(), tensorType.getElementType(), encoding,
       sharedMemorySpace, /*mutableMemory=*/false);
   Value alloc = gpu::LocalAllocOp::create(rewriter, loc, memDescType, src);
-  triton::nvidia_gpu::FenceAsyncSharedOp::create(rewriter, loc, false);
   createStore(desc, alloc);
   triton::nvidia_gpu::TMAStoreWaitOp::create(rewriter, loc, 0,
-                                             /*read_only=*/false);
+                                             /*read_only=*/false,
+                                             ValueRange{alloc});
   rewriter.eraseOp(op);
 }
 

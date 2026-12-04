@@ -1,6 +1,7 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Support/LLVM.h"
 #include "mlir/Transforms/WalkPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -69,8 +70,9 @@ void refineGlobalLoadLayout(PatternRewriter &rewriter, Attribute encoding,
   }
 
   // Construct new load with the new encoding
-  auto attrs = load->getAttrs();
-  auto newLoad = tt::LoadOp::create(rewriter, loc, newArgs, attrs);
+  auto newLoad =
+      tt::LoadOp::create(rewriter, loc, newArgs, load.getProperties(),
+                         load->getDiscardableAttrDictionary().getValue());
 
   // Cast the results back to the original layout
   auto loadType = load.getType();

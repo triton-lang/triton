@@ -123,8 +123,8 @@ tt.func @async_wait_in_previous_loop_iteration(%a_ptr: tensor<16x16x!tt.ptr<f16>
     // CHECK: cf.br
     scf.yield %8: !ttg.async.token
   }
-  // CHECK: ttg.barrier local
-  // CHECK-NEXT: tt.return
+  // CHECK-NOT: ttg.barrier local
+  // CHECK: tt.return
   tt.return
 }
 
@@ -330,11 +330,11 @@ tt.func @must_barrier_tdm_copy_select_cmpi_unbounded_base(%desc: !tt.tensordesc<
 }
 
 // -----
-#AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem = #ttg.shared_memory
 
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
 // CHECK-LABEL: disjoint_tdm_copy_remsi
 // Test that TDM copy and local_load with provably disjoint dynamic indices
 // using arith.remsi (gluon/canonical modular wrap) do not require a barrier.
@@ -384,10 +384,10 @@ tt.func @disjoint_select_cmpi_iter_arg_cf(%cst: tensor<128x128xf16, #AL>, %ub: i
     %r_idx = arith.remsi %phase, %c3_i32 : i32
     %r_view = ttg.memdesc_index %alloc[%r_idx] : !ttg.memdesc<3x128x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
 
-    // CHECK: ttg.barrier local
+    // CHECK: ttg.barrier warp local
     // CHECK: ttg.local_store
     ttg.local_store %cst, %w_view : tensor<128x128xf16, #AL> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
-    // CHECK-NOT: ttg.barrier local
+    // CHECK-NOT: ttg.barrier
     // CHECK: ttg.local_load
     %load = ttg.local_load %r_view : !ttg.memdesc<128x128xf16, #shared, #smem, mutable> -> tensor<128x128xf16, #AL>
 
@@ -413,14 +413,14 @@ tt.func @disjoint_remsi_loop_carried_cf(%cst: tensor<128x128xf16, #AL>, %ub: i32
   %res = scf.for %i = %c0_i32 to %ub step %c1_i32 iter_args(%phase = %c0_i32) -> (i32) : i32 {
     %r_idx = arith.remsi %phase, %c3_i32 : i32
     %r_view = ttg.memdesc_index %alloc[%r_idx] : !ttg.memdesc<3x128x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
-    // CHECK: ttg.barrier local
+    // CHECK: ttg.barrier warp local
     // CHECK-NEXT: ttg.local_load
     %load = ttg.local_load %r_view : !ttg.memdesc<128x128xf16, #shared, #smem, mutable> -> tensor<128x128xf16, #AL>
 
     %w_sum = arith.addi %phase, %c1_i32 : i32
     %w_idx = arith.remsi %w_sum, %c3_i32 : i32
     %w_view = ttg.memdesc_index %alloc[%w_idx] : !ttg.memdesc<3x128x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
-    // CHECK-NOT: ttg.barrier local
+    // CHECK-NOT: ttg.barrier
     // CHECK: ttg.local_store
     ttg.local_store %cst, %w_view : tensor<128x128xf16, #AL> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
 
@@ -445,14 +445,14 @@ tt.func @must_barrier_remsi_loop_carried_future_disjoint_cf(%cst: tensor<128x128
   %res = scf.for %i = %c0_i32 to %ub step %c1_i32 iter_args(%phase = %c0_i32) -> (i32) : i32 {
     %r_idx = arith.remsi %phase, %c4_i32 : i32
     %r_view = ttg.memdesc_index %alloc[%r_idx] : !ttg.memdesc<4x128x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
-    // CHECK: ttg.barrier local
+    // CHECK: ttg.barrier warp local
     // CHECK-NEXT: ttg.local_load
     %load = ttg.local_load %r_view : !ttg.memdesc<128x128xf16, #shared, #smem, mutable> -> tensor<128x128xf16, #AL>
 
     %w_sum = arith.addi %phase, %c1_i32 : i32
     %w_idx = arith.remsi %w_sum, %c4_i32 : i32
     %w_view = ttg.memdesc_index %alloc[%w_idx] : !ttg.memdesc<4x128x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
-    // CHECK-NOT: ttg.barrier local
+    // CHECK-NOT: ttg.barrier
     // CHECK: ttg.local_store
     ttg.local_store %cst, %w_view : tensor<128x128xf16, #AL> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
 
@@ -985,4 +985,78 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
     %result = ttg.local_load %buffer : !ttg.memdesc<16x16xf16, #A_SHARED, #ttg.shared_memory, mutable> -> tensor<16x16xf16, #AL>
     tt.return %result : tensor<16x16xf16, #AL>
   }
+}
+
+// -----
+
+#cross = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+// CHECK-LABEL: @completion_scope_shared_global_read(
+tt.func @completion_scope_shared_global_read(%desc: !tt.tensordesc<512xf32>, %bias: !tt.ptr<f32>) -> tensor<512xf32, #cross> {
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<512xf32, #shared, #smem, mutable>
+  %copy = amdg.async_tdm_copy_global_to_local %desc into %buf : !tt.tensordesc<512xf32> -> !ttg.memdesc<512xf32, #shared, #smem, mutable>
+  // CHECK: amdg.async_tdm_intrinsic_wait
+  // CHECK-NEXT: {{.*}} = tt.load
+  // CHECK: ttg.barrier local
+  // CHECK-NEXT: {{.*}} = ttg.local_load
+  %wait = amdg.async_tdm_intrinsic_wait %copy {count = 0 : i32, may_complete_global_writes = false}
+  %sum = tt.load %bias : !tt.ptr<f32>
+  %v = ttg.local_load %buf token %wait : !ttg.memdesc<512xf32, #shared, #smem, mutable> -> tensor<512xf32, #cross>
+  %bcast = tt.splat %sum : f32 -> tensor<512xf32, #cross>
+  %result = arith.addf %v, %bcast : tensor<512xf32, #cross>
+  tt.return %result : tensor<512xf32, #cross>
+}
+}
+
+// -----
+
+#cross = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+// CHECK-LABEL: @completion_scope_all_global_read(
+tt.func @completion_scope_all_global_read(%desc: !tt.tensordesc<512xf32>, %bias: !tt.ptr<f32>) -> tensor<512xf32, #cross> {
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<512xf32, #shared, #smem, mutable>
+  %copy = amdg.async_tdm_copy_global_to_local %desc into %buf : !tt.tensordesc<512xf32> -> !ttg.memdesc<512xf32, #shared, #smem, mutable>
+  // CHECK: amdg.async_tdm_intrinsic_wait
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: {{.*}} = tt.load
+  // CHECK-NOT: ttg.barrier local
+  // CHECK: ttg.local_load
+  %wait = amdg.async_tdm_intrinsic_wait %copy {count = 0 : i32}
+  %sum = tt.load %bias : !tt.ptr<f32>
+  %v = ttg.local_load %buf token %wait : !ttg.memdesc<512xf32, #shared, #smem, mutable> -> tensor<512xf32, #cross>
+  %bcast = tt.splat %sum : f32 -> tensor<512xf32, #cross>
+  %result = arith.addf %v, %bcast : tensor<512xf32, #cross>
+  tt.return %result : tensor<512xf32, #cross>
+}
+}
+
+// -----
+
+#own = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#cross = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32, "ttg.num-ctas" = 1 : i32} {
+// CHECK-LABEL: @completion_scope_retained_ttg_wait(
+tt.func @completion_scope_retained_ttg_wait(%ptr: !tt.ptr<f32>, %bias: !tt.ptr<f32>) -> tensor<512xf32, #cross> {
+  %offsets = tt.make_range {start = 0 : i32, end = 512 : i32} : tensor<512xi32, #own>
+  %buf = ttg.local_alloc : () -> !ttg.memdesc<512xf32, #shared, #smem, mutable>
+  %copy = amdg.buffer_load_to_local %ptr[%offsets] into %buf : !tt.ptr<f32>[tensor<512xi32, #own>] -> <512xf32, #shared, #smem, mutable>
+  %group = ttg.async_commit_group tokens %copy
+  // CHECK: ttg.async_wait
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: {{.*}} = tt.load
+  // CHECK-NOT: ttg.barrier local
+  // CHECK: ttg.local_load
+  %wait = ttg.async_wait %group {may_complete_global_writes = true, num = 0 : i32}
+  %sum = tt.load %bias : !tt.ptr<f32>
+  %v = ttg.local_load %buf token %wait : !ttg.memdesc<512xf32, #shared, #smem, mutable> -> tensor<512xf32, #cross>
+  %bcast = tt.splat %sum : f32 -> tensor<512xf32, #cross>
+  %result = arith.addf %v, %bcast : tensor<512xf32, #cross>
+  tt.return %result : tensor<512xf32, #cross>
+}
 }

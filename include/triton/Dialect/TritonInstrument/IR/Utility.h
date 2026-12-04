@@ -3,10 +3,12 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Analysis/BufferRegion.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonInstrument/IR/ConSanConstants.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Tools/LinearLayout.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <array>
@@ -83,6 +85,8 @@ inline int estimateConSanCaptureCount(int numActiveMemTypes, bool hasMBarriers,
          numCommitKinds;
 }
 
+bool tracksLoadSeparately(Operation *op);
+
 void createAssertInThread(ImplicitLocOpBuilder &b, Value condition,
                           StringRef message);
 // Strides are in elements; an empty list uses contiguous column-major storage.
@@ -143,6 +147,14 @@ struct BufferStateCandidates {
   bool unknown = false;
 };
 
+struct SharedMemoryAccess {
+  Value buffer;
+  LinearLayout conversion;
+  uint32_t multicastMask;
+};
+
+std::optional<SharedMemoryAccess> getSharedMemoryAccess(Operation *op);
+
 struct BufferAccessRegion {
   uint32_t candidateCTAs;
   unsigned issuer;
@@ -170,13 +182,19 @@ struct AuxDataMap {
     int numBaseThreadSlots = 1;
     int tmaThreadOffset = -1;
     int tcThreadOffset = -1;
+    int tcAReadThreadOffset = -1;
     int clcThreadOffset = -1;
+    int asyncCopyMbarrierArriveThreadOffset = -1;
     int totalNumThreads = 1;
     int numThreadSlots = 1;
 
     bool hasTMAThreads() const { return tmaThreadOffset >= 0; }
     bool hasTCThreads() const { return tcThreadOffset >= 0; }
+    bool hasTCAReadThreads() const { return tcAReadThreadOffset >= 0; }
     bool hasCLCThreads() const { return clcThreadOffset >= 0; }
+    bool hasAsyncCopyMbarrierArriveThreads() const {
+      return asyncCopyMbarrierArriveThreadOffset >= 0;
+    }
   };
 
   struct RegionToValueMap {
@@ -201,6 +219,8 @@ struct AuxDataMap {
   //   C = CTAs in the cluster.
   //   Cbar, Cbuf, Cthr, Cmask = CTA dimensions qualifying barriers, buffers,
   //       threads, and thread masks respectively. Each has extent C.
+  //   S = optional slot for ordinary writes (0) and async loads (1), used
+  //       for shared memory when tracking cluster loads.
   //   B = tracked buffers for one memory type, power-of-two padded.
   //   K = tracked mbarriers and virtual cluster rendezvous slots,
   //       power-of-two padded.
@@ -227,12 +247,12 @@ struct AuxDataMap {
   // current arrival count, and bits [41..61] hold a signed tx-count.
   RegionToValueMap barrierStates;
 
-  // scratch, <Cbuf x B x Cmask x iV>
+  // scratch, <Cbuf x B x Cmask [x S] x iV>
   // Per-memory-type write frontier. Bit i means logical ConSan thread i can see
   // the latest write to the buffer row.
   RegionToValueMap writeVisibility[numMemTypes];
 
-  // scratch, <Cbuf x B x Cbar x K x F x i8>
+  // scratch, <Cbuf x B x Cbar x K [x S] x F x i8>
   // Per-memory-type buffer/barrier/phase map for writes that a barrier tracks.
   RegionToValueMap writeTracking[numMemTypes];
 
@@ -288,10 +308,12 @@ struct AuxDataMap {
   // scratch pointer, i32
   // Shared-cluster lock used to serialize ConSan instrumentation updates.
   RegionToValueMap lock;
+  // The initial release stores zero before any warp group can acquire the lock.
+  Operation *lockInitialization = nullptr;
 
-  // ConSan inserts a cluster barrier to publish lock initialization. It runs
-  // before the lock and rendezvous state are ready, so do not instrument it.
-  SmallVector<Operation *> internalClusterBarriers;
+  // Snapshot the original operations before instrumentation splits blocks
+  // for cluster rendezvous and introduces sanitizer-internal barriers.
+  SmallVector<std::pair<Operation *, BarrierStages>> operations;
 
   // Virtual barrier slot for each cluster-barrier lowering resource. Cluster
   // barriers outside warp specialization share the entry-region slot; each
@@ -320,14 +342,24 @@ struct AuxDataMap {
                                                 FunctionBuilder &funcBuilder,
                                                 const ConSanTargetHooks &hooks);
 
+  // Insert cluster synchronization at startup to make initialized ConSan state
+  // visible to all CTAs. Call after instrumentation so ConSan does not
+  // instrument the generated operations.
+  void createStartupClusterBarrier(const ConSanTargetHooks &hooks);
+
   int getClusterBarrierSlot(Operation *op) const;
 
   // Resolve a registered access to its candidate index and shared state mask.
-  std::pair<unsigned, const llvm::SmallBitVector &>
+  std::pair<unsigned, llvm::SmallBitVector>
   getBufferAccessState(const BufferAccessRegion &access,
                        const BufferStateCandidates &candidates) const;
 
 private:
+  // Cluster synchronization at startup is inserted after this operation.
+  // Null for single-CTA kernels. For multi-CTA kernels, cleared once the
+  // synchronization has been inserted.
+  Operation *startupClusterBarrierAnchor = nullptr;
+
   LogicalResult
   getBuffersAndBarriers(ModuleOp module, triton::FuncOp entryPoint,
                         SmallVector<triton::BufferRegion> &barrierRegions,

@@ -1,5 +1,29 @@
 // RUN: triton-opt %s -test-print-alignment -split-input-file -verify-diagnostics=only-expected -o /dev/null
 
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @thread_handoff_alignment(%index: i32) {
+    %zero = arith.constant 0 : i32
+    %stride = arith.constant 256 : i32
+    %owner = ttg.thread_predicate <31, 3>
+    %selected = scf.if %owner -> (i32) {
+      %value = ttg.thread_scope -> (i32) {
+        %offset = arith.muli %index, %stride : i32
+        ttg.thread_yield %offset : i32
+      }
+      scf.yield %value : i32
+    } else {
+      scf.yield %zero : i32
+    }
+    // expected-remark @below {{contiguity = [1], divisibility = [256], constancy = [1]}}
+    %broadcast = ttg.thread_handoff %selected <31, 3> -> <0, 0> : i32
+    // expected-remark @below {{contiguity = [1], divisibility = [256], constancy = [128]}}
+    %values = tt.splat %broadcast : i32 -> tensor<128xi32>
+    tt.return
+  }
+}
+
+// -----
+
 tt.func @cast() {
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = 1}}
   %cst = arith.constant 1 : i32
@@ -11,6 +35,62 @@ tt.func @cast() {
   // no integer constant.
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [128], constant_value = <none>}}
   %1 = tt.bitcast %cst_tensor : tensor<128xi32> -> tensor<128xf32>
+  tt.return
+}
+
+// -----
+
+tt.func @int_to_ptr_alignment(
+    %aligned: i64 {tt.divisibility = 16 : i32}, %unknown: i64,
+    %tensor_addresses: tensor<4xi64> {tt.contiguity = 4 : i32, tt.divisibility = 16 : i32}) {
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %byte = tt.int_to_ptr %aligned : i64 -> !tt.ptr<i8>
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %word = tt.int_to_ptr %aligned : i64 -> !tt.ptr<f32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %unaligned = tt.int_to_ptr %unknown : i64 -> !tt.ptr<i8>
+  %constant_address = arith.constant 16 : i64
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %constant_ptr = tt.int_to_ptr %constant_address : i64 -> !tt.ptr<i8>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_byte_ptrs = tt.int_to_ptr %tensor_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<i8>>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_bool_ptrs = tt.int_to_ptr %tensor_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<i1>>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %tensor_word_ptrs = tt.int_to_ptr %tensor_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<f32>>
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [4], constant_value = 16}}
+  %splat_addresses = tt.splat %constant_address : i64 -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [4], constant_value = <none>}}
+  %splat_ptrs = tt.int_to_ptr %splat_addresses : tensor<4xi64> -> tensor<4x!tt.ptr<f32>>
+  tt.return
+}
+
+// -----
+
+tt.func @ptr_to_int_alignment(
+    %byte_ptr: !tt.ptr<i8> {tt.divisibility = 16 : i32},
+    %word_ptr: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %unknown: !tt.ptr<i8>,
+    %tensor_byte_ptrs: tensor<4x!tt.ptr<i8>> {tt.contiguity = 4 : i32, tt.divisibility = 16 : i32},
+    %tensor_word_ptrs: tensor<4x!tt.ptr<f32>> {tt.contiguity = 4 : i32, tt.divisibility = 16 : i32},
+    %less_aligned_ptrs: tensor<2x4x!tt.ptr<f32>> {tt.contiguity = dense<[1, 4]> : tensor<2xi32>, tt.divisibility = dense<2> : tensor<2xi32>, tt.constancy = dense<[2, 1]> : tensor<2xi32>}) {
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %byte_address = tt.ptr_to_int %byte_ptr : !tt.ptr<i8> -> i64
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %word_address = tt.ptr_to_int %word_ptr : !tt.ptr<f32> -> i64
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %unknown_address = tt.ptr_to_int %unknown : !tt.ptr<i8> -> i64
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %round_trip = tt.int_to_ptr %byte_address : i64 -> !tt.ptr<i8>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_byte_addresses = tt.ptr_to_int %tensor_byte_ptrs : tensor<4x!tt.ptr<i8>> -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_bool_ptrs = tt.bitcast %tensor_byte_ptrs : tensor<4x!tt.ptr<i8>> -> tensor<4x!tt.ptr<i1>>
+  // expected-remark @below {{contiguity = [4], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %tensor_bool_addresses = tt.ptr_to_int %tensor_bool_ptrs : tensor<4x!tt.ptr<i1>> -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [1], divisibility = [4], constancy = [1], constant_value = <none>}}
+  %tensor_word_addresses = tt.ptr_to_int %tensor_word_ptrs : tensor<4x!tt.ptr<f32>> -> tensor<4xi64>
+  // expected-remark @below {{contiguity = [1, 1], divisibility = [2, 2], constancy = [2, 1], constant_value = <none>}}
+  %less_aligned_addresses = tt.ptr_to_int %less_aligned_ptrs : tensor<2x4x!tt.ptr<f32>> -> tensor<2x4xi64>
   tt.return
 }
 

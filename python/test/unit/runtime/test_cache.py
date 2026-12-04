@@ -10,6 +10,7 @@ import shutil
 import pathlib
 import subprocess
 import sys
+import threading
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -19,8 +20,95 @@ import torch
 
 import triton
 import triton.language as tl
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
 from triton._internal_testing import is_hip
 from triton.runtime.cache import FileCacheManager, RemoteCacheManager
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_concurrent_file_cache_miss(fresh_triton_cache, monkeypatch, fail_first):
+
+    @triton.jit
+    def kernel(x):
+        tl.store(x, 1)
+
+    src = triton.compiler.ASTSource(kernel, {"x": "*i32"})
+    target = triton.runtime.driver.active.get_current_target()
+    get_group = FileCacheManager.get_group
+    make_ir = triton.compiler.ASTSource.make_ir
+    reads = itertools.count()
+    first_misses = threading.Barrier(2, timeout=30)
+    builds = []
+
+    def simultaneous_miss(manager, filename):
+        group = get_group(manager, filename)
+        if not group and filename == f"{src.name[:150]}.json" and next(reads) < 2:
+            first_misses.wait()
+        return group
+
+    def build(source, *args, **kwargs):
+        builds.append(source)
+        if fail_first and len(builds) == 1:
+            raise RuntimeError("test compile failed")
+        return make_ir(source, *args, **kwargs)
+
+    monkeypatch.setattr(FileCacheManager, "get_group", simultaneous_miss)
+    monkeypatch.setattr(triton.compiler.ASTSource, "make_ir", build)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(triton.compile, src, target=target) for _ in range(2)]
+        errors = [f.exception(timeout=60) for f in futures]
+    assert [str(error) for error in errors if error] == (["test compile failed"] if fail_first else [])
+    assert len(builds) == 1 + int(fail_first)
+    cached = triton.compile(src, target=target)
+    assert all(f.result().hash == cached.hash for f in futures if not f.exception())
+    assert len(builds) == 1 + int(fail_first)
+
+
+def test_independent_file_cache_compiles(fresh_triton_cache, monkeypatch):
+
+    @triton.jit
+    def kernel(x):
+        tl.store(x, 1)
+
+    src = triton.compiler.ASTSource(kernel, {"x": "*i32"})
+    target = triton.runtime.driver.active.get_current_target()
+    make_ir = triton.compiler.ASTSource.make_ir
+    builds = threading.Barrier(2, timeout=30)
+
+    def parallel_build(*args, **kwargs):
+        builds.wait()
+        return make_ir(*args, **kwargs)
+
+    monkeypatch.setattr(triton.compiler.ASTSource, "make_ir", parallel_build)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(triton.compile, src, target=target, options={"num_warps": w}) for w in (4, 8)]
+        assert len({f.result(timeout=60).hash for f in futures}) == 2
+
+
+def test_file_cache_nested_build_does_not_wait_for_another_builder(fresh_triton_cache):
+    manager = FileCacheManager("nested")
+    held = threading.Event()
+    release = threading.Event()
+
+    def other_builder():
+        with manager._lock_compile("other.json"):
+            held.set()
+            release.wait(timeout=10)
+
+    thread = threading.Thread(target=other_builder)
+    thread.start()
+    assert held.wait(timeout=10)
+    timer = threading.Timer(5, release.set)
+    timer.start()
+    try:
+        with manager._lock_compile("outer.json"):
+            with manager._lock_compile("other.json"):
+                assert not release.is_set(), "nested compilation waited for another builder"
+    finally:
+        release.set()
+        timer.cancel()
+        thread.join(timeout=10)
 
 
 @pytest.mark.parametrize("backend, options_type, arch", [
@@ -802,6 +890,11 @@ def _preload_function():
     return 17
 
 
+@gluon.jit
+def _preload_gluon_function():
+    return 17
+
+
 def _serialize_constants(constants):
     from triton.runtime.jit import serialize_specialization_data
     return serialize_specialization_data("reference_kernel", {}, constants, {}, SimpleNamespace(), "reference-key",
@@ -821,7 +914,9 @@ def _preload_constants(specialization_data, monkeypatch):
     return jit.JITFunction.preload(kernel, specialization_data)
 
 
-@pytest.mark.parametrize("constant", [int, _PreloadClass, _PreloadClass.Nested, _PreloadAggregate, _preload_function])
+@pytest.mark.parametrize(
+    "constant",
+    [int, _PreloadClass, _PreloadClass.Nested, _PreloadAggregate, _preload_function, _preload_gluon_function])
 def test_preload_reference_constants(constant, monkeypatch):
     specialization_data = _serialize_constants({(0, ): constant})
     constants = _preload_constants(specialization_data, monkeypatch)
@@ -915,6 +1010,35 @@ def test_preload_class_kernel(cls, device, fresh_triton_cache, fresh_knobs):
     assert preloaded.hash == compiled.hash
     output.zero_()
     assert kernel[(1, )](output, cls) is preloaded
+    assert output.item() == 17
+    assert len(specializations) == 4
+
+
+def test_preload_gluon_function_kernel(device, fresh_triton_cache, fresh_knobs):
+
+    @gluon.jit
+    def kernel(out, fn: gl.constexpr):
+        gl.store(out, fn())
+
+    specializations = []
+
+    def cache_hook(**kwargs):
+        specializations.append(kwargs["compile"]["specialization_data"])
+
+    fresh_knobs.runtime.jit_cache_hook = cache_hook
+    fresh_knobs.runtime.jit_post_compile_hook = cache_hook
+    output = torch.empty((), device=device, dtype=torch.int32)
+    compiled = kernel[(1, )](output, _preload_gluon_function)
+    assert output.item() == 17
+    assert len(specializations) == 2
+    assert specializations[0] == specializations[1]
+
+    shutil.rmtree(fresh_triton_cache)
+    kernel.device_caches.clear()
+    preloaded = kernel.preload(specializations[0])
+    assert preloaded.hash == compiled.hash
+    output.zero_()
+    assert kernel[(1, )](output, _preload_gluon_function) is preloaded
     assert output.item() == 17
     assert len(specializations) == 4
 
@@ -1071,7 +1195,7 @@ def test_hooks(device, fresh_triton_cache) -> None:
 
 @pytest.mark.skipif(reason="within_2g is a HIP specific optimization", condition=not is_hip())
 def test_within_2gb(device, fresh_triton_cache) -> None:
-    default_buffer_ops = os.environ.get("AMDGCN_USE_BUFFER_OPS", "0")
+    default_buffer_ops = os.environ.get("AMDGCN_USE_BUFFER_OPS")
     try:
         use_buffer_ops_opts = ["1", "0"]
         # The ranges should only be available when buffer ops are enabled
@@ -1079,6 +1203,7 @@ def test_within_2gb(device, fresh_triton_cache) -> None:
         for use_buffer_ops, pointer_range in zip(use_buffer_ops_opts, pointer_ranges):
             # Set AMDGCN_USE_BUFFER_OPS
             os.environ["AMDGCN_USE_BUFFER_OPS"] = use_buffer_ops
+            triton.knobs.refresh_knobs()
 
             @triton.jit
             def kernel_add(a):
@@ -1104,7 +1229,11 @@ def test_within_2gb(device, fresh_triton_cache) -> None:
             kernel_add[(1, 0)](torch.empty(2**31 - 1, dtype=torch.int8, device=device))
             assert pointer_range_32 == pointer_range
     finally:
-        os.environ["AMDGCN_USE_BUFFER_OPS"] = default_buffer_ops
+        if default_buffer_ops is None:
+            os.environ.pop("AMDGCN_USE_BUFFER_OPS", None)
+        else:
+            os.environ["AMDGCN_USE_BUFFER_OPS"] = default_buffer_ops
+        triton.knobs.refresh_knobs()
 
 
 def test_function_arguments(device):

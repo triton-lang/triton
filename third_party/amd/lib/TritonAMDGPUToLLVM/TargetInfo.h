@@ -6,8 +6,13 @@
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include <optional>
 
+namespace mlir {
+class DialectRegistry;
+} // namespace mlir
+
 namespace mlir::triton::AMD {
 void registerTargetInfo();
+void registerROCDLDialect(DialectRegistry &registry);
 
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
@@ -22,7 +27,9 @@ public:
 
   bool isCuMode() const { return cuMode; }
 
-  llvm::AMDGPU::GPUKind getGPUKind() const;
+  llvm::AMDGPU::GPUKind getGPUKind() const {
+    return targetFeatures.getGPUKind();
+  }
 
   int getWarpSize() const { return targetFeatures.getWarpSize(); }
 
@@ -30,7 +37,9 @@ public:
     return targetFeatures.getSharedMemorySize();
   }
 
-  int getSharedMemoryBanks() const override;
+  int getSharedMemoryBanks() const override {
+    return targetFeatures.getSharedMemoryBanks();
+  }
 
   size_t getSharedMemoryPartitionSize() const override {
     return targetFeatures.getSharedMemoryPartitionSize();
@@ -64,6 +73,8 @@ public:
 
   void barrier(Location loc, RewriterBase &rewriter,
                triton::gpu::AddrSpace targets) const override;
+  void releaseBeforeAtomicBarrier(Location loc, RewriterBase &rewriter,
+                                  MemSyncScope scope) const override;
   void clusterBarrier(Location loc, RewriterBase &rewriter,
                       Operation *sourceOp) const override;
 
@@ -85,8 +96,10 @@ public:
 
   Value shuffleXor(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
-  Value shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                  int i) const override;
+  std::pair<Value, Value> shuffleUp(RewriterBase &rewriter, Location loc,
+                                    Value val, int delta) const override;
+  std::pair<Value, Value> shuffleDown(RewriterBase &rewriter, Location loc,
+                                      Value val, int delta) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
@@ -188,6 +201,9 @@ public:
   //   - CDNA4, CDNA5: all float types supported (CDNA5 adds PK_ADD_BF16)
   bool supportsBufferAtomicFadd(mlir::Type elementType) const {
     return targetFeatures.supportsBufferAtomicFadd(elementType);
+  }
+  bool supportsBufferAtomicFMinMax(mlir::Type elementType) const {
+    return targetFeatures.supportsBufferAtomicFMinMax(elementType);
   }
   // Returns the cache policy (cpol) immediate for buffer atomic instructions.
   // When hasUsers is true, sets SC0/TH_ATOMIC_RETURN to return pre-op value.

@@ -1,4 +1,5 @@
 #include "TritonAMDGPUTransforms/Passes.h"
+#include "Utility.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -26,6 +27,36 @@ namespace mlir {
 #define GEN_PASS_DEF_TRITONAMDGPUWARPPIPELINE
 #include "TritonAMDGPUTransforms/Passes.h.inc"
 
+static constexpr StringLiteral kBorderAttr = "triton.warp_pipeline.border";
+static constexpr StringLiteral kPriorityAttr = "triton.warp_pipeline.priority";
+static constexpr StringLiteral kScheduleHintAttr =
+    "triton.warp_pipeline.schedule_hint";
+static constexpr StringLiteral kDelayAttr = "triton.warp_pipeline.delay";
+
+LogicalResult triton::amdgpu::createSchedBarrier(OpBuilder &builder,
+                                                 Location loc, uint32_t mask) {
+  auto schedMask = ROCDL::symbolizeSchedGroupMask(mask);
+  if (!schedMask)
+    return failure();
+  ROCDL::SchedBarrier::create(builder, loc, *schedMask);
+  return success();
+}
+
+void triton::amdgpu::createWarpPipelineBorder(OpBuilder &builder, Location loc,
+                                              StringRef marker, int priority,
+                                              StringRef scheduleHint,
+                                              int delay) {
+  auto border =
+      ROCDL::SchedBarrier::create(builder, loc, ROCDL::SchedGroupMask::none);
+  border->setAttr(kBorderAttr, builder.getStringAttr(marker));
+  if (priority > -1)
+    border->setAttr(kPriorityAttr, builder.getI32IntegerAttr(priority));
+  if (!scheduleHint.empty())
+    border->setAttr(kScheduleHintAttr, builder.getStringAttr(scheduleHint));
+  if (delay > 0)
+    border->setAttr(kDelayAttr, builder.getI32IntegerAttr(delay));
+}
+
 // Ops that may appear between pipeline stages but never inside one.  Pre-
 // existing memory-fence/wait ops at cluster boundaries are tolerated so that
 // prefetch patterns continue to work; encountering one mid-cluster is treated
@@ -36,9 +67,7 @@ static bool canSitBetweenStages(Operation *op) {
 }
 
 // True if `op` carries the cluster-end marker emitted by the frontend.
-static bool isPipelineBorder(Operation *op) {
-  return op->hasAttr("triton.warp_pipeline.border");
-}
+static bool isPipelineBorder(Operation *op) { return op->hasAttr(kBorderAttr); }
 
 // True if `op` is a structured loop (scf.for / scf.while).  Pipeline clusters
 // are straight-line scheduling units, so loops remain boundaries instead of
@@ -54,16 +83,28 @@ static bool isLoopOp(Operation *op) {
 //                  built; an error has been emitted at the offending op.
 enum class PipelineResult { NotApplicable, Created, Malformed };
 
-// Read (cluster-name, priority) from a border marker op.  Priority defaults
-// to -1 when the marker doesn't carry the optional priority attribute.
-static std::pair<StringAttr, int> readBorderMarker(Operation *op) {
-  StringAttr clusterStr =
-      op->getAttrOfType<StringAttr>("triton.warp_pipeline.border");
+// What a border marker says about the stage it closes.
+struct BorderMarker {
+  StringAttr name;
+  // Warp priority of the stage; -1 when the marker carries none.
   int priority = -1;
-  if (auto intAttr =
-          op->getAttrOfType<IntegerAttr>("triton.warp_pipeline.priority"))
-    priority = intAttr.getInt();
-  return {clusterStr, priority};
+  // Scheduling request for the stage (warp_pipeline_stage's schedule_hint),
+  // null when there is none; ConvertWarpPipeline validates and lowers it.
+  StringAttr scheduleHint;
+  // Idle cycles to insert at the head of the stage (warp_pipeline_stage's
+  // delay); 0 when there are none.
+  int delay = 0;
+};
+
+static BorderMarker readBorderMarker(Operation *op) {
+  BorderMarker marker;
+  marker.name = op->getAttrOfType<StringAttr>(kBorderAttr);
+  if (auto intAttr = op->getAttrOfType<IntegerAttr>(kPriorityAttr))
+    marker.priority = intAttr.getInt();
+  marker.scheduleHint = op->getAttrOfType<StringAttr>(kScheduleHintAttr);
+  if (auto intAttr = op->getAttrOfType<IntegerAttr>(kDelayAttr))
+    marker.delay = intAttr.getInt();
+  return marker;
 }
 
 // If `cluster` is empty, materialize a dummy SchedBarrier so the cluster is
@@ -84,7 +125,7 @@ static void addDummyOpIfEmptyCluster(OpBuilder &b, Location loc,
 // Create a scf.execute_region op representing a pipeline cluster.
 static void createClusterOp(OpBuilder &b, Location loc,
                             SmallVector<Operation *> &ops,
-                            std::pair<StringAttr, int> marker) {
+                            const BorderMarker &marker) {
   assert(!ops.empty() && "empty stage");
 
   // Insert the execute_region before the first op in the cluster.
@@ -153,11 +194,14 @@ static void createClusterOp(OpBuilder &b, Location loc,
 
   // Keep the region structured for later conversion.
   exec.setNoInline(true);
-  exec->setAttr("triton.warp_pipeline.stage", marker.first);
-  if (marker.second > -1) {
-    exec->setAttr("triton.warp_pipeline.priority",
-                  b.getI32IntegerAttr(marker.second));
+  exec->setAttr("triton.warp_pipeline.stage", marker.name);
+  if (marker.priority > -1) {
+    exec->setAttr(kPriorityAttr, b.getI32IntegerAttr(marker.priority));
   }
+  if (marker.scheduleHint)
+    exec->setAttr(kScheduleHintAttr, marker.scheduleHint);
+  if (marker.delay > 0)
+    exec->setAttr(kDelayAttr, b.getI32IntegerAttr(marker.delay));
 
   LLVM_DEBUG(llvm::dbgs() << "[warp-pipeline] created stage with " << ops.size()
                           << " ops and " << yieldedTypes.size() << " yields\n");
@@ -219,7 +263,7 @@ static PipelineResult createPipeline(OpBuilder &b, Location loc,
     return PipelineResult::NotApplicable;
 
   SmallVector<Operation *> cluster;
-  SmallVector<std::pair<StringAttr, int>> clusterMarkers;
+  SmallVector<BorderMarker> clusterMarkers;
   SmallVector<SmallVector<Operation *>> clusters;
   auto ctx = forOp.getContext();
 
@@ -263,7 +307,7 @@ static PipelineResult createPipeline(OpBuilder &b, Location loc,
   if (!cluster.empty()) { // Create the last cluster if needed.
     clusters.push_back(std::move(cluster));
     auto clusterStr = StringAttr::get(ctx, "last_cluster");
-    clusterMarkers.push_back({clusterStr, -1});
+    clusterMarkers.push_back({clusterStr});
   }
 
   // We only reach here when at least one border existed; a single cluster
@@ -339,7 +383,7 @@ static PipelineResult createFlatPipeline(OpBuilder &b, Block &block) {
   //    border.  Mirrors createPipeline's main loop, but bounded by lastBorder
   //    instead of scf.yield.
   SmallVector<Operation *> cluster;
-  SmallVector<std::pair<StringAttr, int>> clusterMarkers;
+  SmallVector<BorderMarker> clusterMarkers;
   SmallVector<SmallVector<Operation *>> clusters;
 
   for (auto it = Block::iterator(regionStart); it != block.end();) {

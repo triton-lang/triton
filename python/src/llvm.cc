@@ -2,18 +2,12 @@
 #include "mlir/IR/BuiltinOps.h" // mlir::ModuleOp
 #include "mlir/Target/LLVMIR/LLVMTranslationInterface.h"
 #include "mlir/Target/LLVMIR/ModuleTranslation.h"
-#include "third_party/amd/lib/Target/MIRDAG/DAGBuilder.h"
 #include "triton/Tools/LLVMOptions.h"
 #include "triton/Tools/Sys/GetEnv.h"
 #include "triton/Version.h"
-#include "llvm/ADT/ScopeExit.h"
-#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Analysis/ScopedNoAliasAA.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
-#include "llvm/CodeGen/MIRParser/MIRParser.h"
-#include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SchedulerRegistry.h"
 #include "llvm/CodeGen/SelectionDAGISel.h"
@@ -79,53 +73,6 @@ void enableFPContraction(llvm::Module &module) {
           instruction.getOpcode() == llvm::Instruction::FSub ||
           instruction.getOpcode() == llvm::Instruction::FMul)
         instruction.setHasAllowContract(true);
-}
-
-// The independently pinned AMD code generator predates disjoint alias scopes.
-// Keep explicit alias/noalias relationships, but drop the additional disjoint
-// guarantee when serializing for that backend. Do this after optimization so
-// Triton's LLVM always sees its own metadata format.
-void downgradeAliasScopeDomains(llvm::Module &module) {
-  SmallPtrSet<MDNode *, 16> seen;
-  SmallVector<TrackingMDNodeRef> scopes;
-  auto collect = [&](MDNode *list) {
-    if (list)
-      for (const MDOperand &operand : list->operands()) {
-        auto *scope = cast<MDNode>(operand);
-        if (seen.insert(scope).second)
-          scopes.emplace_back(scope);
-      }
-  };
-  for (Function &function : module)
-    for (Instruction &instruction : instructions(function)) {
-      collect(instruction.getMetadata(LLVMContext::MD_alias_scope));
-      collect(instruction.getMetadata(LLVMContext::MD_noalias));
-      if (auto *decl = dyn_cast<NoAliasScopeDeclInst>(&instruction))
-        collect(decl->getScopeList());
-    }
-
-  DenseMap<MDNode *, MDNode *> domains;
-  for (const TrackingMDNodeRef &scope : scopes) {
-    auto *domain = cast<MDNode>(scope->getOperand(1));
-    if (domains.contains(domain))
-      continue;
-    SmallVector<Metadata *> operands{domain->getOperand(0)};
-    if (domain->getNumOperands() == 3)
-      operands.push_back(domain->getOperand(2));
-    bool selfReference = operands[0] == domain;
-    if (selfReference)
-      operands[0] = nullptr;
-    // Do not merge domains that only differ in the removed flag.
-    MDNode *replacement = MDNode::getDistinct(module.getContext(), operands);
-    if (selfReference)
-      replacement->replaceOperandWith(0, replacement);
-    domains[domain] = replacement;
-  }
-  SmallVector<MDNode *> replacements;
-  for (const TrackingMDNodeRef &scope : scopes)
-    replacements.push_back(domains.lookup(cast<MDNode>(scope->getOperand(1))));
-  for (auto [scope, replacement] : llvm::zip(scopes, replacements))
-    scope->replaceOperandWith(1, replacement);
 }
 
 struct ExpandMaskedDivRemPass : RequiredPassInfoMixin<ExpandMaskedDivRemPass> {
@@ -380,88 +327,6 @@ void lowerNVPTXFCopySign(llvm::Module &module) {
 }
 
 std::string
-translateLLVMIRToMIR(llvm::Module &module, const std::string &triple,
-                     const std::string &proc, const std::string &features,
-                     const std::vector<std::string> &flags,
-                     bool enable_fp_fusion, const std::string &dumpFileId) {
-  using namespace mlir;
-
-  // Check if we should dump MIR
-  std::string dumpMirBase = triton::tools::getStrEnv("TRITON_DUMP_MIR");
-  bool dumpMir = !dumpMirBase.empty();
-  if (!dumpMir) {
-    return "";
-  }
-
-  llvm::StripDebugInfo(module);
-
-  LLVMOptionSettings options;
-  options.enable(flags);
-  options.enableFlagsFromDisableLLVMOptEnv();
-  options.enablePrintAfterAllIfRequested();
-  // Stop right after the scheduling-DAG pass, which substitutes itself for the
-  // machine scheduler (see armLivePipelineDAGEmission). This truncates the
-  // pipeline at exactly the same point -stop-before=machine-scheduler did, so
-  // the MIR dumped below is unchanged.
-  options.set("stop-after", llvm::mir_dag::livePipelineDAGPassName());
-  ScopedLLVMOptions optionScope(options.settings);
-
-  // inline everything
-  for (llvm::Function &f : module.functions())
-    if (!f.hasFnAttribute(llvm::Attribute::NoInline))
-      f.addFnAttr(llvm::Attribute::AlwaysInline);
-  // verify and store llvm
-  llvm::legacy::PassManager pm;
-  pm.add(llvm::createAlwaysInlinerLegacyPass());
-  pm.add(llvm::createVerifierPass());
-
-  pm.run(module);
-
-  // create machine
-  module.setTargetTriple(Triple(triple));
-  auto machine = createTargetMachine(&module, proc, enable_fp_fusion, features);
-  // set data layout
-  module.setDataLayout(machine->createDataLayout());
-
-  // Emit machine code (MIR text, since the pipeline stops before regalloc) and,
-  // in the same run, the scheduling DAG built on the live MachineFunction. The
-  // DAG pass takes the machine scheduler's slot, so it sees exactly the MF
-  // whose MIR is printed here -- (bb, position) maps 1:1 onto the dumped body
-  // lines, and `bb` is the number the MIR printer puts in the `bb.N` labels.
-  std::string result;
-  std::string dagText;
-  {
-    llvm::mir_dag::armLivePipelineDAGEmission(&dagText);
-    llvm::scope_exit disarm(
-        [] { llvm::mir_dag::disarmLivePipelineDAGEmission(); });
-    llvm::raw_string_ostream stream(result);
-    llvm::buffer_ostream pstream(stream);
-    llvm::legacy::PassManager pass;
-    machine->addPassesToEmitFile(pass, pstream, nullptr,
-                                 llvm::CodeGenFileType::AssemblyFile);
-    pass.run(module);
-  }
-
-  std::string dumpFilename = dumpMirBase + "/" + dumpFileId + ".txt";
-  {
-    std::error_code EC;
-    llvm::raw_fd_ostream outFile(dumpFilename, EC, llvm::sys::fs::OF_None);
-    if (EC) {
-      llvm::errs() << "Error opening file " << dumpFilename << ": "
-                   << EC.message() << "\n";
-    } else {
-      outFile << result;
-      outFile << "---";
-      outFile << "\n========== SCHEDULING DAG ==========\n";
-      outFile << dagText;
-    }
-    llvm::errs() << "MIR dumped to: " << dumpFilename << "\n";
-  }
-
-  return result;
-}
-
-std::string
 translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
                      const std::string &proc, const std::string &features,
                      const std::vector<std::string> &flags,
@@ -547,97 +412,6 @@ translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
   return result;
 }
 
-std::string
-translateMIRToASM(const std::string &mirPath, const std::string &triple,
-                  const std::string &proc, const std::string &features,
-                  const std::vector<std::string> &flags, bool enable_fp_fusion,
-                  bool isObject, bool enableMISched) {
-  using namespace mlir;
-
-  // We need to start before machine-scheduler and disable it instead of simply
-  // start after it because machine-scheduler is used as anchor point to insert
-  // some passes. Starting after machine-scheduler would also not insert these
-  // passes to the pipeline.
-  LLVMOptionSettings options;
-  options.set("start-before", "machine-scheduler");
-  options.setFlag("enable-misched", enableMISched);
-  options.setFlag("enable-post-misched", enableMISched);
-  options.enablePrintAfterAllIfRequested();
-  options.enable(flags);
-  ScopedLLVMOptions optionScope(options.settings);
-
-  // Parse MIR into LLVM Module
-  llvm::LLVMContext context;
-  llvm::SMDiagnostic error;
-
-  // Load MIR file into memory
-  llvm::ErrorOr<std::unique_ptr<llvm::MemoryBuffer>> buffer =
-      llvm::MemoryBuffer::getFile(mirPath);
-
-  if (!buffer) {
-    llvm::report_fatal_error(llvm::Twine("failed to open MIR file: ") +
-                             mirPath + " " + buffer.getError().message());
-  }
-
-  std::unique_ptr<llvm::MIRParser> mirParser =
-      llvm::createMIRParser(std::move(buffer.get()), context);
-
-  if (!mirParser) {
-    llvm::report_fatal_error("failed to create MIR parser");
-  }
-
-  std::unique_ptr<llvm::Module> module = mirParser->parseIRModule();
-  if (!module) {
-    llvm::report_fatal_error("failed to parse MIR IR module");
-  }
-
-  // Setup target machine
-  module->setTargetTriple(Triple(triple));
-  auto machine =
-      createTargetMachine(module.get(), proc, enable_fp_fusion, features);
-  module->setDataLayout(machine->createDataLayout());
-
-  // Create PassManager
-  llvm::legacy::PassManager pass;
-
-  // IMPORTANT: Add ScopedNoAliasAAWrapperPass to ensure alias analysis
-  // understands !alias.scope and !noalias metadata during machine scheduling.
-  //
-  // When loading MIR directly (swap path), we skip the normal IR optimization
-  // passes that would register ScopedNoAliasAA. Without this, the machine
-  // scheduler cannot prove that async buffer loads (BUFFER_LOAD_DWORDX4_LDS)
-  // don't alias with LDS reads (DS_READ), resulting in unnecessary memory
-  // dependencies and ~30% performance regression.
-  pass.add(llvm::createScopedNoAliasAAWrapperPass());
-
-  // Emit code from MIR
-  std::string result;
-  {
-    llvm::raw_string_ostream stream(result);
-    llvm::buffer_ostream pstream(stream);
-
-    auto fileType = isObject ? llvm::CodeGenFileType::ObjectFile
-                             : llvm::CodeGenFileType::AssemblyFile;
-
-    // Create MachineModuleInfoWrapperPass FIRST
-    llvm::MachineModuleInfoWrapperPass *MMIWP =
-        new llvm::MachineModuleInfoWrapperPass(machine.get());
-
-    // This will run the remaining machine passes and emit assembly/object
-    machine->addPassesToEmitFile(pass, pstream, nullptr, fileType,
-                                 /*NoVerify*/ false, MMIWP);
-
-    // Now parse machine functions
-    if (mirParser->parseMachineFunctions(*module, MMIWP->getMMI())) {
-      llvm::report_fatal_error("Failed to parse machine functions from MIR");
-    }
-
-    pass.run(*module);
-  }
-
-  return result;
-}
-
 using ret = py::rv_policy;
 
 } // namespace
@@ -712,6 +486,16 @@ void init_triton_llvm(py::module_ &m) {
               fn->addFnAttr(name, val);
           },
           py::arg("name"), py::arg("val") = "")
+      .def(
+          "get_fn_attr",
+          [](llvm::Function *fn,
+             const std::string &name) -> std::optional<std::string> {
+            auto attr = fn->getFnAttribute(name);
+            if (!attr.isValid())
+              return std::nullopt;
+            return attr.getValueAsString().str();
+          },
+          py::arg("name"))
       .def("remove_fn_attr", [](llvm::Function *fn,
                                 std::string &name) { fn->removeFnAttr(name); })
       .def("add_fn_asan_attr",
@@ -766,8 +550,7 @@ void init_triton_llvm(py::module_ &m) {
 
   m.def(
       "to_bitcode",
-      [](const std::string &llvmIR, bool enable_fp_fusion,
-         bool legacy_alias_scopes) {
+      [](const std::string &llvmIR, bool enable_fp_fusion) {
         std::string bitcode;
         {
           py::gil_scoped_release release;
@@ -783,15 +566,12 @@ void init_triton_llvm(py::module_ &m) {
                 " at line " + std::to_string(error.getLineNo()));
           if (enable_fp_fusion)
             enableFPContraction(*module);
-          if (legacy_alias_scopes)
-            downgradeAliasScopeDomains(*module);
           llvm::raw_string_ostream stream(bitcode);
           llvm::WriteBitcodeToFile(*module, stream);
         }
         return py::bytes(bitcode.data(), bitcode.size());
       },
-      py::arg("llvm_ir"), py::arg("enable_fp_fusion") = false,
-      py::arg("legacy_alias_scopes") = false);
+      py::arg("llvm_ir"), py::arg("enable_fp_fusion") = false);
 
   // Add Triton and LLVM versions to the module.
   m.def("add_version_info", [](llvm::Module *mod) {
@@ -845,7 +625,8 @@ void init_triton_llvm(py::module_ &m) {
          std::string arch, std::string features, std::vector<std::string> flags,
          bool enable_fp_fusion, bool disable_slp_vectorizer,
          bool disable_vector_combine, bool expand_masked_div_rem,
-         unsigned nvptx_compute_capability, bool enable_nvptx_tti) {
+         unsigned nvptx_compute_capability, bool enable_nvptx_tti,
+         bool merge_nvptx_assert_blocks) {
         if (mlir::triton::tools::getBoolEnv("DISABLE_LLVM_OPT"))
           return;
         // Declare the same flags as codegen even though IR optimization does
@@ -960,6 +741,9 @@ void init_triton_llvm(py::module_ &m) {
         mpm.addPass(pb.buildPerModuleDefaultPipeline(opt));
         if (expand_masked_div_rem)
           mpm.addPass(ExpandMaskedDivRemPass());
+        if (merge_nvptx_assert_blocks)
+          mpm.addPass(
+              createModuleToFunctionPassAdaptor(MergeNVPTXAssertBlocksPass()));
         mpm.run(*mod, mam);
       },
       // Mandatory parameters
@@ -974,6 +758,7 @@ void init_triton_llvm(py::module_ &m) {
       py::arg("expand_masked_div_rem") = false,
       py::arg("nvptx_compute_capability") = 0,
       py::arg("enable_nvptx_tti") = false,
+      py::arg("merge_nvptx_assert_blocks") = false,
       py::call_guard<py::gil_scoped_release>());
 
   m.def(
@@ -1017,53 +802,6 @@ void init_triton_llvm(py::module_ &m) {
       py::arg("sched4reg") = false, py::arg("enable_fpsan") = false,
       py::arg("disable_lsr") = false, py::arg("abi") = "");
 
-  m.def("translate_to_mir",
-        [](std::string llvmIR, std::string triple, std::string proc,
-           std::string features, std::vector<std::string> flags,
-           bool enable_fp_fusion, std::string dumpFileId) -> py::object {
-          std::string obj;
-          {
-            // when allow_threads goes out of scope, gil will be released
-            py::gil_scoped_release allow_threads;
-            // create LLVM module from C++
-            llvm::LLVMContext context;
-            std::unique_ptr<llvm::MemoryBuffer> buffer =
-                llvm::MemoryBuffer::getMemBuffer(llvmIR.c_str());
-            llvm::SMDiagnostic error;
-            std::unique_ptr<llvm::Module> module =
-                llvm::parseIR(buffer->getMemBufferRef(), error, context);
-            if (!module) {
-              llvm::report_fatal_error(
-                  "failed to parse IR: " + error.getMessage() +
-                  "lineno: " + std::to_string(error.getLineNo()));
-            }
-            obj = translateLLVMIRToMIR(*module, triple, proc, features, flags,
-                                       enable_fp_fusion, dumpFileId);
-          }
-          return py::str(obj.c_str(), obj.size());
-        });
-
-  m.def(
-      "translate_mir_to_asm",
-      [](std::string mirPath, std::string triple, std::string proc,
-         std::string features, std::vector<std::string> flags,
-         bool enable_fp_fusion, bool isObject,
-         bool enableMISched) -> py::object {
-        std::string result;
-        {
-          py::gil_scoped_release allow_threads;
-          result = translateMIRToASM(mirPath, triple, proc, features, flags,
-                                     enable_fp_fusion, isObject, enableMISched);
-        }
-        if (isObject)
-          return py::object(py::bytes(result.c_str(), result.size()));
-        else
-          return py::object(py::str(result.c_str(), result.size()));
-      },
-      py::arg("mirPath"), py::arg("triple"), py::arg("proc"),
-      py::arg("features"), py::arg("flags"), py::arg("enable_fp_fusion"),
-      py::arg("isObject"), py::arg("enableMISched") = false);
-
   m.def("init_targets", []() {
     static std::once_flag init_flag;
     std::call_once(init_flag, []() {
@@ -1091,44 +829,72 @@ void init_triton_llvm(py::module_ &m) {
     llvm::parallel::strategy = llvm::hardware_concurrency(1);
   });
 
-  m.def("link_extern_libs", [](llvm::Module *dstMod,
-                               const std::vector<std::string> &paths) {
-    if (paths.empty())
-      return;
+  m.def(
+      "link_extern_libs",
+      [](llvm::Module *dstMod, const std::vector<std::string> &paths,
+         const std::string &targetCPU, const std::string &targetFeatures) {
+        if (paths.empty())
+          return;
 
-    LLVMContext &ctx = dstMod->getContext();
-    llvm::Linker linker(*dstMod);
-    for (const std::string &path : paths) {
-      llvm::SMDiagnostic err;
-      std::unique_ptr<llvm::Module> libMod = llvm::parseIRFile(path, err, ctx);
-      if (!libMod) {
-        std::string message = "Failed to parse library at " + path;
-        throw std::invalid_argument(message);
-      }
-      libMod->setTargetTriple(Triple(dstMod->getTargetTriple()));
-      libMod->setDataLayout(dstMod->getDataLayout());
+        LLVMContext &ctx = dstMod->getContext();
+        llvm::Linker linker(*dstMod);
+        for (const std::string &path : paths) {
+          llvm::SMDiagnostic err;
+          std::unique_ptr<llvm::Module> libMod =
+              llvm::parseIRFile(path, err, ctx);
+          if (!libMod) {
+            std::string message = "Failed to parse library at " + path;
+            throw std::invalid_argument(message);
+          }
+          libMod->setTargetTriple(Triple(dstMod->getTargetTriple()));
+          libMod->setDataLayout(dstMod->getDataLayout());
 
-      std::unordered_set<std::string> externalFns;
-      for (llvm::Function &fn : libMod->functions()) {
-        if (!fn.isDeclaration())
-          externalFns.insert(fn.getName().str());
-      }
+          for (llvm::Function &fn : libMod->functions()) {
+            if (fn.isIntrinsic())
+              continue;
+            if (!targetCPU.empty())
+              fn.addFnAttr("target-cpu", targetCPU);
+            if (targetFeatures.empty())
+              continue;
 
-      if (linker.linkInModule(std::move(libMod),
-                              llvm::Linker::Flags::LinkOnlyNeeded)) {
-        std::string message = "Failed to link library at " + path;
-        throw std::invalid_argument(message);
-      }
+            // LLVM applies features in order, including their dependencies.
+            // Append library settings last so they override destination
+            // defaults.
+            std::string merged = targetFeatures;
+            auto libraryFeatures = fn.getFnAttribute("target-features");
+            if (libraryFeatures.isValid() &&
+                !libraryFeatures.getValueAsString().empty()) {
+              merged += ',';
+              merged += libraryFeatures.getValueAsString().str();
+            }
+            fn.addFnAttr("target-features", merged);
+          }
 
-      // Mark linked-in functions as internal because backends use external
-      // linkage as a signifier of kernel functions.
-      for (llvm::Function &fn : dstMod->functions()) {
-        if (externalFns.contains(fn.getName().str())) {
-          fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+          std::unordered_set<std::string> externalFns;
+          for (llvm::Function &fn : libMod->functions()) {
+            if (!fn.isDeclaration())
+              externalFns.insert(fn.getName().str());
+          }
+
+          if (linker.linkInModule(std::move(libMod),
+                                  llvm::Linker::Flags::LinkOnlyNeeded)) {
+            std::string message = "Failed to link library at " + path;
+            throw std::invalid_argument(message);
+          }
+
+          // Mark linked-in functions as internal because backends use external
+          // linkage as a signifier of kernel functions.
+          for (llvm::Function &fn : dstMod->functions()) {
+            if (externalFns.contains(fn.getName().str())) {
+              fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+            }
+          }
         }
-      }
-    }
-  });
+      },
+      py::arg("module"), py::arg("paths"), py::kw_only(),
+      py::arg("target_cpu") = "", py::arg("target_features") = "",
+      "Link external libraries, optionally preparing generic library functions "
+      "with target settings. Explicit library features take precedence.");
 }
 
 static void triton_stacktrace_signal_handler(void *) {

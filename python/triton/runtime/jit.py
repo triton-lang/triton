@@ -385,7 +385,7 @@ def serialize_specialization_data(name, signature, constants, attrs, options, ke
             return str(value)
         if value.__class__.__name__ == "constexpr":
             return {"constexpr": value.value}
-        if value.__class__.__name__ == "JITFunction":
+        if isinstance(value, JITFunction):
             return {"jit_function": f"{value.module}:{value.fn.__qualname__}"}
         if isinstance(value, type):
             return {"class": f"{value.__module__}:{value.__qualname__}"}
@@ -717,7 +717,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         binder = create_function_from_signature(self.signature, self.params, backend)
         return {}, {}, target, backend, binder
 
-    def _pack_args(self, backend, kwargs, bound_args, specialization, options):
+    def _pack_args(self, backend, kwargs, bound_args, specialization):
         # options
         options = backend.parse_options(kwargs)
         # signature
@@ -732,8 +732,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
             if k not in options.__dict__ and k not in sigkeys:
                 raise KeyError("Keyword argument %s was specified but unrecognised" % k)
         # constexprs
-        constexprs = find_paths_if(sigvals, lambda _, val: val == "constexpr")
-        constexprs = {path: get_iterable_path(list(bound_args.values()), path) for path in constexprs}
+        constexpr_paths = find_paths_if(sigvals, lambda _, val: val == "constexpr")
+        bound_values = tuple(bound_args.values()) if constexpr_paths else ()
+        constexprs = {path: get_iterable_path(bound_values, path) for path in constexpr_paths}
         # attributes
         attrvals = ['' if x[0] == 'constexpr' else x[1] for x in specialization]
         attrs = find_paths_if(attrvals, lambda _, x: isinstance(x, str))
@@ -770,8 +771,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
 
         # Kernel is not cached; we have to compile.
         if kernel is None:
-            options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization,
-                                                                    options)
+            options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization)
 
             kernel = self._do_compile(key, signature, device, constexprs, options, attrs, warmup)
             if kernel is None:
@@ -1005,6 +1005,11 @@ def jit(
     :note: When a jit'd function is called, arguments are
         implicitly converted to pointers if they have a :code:`.data_ptr()` method
         and a `.dtype` attribute.
+
+    :note: Namedtuple argument classes can set ``__triton_do_not_specialize__``
+        to a tuple of field names. These fields and their nested tuple elements
+        skip value and alignment specialization. Explicit ``constexpr`` values
+        still specialize.
 
     :note: This function will be compiled and run on the GPU. It will only have access to:
 
