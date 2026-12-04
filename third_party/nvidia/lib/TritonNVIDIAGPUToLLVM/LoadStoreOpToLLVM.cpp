@@ -1222,7 +1222,7 @@ struct AsyncCopyGlobalToLocalOpConversion
                        "cp.async does not support non-trivial block dimension");
     }
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, dstTy);
-    auto maskSpanAffineOffset = SharedMemoryObject::getMaskSpanOffsets(dstTy);
+    auto maskSpanAffineOffset = ttg::getSharedSubviewMasks(dstTy).offset;
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
     lowerLdSt(loc, ctx, cvt, vals, resElemTy, smemObj.getBase(),
               /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
@@ -1468,7 +1468,7 @@ struct AsyncTMACopyGlobalToLocalOpConversion
         typeConverter->convertType(barrierTy.getElementType()), rewriter);
     auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getResult(), llvmElemTy, rewriter);
-    uint64_t affineBlockMask = ttng::getTMASubviewCTAMask(dstTy);
+    uint64_t affineBlockMask = ttg::getSharedSubviewMasks(dstTy).block;
 
     auto voidTy = void_ty(op->getContext());
     auto id = getThreadId(rewriter, loc);
@@ -1818,7 +1818,7 @@ static void iterateGatherScatterIndices(
   Type llvmElemTy = typeConverter.convertType(smemType.getElementType());
   auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, smemObjValue,
                                                        llvmElemTy, rewriter);
-  bool crossCTA = ttng::getTMASubviewCTAMask(smemType);
+  bool crossCTA = ttg::getSharedSubviewMasks(smemType).block;
 
   Value warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
   Value blockId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
@@ -1916,7 +1916,7 @@ LogicalResult AsyncTMAGatherOpConversion::matchAndRewrite(
     barrierPtr =
         LLVM::NVIDIA::getLeaderAddress(loc, rewriter, barrierPtr, barrierTy);
   }
-  bool crossCTA = ttng::getTMASubviewCTAMask(op.getResult().getType());
+  bool crossCTA = ttg::getSharedSubviewMasks(op.getResult().getType()).block;
 
   std::string ctaGroup;
   if (getModuleTwoCTAs(op)) {
