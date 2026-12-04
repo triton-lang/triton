@@ -5,13 +5,13 @@ import math
 
 from triton import knobs
 from triton.language.core import constexpr_type
-from triton.language.extra.cuda.utils import dp4a_s32, prmt
+from triton.language.extra.cuda.utils import dp4a_s32
 from triton.experimental.gluon.language import _core as ttgl
 from triton.experimental.gluon.language._layouts import DotOperandLayout, NVMMADistributedLayout
 from ..._core import builtin, _unwrap_if_constexpr
 from . import async_copy, mbarrier
 
-__all__ = ["CachePolicy", "FractionalEvictionPolicy", "async_copy", "dp4a_s32", "mbarrier", "mma_v2", "prmt"]
+__all__ = ["CachePolicy", "FractionalEvictionPolicy", "async_copy", "dp4a_s32", "mbarrier", "mma_v2"]
 
 _EVICTION_PRIORITIES = {
     "evict_normal",

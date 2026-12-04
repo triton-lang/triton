@@ -5011,7 +5011,7 @@ def test_reduce_commutative_complex_product(n, order, warps_per_cta):
 def _prmt_kernel(A, B, S, Out, SELECTOR: ttgl.constexpr):
     i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
     selector = ttgl.load(S + i) if SELECTOR is None else SELECTOR
-    result = ttgl.nvidia.ampere.prmt(ttgl.load(A + i), ttgl.load(B + i), selector)
+    result = tl.extra.cuda.prmt(ttgl.load(A + i), ttgl.load(B + i), selector)
     ttgl.static_assert(result.dtype == ttgl.uint32)
     ttgl.store(Out + i, result)
 

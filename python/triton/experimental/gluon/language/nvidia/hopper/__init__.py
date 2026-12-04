@@ -1,6 +1,6 @@
 from __future__ import annotations
 from triton.compiler.code_generator import unflatten_ir_values
-from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2, prmt
+from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2
 from . import bulk, cluster, gdc, mbarrier, tma
 from ... import _core
 
@@ -21,7 +21,6 @@ __all__ = [
     "gdc",
     "mbarrier",
     "mma_v2",
-    "prmt",
     "tma",
     "warpgroup_mma",
     "warpgroup_mma_wait",
