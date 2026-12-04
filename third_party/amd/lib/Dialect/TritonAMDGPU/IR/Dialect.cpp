@@ -454,6 +454,19 @@ static gpu::MemDescType getSinglePieceView(gpu::MemDescType smemTy) {
       smemTy.getMemorySpace(), smemTy.getMutableMemory());
 }
 
+// Whether the layout places elements row-major: a padded layout must be
+// canonical row-major, any other layout must have row-major order over its
+// non-unit dimensions.
+static bool isRowMajorLayout(gpu::MemDescType smemTy) {
+  auto enc = smemTy.getEncoding();
+  if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc))
+    return isCanonicalRowMajor(padded);
+  auto shape = smemTy.getShape();
+  auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
+  llvm::erase_if(order, [&](unsigned dim) { return shape[dim] == 1; });
+  return llvm::is_sorted(order, std::greater<unsigned>{});
+}
+
 // Verify the TDM layout constraints common to all TDM ops
 LogicalResult verifyTDMCommonLayout(Operation *op,
                                     triton::TensorDescType descTy,
@@ -465,14 +478,12 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
   if (isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
     if (auto single = getSinglePieceView(smemTy)) {
       // The load lowering applies the layout only at each warp's start and
-      // writes the rest of the warp's tile row-major, so it cannot place rows
-      // that a padded layout permutes.
-      auto padded =
-          dyn_cast<gpu::PaddedSharedEncodingAttr>(single.getEncoding());
-      if (padded && !isCanonicalRowMajor(padded))
+      // writes the rest of the warp's tile row-major, so it cannot place
+      // elements that the layout orders otherwise.
+      if (!isRowMajorLayout(single))
         return op->emitOpError(
             "TDM load into one piece of a partitioned buffer requires a "
-            "row-major padded layout");
+            "row-major layout");
       smemTy = single;
     }
   }
