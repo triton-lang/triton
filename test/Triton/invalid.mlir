@@ -865,3 +865,15 @@ tt.func @rounded_fp8_upcast(%arg0: f8E4M3FN) -> f16 {
   %0 = tt.fp_to_fp %arg0, rounding = rtz : f8E4M3FN -> f16
   tt.return %0 : f16
 }
+
+// -----
+
+tt.func @invalid_in_thread_reduction(%x: tensor<16xf32>) -> f32 {
+  // expected-error @+1 {{Invalid attribute `in_thread_reduction` in property conversion: 2 : i32}}
+  %r = "tt.reduce"(%x) <{axis = 0 : i32, in_thread_reduction = 2 : i32}> ({
+  ^bb0(%a: f32, %b: f32):
+    %sum = arith.addf %a, %b : f32
+    tt.reduce.return %sum : f32
+  }) : (tensor<16xf32>) -> f32
+  tt.return %r : f32
+}
