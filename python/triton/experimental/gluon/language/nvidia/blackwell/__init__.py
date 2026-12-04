@@ -4,15 +4,13 @@ from typing import Tuple, List, TYPE_CHECKING
 from dataclasses import dataclass, field
 from triton._instrumentation import is_enabled
 from triton.runtime.jit import constexpr_function
-from triton.language.extra.cuda import f32_to_e2m1x2_satfinite
-from ...._runtime import jit
 from triton.experimental.gluon.language import _core as ttgl
 from triton.experimental.gluon.language._core import builtin, base_type, base_value, _unwrap_if_constexpr
 from triton.experimental.gluon.language._semantic import _check, _compute_tmem_reg_layout
 
 from . import tma
 from . import clc
-from ..hopper import async_store, bulk, cluster, fence_async_global, fence_async_shared, gdc, mbarrier, pack_e4m3x4
+from ..hopper import async_store, bulk, cluster, fence_async_global, fence_async_shared, gdc, mbarrier
 from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2, prmt
 
 from triton._C.libtriton import ir
@@ -41,8 +39,6 @@ __all__ = [
     "min2",
     "mma_v2",
     "mul2",
-    "pack_e2m1x2",
-    "pack_e4m3x4",
     "prmt",
     "sub2",
     "tensor_memory_descriptor",
@@ -772,14 +768,3 @@ def tcgen05_commit(barrier, pred=True, descs=(), *, completion="all", _semantic=
     if completion not in ("all", "a_read"):
         raise ValueError("completion must be 'all' or 'a_read'")
     _semantic.builder.create_tcgen05_commit(barrier.handle, pred.handle, descs, completion == "a_read")
-
-
-@jit
-def pack_e2m1x2(a, b):
-    """Pack two broadcastable float32 values as E2M1 into uint8, with a in the low nibble.
-
-    Round to nearest with ties to even and saturate to finite values.
-    """
-    a, b = ttgl.to_tensor(a), ttgl.to_tensor(b)
-    ttgl.static_assert(a.dtype == ttgl.float32 and b.dtype == ttgl.float32, "pack_e2m1x2 requires float32 operands")
-    return f32_to_e2m1x2_satfinite(b, a).to(ttgl.uint8)

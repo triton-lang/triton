@@ -5076,7 +5076,7 @@ def _pack_e4m3x4_kernel(X, Out):
     b = ttgl.load(X + i + 128)
     c = ttgl.load(X + i + 256)
     d = ttgl.load(X + i + 384)
-    result = hopper.pack_e4m3x4(a, b, c, d)
+    result = ttgl.pack_e4m3x4(a, b, c, d)
     ttgl.static_assert(result.dtype == ttgl.uint32)
     ttgl.store(Out + i, result)
 
@@ -5108,7 +5108,7 @@ def test_pack_e4m3x4_broadcast_pairs():
         j = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))[None, :]
         x = i.to(ttgl.float32) + 1.
         y = j.to(ttgl.float32) + 8.
-        word = hopper.pack_e4m3x4(x, -x, y, -y)
+        word = ttgl.pack_e4m3x4(x, -x, y, -y)
         ttgl.store(Out + i * 32 + j, word)
 
     out = torch.empty((4, 32), dtype=torch.uint32, device="cuda")
@@ -5124,14 +5124,26 @@ def test_nvidia_packed_ops_invalid_dtype(op):
     @gluon.jit
     def kernel(x, OP: ttgl.constexpr):
         if OP == "pack_e4m3x4":
-            blackwell.pack_e4m3x4(1., 2., 3., x)
+            ttgl.pack_e4m3x4(1., 2., 3., x)
         else:
-            blackwell.pack_e2m1x2(1., x)
+            ttgl.pack_e2m1x2(1., x)
 
     src = gluon.GluonASTSource(kernel, {"x": "fp16"}, {"OP": op})
     with pytest.raises(CompilationError) as exc:
         triton.compile(src, target=BLACKWELL_TARGET)
     assert f"{op} requires float32 operands" in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize("op, target, min_sm", [
+    ("pack_e4m3x4", GPUTarget("hip", "gfx950", 64), 89),
+    ("pack_e2m1x2", GPUTarget("hip", "gfx950", 64), 100),
+    ("pack_e2m1x2", HOPPER_TARGET, 100),
+])
+def test_pack_float_unsupported_target(op, target, min_sm):
+    fn = getattr(ttgl, op)
+    src = gluon.GluonASTSource(fn, {name: "fp32" for name in fn.arg_names}, {})
+    with pytest.raises(CompilationError, match=f"{op} requires NVIDIA SM{min_sm} or newer"):
+        triton.compile(src, target=target)
 
 
 @pytest.mark.parametrize("target", [GPUTarget("cuda", 80, 32), HOPPER_TARGET])
@@ -9967,7 +9979,7 @@ def test_bulk_async_store_iisan(offset, take_copy, device):
 @gluon.jit
 def _pack_e2m1x2_kernel(X, Out):
     i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
-    result = blackwell.pack_e2m1x2(ttgl.load(X + i), -1.5)
+    result = ttgl.pack_e2m1x2(ttgl.load(X + i), -1.5)
     ttgl.static_assert(result.dtype == ttgl.uint8)
     ttgl.store(Out + i, result)
 

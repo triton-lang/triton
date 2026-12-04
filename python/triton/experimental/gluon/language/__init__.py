@@ -139,6 +139,8 @@ from ._standard import (
     full_like,
     max,
     min,
+    pack_e2m1x2,
+    pack_e4m3x4,
     ravel,
     reduce_or,
     sum,

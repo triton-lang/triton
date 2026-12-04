@@ -1,7 +1,5 @@
 from __future__ import annotations
 from triton.compiler.code_generator import unflatten_ir_values
-from triton.language.extra.cuda.utils import f32_to_e4m3x2_satfinite
-from ...._runtime import jit
 from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2, prmt
 from . import bulk, cluster, gdc, mbarrier, tma
 from ... import _core
@@ -23,7 +21,6 @@ __all__ = [
     "gdc",
     "mbarrier",
     "mma_v2",
-    "pack_e4m3x4",
     "prmt",
     "tma",
     "warpgroup_mma",
@@ -198,25 +195,3 @@ def warpgroup_mma_wait(num_outstanding=0, deps=None, _semantic=None):
     if len(deps) == 1:
         return next(results)
     return tuple(results)
-
-
-@jit
-def pack_e4m3x4(a, b, c, d):
-    """Round four broadcastable float32 operands to E4M3 and pack them into uint32.
-
-    Requires compute capability 8.9 or higher.
-
-    Round to nearest with ties to even and saturate overflow and infinities to
-    the largest finite magnitude. Bytes run from ``a`` (least significant)
-    through ``d`` (most significant).
-    """
-    a, b = _core.to_tensor(a), _core.to_tensor(b)
-    c, d = _core.to_tensor(c), _core.to_tensor(d)
-    _core.static_assert(
-        a.dtype == _core.float32 and b.dtype == _core.float32 and c.dtype == _core.float32 and d.dtype == _core.float32,
-        "pack_e4m3x4 requires float32 operands")
-    lo = f32_to_e4m3x2_satfinite(b, a)
-    hi = f32_to_e4m3x2_satfinite(d, c)
-    # mov.b32 lets ptxas merge the halves in the second conversion on Hopper.
-    return _core.inline_asm_elementwise("mov.b32 $0, {$1, $2};", "=r,h,h", [lo, hi], dtype=_core.uint32, is_pure=True,
-                                        pack=1)
