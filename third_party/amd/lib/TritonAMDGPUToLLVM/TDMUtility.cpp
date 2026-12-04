@@ -1,4 +1,5 @@
 #include "TDMUtility.h"
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -1654,25 +1655,20 @@ LogicalResult emitTDMGatherScatter(
   return success();
 }
 
-SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
-                                   ArrayRef<Value> desc,
-                                   ArrayRef<int64_t> blockShape, int numLanes,
-                                   int numWarps, int numCTAs,
-                                   ArrayRef<Value> offset, Value pred,
-                                   Type elementType, Value laneId, Value warpId,
-                                   Value ctaId, bool isSpeculative) {
+SmallVector<Value>
+emitTDMPrefetch(RewriterBase &rewriter, Location loc, ArrayRef<Value> desc,
+                ArrayRef<int64_t> prefetchShape, Attribute issueEncoding,
+                ArrayRef<Value> offset, Value pred, Type elementType,
+                Value laneId, Value warpId, Value ctaId, bool isSpeculative) {
   // TDM prefetch uses the same syntax as a regular load. Each lane can prefetch
   // a different address; hardware aligns to a 256-byte boundary and makes that
-  // 256-byte region available in L2. We distribute the nD tile (blockShape)
-  // across CTAs, warps, and lanes so the whole tile is covered by prefetches.
-  // Speculative prefetches may go out-of-bounds; non-speculative prefetches
-  // need bounds checks. We currently only guard based on the whole tensor
-  // extent, so some prefetched chunks might never be used if masking trims
-  // inner dimensions. To add inner-dimension bounds checks we would need to
-  // expose the CTA offsets from the tensor descriptor, which is currently
-  // directly applied to the base pointer.
+  // 256-byte region available in L2. We distribute the nD tile across CTAs,
+  // warps, and lanes so the whole tile is covered by prefetches.
+  // Speculative prefetches may go out of bounds: hardware drops a prefetch
+  // whose translation is not cached. Non-speculative prefetches walk the page
+  // table, so each coordinate is clamped to its dimension, as TDM loads.
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  int numDims = blockShape.size();
+  int numDims = prefetchShape.size();
   Type globalPtrTy = ptr_ty(loc.getContext(), 1);
 
   // Decode TDM descriptor to get the base pointer, shape, and strides.
@@ -1693,28 +1689,17 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
   Value tileOffset = dot64(offset, tensorStride);
   auto tilePtr = b.gep(globalPtrTy, elementType, basePtr, tileOffset);
 
-  // Calculate the total tensor size for bounds checking.
-  Value linearTensorSize =
-      b.mul(b.zext(i64_ty, tensorShape[0]), tensorStride[0]);
+  SmallVector<Value> lastIndex;
+  for (Value dim : tensorShape)
+    lastIndex.push_back(b.sub(dim, b.i32_val(1)));
 
-  // Calculate maximum allowed offset from tilePtr before going out of bounds
+  // Offset of the last element from tilePtr; rows may be padded.
   Value maxInBoundsLocalOffset =
-      b.sub(b.sub(linearTensorSize, tileOffset), b.i64_val(1));
+      b.sub(dot64(lastIndex, tensorStride), tileOffset);
 
-  // Prefetches 256 bytes into L2
-  const int bytesPerPrefetch = 256;
-  int elemPerPrefetch =
-      (bytesPerPrefetch * 8) / elementType.getIntOrFloatBitWidth();
+  int elemPerPrefetch = triton::amdgpu::getTDMPrefetchWidthInElem(elementType);
 
-  // Scale the block shape by the number of elements per prefetch
-  SmallVector<int64_t> scaledBlockShape(blockShape.begin(), blockShape.end());
-  scaledBlockShape.back() =
-      ceil<int64_t>(scaledBlockShape.back(), elemPerPrefetch);
-
-  // Use the default blocked encoding to unroll the TDM tile
-  auto blockedEnc = triton::gpu::getDefaultBlockedEncoding(
-      loc.getContext(), scaledBlockShape, numWarps, numLanes, numCTAs);
-  auto ll = triton::gpu::toLinearLayout(scaledBlockShape, blockedEnc);
+  auto ll = triton::gpu::toLinearLayout(prefetchShape, issueEncoding);
 
   auto kRegister = rewriter.getStringAttr("register");
   auto kLane = rewriter.getStringAttr("lane");
@@ -1735,6 +1720,20 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
   const int hintValue = cacheScope | static_cast<int>(!isSpeculative);
   IntegerAttr hint = rewriter.getI32IntegerAttr(hintValue);
 
+  auto freeMasks = ll.getFreeVariableMasks();
+  assert(freeMasks.lookup(kRegister) == 0 &&
+         "TDM prefetch issue layout does not repeat registers");
+  // Warps and CTAs that repeat lines of another warp or CTA are inactive, like
+  // a false pred.
+  Value active = pred;
+  for (auto [dim, id] : {std::pair(kWarp, warpId), std::pair(kBlock, ctaId)}) {
+    int32_t mask = freeMasks.lookup(dim);
+    if (mask == 0)
+      continue;
+    Value ownsLines = b.icmp_eq(b.and_(id, b.i32_val(mask)), b.i32_val(0));
+    active = b.and_(active, ownsLines);
+  }
+
   // Iterate over each register and emit a prefetch intrinsic
   SmallVector<Value> offsets(ll.getInDimSize(kRegister));
   for (int reg = 0; reg < ll.getInDimSize(kRegister); reg++) {
@@ -1753,24 +1752,33 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
     // computed indices
     Value localOffset = dot64(indices, scaledStride);
 
-    // Mask the prefetch if the offset is out of bounds
-    Value inBounds = b.icmp_sle(localOffset, maxInBoundsLocalOffset);
-    // Only predicate based in inBounds for non-speculative prefetches.
-    Value combinedPred = isSpeculative ? pred : b.and_(pred, inBounds);
+    // Non-speculative prefetches clamp each coordinate to its dimension.
+    Value addrOffset = localOffset;
+    if (!isSpeculative) {
+      SmallVector<Value> coords;
+      for (int d = 0; d < numDims; ++d) {
+        Value local = indices[d];
+        if (d == numDims - 1)
+          local = b.mul(local, b.i32_val(elemPerPrefetch));
+        Value coord = b.add(offset[d], local);
+        // Unsigned min also clamps negative coordinates.
+        coords.push_back(b.umin(coord, lastIndex[d]));
+      }
+      addrOffset = b.sub(dot64(coords, tensorStride), tileOffset);
+    }
 
     // Predicate and emit prefetch
-    // For OOB/pred we clamp the address to the last valid address
+    // For inactive threads we clamp the address to the last valid address
     Value clampedLocalOffset =
-        b.select(combinedPred, localOffset, maxInBoundsLocalOffset);
+        b.select(active, addrOffset, maxInBoundsLocalOffset);
     Value prefetchPtr =
         b.gep(globalPtrTy, elementType, tilePtr, clampedLocalOffset);
 
     ROCDL::GlobalPrefetchOp::create(rewriter, loc, prefetchPtr, hint, {}, {},
                                     {});
 
-    // We return the offsets for unit testing
-    offsets[reg] =
-        b.select(combinedPred, b.add(localOffset, tileOffset), b.i64_val(0));
+    // For unit testing, return the prefetched offset from basePtr.
+    offsets[reg] = b.add(clampedLocalOffset, tileOffset);
   }
   return offsets;
 }
