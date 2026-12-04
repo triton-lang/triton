@@ -8786,8 +8786,6 @@ def test_thread_regions_worker_poll(worker_warps, use_poll, timeout_ns, target, 
     assert out.item() == (42 if target == 7 else 0)
     # The worker broadcasts the match and, when present, the timeout decision.
     decisions = 1 + (timeout_ns is not None)
-    if use_poll and worker_warps != 1:
-        decisions = 0
     ptx = compiled.asm["ptx"]
     assert count_ptx_loop_instructions(ptx, "shfl.sync") == decisions
     assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)

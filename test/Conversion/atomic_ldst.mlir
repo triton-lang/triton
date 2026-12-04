@@ -185,7 +185,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-COMMON: %[[LOADED:.*]] = llvm.inline_asm has_side_effects {{.*}}@$2 ld.relaxed.sys.global.b32 $0, [ $1 + 0 ];{{.*}}"=r,l,b" %{{.*}}, %[[ELECTED:.*]] : (!llvm.ptr<1>, i1) -> i32
   // CHECK-COMMON: %[[MATCHED:.*]] = llvm.icmp "eq" %[[LOADED]], %{{.*}} : i32
   // CHECK-COMMON: %[[COMPLETE:.*]] = llvm.select %[[ELECTED]], %[[MATCHED]], %{{.*}} : i1, i1
-  // CHECK-COMMON: llvm.cond_br %[[COMPLETE]], ^[[SUCCESS:bb[0-9]+]], ^[[TIMEOUT:bb[0-9]+]]
+  // CHECK-COMMON: %[[MATCH_WORD:.*]] = llvm.zext %[[COMPLETE]] : i1 to i32
+  // CHECK-COMMON: %[[MATCH_SHUFFLE:.*]] = nvvm.shfl.sync idx %{{.*}}, %[[MATCH_WORD]],
+  // CHECK-COMMON: %[[WARP_MATCHED:.*]] = llvm.trunc %[[MATCH_SHUFFLE]]
+  // CHECK-COMMON: llvm.cond_br %[[WARP_MATCHED]], ^[[SUCCESS:bb[0-9]+]], ^[[TIMEOUT:bb[0-9]+]]
   // CHECK-COMMON: ^[[SUCCESS]]:
   // CHECK-COMMON: llvm.fence acquire
   // CHECK-COMMON: llvm.br ^[[DONE:bb[0-9]+]](%[[ELECTED]] : i1)
@@ -193,7 +196,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-COMMON: %[[NOW:.*]] = nvvm.read.ptx.sreg.globaltimer : i64
   // CHECK-COMMON: %[[ELAPSED:.*]] = llvm.sub %[[NOW]], %[[START]] : i64
   // CHECK-COMMON: %[[TIMED_OUT:.*]] = llvm.icmp "uge" %[[ELAPSED]], %{{.*}} : i64
-  // CHECK-COMMON: llvm.cond_br %[[TIMED_OUT]], ^[[DONE]](%{{.*}} : i1), ^[[LOOP]]
+  // CHECK-COMMON: %[[TIMEOUT_WORD:.*]] = llvm.zext %[[TIMED_OUT]] : i1 to i32
+  // CHECK-COMMON: %[[TIMEOUT_SHUFFLE:.*]] = nvvm.shfl.sync idx %{{.*}}, %[[TIMEOUT_WORD]],
+  // CHECK-COMMON: %[[WARP_TIMED_OUT:.*]] = llvm.trunc %[[TIMEOUT_SHUFFLE]]
+  // CHECK-COMMON: llvm.cond_br %[[WARP_TIMED_OUT]], ^[[DONE]](%{{.*}} : i1), ^[[LOOP]]
   // CHECK-COMMON: ^[[DONE]](%[[RESULT:.*]]: i1):
   // CHECK-COMMON: llvm.insertelement %[[RESULT]],
   // CHECK-COMMON: llvm.inline_asm has_side_effects

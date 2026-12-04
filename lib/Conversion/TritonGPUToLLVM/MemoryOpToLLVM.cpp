@@ -540,15 +540,15 @@ private:
     rewriter.setInsertionPointToEnd(pollLoopBlock);
     Value loaded = targetInfo.loadRelaxed(
         rewriter, loc, ptr, expected.getType(), threadPred, op.getScope());
-    bool warpUniform = targetInfo.isCuda() &&
-                       !isa<RankedTensorType>(op.getType()) &&
-                       shouldKeepPollWarpUniform(op);
+    bool warpUniform =
+        targetInfo.isCuda() && !isa<RankedTensorType>(op.getType());
     Value pollMatched = b.icmp_eq(loaded, expected);
+    // Inactive replicas must exit. For a single warp polling a scalar,
+    // lane zero always owns the load and supplies the decision to every lane.
+    if (!warpUniform || lookupNumWarps(op) != 1 || lookupNumCTAs(op) != 1)
+      pollMatched = b.select(threadPred, pollMatched, b.true_val());
     if (warpUniform)
       pollMatched = targetInfo.shuffleIdx(rewriter, loc, pollMatched, 0);
-    else
-      // Inactive replicas leave without using their unspecified load result.
-      pollMatched = b.select(threadPred, pollMatched, b.true_val());
     if (timeout) {
       LLVM::CondBrOp::create(rewriter, loc, pollMatched, pollSuccessBlock,
                              timeoutCheckBlock);

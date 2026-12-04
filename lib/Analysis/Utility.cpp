@@ -1349,17 +1349,6 @@ BarrierStages getAtomicBarrierStages(MemSemantic semantic,
   return stages;
 }
 
-bool shouldKeepPollWarpUniform(Operation *op) {
-  // A single-warp worker can broadcast each retry with a shuffle and stay
-  // converged for subsequent collectives. In a standalone CTA this can put
-  // a CTA barrier in the polling loop.
-  if (gpu::lookupNumWarps(op) != 1 || gpu::lookupNumCTAs(op) != 1)
-    return false;
-  auto mod = op->getParentOfType<ModuleOp>();
-  auto totalWarps = mod->getAttrOfType<IntegerAttr>("ttg.total-num-warps");
-  return totalWarps && totalWarps.getInt() > 1;
-}
-
 std::optional<int32_t> getAtomicResultShuffleMask(Value result) {
   if (result.use_empty())
     return 0;
