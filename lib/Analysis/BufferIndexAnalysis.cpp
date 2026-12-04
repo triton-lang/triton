@@ -24,6 +24,8 @@ struct Subslice {
   ArrayRef<int64_t> shape;
 };
 
+// Use residues in [0, modulus) so negative offsets compare correctly
+// with positive ones. For example, -1 and modulus - 1 have the same residue.
 static int64_t normalizeModuloOffset(int64_t offset, int64_t modulus) {
   return ((offset % modulus) + modulus) % modulus;
 }
@@ -40,8 +42,6 @@ struct BufferIndexExpr {
   // loopPhase + iteration * loopStep modulo N when loopPhase is known.
   std::optional<int64_t> loopPhase;
   int64_t loopStep = 0;
-
-  bool operator==(const BufferIndexExpr &) const = default;
 
   // Compare indices into the same descriptor, including arguments
   // without allocator IDs.
@@ -171,11 +171,18 @@ BufferIndexExpr analyzeBufferIndex(Value indexValue) {
   return BufferIndexExpr{indexValue, 0};
 }
 
-// Each entry must establish the same seed and each backedge add the same step.
-void analyzeLoopPhase(BufferIndexExpr &expr, DominanceInfo &dominance) {
+BufferIndexExpr analyzeSlot(triton::gpu::MemDescIndexOp index,
+                            DominanceInfo &dominance) {
+  auto expr = analyzeBufferIndex(index.getIndex());
+  expr.indexedSource = index.getSrc();
+  if (!expr.modulus)
+    return expr;
+  expr.constantOffset =
+      normalizeModuloOffset(expr.constantOffset, *expr.modulus);
+  // All entries need the same seed and all backedges the same step.
   auto arg = dyn_cast_or_null<BlockArgument>(expr.baseValue);
-  if (!arg || !expr.modulus)
-    return;
+  if (!arg)
+    return expr;
   std::optional<int64_t> seed, step;
   auto check = [&](Block *pred, Value incoming) {
     auto input = analyzeBufferIndex(incoming);
@@ -196,6 +203,7 @@ void analyzeLoopPhase(BufferIndexExpr &expr, DominanceInfo &dominance) {
         normalizeModuloOffset(*seed + expr.constantOffset, *expr.modulus);
     expr.loopStep = step.value_or(0);
   }
+  return expr;
 }
 
 triton::gpu::MemDescIndexOp extractBufferIndex(Value value) {
@@ -291,20 +299,10 @@ const BufferIndexExpr *BufferIndexAnalysis::getIndexExpr(Value value) {
   auto index = extractBufferIndex(value);
   if (!index)
     return nullptr;
-  auto expr = analyzeBufferIndex(index.getIndex());
-  analyzeLoopPhase(expr, dominanceInfo);
-  expr.indexedSource = index.getSrc();
-  // Euclidean normalization: make 0 <= constantOffset < m so negative constants
-  // compare correctly against positive ones. Equivalent expressions (e.g.
-  // offset 0 and offset m) share a single interned entry.
-  if (expr.modulus)
-    expr.constantOffset =
-        normalizeModuloOffset(expr.constantOffset, *expr.modulus);
-  for (const auto &existing : expressions)
-    if (*existing == expr)
-      return existing.get();
-  expressions.push_back(std::make_unique<BufferIndexExpr>(expr));
-  return expressions.back().get();
+  auto &expr = expressions[index.getResult()];
+  if (!expr)
+    expr = std::make_unique<BufferIndexExpr>(analyzeSlot(index, dominanceInfo));
+  return expr.get();
 }
 
 bool BufferIndexAnalysis::isBackedgeSuccessor(Operation *terminator,
