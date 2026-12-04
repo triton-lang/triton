@@ -4,6 +4,8 @@ from typing import Tuple, List, TYPE_CHECKING
 from dataclasses import dataclass, field
 from triton._instrumentation import is_enabled
 from triton.runtime.jit import constexpr_function
+from triton.language.extra.cuda import f32_to_e2m1x2_satfinite
+from ...._runtime import jit
 from triton.experimental.gluon.language import _core as ttgl
 from triton.experimental.gluon.language._core import builtin, base_type, base_value, _unwrap_if_constexpr
 from triton.experimental.gluon.language._semantic import _check, _compute_tmem_reg_layout
@@ -772,16 +774,12 @@ def tcgen05_commit(barrier, pred=True, descs=(), *, completion="all", _semantic=
     _semantic.builder.create_tcgen05_commit(barrier.handle, pred.handle, descs, completion == "a_read")
 
 
-@builtin
-def pack_e2m1x2(a, b, _semantic=None):
+@jit
+def pack_e2m1x2(a, b):
     """Pack two broadcastable float32 values as E2M1 into uint8, with a in the low nibble.
 
     Round to nearest with ties to even and saturate to finite values.
     """
-    from triton.language.extra.cuda import f32_to_e2m1x2_satfinite
-
-    a, b = _semantic.to_tensor(a), _semantic.to_tensor(b)
-    if a.dtype != ttgl.float32 or b.dtype != ttgl.float32:
-        raise TypeError("pack_e2m1x2 requires float32 operands")
-    packed = f32_to_e2m1x2_satfinite(b, a, _semantic=_semantic)
-    return _semantic.cast(packed, ttgl.uint8)
+    a, b = ttgl.to_tensor(a), ttgl.to_tensor(b)
+    ttgl.static_assert(a.dtype == ttgl.float32 and b.dtype == ttgl.float32, "pack_e2m1x2 requires float32 operands")
+    return f32_to_e2m1x2_satfinite(b, a).to(ttgl.uint8)

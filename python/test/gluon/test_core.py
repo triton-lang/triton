@@ -5129,8 +5129,9 @@ def test_nvidia_packed_ops_invalid_dtype(op):
             blackwell.pack_e2m1x2(1., x)
 
     src = gluon.GluonASTSource(kernel, {"x": "fp16"}, {"OP": op})
-    with pytest.raises(CompilationError, match=f"{op} requires float32 operands"):
+    with pytest.raises(CompilationError) as exc:
         triton.compile(src, target=BLACKWELL_TARGET)
+    assert f"{op} requires float32 operands" in str(exc.value.__cause__)
 
 
 @pytest.mark.parametrize("target", [GPUTarget("cuda", 80, 32), HOPPER_TARGET])
@@ -5143,7 +5144,6 @@ def test_nvidia_packed_ops_integer_codegen(target):
 
     src = gluon.GluonASTSource(_dp4a_kernel, {"A": "*u32", "B": "*i32", "Acc": "*i32", "Out": "*i32"}, {})
     assert "dp4a.s32.s32" in triton.compile(src, target=target).asm["ptx"]
-
 
 
 def test_pack_e4m3x4_sm90_codegen():
