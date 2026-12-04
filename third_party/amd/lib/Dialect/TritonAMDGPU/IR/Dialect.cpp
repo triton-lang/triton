@@ -454,19 +454,6 @@ static gpu::MemDescType getSinglePieceView(gpu::MemDescType smemTy) {
       smemTy.getMemorySpace(), smemTy.getMutableMemory());
 }
 
-// Whether the layout places elements row-major: a padded layout must be
-// canonical row-major, any other layout must have row-major order over its
-// non-unit dimensions.
-static bool isRowMajorLayout(gpu::MemDescType smemTy) {
-  auto enc = smemTy.getEncoding();
-  if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc))
-    return isCanonicalRowMajor(padded);
-  auto shape = smemTy.getShape();
-  auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
-  llvm::erase_if(order, [&](unsigned dim) { return shape[dim] == 1; });
-  return llvm::is_sorted(order, std::greater<unsigned>{});
-}
-
 // Verify the TDM layout constraints common to all TDM ops
 LogicalResult verifyTDMCommonLayout(Operation *op,
                                     triton::TensorDescType descTy,
@@ -479,8 +466,20 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
     if (auto single = getSinglePieceView(smemTy)) {
       // The load lowering applies the layout only at each warp's start and
       // writes the rest of the warp's tile row-major, so it cannot place
-      // elements that the layout orders otherwise.
-      if (!isRowMajorLayout(single))
+      // elements that the layout orders otherwise: a padded layout must be
+      // canonical row-major, any other layout must have row-major order over
+      // its non-unit dimensions.
+      auto enc = single.getEncoding();
+      bool rowMajor;
+      if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
+        rowMajor = isCanonicalRowMajor(padded);
+      } else {
+        auto shape = single.getShape();
+        auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
+        llvm::erase_if(order, [&](unsigned dim) { return shape[dim] == 1; });
+        rowMajor = llvm::is_sorted(order, std::greater<unsigned>{});
+      }
+      if (!rowMajor)
         return op->emitOpError(
             "TDM load into one piece of a partitioned buffer requires a "
             "row-major layout");
@@ -1897,8 +1896,6 @@ LogicalResult verifyTDMSharedMemoryEncoding(Operation *op,
 LogicalResult verifyPartitionedHintFitsSingleInstruction(
     Operation *op, gpu::MemDescType smemTy, uint32_t hint,
     std::optional<size_t> memberIdx = std::nullopt) {
-  // One piece of a partitioned buffer is copied with the plain inner layout
-  // (see getSinglePieceView), so any hint fits one instruction.
   if (getSinglePieceView(smemTy))
     return success();
   auto partitionedEnc =
