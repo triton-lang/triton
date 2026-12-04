@@ -31,6 +31,7 @@ template <typename State, typename Facts, typename Visit>
 void walkEdges(const MembarCFG<Facts> &cfg, const Node<Facts> &producer,
                State state, Visit visit, unsigned stopMask = 0,
                llvm::function_ref<void(Edge, unsigned, State &)> onEdge = {}) {
+  stopMask = cfg.requiredMask(stopMask);
   llvm::SmallSetVector<std::pair<unsigned, State>, 16> arrivals;
   auto enqueue = [&](ArrayRef<Edge> edges, State state, bool worker,
                      unsigned fixed) {

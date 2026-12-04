@@ -1,10 +1,12 @@
 #include "triton/Analysis/Membar/TmemModel.h"
 #include "triton/Analysis/Membar/CFGBuilder.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/Matchers.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -75,6 +77,12 @@ bool TMemAccess::sameWarp(const TMemAccess &other) const {
   return true;
 }
 
+bool TMemAccess::pipelinesWith(const TMemAccess &next) const {
+  // PTX 9.7.18.6.2 orders st -> ld, ld -> st and st -> st in one warp.
+  return pipeline != Pipeline::None && next.pipeline != Pipeline::None &&
+         (isWrite || next.isWrite);
+}
+
 const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
                                              gpu::MemDescType memTy) {
   auto [it, inserted] = warpMaps.try_emplace({regTy, memTy});
@@ -83,7 +91,6 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   auto layout = computeTMemLdStLayout(regTy, memTy);
   assert(succeeded(layout) && "TMEM layout must have been verified");
   auto *ctx = regTy.getContext();
-  auto warp = StringAttr::get(ctx, "warp");
   auto row = StringAttr::get(ctx, "row");
   auto col = StringAttr::get(ctx, "col");
 
@@ -95,20 +102,9 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   auto toWords = LinearLayout::identity1D(rows, row, row) *
                  LinearLayout::zeros1D(elementsPerWord, col, col) *
                  LinearLayout::identity1D(cols, col, col);
-  auto accesses = layout->compose(toWords);
-
-  // Complete the image after the real inputs so the inverse prefers them.
-  auto padding = StringAttr::get(ctx, "padding");
-  auto completion = LinearLayout::identity1D(rows, padding, row) *
-                    LinearLayout::identity1D(cols, padding, col);
-  auto warps = accesses.concatIns(completion)
-                   .pseudoinvert()
-                   .sublayout({row, col}, {warp});
-  // A non-surjective inverse hides other warps accessing the same word.
-  // TMEM waits only order accesses within their issuing warp.
-  if (!warps.isSurjective())
-    return nullptr;
-  it->second = std::make_unique<LinearLayout>(std::move(warps));
+  auto owners = getWarpOwners(layout->compose(toWords));
+  if (owners)
+    it->second = std::make_unique<LinearLayout>(std::move(*owners));
   return it->second.get();
 }
 
@@ -197,19 +193,27 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
   if (data.accesses.empty() || isa<MMAv5OpInterface, TMEMCopyOp>(op))
     return data;
 
+  using Pipeline = TMemAccess::Pipeline;
+  Pipeline pipeline;
   RankedTensorType regTy;
-  if (auto load = dyn_cast<TMEMLoadOp>(op))
+  if (auto load = dyn_cast<TMEMLoadOp>(op)) {
     regTy = load.getType();
-  else if (auto store = dyn_cast<TMEMStoreOp>(op))
+    // A later optimization can remove a dead load, even in ptxas.
+    pipeline = load.getRedOp() ? Pipeline::None : Pipeline::Conditional;
+  } else if (auto store = dyn_cast<TMEMStoreOp>(op)) {
     regTy = store.getSrc().getType();
-  else if (auto alloc = dyn_cast<TMEMAllocOp>(op))
+    pipeline = matchPattern(store.getPred(), m_One()) ? Pipeline::Unconditional
+                                                      : Pipeline::Conditional;
+  } else if (auto alloc = dyn_cast<TMEMAllocOp>(op)) {
     regTy = alloc.getSrc().getType();
-  else {
+    pipeline = Pipeline::Unconditional;
+  } else {
     data.issue = TMemData::Issue::Opaque;
     return data;
   }
   auto &access = llvm::getSingleElement(data.accesses);
   data.issue = TMemData::Issue::MayCrossRegions;
+  access.pipeline = pipeline;
   if (access.footprint) {
     auto memTy = cast<gpu::MemDescType>(
         llvm::getSingleElement(accesses).value.getType());
@@ -229,19 +233,40 @@ std::optional<SyncKind> TMemData::firstAction() const {
                                                   : SyncKind::WaitLoad;
 }
 
-TMemData::Scope TMemData::observe(const TMemData &sink) const {
-  // A scalar release needs the completion of all participating warps.
-  if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
-    return Scope::Region;
-  for (const auto &a : accesses)
-    for (const auto &b : sink.accesses)
-      if ((a.isWrite || b.isWrite) && mayOverlap(a.footprint, b.footprint)) {
-        // Only native transfers have warp maps and each names one descriptor.
-        return a.sameWarp(b) ? Scope::Warp : Scope::Region;
+TMemData::Scope TMemData::observe(const TMemData &sink, State &state) const {
+  Scope required = Scope::None;
+  if (state != State::Covered) {
+    if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
+      return Scope::Region;
+    if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
+      required = Scope::Warp;
+  }
+  // A later issue with the same publication obligations can cover this
+  // one if it orders every access. Direct hazards still need checking.
+  bool coversAll = state == State::Pending && issue == sink.issue;
+  for (const auto &a : accesses) {
+    bool covered = false;
+    for (const auto &b : sink.accesses) {
+      bool conflict = a.isWrite || b.isWrite;
+      bool pipeline = a.pipelinesWith(b);
+      if ((!conflict && !pipeline) || !mayOverlap(a.footprint, b.footprint))
+        continue;
+      if (!a.sameWarp(b)) {
+        if (conflict)
+          return Scope::Region;
+      } else if (pipeline) {
+        // getFootprint gives each SSA descriptor a distinct identity.
+        covered |= b.pipeline == TMemAccess::Pipeline::Unconditional &&
+                   a.footprint == b.footprint;
+      } else {
+        required = Scope::Warp;
       }
-  if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
-    return Scope::Warp;
-  return Scope::None;
+    }
+    coversAll &= covered;
+  }
+  if (coversAll)
+    state = State::Covered;
+  return required;
 }
 
 } // namespace mlir::triton::membar

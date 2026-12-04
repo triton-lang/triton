@@ -1486,13 +1486,13 @@ private:
       for (const MaterializedEffect &materialized : *effects) {
         Value bufferMask = materialized.bufferMask;
         Value effectCTAs = materialized.effectCTAs;
-        Value readCTAs =
-            buf ? effectCTAs : getScratchReadCTAs(b, op, effectCTAs);
         MemType memType = materialized.memType;
         bool invalidatedBarrier = false;
         auto verifyWrite = [&] {
+          // Each CTA checks its own scratch before the intrinsic cluster
+          // barrier makes the writes visible to peer readers.
           addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType,
-                         effectThread, effect.operandName, readCTAs,
+                         effectThread, effect.operandName, effectCTAs,
                          opInfo->commitKind);
           addReadChecks(b, funcBuilder, op, bufferMask, pred, memType,
                         effectThread, effect.operandName, effectCTAs,
@@ -1517,6 +1517,8 @@ private:
                 b, bufferMask, baseThread, effect.rw == RW::Write,
                 effect.operandName, pred, op, effectCTAs);
           } else {
+            Value readCTAs =
+                buf ? effectCTAs : getScratchReadCTAs(b, op, effectCTAs);
             funcBuilder.createSetProxyAccessCall(
                 b, bufferMask, baseThread, effect.rw == RW::Write, pred, op,
                 readCTAs, materialized.bufferIndex);

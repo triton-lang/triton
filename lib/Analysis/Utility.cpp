@@ -1316,6 +1316,27 @@ bool isCvtDimSync(const triton::LinearLayout &srcLayout,
 
 namespace triton {
 
+std::optional<LinearLayout> getWarpOwners(const LinearLayout &accesses) {
+  auto *ctx = accesses.getInDimNames().begin()->getContext();
+  auto warp = StringAttr::get(ctx, "warp");
+  auto inverse = [&] {
+    if (accesses.isSurjective())
+      return accesses.pseudoinvert();
+    // Complete sparse images after the real inputs so the inverse prefers them.
+    auto padding = StringAttr::get(ctx, "padding");
+    auto completion = LinearLayout::empty();
+    for (auto [dim, size] : accesses.getOutDims())
+      completion *= LinearLayout::identity1D(size, padding, dim);
+    return accesses.concatIns(completion).pseudoinvert();
+  };
+  auto owners =
+      inverse().sublayout(llvm::to_vector(accesses.getOutDimNames()), {warp});
+  // An inverse picks one issuer. Every issuer must agree, including replicas.
+  if (!accesses.compose(owners).isIdentityOnOutDim(warp))
+    return std::nullopt;
+  return owners;
+}
+
 BarrierStages getAtomicBarrierStages(MemSemantic semantic,
                                      bool hasResultBarrier) {
   BarrierStages stages;

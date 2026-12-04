@@ -55,6 +55,7 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
   if (demands.empty())
     return std::nullopt;
   SmallVector<unsigned> credits(cfg.nodes.size(), 0), parent, queue;
+  unsigned regionBarrier = cfg.requiredMask(SyncKind::RegionBarrier);
   for (unsigned id : selected.set_bits())
     credits[id / actions.size()] |= coverage(actions[id % actions.size()]);
   llvm::SparseSet<unsigned> labels;
@@ -75,18 +76,19 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       queue.assign(1, root);
       next = 0;
     }
+    unsigned first = cfg.requiredMask(d.first);
     // Only a cluster-scoped fence covers a peer access before its owner
     // acquires it. This includes fences inserted just before the acquire.
     auto needAtInsertionPoint = [&](bool advanced) {
       return d.path == Path::ClusterThenProxy && !advanced
-                 ? SyncKind::ClusterProxyFence
-                 : d.first;
+                 ? bit(SyncKind::ClusterProxyFence)
+                 : first;
     };
     auto covered = [&](unsigned mask, bool &advanced) {
       if (d.path != Path::WaitThenOrder)
-        return bool(mask & bit(needAtInsertionPoint(advanced)));
-      advanced |= bool(mask & bit(d.first));
-      return advanced && (mask & bit(SyncKind::RegionBarrier));
+        return bool(mask & needAtInsertionPoint(advanced));
+      advanced |= bool(mask & first);
+      return advanced && (mask & regionBarrier);
     };
 
     unsigned acquire =
@@ -157,13 +159,13 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       unsigned mask = credits[node.insertionPointId] | node.fixed.before;
       if (state != sink)
         mask |= node.fixed.inside | node.fixed.after;
-      needsBarrier &= !(mask & bit(SyncKind::RegionBarrier));
+      needsBarrier &= !(mask & regionBarrier);
       if (!node.insertionCost)
         continue;
-      SyncKind need = needsBarrier ? SyncKind::RegionBarrier
-                                   : needAtInsertionPoint(state & 1);
+      unsigned need =
+          needsBarrier ? regionBarrier : needAtInsertionPoint(state & 1);
       for (unsigned i = actions.size(); i-- > 0;)
-        if (coverage(actions[i]) & bit(need))
+        if (coverage(actions[i]) & need)
           labels.insert(node.insertionPointId * actions.size() + i);
       if (best && labels.size() >= best->size())
         break;
@@ -209,7 +211,8 @@ CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
     // (the witness lists sites from the consumer back to the producer).
     unsigned siteCost = cost(site);
     if (loopSlack[site] > charge && llvm::all_of(*cut, [&](unsigned id) {
-          return actions[id % actions.size()] == SyncKind::RegionBarrier &&
+          return (coverage(actions[id % actions.size()]) &
+                  cfg.requiredMask(SyncKind::RegionBarrier)) &&
                  cost(id) == siteCost;
         }))
       site = *llvm::min_element(*cut, [&](unsigned a, unsigned b) {
