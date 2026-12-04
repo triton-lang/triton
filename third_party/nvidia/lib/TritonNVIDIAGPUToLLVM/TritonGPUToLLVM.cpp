@@ -73,16 +73,16 @@ public:
                triton::gpu::WarpSpecializePartitionsOp,
                triton::gpu::WarpReturnOp>();
     // Preserve scope ancestry until memory lowering has finished.
-    addLegalOp<triton::gpu::ThreadScopeOp, triton::gpu::ThreadYieldOp>();
+    addLegalOp<triton::gpu::WarpScopeOp, triton::gpu::WarpScopeYieldOp>();
   }
 };
 
 // Memory lowering no longer needs scope ownership. Inline the CFG directly,
 // forwarding yields through continuation block arguments.
-void inlineThreadScopes(ModuleOp mod) {
-  llvm::SmallVector<triton::gpu::ThreadScopeOp> scopes;
+void inlineWarpScopes(ModuleOp mod) {
+  llvm::SmallVector<triton::gpu::WarpScopeOp> scopes;
   mod.walk<WalkOrder::PostOrder>(
-      [&](triton::gpu::ThreadScopeOp scope) { scopes.push_back(scope); });
+      [&](triton::gpu::WarpScopeOp scope) { scopes.push_back(scope); });
 
   // Splitting blocks invalidates the walk's sibling iterators.
   IRRewriter rewriter(mod.getContext());
@@ -94,7 +94,7 @@ void inlineThreadScopes(ModuleOp mod) {
 
     for (Block &block : scope.getBody()) {
       if (auto yield =
-              dyn_cast<triton::gpu::ThreadYieldOp>(block.getTerminator())) {
+              dyn_cast<triton::gpu::WarpScopeYieldOp>(block.getTerminator())) {
         rewriter.setInsertionPoint(yield);
         rewriter.replaceOpWithNewOp<cf::BranchOp>(yield, after,
                                                   yield.getValues());
@@ -297,7 +297,7 @@ LogicalResult ConvertTritonGPUToLLVM::lowerTritonGPUOps(
 LogicalResult
 ConvertTritonGPUToLLVM::lowerControlFlow(ModuleOp mod,
                                          LLVMTypeConverter &typeConverter) {
-  inlineThreadScopes(mod);
+  inlineWarpScopes(mod);
   MLIRContext *context = mod.getContext();
   NvidiaLLVMConversionTarget target(*context);
   target.addIllegalDialect<cf::ControlFlowDialect>();

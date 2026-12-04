@@ -3757,7 +3757,7 @@ def test_tmem_store_before_scalar_atomic(device, fresh_knobs, sem, peer_offset):
     # Only stores overlapping the worker's columns 0–1 need to complete
     # before publication. The following load is pipelined with the store.
     ptx = compiled.asm["ptx"]
-    atomic = ptx.index(f".{sem}.cta.global.add")
+    atomic = ptx.index(f".global.cta.{sem}.add")
     store = ptx.rindex("tcgen05.st.sync", 0, atomic)
     load = ptx.index("tcgen05.ld.sync", atomic)
     waits = [m.start() for m in re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load)]
@@ -3802,7 +3802,7 @@ def test_tmem_scalar_atomic_peer_handoff(device, fresh_knobs):
     ptx = compiled.asm["ptx"]
     # Complete the store before the peer reads, and the load before the peer overwrites.
     for access, atomic in [("st", "exch"), ("ld", "add")]:
-        release = ptx.index(f".release.cta.global.{atomic}")
+        release = ptx.index(f".global.cta.release.{atomic}")
         issue = ptx.rindex(f"tcgen05.{access}.sync", 0, release)
         wait = ptx.index(f"tcgen05.wait::{access}", issue, release)
         assert re.search(r"\bbar(?:rier)?\.sync\b", ptx[wait:release])
@@ -8786,7 +8786,9 @@ def test_thread_regions_worker_poll(worker_warps, use_poll, timeout_ns, target, 
     assert out.item() == (42 if target == 7 else 0)
     # The worker broadcasts the match and, when present, the timeout decision.
     decisions = 1 + (timeout_ns is not None)
-    assert count_ptx_loop_instructions(compiled.asm["ptx"], "shfl.sync") == (decisions if worker_warps == 1 else 0)
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync") == decisions
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="requires warp specialization and CTA clusters")
@@ -8855,7 +8857,7 @@ def test_thread_regions_multi_cta_loop(num_ctas, tile, replicated, atomic, devic
     compiled = kernel[(1, )](values, out, 3, width, layout, atomic, num_warps=4, num_ctas=num_ctas)
     torch.testing.assert_close(out, torch.full_like(out, 31))
     assert values[0].item() == (10 if atomic else 7)
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"], allow_shuffle=True)
     if tile == 128 and atomic:
         assert compiled.metadata.shared > 0
     if not atomic:

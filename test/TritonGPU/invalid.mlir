@@ -1130,9 +1130,19 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @thread_handoff_partial_warp(%value: i32) {
-    // expected-error @+1 {{lane handoff requires every destination warp lane}}
-    %result = ttg.thread_handoff %value <31, 3> -> <15, 3> : i32
+  tt.func @thread_handoff_full_domain(%value: i32) {
+    // expected-error @+1 {{handoff requires a restricted source domain}}
+    %result = ttg.thread_handoff %value <0> : i32
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @thread_handoff_partial_warp_mask(%value: i32) {
+    // expected-error @+1 {{handoff requires warp zero as its source}}
+    %result = ttg.thread_handoff %value <1> : i32
     tt.return
   }
 }
@@ -1142,7 +1152,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @thread_predicate_out_of_range_cta() {
     // expected-error @+1 {{thread domain exceeds the enclosing execution domain}}
-    %predicate = ttg.thread_predicate <31, 3, 2>
+    %predicate = ttg.thread_predicate <3, 2>
     tt.return
   }
 }
@@ -1152,7 +1162,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @thread_handoff_partial_cta(%value: i32) {
     // expected-error @+1 {{cross-CTA handoff requires CTA zero as its source}}
-    %result = ttg.thread_handoff %value <31, 3, 1> -> <0, 0> : i32
+    %result = ttg.thread_handoff %value <3, 1> : i32
     tt.return
   }
 }

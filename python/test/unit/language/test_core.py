@@ -19,6 +19,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
+    count_ptx_loop_instructions,
     integral_dtypes,
     int_dtypes,
     str_to_triton_dtype,
@@ -2009,11 +2010,14 @@ def test_atomic_poll_timeout(initial_value, expected, num_warps, device):
         fence_sem = "acq_rel" if torch.cuda.get_device_capability()[0] < 9 else "acquire"
         assert ptx.count(f"fence.{fence_sem}.gpu;") == 1
         assert ptx.count("%globaltimer") == 2
-        assert_no_collectives_in_ptx_loop(ptx)
+        assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") == 2
+        assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires CUDA")
-def test_atomic_poll_waits_for_remote_cta(device):
+@pytest.mark.parametrize("num_warps, num_ctas", [(4, 1), (1, 2)])
+def test_atomic_poll_waits_for_remote_cta(num_warps, num_ctas, device):
+    skip_if_unsupported_cluster_size(num_ctas)
 
     @triton.jit
     def kernel(flag, payload, out):
@@ -2027,7 +2031,7 @@ def test_atomic_poll_waits_for_remote_cta(device):
     flag = torch.zeros(1, dtype=torch.int32, device=device)
     payload = torch.zeros_like(flag)
     out = torch.zeros_like(flag)
-    kernel[(2, )](flag, payload, out, num_warps=4)
+    kernel[(2, )](flag, payload, out, num_warps=num_warps, num_ctas=num_ctas)
 
     assert flag.item() == 1
     assert out.item() == 42
@@ -8780,9 +8784,11 @@ def test_thread_regions_scalar_consumers(width, atomic, dtype, device, fresh_kno
     expected = a + 1 if width == 1 else a.expand(width)
     torch.testing.assert_close(b, expected)
     if width <= 32:
+        ptx = compiled.asm["ptx"]
         assert compiled.metadata.shared == 0
-        assert "bar.sync" not in compiled.asm["ptx"]
-        assert ("shfl.sync" in compiled.asm["ptx"]) == (width == 32)
+        assert "bar.sync" not in ptx
+        assert re.search(r"@%p\d+\s+ld(?:\.relaxed\.gpu)?\.global\.", ptx)
+        assert "shfl.sync.idx" in ptx
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA thread region lowering")
@@ -8905,7 +8911,9 @@ def test_thread_regions_poll_acquire(result_width, num_ctas, device, fresh_knobs
     compiled = kernel[(2, )](flag, payload, out, result_width, num_warps=4, num_ctas=num_ctas)
     if num_ctas == 1:
         assert (compiled.metadata.shared > 0) == (result_width > 32)
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") > 0
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
     torch.testing.assert_close(out[:128], torch.arange(128, device=device, dtype=torch.int32) + 17)
     if result_width:
         torch.testing.assert_close(out[128:], torch.arange(result_width, device=device, dtype=torch.int32) + 7)
@@ -8943,4 +8951,6 @@ def test_thread_regions_conditional_poll(abort, num_warps, device, fresh_knobs):
     compiled = kernel[(2, )](flags, out, abort, num_warps=num_warps)
     assert out.tolist() == ([0, 1] if abort else [7, 0])
     assert compiled.metadata.shared == 0
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") > 0
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
