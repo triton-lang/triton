@@ -1654,6 +1654,20 @@ Value loadOperandPayloadChunk(PatternRewriter &rewriter, Location loc,
   return payload;
 }
 
+Value extractLimb(PatternRewriter &rewriter, Location loc, Value payload,
+                  ttg::DotOperandEncodingAttr layout, int64_t limb) {
+  auto payloadTy = cast<RankedTensorType>(payload.getType());
+  auto limbTy = payloadTy.clone(rewriter.getI8Type());
+  auto dotLimbTy = limbTy.cloneWithEncoding(layout);
+  Value shifted = payload;
+  if (limb != 0) {
+    Value shift = getIntConstantLike(rewriter, loc, payloadTy, 8 * limb);
+    shifted = arith::ShRUIOp::create(rewriter, loc, shifted, shift);
+  }
+  Value truncated = arith::TruncIOp::create(rewriter, loc, limbTy, shifted);
+  return ttg::ConvertLayoutOp::create(rewriter, loc, dotLimbTy, truncated);
+}
+
 Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
                              Value aPayload, Value bPayload,
                              IntegerType accElem, Value initialAccumulator) {
@@ -1756,20 +1770,6 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
     return tt::ReshapeOp::create(rewriter, loc, fullShape, transposed);
   };
 
-  auto extractLimb = [&](Value payload, ttg::DotOperandEncodingAttr layout,
-                         int64_t limb) -> Value {
-    auto payloadTy = cast<RankedTensorType>(payload.getType());
-    auto limbTy = payloadTy.clone(i8Ty);
-    auto dotLimbTy = limbTy.cloneWithEncoding(layout);
-    Value shifted = payload;
-    if (limb != 0) {
-      Value shift = getIntConstantLike(rewriter, loc, payloadTy, 8 * limb);
-      shifted = arith::ShRUIOp::create(rewriter, loc, shifted, shift);
-    }
-    Value truncated = arith::TruncIOp::create(rewriter, loc, limbTy, shifted);
-    return ttg::ConvertLayoutOp::create(rewriter, loc, dotLimbTy, truncated);
-  };
-
   auto emitFragments = [&](auto &&self, Value a, Value b, Value accumulator,
                            unsigned splitIdx) -> Value {
     if (splitIdx < fragmentSplits.size()) {
@@ -1801,8 +1801,8 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
       int64_t lastALimb = std::min(diagonal, aLimbs - 1);
       for (int64_t aLimb = firstALimb; aLimb <= lastALimb; ++aLimb) {
         int64_t bLimb = diagonal - aLimb;
-        Value aLimbValue = extractLimb(a, aDotLayout, aLimb);
-        Value bLimbValue = extractLimb(b, bDotLayout, bLimb);
+        Value aLimbValue = extractLimb(rewriter, loc, a, aDotLayout, aLimb);
+        Value bLimbValue = extractLimb(rewriter, loc, b, bDotLayout, bLimb);
         diagonalSum = DotI8Op::create(rewriter, loc, accMmaTy, aLimbValue,
                                       bLimbValue, diagonalSum,
                                       aLimb == aLimbs - 1, bLimb == bLimbs - 1);
@@ -1833,6 +1833,73 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   Value product =
       emitFragments(emitFragments, aPayload, bPayload, initialAccumulator, 0);
   return ttg::ConvertLayoutOp::create(rewriter, loc, workMmaTy, product);
+}
+
+// Accumulate each byte diagonal independently across K. Wrapping i32
+// addition commutes with left shifts, so the final reconstruction is exact.
+Value emitByteLoop(PatternRewriter &rw, Location loc, const MmaOperandSource &a,
+                   const MmaOperandSource &b, const DotScaleConfig &scale,
+                   Value mIdx, Value nIdx, int64_t k,
+                   ttg::NvidiaMmaEncodingAttr layout, IntegerType accElem,
+                   Value acc) {
+  auto accTy = cast<RankedTensorType>(acc.getType());
+  int64_t threads =
+      32 * ttg::lookupNumWarps(rw.getInsertionBlock()->getParent());
+  int64_t registers = llvm::divideCeil(accTy.getNumElements(), threads);
+  bool i16Dot =
+      accElem.getWidth() == 32 &&
+      ttg::lookupNumCTAs(rw.getInsertionBlock()->getParentOp()) == 1 &&
+      !scale.computeElem && !a.probabilityFormat && !b.probabilityFormat &&
+      a.tileType.getElementType().getIntOrFloatBitWidth() == 16 &&
+      b.tileType.getElementType().getIntOrFloatBitWidth() == 16;
+  // Three i32 accumulators fit for small tiles. For larger register tiles
+  // amortize reconstruction by processing two IMMA K groups together.
+  bool accumulateDiagonals = i16Dot && k >= 64 && registers <= 32;
+  int64_t chunkK =
+      i16Dot && registers > 32 && k % 64 == 0 ? 64 : std::min(k, kI8MmaK);
+  auto constant = [&](int v) {
+    return arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(v));
+  };
+  Value zero = constant(0), upper = constant(k), step = constant(chunkK);
+  SmallVector<Value> init{acc};
+  if (accumulateDiagonals) {
+    auto zeros = getIntConstantLike(rw, loc, accTy, 0);
+    init.append({zeros, zeros});
+  }
+  auto inner = scf::ForOp::create(rw, loc, zero, upper, step, init);
+  rw.setInsertionPointToStart(inner.getBody());
+  Value idx = inner.getInductionVar();
+  Value lhs = loadOperandPayloadChunk(rw, loc, true, a, scale, mIdx, idx,
+                                      layout, chunkK);
+  Value rhs = loadOperandPayloadChunk(rw, loc, false, b, scale, nIdx, idx,
+                                      layout, chunkK);
+  if (accumulateDiagonals) {
+    auto bytes = [&](Value x, unsigned opIdx) -> std::pair<Value, Value> {
+      auto dot = ttg::DotOperandEncodingAttr::get(rw.getContext(), opIdx,
+                                                  layout, rw.getI8Type());
+      return {extractLimb(rw, loc, x, dot, 0), extractLimb(rw, loc, x, dot, 1)};
+    };
+    auto [al, ah] = bytes(lhs, 0);
+    auto [bl, bh] = bytes(rhs, 1);
+    auto args = inner.getRegionIterArgs();
+    Value lo = DotI8Op::create(rw, loc, accTy, al, bl, args[0], false, false);
+    Value mid = DotI8Op::create(rw, loc, accTy, ah, bl, args[1], true, false);
+    mid = DotI8Op::create(rw, loc, accTy, al, bh, mid, false, true);
+    Value hi = DotI8Op::create(rw, loc, accTy, ah, bh, args[2], true, true);
+    scf::YieldOp::create(rw, loc, ValueRange{lo, mid, hi});
+  } else {
+    Value next = emitI8DotDecomposition(rw, loc, lhs, rhs, accElem,
+                                        inner.getRegionIterArgs()[0]);
+    scf::YieldOp::create(rw, loc, next);
+  }
+  rw.setInsertionPointAfter(inner);
+  Value result = inner.getResult(0);
+  for (unsigned i = 1; i < inner.getNumResults(); ++i) {
+    Value part = arith::ShLIOp::create(
+        rw, loc, inner.getResult(i), getIntConstantLike(rw, loc, accTy, 8 * i));
+    result = arith::AddIOp::create(rw, loc, result, part);
+  }
+  return result;
 }
 
 std::optional<scf::ForOp> emitMmaEmulationLoops(
@@ -1914,27 +1981,8 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
   Value accInit = arith::MulIOp::create(rewriter, loc, accTileI, useDMask);
 
   if (canUseI8Decomposition) {
-    Value kUpper =
-        arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(k));
-    int64_t chunkK = std::min(k, kI8MmaK);
-    Value kStep = arith::ConstantOp::create(rewriter, loc,
-                                            rewriter.getI32IntegerAttr(chunkK));
-    auto kLoop =
-        scf::ForOp::create(rewriter, loc, zero, kUpper, kStep, accInit);
-    rewriter.setInsertionPointToStart(kLoop.getBody());
-    Value kIdx = kLoop.getInductionVar();
-    Value kI32 = arith::IndexCastOp::create(rewriter, loc, i32Ty, kIdx);
-    Value aChunk =
-        loadOperandPayloadChunk(rewriter, loc, /*isLhs=*/true, aSource, scale,
-                                mIdxI32, kI32, mmaLayout, chunkK);
-    Value bChunk =
-        loadOperandPayloadChunk(rewriter, loc, /*isLhs=*/false, bSource, scale,
-                                nIdxI32, kI32, mmaLayout, chunkK);
-    Value next = emitI8DotDecomposition(rewriter, loc, aChunk, bChunk, accElem,
-                                        kLoop.getRegionIterArgs()[0]);
-    scf::YieldOp::create(rewriter, loc, next);
-    rewriter.setInsertionPointAfter(kLoop);
-    sum = kLoop.getResult(0);
+    sum = emitByteLoop(rewriter, loc, aSource, bSource, scale, mIdxI32, nIdxI32,
+                       k, mmaLayout, accElem, accInit);
   } else {
     auto aSliceTy = RankedTensorType::get(
         {tileM, 1}, aSource.tileType.getElementType(), accLayout);
