@@ -819,6 +819,11 @@ LogicalResult MemDescReinterpretOp::verify() {
   if (!srcIsLayoutSubview)
     return success();
 
+  // Reinterpret folds the origin into a CTA-local base pointer. A skewed offset
+  // basis can move the origin to a peer even when all block bases fit the view.
+  if (failed(verifyLocalSharedSubview(*this, srcTy, "source")))
+    return failure();
+
   // The byte footprint below is exact only for complete FP6 packing atoms.
   if (NVMMASharedEncodingAttr::isPackedFp6(srcEnc) &&
       srcTy.getDimSize(getOrder(srcTy).front()) % 16 != 0)
