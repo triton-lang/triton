@@ -11,7 +11,7 @@ from triton.experimental.gluon.language._semantic import _check, _compute_tmem_r
 from . import tma
 from . import clc
 from ..hopper import async_store, bulk, cluster, fence_async_global, fence_async_shared, gdc, mbarrier, pack_e4m3x4
-from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
+from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2, prmt
 
 from triton._C.libtriton import ir
 import triton._C.libtriton.gluon_ir as gluon_ir
@@ -29,6 +29,7 @@ __all__ = [
     "bulk",
     "clc",
     "cluster",
+    "dp4a_s32",
     "fence_async_global",
     "fence_async_shared",
     "fma2",
@@ -42,6 +43,7 @@ __all__ = [
     "pack_e2m1x4_rs",
     "pack_e4m3x4",
     "pack_e4m3x4_rs",
+    "prmt",
     "sub2",
     "tensor_memory_descriptor",
     "tensor_memory_descriptor_type",

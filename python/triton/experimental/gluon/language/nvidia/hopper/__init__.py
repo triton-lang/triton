@@ -1,7 +1,7 @@
 from __future__ import annotations
 from triton.compiler.code_generator import unflatten_ir_values
 from triton.language.core import extern_elementwise
-from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
+from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, dp4a_s32, mma_v2, prmt
 from . import bulk, cluster, gdc, mbarrier, tma
 from ... import _core
 
@@ -16,12 +16,14 @@ __all__ = [
     "async_store",
     "bulk",
     "cluster",
+    "dp4a_s32",
     "fence_async_global",
     "fence_async_shared",
     "gdc",
     "mbarrier",
     "mma_v2",
     "pack_e4m3x4",
+    "prmt",
     "tma",
     "warpgroup_mma",
     "warpgroup_mma_wait",

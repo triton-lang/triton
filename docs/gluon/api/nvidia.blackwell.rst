@@ -25,6 +25,7 @@ rejected on unsupported targets before instrumentation and lowering.
 
     add2
     allocate_tensor_memory
+    dp4a_s32
     fence_async_global
     fence_async_shared
     fma2
@@ -36,6 +37,7 @@ rejected on unsupported targets before instrumentation and lowering.
     pack_e2m1x4_rs
     pack_e4m3x4
     pack_e4m3x4_rs
+    prmt
     sub2
     tensor_memory_descriptor
     tensor_memory_descriptor_type

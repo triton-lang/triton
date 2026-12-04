@@ -5011,7 +5011,7 @@ def test_reduce_commutative_complex_product(n, order, warps_per_cta):
 def _prmt_kernel(A, B, S, Out, SELECTOR: ttgl.constexpr):
     i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
     selector = ttgl.load(S + i) if SELECTOR is None else SELECTOR
-    result = ttgl.nvidia.prmt(ttgl.load(A + i), ttgl.load(B + i), selector)
+    result = ttgl.nvidia.ampere.prmt(ttgl.load(A + i), ttgl.load(B + i), selector)
     ttgl.static_assert(result.dtype == ttgl.uint32)
     ttgl.store(Out + i, result)
 
@@ -5052,7 +5052,7 @@ def _dp4a_kernel(A, B, Acc, Out):
     j = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
     a = ttgl.load(A + i)
     b = ttgl.load(B + j)
-    result = ttgl.nvidia.dp4a_s32(a[:, None], b[None, :], ttgl.load(Acc))
+    result = ttgl.nvidia.ampere.dp4a_s32(a[:, None], b[None, :], ttgl.load(Acc))
     ttgl.static_assert(result.dtype == ttgl.int32)
     ttgl.store(Out + i[:, None] * 32 + j[None, :], result)
 
@@ -5098,16 +5098,20 @@ def test_pack_e4m3x4_rounding_and_order():
     assert torch.equal(actual & mask, expected & mask)
 
 
-def test_nvidia_packed_ops_sm90_codegen():
+@pytest.mark.parametrize("target", [GPUTarget("cuda", 80, 32), HOPPER_TARGET])
+def test_nvidia_packed_ops_integer_codegen(target):
     signature = {"A": "*u32", "B": "*u32", "S": "*u32", "Out": "*u32"}
     for selector in (None, 0xbb99):
         src = gluon.GluonASTSource(_prmt_kernel, signature, {"SELECTOR": selector})
-        ptx = triton.compile(src, target=HOPPER_TARGET).asm["ptx"]
+        ptx = triton.compile(src, target=target).asm["ptx"]
         assert "prmt.b32" in ptx
 
     src = gluon.GluonASTSource(_dp4a_kernel, {"A": "*u32", "B": "*i32", "Acc": "*i32", "Out": "*i32"}, {})
-    assert "dp4a.s32.s32" in triton.compile(src, target=HOPPER_TARGET).asm["ptx"]
+    assert "dp4a.s32.s32" in triton.compile(src, target=target).asm["ptx"]
 
+
+
+def test_pack_e4m3x4_sm90_codegen():
     src = gluon.GluonASTSource(_pack_e4m3x4_kernel, {"X": "*fp32", "Out": "*u32"}, {})
     asm = triton.compile(src, target=HOPPER_TARGET).asm
     assert asm["ptx"].count("cvt.rn.satfinite.e4m3x2.f32") == 2

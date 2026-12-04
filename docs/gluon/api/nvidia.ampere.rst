@@ -15,4 +15,6 @@ NVIDIA Ampere
     :toctree: generated
     :nosignatures:
 
+    dp4a_s32
     mma_v2
+    prmt

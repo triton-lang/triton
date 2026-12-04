@@ -20,9 +20,11 @@ NVIDIA Hopper
     :toctree: generated
     :nosignatures:
 
+    dp4a_s32
     fence_async_global
     fence_async_shared
     mma_v2
     pack_e4m3x4
+    prmt
     warpgroup_mma
     warpgroup_mma_wait
