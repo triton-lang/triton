@@ -4535,22 +4535,22 @@ def test_padded_shared_layout_subslice(interval_pairs, shared_layout, slice_m_of
 
 @pytest.mark.parametrize("policy", ["tree", "sequential"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.int16])
-@pytest.mark.parametrize("member", [False, True])
 @pytest.mark.parametrize("keep_dims", [False, True])
-def test_sum_in_thread_policy(policy, dtype, member, keep_dims):
+def test_sum_in_thread_policy(policy, dtype, keep_dims):
     warp_size = ttgl.constexpr(THREADS_PER_WARP)
 
     @gluon.jit
-    def kernel(X, Y, POLICY: ttgl.constexpr, MEMBER: ttgl.constexpr, KEEP: ttgl.constexpr):
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def kernel(X, Y, POLICY: ttgl.constexpr, KEEP: ttgl.constexpr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, warp_size // 4], [4, 1], [1, 0])
         rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
         cols = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))
         x = ttgl.load(X + rows[:, None] * 128 + cols[None, :])
-        dtype: ttgl.constexpr = ttgl.float32 if x.dtype == ttgl.float16 else None
-        if MEMBER:
-            result = x.sum(1, keep_dims=KEEP, dtype=dtype, in_thread_reduction=POLICY)
-        else:
-            result = ttgl.sum(x, 1, keep_dims=KEEP, dtype=dtype, in_thread_reduction=POLICY)
+        x = x.to(Y.dtype.element_ty)
+        result = ttgl.reduce(x, 1, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
         ttgl.static_assert(result.dtype == Y.dtype.element_ty)
         ttgl.store(Y + (rows[:, None] if KEEP else rows), result)
 
@@ -4562,7 +4562,7 @@ def test_sum_in_thread_policy(policy, dtype, member, keep_dims):
         inp = (values + 1000).to(dtype)
         expected = inp.to(torch.int32).sum(1, dtype=torch.int32)
     out = torch.empty_like(expected)
-    kernel[(1, )](inp, out, policy, member, keep_dims)
+    kernel[(1, )](inp, out, policy, keep_dims)
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
 
 

@@ -21,29 +21,12 @@ any = _import_from_triton(tl_standard.any)
 cdiv = _import_from_triton(tl_standard.cdiv)
 cumprod = _import_from_triton(tl_standard.cumprod)
 cumsum = _import_from_triton(tl_standard.cumsum)
+sum = _import_from_triton(tl_standard.sum)
 max = _import_from_triton(tl_standard.max)
 min = _import_from_triton(tl_standard.min)
 ravel = _import_from_triton(tl_standard.ravel)
 reduce_or = _import_from_triton(tl_standard.reduce_or)
 xor_sum = _import_from_triton(tl_standard.xor_sum)
-
-_sum_combine = _import_from_triton(tl_standard._sum_combine)
-
-
-@jit
-def sum(input, axis=None, keep_dims=False, dtype: ttgl.constexpr = None, in_thread_reduction: ttgl.constexpr = "tree"):
-    """Sum values along an axis, or all dimensions when ``axis`` is None.
-
-    ``dtype`` selects the accumulation/result type. By default, signed integers
-    narrower than 32 bits promote to int32, and unsigned integers and bool to
-    uint32; other types are preserved. ``keep_dims`` retains reduced dimensions.
-
-    ``in_thread_reduction`` selects ``"tree"`` (default) or ``"sequential"``
-    accumulation of register-resident values for each independent result.
-    """
-    out_dtype: ttgl.constexpr = tl_standard._pick_sum_dtype(input.dtype, dtype)
-    input = input.to(out_dtype)
-    return ttgl.reduce(input, axis, _sum_combine, keep_dims=keep_dims, in_thread_reduction=in_thread_reduction)
 
 
 @jit
