@@ -25,7 +25,6 @@ NVIDIA Hopper
     fence_async_shared
     mma_v2
     pack_e4m3x4
-    pack_s8x4
     prmt
     warpgroup_mma
     warpgroup_mma_wait

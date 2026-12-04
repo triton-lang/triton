@@ -17,5 +17,4 @@ NVIDIA Ampere
 
     dp4a_s32
     mma_v2
-    pack_s8x4
     prmt

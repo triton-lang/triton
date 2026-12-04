@@ -5070,29 +5070,6 @@ def test_dp4a_s32_broadcast(acc):
 
 
 @gluon.jit
-def _pack_s8x4_kernel(X, Packed, Dot):
-    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
-    word = ttgl.nvidia.ampere.pack_s8x4(ttgl.load(X + i), ttgl.load(X + i + 128), -3, ttgl.load(X + i + 256))
-    ttgl.static_assert(word.dtype == ttgl.uint32)
-    ttgl.store(Packed + i, word)
-    ttgl.store(Dot + i, ttgl.nvidia.ampere.dp4a_s32(word, 0xfc03fe01, 7))
-
-
-@pytest.mark.skipif(not is_ampere_or_newer(), reason="Requires NVIDIA")
-def test_pack_s8x4_saturation_and_order():
-    assert hopper.pack_s8x4 is blackwell.pack_s8x4 is ttgl.nvidia.ampere.pack_s8x4
-    a = torch.tensor([-2**31, -129, -128, -1, 0, 127, 128, 2**31 - 1], dtype=torch.int32).repeat(16)
-    b, d = a.roll(1), a.roll(3)
-    packed = torch.empty(128, dtype=torch.uint32, device="cuda")
-    dot = torch.empty(128, dtype=torch.int32, device="cuda")
-    kernel = _pack_s8x4_kernel[(1, )](torch.stack([a, b, d]).cuda(), packed, dot)
-    assert kernel.asm["ptx"].count("cvt.pack.sat.s8.s32.b32") == 2
-    lanes = torch.stack([a, b, torch.full_like(a, -3), d], dim=1).clamp(-128, 127)
-    assert torch.equal(packed.cpu().view(torch.int8).reshape_as(lanes), lanes.to(torch.int8))
-    assert torch.equal(dot.cpu(), lanes @ torch.tensor([1, -2, 3, -4], dtype=torch.int32) + 7)
-
-
-@gluon.jit
 def _pack_e4m3x4_kernel(X, Out):
     i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
     a = ttgl.load(X + i)
@@ -5141,32 +5118,18 @@ def test_pack_e4m3x4_broadcast_pairs():
     assert torch.equal(out.cpu().view(torch.uint8).reshape_as(expected), expected)
 
 
-@pytest.mark.parametrize(("op", "value", "rbits", "error"), [
-    ("s8x4", "u32", "u32", "pack_s8x4 requires int32 operands"),
-    ("e4m3x4", "fp16", "u32", "pack_e4m3x4 requires float32 operands"),
-    ("e2m1x2", "fp16", "u32", "pack_e2m1x2 requires float32 operands"),
-    ("e2m1x4_rs", "fp16", "u32", "stochastic packing requires float32 values"),
-    ("e4m3x4_rs", "fp16", "u32", "stochastic packing requires float32 values"),
-    ("e2m1x4_rs", "fp32", "u64", "rbits must be int32 or uint32"),
-    ("e4m3x4_rs", "fp32", "i64", "rbits must be int32 or uint32"),
-])
-def test_nvidia_packed_ops_invalid_dtype(op, value, rbits, error):
+@pytest.mark.parametrize("op", ["pack_e4m3x4", "pack_e2m1x2"])
+def test_nvidia_packed_ops_invalid_dtype(op):
 
     @gluon.jit
-    def kernel(x, r, OP: ttgl.constexpr):
-        if OP == "s8x4":
-            blackwell.pack_s8x4(1, 2, 3, x)
-        elif OP == "e4m3x4":
+    def kernel(x, OP: ttgl.constexpr):
+        if OP == "pack_e4m3x4":
             blackwell.pack_e4m3x4(1., 2., 3., x)
-        elif OP == "e2m1x2":
-            blackwell.pack_e2m1x2(1., x)
-        elif OP == "e2m1x4_rs":
-            blackwell.pack_e2m1x4_rs(1., 2., 3., x, r)
         else:
-            blackwell.pack_e4m3x4_rs(1., 2., 3., x, r)
+            blackwell.pack_e2m1x2(1., x)
 
-    src = gluon.GluonASTSource(kernel, {"x": value, "r": rbits}, {"OP": op})
-    with pytest.raises(CompilationError, match=error):
+    src = gluon.GluonASTSource(kernel, {"x": "fp16"}, {"OP": op})
+    with pytest.raises(CompilationError, match=f"{op} requires float32 operands"):
         triton.compile(src, target=BLACKWELL_TARGET)
 
 
@@ -10018,46 +9981,3 @@ def test_pack_e2m1x2_rounding_and_order():
     assert "cvt.rn.satfinite.e2m1x2.f32" in kernel.asm["ptx"]
     positive = [0, 2, 2, 4, 4, 6, 6, 7]
     assert out.tolist() == [0xb0 | sign | v for sign in (0, 8) for v in positive] * 8
-
-
-@gluon.jit
-def _pack_e4m3x4_rs_kernel(R, Out):
-    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
-    result = blackwell.pack_e4m3x4_rs(1.0625, -2.125, 4.25, 1.e30, ttgl.load(R + i))
-    ttgl.static_assert(result.dtype == ttgl.uint32)
-    ttgl.store(Out + i, result)
-
-
-@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in [(10, 0), (10, 3), (10, 7)],
-                    reason="Requires Blackwell stochastic rounding")
-def test_pack_e4m3x4_rs_random_bits_and_order():
-    rbits = torch.tensor([0, 0xffff, 0xffff0000, 0xffffffff], dtype=torch.uint32, device="cuda").repeat(32)
-    out = torch.empty_like(rbits)
-    kernel = _pack_e4m3x4_rs_kernel[(1, )](rbits, out)
-    assert "cvt.rs.satfinite.e4m3x4.f32" in kernel.asm["ptx"]
-    # At a midpoint, all-one random bits round away from zero. The last byte saturates.
-    assert out.tolist() == [0x7e48c038, 0x7e48c139, 0x7e49c038, 0x7e49c139] * 32
-
-
-@gluon.jit
-def _pack_e2m1x4_rs_kernel(R, Out):
-    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
-    a = ttgl.where(i < 64, 0.75, 1.e30)
-    d = ttgl.where(i < 64, -5., -1.e30)
-    result = blackwell.pack_e2m1x4_rs(a, -1.25, 2.5, d, ttgl.load(R + i))
-    ttgl.static_assert(result.dtype == ttgl.uint16)
-    ttgl.store(Out + i, result)
-
-
-@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in [(10, 0), (10, 3), (10, 7)],
-                    reason="Requires Blackwell stochastic rounding")
-def test_pack_e2m1x4_rs_random_bits_and_order():
-    words = [0, 0xff, 0xff00, 0xff0000, 0xff000000, 0xff00ff, 0xff00ff00, 0xffffffff]
-    rbits = torch.tensor(words, dtype=torch.uint32, device="cuda").repeat(16)
-    out = torch.empty(128, dtype=torch.uint16, device="cuda")
-    kernel = _pack_e2m1x4_rs_kernel[(1, )](rbits, out)
-    assert "cvt.rs.satfinite.e2m1x4.f32" in kernel.asm["ptx"]
-    # At these midpoints, setting bytes 0, 1, 2, 3 rounds b, d, a, c away from zero.
-    ties = [0xe4a1, 0xe4b1, 0xf4a1, 0xe4a2, 0xe5a1, 0xe4b2, 0xf5a1, 0xf5b2]
-    saturated = [(word & 0x0ff0) | 0xf007 for word in ties]
-    assert out.tolist() == ties * 8 + saturated * 8
