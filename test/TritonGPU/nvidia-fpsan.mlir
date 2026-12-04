@@ -627,6 +627,58 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   }
 }
 
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!tile = !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory, mutable>
+!barrier = !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!desc = !tt.tensordesc<128x128xf16, #shared>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @embed_after_tma_completion
+  tt.func public @embed_after_tma_completion(%src: !desc) {
+    %true = arith.constant true
+    %false = arith.constant false
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %a = ttg.local_alloc : () -> !tile
+    %b = ttg.local_alloc : () -> !tile
+    %d = ttng.tmem_alloc : () -> !acc
+    %bar = ttg.local_alloc : () -> !barrier
+    ttng.init_barrier %bar, 1 : !barrier
+    ttng.barrier_expect %bar, 32768, %true : !barrier
+    ttng.async_tma_copy_global_to_local %src[%zero, %zero] %a, %bar, %true : !desc, !barrier -> !tile
+    ttng.wait_barrier %bar, %zero : !barrier
+    // CHECK: ttng.wait_barrier
+    // CHECK: ttg.local_load
+    // CHECK: tti.experimental_fpsan_embed
+    // CHECK: ttg.local_store
+    ttng.inval_barrier %bar : !barrier
+
+    // The first wait after the second copy only observes the previous phase.
+    // Reading or overwriting B there would race the pending transfer.
+    %reused = ttg.local_alloc : () -> !barrier
+    ttng.init_barrier %reused, 2 : !barrier
+    ttng.arrive_barrier %reused, 2, %true : !barrier
+    ttng.wait_barrier %reused, %zero : !barrier
+    ttng.barrier_expect %reused, 32768, %true : !barrier
+    ttng.async_tma_copy_global_to_local %src[%zero, %zero] %b, %reused, %true : !desc, !barrier -> !tile
+    // CHECK: ttng.async_tma_copy_global_to_local
+    // CHECK-NEXT: ttng.wait_barrier
+    // CHECK-NEXT: ttng.arrive_barrier
+    // CHECK-NEXT: ttng.wait_barrier
+    ttng.wait_barrier %reused, %zero : !barrier
+    // Keep phase one open until the wait on phase zero has finished.
+    ttng.arrive_barrier %reused, 1, %true : !barrier
+    ttng.wait_barrier %reused, %one : !barrier
+    ttng.inval_barrier %reused : !barrier
+    ttng.tc_gen5_mma %a, %b, %d, %false, %true : !tile, !tile, !acc
+    tt.return
+  }
+}
+
 //--- preserve-calls.mlir
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
