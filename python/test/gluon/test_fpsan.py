@@ -3828,3 +3828,41 @@ def test_fpsan_probability_roundtrip(device, fresh_knobs, dst, tag):
     _probability_roundtrip[(1, )](x, out, ordinary_exp, dst, True, THREADS_PER_WARP, debug=True)
     _probability_roundtrip[(1, )](x, ordinary, ordinary_exp, dst, False, THREADS_PER_WARP)
     assert torch.equal(out, ordinary)
+
+
+@pytest.mark.parametrize("dtype", ["e4m3", "e5m2", "f16", "bf16", "f32"])
+@pytest.mark.parametrize("vector", [1, 4])
+def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector):
+    _require_cuda_backend(device)
+    if not is_cuda() or (dtype == "e4m3" and torch.cuda.get_device_capability()[0] < 9):
+        pytest.skip("NVIDIA packed payload lowering")
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @gluon.jit
+    def kernel(X, I, Encoded, Decoded, N: gl.constexpr, TY: gl.constexpr, V: gl.constexpr):
+        layout: gl.constexpr = gl.BlockedLayout([V], [32], [4], [0])
+        i = gl.program_id(0) * 512 + gl.arange(0, 512, layout=layout)
+        x = gl.load(X + i, mask=i < N)
+        bits = gl.load(I + i, mask=i < N)
+        gl.store(Encoded + i, gl.fpsan.embed(x), mask=i < N)
+        gl.store(Decoded + i, gl.fpsan.unembed(bits, TY), mask=i < N)
+
+    width, _, storage, _, torch_type, ty = _float_dtype_info(dtype)
+    # Exercise every 8/16-bit value in each packed position, with independently
+    # shuffled neighbours. Include a final partial word with masked-off lanes.
+    rng = np.random.default_rng(572)
+    count = 1 << min(width, 16)
+    unsigned = np.dtype(f"u{width // 8}")
+    if width < 32:
+        lanes = np.stack([rng.permutation(count) for _ in range(32 // width)], axis=1)
+    else:
+        lanes = rng.integers(0, 1 << width, size=count, dtype=np.uint32)
+    bits = np.append(lanes.ravel(), [0, 1, (1 << width) - 1]).astype(unsigned).view(storage)
+    raw, x = _as_float_bits_tensor(bits, dtype)
+    encoded = torch.empty_like(raw)
+    decoded = torch.empty_like(raw)
+    kernel[(triton.cdiv(len(bits), 512), )](x, raw, encoded, triton.TensorWrapper(decoded, dtype=torch_type), len(bits),
+                                            ty, vector)
+    expected = _mix_float_bits(bits, dtype).astype(unsigned).view(storage)
+    np.testing.assert_array_equal(encoded.cpu().numpy(), expected)
+    np.testing.assert_array_equal(decoded.cpu().numpy(), _unmix_payload_to_float_bits(bits.astype(np.uint64), dtype))
