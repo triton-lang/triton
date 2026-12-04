@@ -36,11 +36,16 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
     const auto &producer = cfg.nodes[source];
     const OpModel &out = producer.effects;
     const SMemData &shared = out.shared;
+    // A backedge or call can change which view the source descriptor selects.
+    // Its physical footprint still covers every possible origin.
+    auto trackRebind = [&](Edge edge, unsigned, unsigned &rebound) {
+      rebound |= cfg.invalidatesIteration(edge, source);
+    };
     if (!shared.accesses.empty() || (shared.threads.pending & allJoins)) {
-      // Only the source's relative coordinates depend on the path.
       walkEdges<unsigned>(
           cfg, producer, 0,
-          [&](unsigned sink, unsigned state, bool) -> std::optional<unsigned> {
+          [&](unsigned sink, unsigned rebound,
+              bool) -> std::optional<unsigned> {
             const auto &in = cfg.nodes[sink].effects;
             if (shared.threads.pending & in.shared.threads.joins) {
               addDemand(demands, in.arrivalMode,
@@ -51,26 +56,20 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
             // A warp rendezvous leaves the producer live for other warps.
             for (const auto &a : shared.accesses)
               for (const auto &b : in.shared.accesses) {
-                auto conflict = a.conflict(b, sharedFilter, allocation);
-                bool rebound = conflict == Conflict::AfterRebind;
-                if (conflict == Conflict::None ||
-                    (rebound && !(state & carried)))
+                if (!a.conflicts(b, sharedFilter, allocation, rebound))
                   continue;
                 bool warp = a.sameWarp(b);
+                bool carriedOnly = rebound && a.relative.disjoint(b.relative);
                 demands.required.push_back(
                     {source, sink,
                      warp ? SyncKind::WarpBarrier : SyncKind::RegionBarrier,
-                     rebound ? Path::LoopCarried : Path::Any});
+                     carriedOnly ? Path::LoopCarried : Path::Any});
                 if (!warp)
                   return std::nullopt;
               }
-            return state;
+            return rebound;
           },
-          bit(SyncKind::RegionBarrier),
-          [&](Edge edge, unsigned, unsigned &state) {
-            if (cfg.invalidatesIteration(edge, source))
-              state |= carried;
-          });
+          bit(SyncKind::RegionBarrier), trackRebind);
     }
 
     if (auto need = out.tensor.firstAction())
@@ -112,7 +111,7 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
   const auto &out = init.effects.shared;
   auto *slot = out.accesses.front().footprint;
   if (llvm::none_of(peers, [&](const auto *peer) {
-        return mayOverlap(slot, peer, AllocationOrigin::Same);
+        return mayOverlap(slot, peer, sameAllocation);
       }))
     return;
   walkEdges(
@@ -120,9 +119,8 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
       [&](unsigned sink, unsigned state, bool) -> std::optional<unsigned> {
         const auto &in = cfg.nodes[sink].effects.shared;
         unsigned join = out.threads.pending & in.threads.joins;
-        bool shadow =
-            (join & ThreadEffects::ShadowInit) &&
-            mayOverlap(slot, in.shadowCounter, AllocationOrigin::Same);
+        bool shadow = (join & ThreadEffects::ShadowInit) &&
+                      mayOverlap(slot, in.shadowCounter, sameAllocation);
         if (shadow || (join & ThreadEffects::PeerInit))
           demands.push_back({source, sink,
                              shadow || init.body
@@ -172,11 +170,12 @@ void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
             order();
             return std::nullopt;
           }
-          auto origin = flags & reallocated ? AllocationOrigin::Any
-                                            : AllocationOrigin::Different;
+          auto reuse = [&](const auto &a, const auto &b) {
+            return (flags & reallocated) || !sameAllocation(a, b);
+          };
           for (const auto &other : node.effects.shared.accesses) {
             if (!(access.exitCrossCTA || other.entryCrossCTA) ||
-                !access.hasStorageHazard(other, origin, allocation))
+                !access.hasStorageHazard(other, reuse, allocation))
               continue;
             order();
             if (!trackWait)

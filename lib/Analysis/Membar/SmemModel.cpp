@@ -86,23 +86,18 @@ SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
           .relative = relative};
 }
 
-bool SMemAccess::hasStorageHazard(const SMemAccess &sink,
-                                  AllocationOrigin origin,
+bool SMemAccess::hasStorageHazard(const SMemAccess &sink, ViewFilter filter,
                                   Operation *sourceAllocation) const {
   return exit != None && (exit == Write || sink.entry == Write) &&
-         mayOverlap(footprint, sink.footprint, origin, sourceAllocation);
+         mayOverlap(footprint, sink.footprint, filter, sourceAllocation);
 }
 
-Conflict SMemAccess::conflict(const SMemAccess &sink,
-                              const MembarFilterFn &filter,
-                              Allocation &allocation) const {
-  if (!hasStorageHazard(sink, AllocationOrigin::Any) ||
-      (filter && issuer && sink.issuer && filter(*this, sink, allocation)))
-    return Conflict::None;
+bool SMemAccess::conflicts(const SMemAccess &sink, const MembarFilterFn &filter,
+                           Allocation &allocation, bool rebound) const {
   // Only relative disjointness can expire on a backedge or call entry.
-  if (relative.disjoint(sink.relative))
-    return Conflict::AfterRebind;
-  return Conflict::Always;
+  return hasStorageHazard(sink) &&
+         (rebound || !relative.disjoint(sink.relative)) &&
+         !(filter && issuer && sink.issuer && filter(*this, sink, allocation));
 }
 
 namespace {

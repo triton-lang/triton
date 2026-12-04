@@ -88,19 +88,14 @@ static StageAccesses getStageAccesses(Block *block, Allocation &allocation,
 static bool hasConflict(ArrayRef<StageAccess> before,
                         ArrayRef<StageAccess> after, Allocation &allocation,
                         bool crossesBackedge = false) {
-  using triton::membar::Conflict;
+  // A descriptor can change between iterations. Use relative disjointness
+  // only for pairs that stay in the same iteration.
   for (const auto &a : before)
-    for (const auto &b : after) {
-      if (!a.interval.intersects(b.interval))
-        continue;
-      auto conflict =
-          a.access.conflict(b.access, triton::AMD::membarFilter, allocation);
-      // A descriptor can change between iterations. Preserve same-iteration
-      // disjointness proofs only for pairs that do not wrap around the loop.
-      if (conflict == Conflict::Always ||
-          (crossesBackedge && conflict == Conflict::AfterRebind))
+    for (const auto &b : after)
+      if (a.interval.intersects(b.interval) &&
+          a.access.conflicts(b.access, triton::AMD::membarFilter, allocation,
+                             crossesBackedge))
         return true;
-    }
   return false;
 }
 

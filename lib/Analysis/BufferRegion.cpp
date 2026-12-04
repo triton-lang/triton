@@ -594,7 +594,7 @@ LogicalResult BufferRegionAnalysis::initialize(Operation *top) {
 }
 
 bool mayOverlap(const BufferRegionFootprint *lhs,
-                const BufferRegionFootprint *rhs, AllocationOrigin origin,
+                const BufferRegionFootprint *rhs, ViewFilter filter,
                 Operation *lhsAllocation) {
   if (!lhs || !rhs || !lhs->memorySpace || !rhs->memorySpace)
     return true;
@@ -613,10 +613,7 @@ bool mayOverlap(const BufferRegionFootprint *lhs,
           a.allocationFrame && a.allocationFrame == b.allocationFrame;
       if (!sameFrame)
         return true;
-      bool same = a.allocation && a.allocation == b.allocation;
-      return (origin == AllocationOrigin::Any ||
-              same == (origin == AllocationOrigin::Same)) &&
-             a.region.intersects(b.region);
+      return (!filter || filter(a, b)) && a.region.intersects(b.region);
     });
   });
 }
