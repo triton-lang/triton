@@ -457,12 +457,12 @@ static gpu::MemDescType getSinglePieceView(gpu::MemDescType smemTy) {
 // Verify the TDM layout constraints common to all TDM ops
 LogicalResult verifyTDMCommonLayout(Operation *op,
                                     triton::TensorDescType descTy,
-                                    gpu::MemDescType smemTy,
-                                    bool allowSinglePiece = false) {
+                                    gpu::MemDescType smemTy) {
   if (failed(verifyTDMDescriptor(op, descTy)))
     return failure();
 
-  if (allowSinglePiece) {
+  // Only the load lowerings handle one piece of a partitioned buffer.
+  if (isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
     if (auto single = getSinglePieceView(smemTy)) {
       // The load lowering applies the layout only at each warp's start and
       // writes the rest of the warp's tile row-major, so it cannot place rows
@@ -1925,10 +1925,7 @@ LogicalResult AsyncTDMCopyGlobalToLocalOp::verify() {
   if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy)))
     return failure();
 
-  // The load lowerings also handle one piece of a partitioned buffer (see
-  // getSinglePieceView).
-  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy,
-                                   /*allowSinglePiece=*/true)))
+  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
     return failure();
 
   if (failed(
@@ -1998,8 +1995,7 @@ LogicalResult AsyncTDMFusedCopyGlobalToLocalOp::verify() {
       return emitOpError("Cannot store into immutable memory");
     if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy)))
       return failure();
-    if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy,
-                                     /*allowSinglePiece=*/true)))
+    if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
       return failure();
     if (failed(verifyTDMBlockFitsSharedMemory(getOperation(), tensorDescTy,
                                               smemTy)))
