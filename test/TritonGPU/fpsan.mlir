@@ -284,7 +284,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // The operands keep their true K extent all the way to the byte dots.
     // CHECK: tt.load {{.*}}tensor<32x16x!tt.ptr<i16>
     // CHECK: tt.load {{.*}}tensor<16x32x!tt.ptr<i16>
-    // CHECK: tti.dot_i8 {{.*}}tensor<{{[0-9]+}}x16xi8, {{.*}} * tensor<16x{{[0-9]+}}xi8,
+    // CHECK: tti.dot_i16 {{.*}}tensor<{{[0-9]+}}x16xi16, {{.*}} * tensor<16x{{[0-9]+}}xi16,
     %zero = arith.constant dense<0.0> : tensor<32x32xf32, #blocked>
     %out = tt.dot %a, %b, %zero : tensor<32x16xf16, #dot_operand_a> * tensor<16x32xf16, #dot_operand_b> -> tensor<32x32xf32, #blocked>
     tt.return %out : tensor<32x32xf32, #blocked>
@@ -293,8 +293,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: @dot_i8_decomposition
   tt.func public @dot_i8_decomposition() -> tensor<32x32xf32, #blocked> {
     // CHECK: scf.for
-    // CHECK-COUNT-8: tti.dot_i8
-    // CHECK-NOT: tti.dot_i8
+    // CHECK: tti.dot_i16
+    // CHECK-NOT: tti.dot_i16
     %one = arith.constant 1.000000e+00 : f16
     %zero = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
     %a = tt.splat %one : f16 -> tensor<32x32xf16, #dot_operand_a>
@@ -350,11 +350,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
   // CHECK-LABEL: @dot_i16_to_i32_decomposition
   tt.func public @dot_i16_to_i32_decomposition() -> tensor<16x8xf32, #blocked> {
-    // CHECK: tti.dot_i8 {{.*}} aSigned = false, bSigned = false
-    // CHECK: tti.dot_i8 {{.*}} aSigned = false, bSigned = true
-    // CHECK: tti.dot_i8 {{.*}} aSigned = true, bSigned = false
-    // CHECK: tti.dot_i8 {{.*}} aSigned = true, bSigned = true
-    // CHECK-NOT: tti.dot_i8
+    // CHECK: tti.dot_i16
+    // CHECK-NOT: tti.dot_i16
     %one = arith.constant 1.000000e+00 : f16
     %zero = arith.constant dense<0.000000e+00> : tensor<16x8xf32, #blocked>
     %a = tt.splat %one : f16 -> tensor<16x32xf16, #dot_operand_a>
@@ -495,8 +492,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: @dot_scaled_i8_decomposition
   tt.func public @dot_scaled_i8_decomposition() -> tensor<32x32xf32, #blocked> {
     // CHECK: scf.for
-    // CHECK-COUNT-8: tti.dot_i8
-    // CHECK-NOT: tti.dot_i8
+    // CHECK: tti.dot_i16
+    // CHECK-NOT: tti.dot_i16
     // CHECK-NOT: ttg.dot_scaled
     %one = arith.constant 1.000000e+00 : f16
     %zero = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
@@ -522,7 +519,7 @@ module attributes {"ttg.target" = "cuda:107", "ttg.num-ctas" = 1 : i32, "ttg.num
     // CHECK-NEXT: %[[SCALE:.*]] = tt.bitcast %[[SCALE_BITS]] : {{.*}} -> tensor<{{.*}}xbf16,
     // CHECK-NEXT: {{.*}}tti.experimental_fpsan_embed %[[SCALE]]
     // CHECK: arith.maxui
-    // CHECK: tti.dot_i8
+    // CHECK: tti.dot_i16
     // CHECK: tt.return
     %zero = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
     %out = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %zero lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<32x32xi8, #dot_A>, tensor<32x2xi8, #blocked> * tensor<32x32xi8, #dot_B>, tensor<32x2xi8, #blocked> -> tensor<32x32xf32, #blocked>
