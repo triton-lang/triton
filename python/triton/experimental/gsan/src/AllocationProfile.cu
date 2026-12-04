@@ -74,7 +74,7 @@ GSAN_DEVICE void tensor(void *state, const char *stack, int count, int nbytes,
 }
 
 GSAN_DEVICE void descriptor(void *state, const void *descriptor,
-                            const int *coords, int rank, const int16_t *shape,
+                            const int *coords, int rank, const uint16_t *shape,
                             int bytesPerElem, int warpId, int numWarps,
                             uint32_t flags) {
   auto desc = gsan::decodeTensorDesc(descriptor, rank, bytesPerElem);
@@ -152,18 +152,17 @@ extern "C" GSAN_DEVICE void __triton_gsan_store_range(void *state,
 }
 extern "C" GSAN_DEVICE void
 __triton_gsan_load_tensor_desc(void *state, const void *desc, const int *coords,
-                               int rank, const gsan::int16_t *shape, int bytes,
+                               int rank, const gsan::uint16_t *shape, int bytes,
                                int pred, int warp, int warps, const char *,
                                unsigned) {
   if (pred)
     gsan_profile::descriptor(state, desc, coords, rank, shape, bytes, warp,
                              warps, gsan_profile::kRead);
 }
-extern "C" GSAN_DEVICE void
-__triton_gsan_store_tensor_desc(void *state, const void *desc,
-                                const int *coords, int rank,
-                                const gsan::int16_t *shape, int bytes, int pred,
-                                int warp, int warps, const char *, unsigned) {
+extern "C" GSAN_DEVICE void __triton_gsan_store_tensor_desc(
+    void *state, const void *desc, const int *coords, int rank,
+    const gsan::uint16_t *shape, int bytes, int pred, int warp, int warps,
+    const char *, unsigned) {
   if (pred)
     gsan_profile::descriptor(state, desc, coords, rank, shape, bytes, warp,
                              warps, gsan_profile::kWrite);
@@ -198,7 +197,7 @@ extern "C" GSAN_DEVICE void __triton_gsan_store_indexed_tensor_desc(
 }
 extern "C" GSAN_DEVICE void __triton_gsan_atomic_tensor_desc(
     void *state, const void *desc, const int *coords, int rank,
-    const gsan::int16_t *shape, int bytes, int, int, int warp, int warps,
+    const gsan::uint16_t *shape, int bytes, int, int, int warp, int warps,
     const char *, unsigned) {
   gsan_profile::descriptor(state, desc, coords, rank, shape, bytes, warp, warps,
                            gsan_profile::kAtomic);

@@ -4,6 +4,11 @@
 
 namespace gsan {
 
+// Decoded tensor descriptors share one traversal in GSanLibrary.cu. Each
+// decoder exposes the global tensor geometry (base, shape, byteStride) and the
+// target's interpretation of instruction operands that differ in signedness:
+//   enabled():  whether the descriptor transfers anything.
+//   rowIndex(): how a gather/scatter row index is interpreted.
 struct TensorDescInfo {
   // Raw format tags in descriptor word 2, bits [10:7]. The CUDA tensor map
   // API uses a different encoding for these formats.
@@ -18,6 +23,7 @@ struct TensorDescInfo {
   int rank;
   int bytesPerElem;
 
+  GSAN_DEVICE bool enabled() const { return true; }
   GSAN_DEVICE ElementType elementType() const {
     return static_cast<ElementType>((words[2] >> 7) & 0xf);
   }
@@ -35,6 +41,8 @@ struct TensorDescInfo {
     return (low | (high << 32)) * kStrideUnitBytes;
   }
 
+  // TMA row indices are signed; negative rows are clipped.
+  GSAN_DEVICE int64_t rowIndex(int index) const { return index; }
   GSAN_DEVICE int elementStride(int dim) const {
     return ((words[13] >> (3 * (rank - 1 - dim))) & 7) + 1;
   }
@@ -51,6 +59,75 @@ struct TensorDescInfo {
   }
 };
 
+// The native AMD descriptor ABI is flat {i32 x 12/20}, with tensor
+// dimensions in elements and non-inner strides in 48-bit element units.
+// Tile dimensions and LDS padding describe physical instruction distribution;
+// the checker receives the logical tile shape separately.
+struct TDMDescInfo {
+  uintptr_t base;
+  const uint32_t *words;
+  int rank;
+  int bytesPerElem;
+
+  GSAN_DEVICE bool enabled() const { return (words[0] & 3) != 0; }
+
+  GSAN_DEVICE int64_t shape(int dim) const {
+    switch (rank - 1 - dim) {
+    case 0:
+      return static_cast<uint32_t>((words[5] >> 16) | (words[6] << 16));
+    case 1:
+      return static_cast<uint32_t>((words[6] >> 16) | (words[7] << 16));
+    case 2:
+      return words[12];
+    case 3:
+      return words[13];
+    default:
+      return static_cast<uint32_t>((words[17] >> 16) | (words[18] << 16));
+    }
+  }
+
+  GSAN_DEVICE uintptr_t byteStride(int dim) const {
+    uintptr_t stride;
+    switch (rank - 1 - dim) {
+    case 0:
+      stride = 1;
+      break;
+    case 1:
+      stride = words[9] | (static_cast<uintptr_t>(words[10] & 0xFFFF) << 32);
+      break;
+    case 2:
+      stride = (words[10] >> 16) | (static_cast<uintptr_t>(words[11]) << 16);
+      break;
+    case 3:
+      stride = words[14] | (static_cast<uintptr_t>(words[15] & 0xFFFF) << 32);
+      break;
+    default:
+      stride = words[16] | (static_cast<uintptr_t>(words[17] & 0xFFFF) << 32);
+      break;
+    }
+    return stride * bytesPerElem;
+  }
+
+  // TDM row indices and bounds are unsigned 32-bit descriptor fields.
+  GSAN_DEVICE int64_t rowIndex(int index) const {
+    return static_cast<uint32_t>(index);
+  }
+};
+
+inline GSAN_DEVICE TDMDescInfo decodeTDMDesc(const void *descriptor, int rank,
+                                             int bytesPerElem) {
+  auto *words = reinterpret_cast<const uint32_t *>(descriptor);
+  uintptr_t base =
+      words[2] | (static_cast<uintptr_t>(words[3] & 0x7FFFFFFF) << 32);
+  return {base, words, rank, bytesPerElem};
+}
+
+#if defined(__AMDGCN__)
+inline GSAN_DEVICE TDMDescInfo decodeTensorDesc(const void *descriptor,
+                                                int rank, int bytesPerElem) {
+  return decodeTDMDesc(descriptor, rank, bytesPerElem);
+}
+#else
 inline GSAN_DEVICE TensorDescInfo decodeTensorDesc(const void *descriptor,
                                                    int rank, int bytesPerElem) {
   return {*reinterpret_cast<const uintptr_t *>(descriptor),
@@ -121,5 +198,6 @@ GSAN_DEVICE void forEachIm2ColRow(const void *descriptor, const int *coords,
     }
   }
 }
+#endif
 
 } // namespace gsan

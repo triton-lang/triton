@@ -278,8 +278,9 @@ void ConvertTritonGPUToLLVM::populateConversionPatterns(
   mlir::triton::populateInstrumentationToLLVMPatterns(typeConverter, patterns,
                                                       targetInfo);
   mlir::triton::populateFpSanToLLVMPatterns(typeConverter, patterns);
-  mlir::triton::populateGSanToLLVMPatterns(typeConverter, patterns,
-                                           axisInfoAnalysis, targetInfo);
+  mlir::triton::populateGSanToLLVMPatterns(
+      typeConverter, patterns, axisInfoAnalysis, targetInfo,
+      NVIDIA::createGSanTargetHooks(targetInfo));
 }
 
 LogicalResult ConvertTritonGPUToLLVM::lowerTritonGPUOps(

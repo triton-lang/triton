@@ -139,6 +139,10 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerTritonAMDGPUWarpPipeline();
   mlir::registerTritonAMDFoldTrueCmpI();
   mlir::registerTritonAMDGPUFpSanitizer();
+  mlir::registerTritonAMDGPUGSanRejectUnsupported();
+  mlir::registerTritonAMDGPUGSanInstrumentBufferOps();
+  mlir::registerTritonAMDGPUGSanInstrumentDirectAsync();
+  mlir::registerTritonAMDGPUGSanInstrumentTDM();
   mlir::registerTritonAMDGPUOptimizeDotOperands();
   mlir::registerConSanAMDHooks();
 

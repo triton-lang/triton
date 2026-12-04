@@ -443,6 +443,8 @@ static void instrumentClusterBarrierEquivalents(ModuleOp module) {
 class GlobalSanitizerPass
     : public impl::TritonInstrumentGlobalSanitizerBase<GlobalSanitizerPass> {
 public:
+  using Base::Base;
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
     OpBuilder builder(module);
@@ -453,7 +455,7 @@ public:
     module.walk(
         [&](tt::CallOp callOp) { calledFuncs.insert(callOp.getCallee()); });
     int64_t mBarrierCapacity = 0;
-    if (ttg::lookupNumCTAs(module) > 1) {
+    if (clusterSyncOrdersMemory && ttg::lookupNumCTAs(module) > 1) {
       auto capacity = getMBarrierCapacity(module);
       if (failed(capacity)) {
         signalPassFailure();
@@ -627,7 +629,7 @@ public:
           .Case([&](tt::AtomicCASOp op) {
             auto newOp = ExperimentalGSanAtomicCASOp::create(
                 b, op.getLoc(), op.getType(), op.getPtr(), op.getCmp(),
-                op.getVal(), op.getSem(), op.getScope());
+                op.getVal(), /*mask=*/Value(), op.getSem(), op.getScope());
             newOp->setAttrs(op->getAttrs());
             b.replaceOp(op, newOp);
           })
@@ -643,7 +645,8 @@ public:
 
     if (instrumentMBarriers)
       instrumentMBarrierOps(module, mbarrierScratch);
-    instrumentClusterBarrierEquivalents(module);
+    if (clusterSyncOrdersMemory)
+      instrumentClusterBarrierEquivalents(module);
   }
 };
 

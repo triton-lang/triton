@@ -185,8 +185,9 @@ jobs:
                 --ignore=third_party/amd/python/test/test_gluon_cdna5.py
           pytest --capture=tee-sys -rfs -n 8 third_party/amd/python/test/test_gluon_cdna5.py -k "test_compile"
           pytest --capture=tee-sys -rfs -n 8 python/test/backend/
-          # Only the GSan allocator supports HIP; the other GSan tests need
-          # instrumented kernels. Run serially so multi-GPU tests do not overlap.
+          # Run the GSan allocator tests on every runner with all GPUs visible;
+          # the GSan step below covers instrumented kernels on gfx950 with one
+          # GPU. Run serially so multi-GPU tests do not overlap.
           # ROCm 7.0-7.2.x reject hipMemSetAccess when one reservation holds
           # mappings of different sizes, as GSan's data and shadow mappings
           # always do, so only the rocm10.1 image can run it.
@@ -221,6 +222,13 @@ jobs:
             cd ../../triton_kernels/
             TRITON_CI_CACHE_PHASE=triton-kernels python3 -m pytest -s -n 10 tests/
           fi
+      - name: Run GSan tests on AMD
+        # GSan requires HIP 7.16 or newer, which the rocm7.2.4 image lacks.
+        if: ${{ contains(matrix.runner, 'amd-gfx950') && matrix.image_variant == 'rocm10.1' }}
+        env:
+          # Race-detection tests intentionally trap; avoid large GPU core dumps.
+          HSA_DISABLE_COREDUMP_ON_EXCEPTION: "1"
+        run: make NUM_GPUS=1 NUM_PROCS=8 test-gsan
       - name: Run asan tests on AMD
         if: false
         run: |
@@ -463,6 +471,18 @@ jobs:
           HSA_ENABLE_SDMA=0 run_rocjitsu_pytest 4 8 \
             -k "$moe_k_expr" \
             python/triton_kernels/tests/test_matmul.py
+      - name: Run GSan tests on gfx1250-rocjitsu
+        shell: bash
+        env:
+          # Race-detection tests intentionally trap; avoid large GPU core dumps.
+          HSA_DISABLE_COREDUMP_ON_EXCEPTION: "1"
+        run: |
+          set -euo pipefail
+          # The suite runner enables line info for source-located diagnostics.
+          "$ROCM_ROOT/bin/mirage" run --in-process \
+            --config "$ROCJITSU_CONFIG" \
+            --cpu-thread-budget 8 -- \
+            python3 -m triton._test_runner suite gsan --num-gpus 1 --num-procs 8
       - name: Clean up caches
         if: always()
         run: |

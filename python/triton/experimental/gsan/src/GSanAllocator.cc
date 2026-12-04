@@ -39,12 +39,15 @@ constexpr size_t kThreadStateHeaderSize =
 
 struct GSanConfig {
   int numGPUs = 1;
-  int numSMs = 0;
+  int numParticipants = 0;
   int numThreads = 0;
   int clockBufferSize = 0;
+  // HIP only: number of execution-identity slots per device; see kUsesSlots.
+  int numSlots = 0;
   uint32_t rngSeed = 0;
   drv::HandleType shareableHandleType = drv::HandleType::PosixFileDescriptor;
   bool clockBufferSizeConfigured = false;
+  bool numSlotsConfigured = false;
   bool rngSeedConfigured = false;
   bool shareableHandleTypeConfigured = false;
   int deviceRanks[gsan::kMaxGPUs] = {};
@@ -55,13 +58,19 @@ struct GSanConfig {
 
 struct AllocatorState {
   // User memory + shadow memory
+  drv::Reservation reserve;
   uintptr_t reserveBaseAddress = 0;
   AllocNode treeRoots[gsan::kNumPools];
 
   // GSan global state
+  drv::Reservation globalsReserve;
   uintptr_t globalStateAddress = 0;
   drv::Handle perDeviceHandles[gsan::kMaxGPUs] = {0};
   size_t perDeviceStateSize = 0;
+
+  // Per device, drv::needsHostAccess queried once: 0 = not yet queried,
+  // 1 = needed, 2 = not needed.
+  int8_t hostAccessNeeded[gsan::kMaxGPUs] = {};
 };
 
 static AllocatorState *alloc = nullptr;
@@ -130,39 +139,210 @@ size_t getShadowSize(size_t realMemSize, uintptr_t realAddress) {
 constexpr int kMaxClockBufferSize = std::numeric_limits<uint16_t>::max();
 constexpr int kDefaultClockBufferSize = 1024;
 
-size_t getPerSMStateSize(int numThreads, int clockBufferSize) {
-  auto clockSizeBytes = sizeof(gsan::epoch_t) * numThreads;
-  // Generic and async proxy vector clocks + the generic circular clock buffer
-  auto clocksPerThread =
-      gsan::ThreadState::kNumLocalClocks + static_cast<size_t>(clockBufferSize);
-  return roundUp(sizeof(gsan::ThreadState) + clockSizeBytes * clocksPerThread,
-                 alignof(gsan::ThreadState));
-}
+#if defined(GSAN_BACKEND_HIP)
+// On AMD, blocks may migrate between CUs (CWSR), so per-CU state is not
+// exclusively owned. Each block instead claims an execution-identity slot from
+// a slot table at kernel entry (see gsan::SlotEntry);
+// GlobalState::numParticipants and config.numParticipants hold the slot count.
+constexpr bool kUsesSlots = true;
+#else
+constexpr bool kUsesSlots = false;
+#endif
+// Upper bound for the default slot count. 512 slots is 2x the 256 CUs of an
+// MI350X, where GSan's LDS reservation limits residency to one block per CU.
+constexpr int kMaxDefaultNumSlots = 512;
 
-// Each device has a local copy of the constant global state, followed by one
-// thread state per SM.
-size_t getPerDeviceStateSize(int numSMs, int numThreads, int clockBufferSize) {
+// Bytes of runtime state per device: GlobalState, one ThreadState (with its
+// vector clock and clock buffer) per SM/slot, and with slots the slot table.
+// See the layout helpers in GSan.h.
+size_t getPerDeviceStateSize(int numParticipants, int numThreads,
+                             int clockBufferSize) {
   static_assert(alignof(gsan::GlobalState) >= alignof(gsan::ThreadState));
   static_assert(alignof(gsan::ThreadState) >= alignof(gsan::epoch_t));
-  return sizeof(gsan::GlobalState) +
-         numSMs * getPerSMStateSize(numThreads, clockBufferSize);
+  // Offsets from a (maximally aligned) per-device base of 0.
+  if (kUsesSlots)
+    return gsan::getSlotTableAddress(0, numParticipants, numThreads,
+                                     clockBufferSize) +
+           static_cast<size_t>(numParticipants) * sizeof(gsan::SlotEntry);
+  return gsan::getThreadStateBaseAddress(0) +
+         static_cast<size_t>(numParticipants) *
+             gsan::getThreadStateStrideBytes(numThreads, clockBufferSize);
 }
 
-// Largest clock buffer whose per-device state fits in its fixed-stride slot of
-// the globals reservation, or 0 if not even one entry fits.
-int getMaxClockBufferSize(int numSMs, int numThreads) {
-  size_t perSMBudget =
-      (gsan::kPerDeviceStateStride - sizeof(gsan::GlobalState)) / numSMs;
-  perSMBudget -= perSMBudget % alignof(gsan::ThreadState);
-  if (perSMBudget < sizeof(gsan::ThreadState))
-    return 0;
-  size_t clocksPerThread = (perSMBudget - sizeof(gsan::ThreadState)) /
-                           (sizeof(gsan::epoch_t) * numThreads);
-  if (clocksPerThread <= gsan::ThreadState::kNumLocalClocks)
-    return 0;
-  return static_cast<int>(
-      std::min<size_t>(clocksPerThread - gsan::ThreadState::kNumLocalClocks,
-                       kMaxClockBufferSize));
+bool fitsPerDeviceState(int numParticipants, int numGPUs, int clockBufferSize) {
+  return getPerDeviceStateSize(numParticipants, numParticipants * numGPUs,
+                               clockBufferSize) <= gsan::kPerDeviceStateStride;
+}
+
+// Largest value in [lo, hi] satisfying `fits`, which must be monotonically
+// non-increasing; lo - 1 if none does.
+template <typename Fits> int largestFitting(int lo, int hi, Fits fits) {
+  int best = lo - 1;
+  while (lo <= hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (fits(mid)) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+// Largest clock buffer size whose per-device state fits, or 0 if none does.
+int getMaxClockBufferSize(int numParticipants, int numGPUs) {
+  return std::max(0, largestFitting(1, kMaxClockBufferSize, [&](int clock) {
+                    return fitsPerDeviceState(numParticipants, numGPUs, clock);
+                  }));
+}
+
+// Parses TRITON_GSAN_CLOCK_BUFFER_SIZE into *clockBufferSize, or 0 if unset.
+// Returns false and prints an error if the variable is invalid.
+bool getClockBufferSizeFromEnv(int *clockBufferSize) {
+  *clockBufferSize = 0;
+  auto userClockSize = getenv("TRITON_GSAN_CLOCK_BUFFER_SIZE");
+  if (userClockSize == nullptr)
+    return true;
+  int value = 0;
+  const char *userClockSizeEnd = userClockSize + strlen(userClockSize);
+  auto res = std::from_chars(userClockSize, userClockSizeEnd, value);
+  if (res.ec != std::errc() || res.ptr != userClockSizeEnd || value <= 0 ||
+      value > kMaxClockBufferSize) {
+    fprintf(stderr,
+            "Invalid TRITON_GSAN_CLOCK_BUFFER_SIZE value '%s': must be an "
+            "integer in [1, %d]\n",
+            userClockSize, kMaxClockBufferSize);
+    return false;
+  }
+  *clockBufferSize = value;
+  return true;
+}
+
+// Parses TRITON_GSAN_NUM_SLOTS into *numSlots, or 0 if unset. Returns false
+// and prints an error if the variable is invalid.
+bool getNumSlotsFromEnv(int *numSlots) {
+  *numSlots = 0;
+  auto userSlots = getenv("TRITON_GSAN_NUM_SLOTS");
+  if (userSlots == nullptr)
+    return true;
+  int value = 0;
+  const char *userSlotsEnd = userSlots + strlen(userSlots);
+  auto res = std::from_chars(userSlots, userSlotsEnd, value);
+  if (res.ec != std::errc() || res.ptr != userSlotsEnd || value <= 0) {
+    fprintf(stderr,
+            "Invalid TRITON_GSAN_NUM_SLOTS value '%s': must be a positive "
+            "integer\n",
+            userSlots);
+    return false;
+  }
+  *numSlots = value;
+  return true;
+}
+
+struct StateSizing {
+  // Execution identities per device: SMs on CUDA, slots on HIP.
+  int numParticipants = 0;
+  int clockBufferSize = 0;
+};
+
+// Chooses the per-device execution-identity count and clock buffer size.
+// `requestedParticipants` and `requestedClockBufferSize` are explicit values
+// (from configure(), the environment, or on CUDA the SM count), or 0 to choose
+// automatically. `minAutoParticipants` is the device's CU count, used with
+// automatic slots. Limits, in priority order:
+//   1. numGPUs * numParticipants <= kMaxThreads.
+//   2. clockBufferSize in [1, kMaxClockBufferSize] (a u16 in GlobalState).
+//   3. The per-device state, including any slot table, fits in
+//      kPerDeviceStateStride.
+// Explicit values are never changed; violating a limit is an error. Automatic
+// values default to kDefaultClockBufferSize entries and
+// min(kMaxDefaultNumSlots, kMaxThreads / numGPUs) slots. When the state does
+// not fit, automatic slots shrink first, but not below the CU count, so every
+// resident block can hold a slot; then the automatic clock buffer shrinks. An
+// explicit clock buffer size may push automatic slots below the CU count.
+// Returns false and fills `error` on failure.
+bool chooseStateSizing(int numGPUs, int requestedParticipants,
+                       int minAutoParticipants, int requestedClockBufferSize,
+                       StateSizing *out, char *error, size_t errorSize) {
+  const size_t stateMiB = gsan::kPerDeviceStateStride >> 20;
+  if (requestedParticipants > 0) {
+    if (static_cast<int64_t>(requestedParticipants) * numGPUs >
+        gsan::kMaxThreads) {
+      snprintf(error, errorSize,
+               "%d devices x %d SMs/slots exceeds the %d thread-state limit",
+               numGPUs, requestedParticipants, gsan::kMaxThreads);
+      return false;
+    }
+    out->numParticipants = requestedParticipants;
+    const int maxClock = getMaxClockBufferSize(requestedParticipants, numGPUs);
+    if (requestedClockBufferSize > 0) {
+      if (requestedClockBufferSize > maxClock) {
+        snprintf(error, errorSize,
+                 "GSan clock_buffer_size %d does not fit in %zu MiB of "
+                 "runtime state per device for %d devices x %d SMs/slots; "
+                 "use at most %d",
+                 requestedClockBufferSize, stateMiB, numGPUs,
+                 requestedParticipants, maxClock);
+        return false;
+      }
+      out->clockBufferSize = requestedClockBufferSize;
+      return true;
+    }
+    if (maxClock == 0) {
+      snprintf(error, errorSize,
+               "GSan runtime state for %d devices x %d SMs/slots does not "
+               "fit in %zu MiB per device",
+               numGPUs, requestedParticipants, stateMiB);
+      return false;
+    }
+    // Large topologies cannot afford the default for every SM, so shrink it
+    // to what fits rather than failing out of the box.
+    out->clockBufferSize = std::min(kDefaultClockBufferSize, maxClock);
+    return true;
+  }
+
+  // Automatic slots.
+  const int maxSlots =
+      std::min(kMaxDefaultNumSlots, gsan::kMaxThreads / numGPUs);
+  if (maxSlots < 1) {
+    snprintf(error, errorSize, "%d devices exceed the %d thread-state limit",
+             numGPUs, gsan::kMaxThreads);
+    return false;
+  }
+  const int minSlots = std::clamp(minAutoParticipants, 1, maxSlots);
+  const int clock = requestedClockBufferSize > 0 ? requestedClockBufferSize
+                                                 : kDefaultClockBufferSize;
+  auto slotsFit = [&](int slots) {
+    return fitsPerDeviceState(slots, numGPUs, clock);
+  };
+  int slots = largestFitting(minSlots, maxSlots, slotsFit);
+  if (slots >= minSlots) {
+    *out = {slots, clock};
+    return true;
+  }
+  if (requestedClockBufferSize > 0) {
+    slots = largestFitting(1, minSlots - 1, slotsFit);
+    if (slots < 1) {
+      snprintf(error, errorSize,
+               "GSan clock_buffer_size %d does not fit in %zu MiB of runtime "
+               "state per device for %d devices even with one slot",
+               requestedClockBufferSize, stateMiB, numGPUs);
+      return false;
+    }
+    *out = {slots, clock};
+    return true;
+  }
+  const int maxClock = getMaxClockBufferSize(minSlots, numGPUs);
+  if (maxClock == 0) {
+    snprintf(error, errorSize,
+             "GSan runtime state for %d devices x %d slots does not fit in "
+             "%zu MiB per device",
+             numGPUs, minSlots, stateMiB);
+    return false;
+  }
+  *out = {minSlots, maxClock};
+  return true;
 }
 
 AllocNode *findAllocation(uintptr_t address) {
@@ -196,30 +376,63 @@ int gsanEnsureInit() {
   if (alloc)
     return 0;
 
+#if defined(GSAN_BACKEND_HIP)
+  int runtimeVersion = 0;
+  drv::Result versionErr = drv::runtimeVersion(&runtimeVersion);
+  if (versionErr != drv::kSuccess) {
+    printDriverError(versionErr);
+    return -1;
+  }
+  if (!drv::isSupportedRuntimeVersion(runtimeVersion)) {
+    fprintf(stderr,
+            "gsan allocator: HIP runtime %d.%d.%d is not supported; GSan "
+            "requires HIP %d.%d or newer, because older runtimes have virtual "
+            "memory bugs that can leave shadow memory silently unmapped\n",
+            runtimeVersion / 10000000, runtimeVersion / 100000 % 100,
+            runtimeVersion % 100000, drv::kMinRuntimeVersion / 10000000,
+            drv::kMinRuntimeVersion / 100000 % 100);
+    return -1;
+  }
+#endif
+
+  // Shadow translation is relative to the reservation base, so the pool
+  // reservation only needs mapping granularity alignment.
   size_t alignment = 0;
   drv::Result err = getReserveAlignment(alignment);
   if (err != drv::kSuccess) {
     printDriverError(err);
     return -1;
   }
-  uintptr_t reserveBase;
-  err =
-      drv::addressReserve(&reserveBase, /*size*/ gsan::kReserveSize, alignment);
+  drv::Reservation reserve;
+  err = drv::addressReserve(&reserve, /*size*/ gsan::kReserveSize, alignment);
   if (err != drv::kSuccess) {
     printDriverError(err);
     return -1;
   }
 
-  uintptr_t globalsBase;
-  err = drv::addressReserve(&globalsBase, /*size*/ gsan::kGlobalsReserveSize,
+  // Thread-state lookups mask addresses by kPerDeviceStateStride, so the
+  // globals reservation is size-aligned. Check rather than trust the driver.
+  drv::Reservation globalsReserve;
+  err = drv::addressReserve(&globalsReserve,
+                            /*size*/ gsan::kGlobalsReserveSize,
                             /*alignment*/ gsan::kGlobalsReserveSize);
   if (err != drv::kSuccess) {
     printDriverError(err);
+    (void)drv::addressFree(reserve);
+    return -1;
+  }
+  if (globalsReserve.base % gsan::kGlobalsReserveSize != 0) {
+    fprintf(stderr, "gsan allocator: misaligned globals reservation\n");
+    (void)drv::addressFree(globalsReserve);
+    (void)drv::addressFree(reserve);
     return -1;
   }
   alloc = new AllocatorState();
-  alloc->reserveBaseAddress = reserveBase;
-  alloc->globalStateAddress = globalsBase;
+  alloc->reserve = reserve;
+  alloc->reserveBaseAddress = reserve.base;
+  alloc->globalsReserve = globalsReserve;
+  alloc->globalStateAddress = globalsReserve.base;
+  const uintptr_t reserveBase = reserve.base;
 
   for (int i = 0; i < gsan::kNumPools; ++i) {
     bool writeOnce = (i & 1) != 0;
@@ -249,29 +462,72 @@ drv::Result refreshConfigForDevice(int device) {
     return err;
 
   int deviceRank = getDeviceRankForCudaDevice(device);
-  if (device < 0)
+  if (deviceRank < 0)
     return drv::kErrorInvalidDevice;
 
-  int numSMs = 0;
-  err = drv::multiprocessorCount(device, &numSMs);
+  int numCUs = 0;
+  err = drv::multiprocessorCount(device, &numCUs);
   if (err != drv::kSuccess)
     return err;
-  if (numSMs <= 0)
+  if (numCUs <= 0)
     return drv::kErrorInvalidValue;
 
-  config.numSMs = numSMs;
-  config.numThreads = config.numGPUs * config.numSMs;
-  if (config.numThreads > gsan::kMaxThreads)
+  int requestedClockBufferSize = config.clockBufferSize;
+  if (!config.clockBufferSizeConfigured &&
+      !getClockBufferSizeFromEnv(&requestedClockBufferSize))
+    return drv::kErrorInvalidValue;
+
+  // CUDA uses one execution identity per SM; HIP uses explicit slots.
+  int requestedParticipants = numCUs;
+  if (kUsesSlots) {
+    requestedParticipants = config.numSlots;
+    if (!config.numSlotsConfigured &&
+        !getNumSlotsFromEnv(&requestedParticipants))
+      return drv::kErrorInvalidValue;
+  }
+
+  StateSizing sizing;
+  char sizingError[256];
+  if (!chooseStateSizing(config.numGPUs, requestedParticipants, numCUs,
+                         requestedClockBufferSize, &sizing, sizingError,
+                         sizeof(sizingError))) {
+    fprintf(stderr, "gsan allocator: %s\n", sizingError);
     return drv::kErrorNotSupported;
-  const int maxClockBufferSize =
-      getMaxClockBufferSize(config.numSMs, config.numThreads);
-  if (maxClockBufferSize == 0) {
+  }
+  // Report automatic choices that reduce race coverage.
+  if (kUsesSlots &&
+      ((requestedParticipants == 0 && sizing.numParticipants < numCUs) ||
+       (requestedClockBufferSize == 0 &&
+        sizing.clockBufferSize < kDefaultClockBufferSize)))
     fprintf(stderr,
-            "GSan runtime state for %d threads on %d SMs does not fit in "
-            "%zu MiB per device\n",
-            config.numThreads, config.numSMs,
-            static_cast<size_t>(gsan::kPerDeviceStateStride >> 20));
-    return drv::kErrorNotSupported;
+            "gsan allocator: using %d runtime-state slots per device (%d "
+            "CUs) and clock buffer size %d for %d devices (set num_slots, "
+            "clock_buffer_size, TRITON_GSAN_NUM_SLOTS, or "
+            "TRITON_GSAN_CLOCK_BUFFER_SIZE to override)\n",
+            sizing.numParticipants, numCUs, sizing.clockBufferSize,
+            config.numGPUs);
+
+  config.numParticipants = sizing.numParticipants;
+  config.numThreads = config.numGPUs * config.numParticipants;
+  config.clockBufferSize = sizing.clockBufferSize;
+  config.clockBufferSizeConfigured = true;
+  if (kUsesSlots) {
+    config.numSlots = sizing.numParticipants;
+    config.numSlotsConfigured = true;
+  }
+
+  // GSan on AMD is validated on one GPU only. With several GPUs in the
+  // topology (the default when several are visible), the device runtime uses
+  // system-scope shadow locks, but cross-GPU use (peer access to GSan memory,
+  // peer atomics on the VMM shadow) is untested.
+  static bool warnedMultiGpu = false;
+  if (kUsesSlots && config.numGPUs > 1 && !warnedMultiGpu) {
+    warnedMultiGpu = true;
+    fprintf(stderr,
+            "gsan: %d GPUs in the GSan topology; multi-GPU use is unverified "
+            "on AMD (single-GPU use is unaffected; set HIP_VISIBLE_DEVICES "
+            "to one GPU to silence this)\n",
+            config.numGPUs);
   }
 
   // Seed rng for stochastic read clocks.
@@ -294,39 +550,6 @@ drv::Result refreshConfigForDevice(int device) {
     config.rngSeedConfigured = true;
   }
 
-  if (!config.clockBufferSizeConfigured) {
-    auto userClockSize = getenv("TRITON_GSAN_CLOCK_BUFFER_SIZE");
-    if (userClockSize) {
-      int clockBufferSize = 0;
-      const char *userClockSizeEnd = userClockSize + strlen(userClockSize);
-      auto res =
-          std::from_chars(userClockSize, userClockSizeEnd, clockBufferSize);
-      if (res.ec != std::errc() || res.ptr != userClockSizeEnd ||
-          clockBufferSize <= 0 || clockBufferSize > kMaxClockBufferSize) {
-        fprintf(stderr,
-                "Invalid TRITON_GSAN_CLOCK_BUFFER_SIZE value '%s': must be an "
-                "integer in [1, %d]\n",
-                userClockSize, kMaxClockBufferSize);
-        return drv::kErrorInvalidValue;
-      }
-      config.clockBufferSize = clockBufferSize;
-    } else {
-      // Large topologies cannot afford the default for every SM, so shrink
-      // it to what fits rather than failing out of the box.
-      config.clockBufferSize =
-          std::min(kDefaultClockBufferSize, maxClockBufferSize);
-    }
-    config.clockBufferSizeConfigured = true;
-  }
-  if (config.clockBufferSize > maxClockBufferSize) {
-    fprintf(stderr,
-            "GSan clock_buffer_size %d does not fit in %zu MiB of runtime "
-            "state per device for %d threads on %d SMs; use at most %d\n",
-            config.clockBufferSize,
-            static_cast<size_t>(gsan::kPerDeviceStateStride >> 20),
-            config.numThreads, config.numSMs, maxClockBufferSize);
-    return drv::kErrorInvalidValue;
-  }
   if (!config.shareableHandleTypeConfigured) {
     config.shareableHandleType = getRequestedShareableHandleType();
     config.shareableHandleTypeConfigured = true;
@@ -343,7 +566,8 @@ drv::Result initializeRuntimeState(uintptr_t deviceAddr, size_t allocSize) {
   globals.reserveBase = static_cast<uintptr_t>(alloc->reserveBaseAddress);
   globals.globalsBase = static_cast<uintptr_t>(alloc->globalStateAddress);
   globals.rngSeed = config.rngSeed;
-  globals.numSms = static_cast<gsan::thread_id_t>(config.numSMs);
+  globals.numParticipants =
+      static_cast<gsan::thread_id_t>(config.numParticipants);
   globals.numDevices = static_cast<gsan::thread_id_t>(config.numGPUs);
   globals.numThreads = static_cast<gsan::thread_id_t>(config.numThreads);
   globals.clockBufferSize = config.clockBufferSize;
@@ -368,7 +592,7 @@ drv::Result ensureRuntimeStateMapped(int device) {
 
   // refreshConfigForDevice bounds the clock buffer so this fits.
   size_t allocSize =
-      roundUp(getPerDeviceStateSize(config.numSMs, config.numThreads,
+      roundUp(getPerDeviceStateSize(config.numParticipants, config.numThreads,
                                     config.clockBufferSize),
               granularity);
   if (allocSize > gsan::kPerDeviceStateStride)
@@ -406,6 +630,23 @@ error:
   if (allocHandle != 0)
     (void)drv::memRelease(allocHandle);
   return err;
+}
+
+// Whether user memory on `device` should also be host-accessible; see
+// drv::needsHostAccess.
+drv::Result deviceNeedsHostAccess(int device, bool *needed) {
+  if (device < 0 || device >= static_cast<int>(gsan::kMaxGPUs))
+    return drv::kErrorInvalidDevice;
+  int8_t &cached = alloc->hostAccessNeeded[device];
+  if (cached == 0) {
+    bool queried = false;
+    drv::Result err = drv::needsHostAccess(device, &queried);
+    if (err != drv::kSuccess)
+      return err;
+    cached = queried ? 1 : 2;
+  }
+  *needed = cached == 1;
+  return drv::kSuccess;
 }
 
 } // namespace
@@ -451,11 +692,18 @@ void *gsanMallocWithGranularity(ssize_t size, int device, void *stream,
   if (node == nullptr)
     return nullptr;
 
+  bool hostAccess = false;
+  err = deviceNeedsHostAccess(device, &hostAccess);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
+    freeNode(node);
+    return nullptr;
+  }
   err = createAllocation(
       node, allocSize,
       gsan::getShadowAddress(node->virtualAddress, alloc->reserveBaseAddress),
       getShadowSize(allocSize, node->virtualAddress), device, handleType,
-      reinterpret_cast<drv::Stream>(stream));
+      reinterpret_cast<drv::Stream>(stream), hostAccess);
   if (err != drv::kSuccess) {
     printDriverError(err);
     freeNode(node);
@@ -883,9 +1131,9 @@ PyObject *pyFree([[maybe_unused]] PyObject *self, PyObject *const *args,
 
 PyObject *pyConfigure([[maybe_unused]] PyObject *self, PyObject *const *args,
                       Py_ssize_t nargs) {
-  if (nargs != 5) {
+  if (nargs != 6) {
     PyErr_Format(PyExc_TypeError,
-                 "%s.configure expected 5 positional arguments, got %zd",
+                 "%s.configure expected 6 positional arguments, got %zd",
                  kModuleName, nargs);
     return nullptr;
   }
@@ -987,12 +1235,58 @@ PyObject *pyConfigure([[maybe_unused]] PyObject *self, PyObject *const *args,
     return nullptr;
   }
 
+  const bool numSlotsRequested = args[5] != Py_None;
+  int requestedNumSlots = 0;
+  if (numSlotsRequested) {
+    if (!kUsesSlots) {
+      PyErr_SetString(PyExc_ValueError,
+                      "num_slots is only supported on the HIP backend");
+      return nullptr;
+    }
+    if (!parseIntArg(args[5], "num_slots", &requestedNumSlots))
+      return nullptr;
+    if (requestedNumSlots <= 0) {
+      PyErr_Format(PyExc_ValueError, "num_slots must be positive, got %d",
+                   requestedNumSlots);
+      return nullptr;
+    }
+  }
+
   std::lock_guard lg(mut);
   if (config.topologyFrozen) {
     PyErr_SetString(PyExc_RuntimeError,
                     "GSan allocator configuration is already frozen and "
                     "cannot be changed");
     return nullptr;
+  }
+
+  // Reject slot counts that cannot work with the topology and clock buffer
+  // size known so far. Later configure() calls changing those are checked
+  // when the runtime state is created.
+  if (numSlotsRequested) {
+    int numDevices = topologyRequested ? requestedNumDevices : config.numGPUs;
+    if (!topologyRequested && !config.topologyConfigured &&
+        drv::deviceCount(&numDevices) != drv::kSuccess) {
+      PyErr_SetString(PyExc_RuntimeError, "failed to query the device count");
+      return nullptr;
+    }
+    int clockBufferSize = config.clockBufferSize;
+    if (clockBufferSizeRequested) {
+      clockBufferSize = requestedClockBufferSize;
+    } else if (!config.clockBufferSizeConfigured &&
+               !getClockBufferSizeFromEnv(&clockBufferSize)) {
+      PyErr_SetString(PyExc_ValueError,
+                      "invalid TRITON_GSAN_CLOCK_BUFFER_SIZE");
+      return nullptr;
+    }
+    StateSizing sizing;
+    char sizingError[256];
+    if (!chooseStateSizing(numDevices, requestedNumSlots,
+                           /*minAutoParticipants*/ 0, clockBufferSize, &sizing,
+                           sizingError, sizeof(sizingError))) {
+      PyErr_SetString(PyExc_ValueError, sizingError);
+      return nullptr;
+    }
   }
 
   if (topologyRequested) {
@@ -1014,6 +1308,10 @@ PyObject *pyConfigure([[maybe_unused]] PyObject *self, PyObject *const *args,
   if (shareableHandleTypeRequested) {
     config.shareableHandleType = requestedShareableHandleType;
     config.shareableHandleTypeConfigured = true;
+  }
+  if (numSlotsRequested) {
+    config.numSlots = requestedNumSlots;
+    config.numSlotsConfigured = true;
   }
   Py_RETURN_NONE;
 }
@@ -1183,6 +1481,24 @@ PyObject *pyGetDeviceRank([[maybe_unused]] PyObject *self,
   return PyLong_FromLong(deviceRank);
 }
 
+#if defined(GSAN_BACKEND_HIP)
+PyObject *pyIsSupportedHipRuntimeVersion([[maybe_unused]] PyObject *self,
+                                         PyObject *const *args,
+                                         Py_ssize_t nargs) {
+  if (nargs != 1) {
+    PyErr_Format(PyExc_TypeError,
+                 "%s.is_supported_hip_runtime_version expected 1 positional "
+                 "argument, got %zd",
+                 kModuleName, nargs);
+    return nullptr;
+  }
+  int version = 0;
+  if (!parseIntArg(args[0], "version", &version))
+    return nullptr;
+  return PyBool_FromLong(drv::isSupportedRuntimeVersion(version));
+}
+#endif
+
 PyObject *pyGetRuntimeStateLayout([[maybe_unused]] PyObject *self,
                                   PyObject *const *args, Py_ssize_t nargs) {
   if (nargs != 1) {
@@ -1217,21 +1533,39 @@ PyObject *pyGetRuntimeStateLayout([[maybe_unused]] PyObject *self,
   uintptr_t globalStateAddress =
       alloc->globalStateAddress + device * gsan::kPerDeviceStateStride;
   uintptr_t threadStateBase =
-      roundUp(globalStateAddress + sizeof(gsan::GlobalState),
-              alignof(gsan::ThreadState));
-  size_t threadStateStride =
-      getPerSMStateSize(config.numThreads, config.clockBufferSize);
+      gsan::getThreadStateBaseAddress(globalStateAddress);
+  size_t threadStateStride = gsan::getThreadStateStrideBytes(
+      config.numThreads, config.clockBufferSize);
 
-  return Py_BuildValue(
+  PyObject *layout = Py_BuildValue(
       "{s:K,s:K,s:K,s:K,s:i,s:i,s:i}", "global_state_ptr",
       static_cast<unsigned long long>(globalStateAddress),
       "thread_state_base_ptr", static_cast<unsigned long long>(threadStateBase),
       "thread_state_stride_bytes",
       static_cast<unsigned long long>(threadStateStride),
       "thread_state_header_size_bytes",
-      static_cast<unsigned long long>(kThreadStateHeaderSize), "num_sms",
-      config.numSMs, "num_threads", config.numThreads, "clock_buffer_size",
-      config.clockBufferSize);
+      static_cast<unsigned long long>(kThreadStateHeaderSize),
+      "num_participants", config.numParticipants, "num_threads",
+      config.numThreads, "clock_buffer_size", config.clockBufferSize);
+  if (kUsesSlots && layout != nullptr) {
+    uintptr_t slotTable =
+        gsan::getSlotTableAddress(globalStateAddress, config.numParticipants,
+                                  config.numThreads, config.clockBufferSize);
+    PyObject *slotTablePtr =
+        PyLong_FromUnsignedLongLong(static_cast<unsigned long long>(slotTable));
+    PyObject *numSlots = PyLong_FromLong(config.numParticipants);
+    PyObject *slotEntryBytes = PyLong_FromSize_t(sizeof(gsan::SlotEntry));
+    if (slotTablePtr == nullptr || numSlots == nullptr ||
+        slotEntryBytes == nullptr ||
+        PyDict_SetItemString(layout, "slot_table_ptr", slotTablePtr) != 0 ||
+        PyDict_SetItemString(layout, "num_slots", numSlots) != 0 ||
+        PyDict_SetItemString(layout, "slot_entry_bytes", slotEntryBytes) != 0)
+      Py_CLEAR(layout);
+    Py_XDECREF(slotTablePtr);
+    Py_XDECREF(numSlots);
+    Py_XDECREF(slotEntryBytes);
+  }
+  return layout;
 }
 
 PyObject *pyIsWriteOnceAllocation(PyObject *self, PyObject *arg) {
@@ -1487,6 +1821,13 @@ PyMethodDef kGSanAllocatorMethods[] = {
      "Return the pointer to the GSan global state region."},
     {"get_device_rank", reinterpret_cast<PyCFunction>(pyGetDeviceRank),
      METH_FASTCALL, "Return the configured logical GSan device rank."},
+#if defined(GSAN_BACKEND_HIP)
+    {"is_supported_hip_runtime_version",
+     reinterpret_cast<PyCFunction>(pyIsSupportedHipRuntimeVersion),
+     METH_FASTCALL,
+     "Return whether GSan accepts the given HIP runtime version (as returned "
+     "by hipRuntimeGetVersion)."},
+#endif
     {"get_runtime_state_layout",
      reinterpret_cast<PyCFunction>(pyGetRuntimeStateLayout), METH_FASTCALL,
      "Return the per-device GSan runtime state layout."},

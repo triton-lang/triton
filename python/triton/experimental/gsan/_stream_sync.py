@@ -16,7 +16,7 @@ class _RuntimeStateLayout:
     thread_state_region: object
     thread_state_stride_bytes: int
     thread_state_header_size_bytes: int
-    num_sms: int
+    num_participants: int
     num_threads: int
 
 
@@ -31,13 +31,13 @@ class _LaunchStreamState:
 @functools.lru_cache()
 def _runtime_state_layout(runtime_state_device: int, access_device: int) -> _RuntimeStateLayout:
     layout = get_runtime_state_layout(runtime_state_device)
-    region_size = layout["thread_state_stride_bytes"] * layout["num_sms"]
+    region_size = layout["thread_state_stride_bytes"] * layout["num_participants"]
     thread_state_region = uint8_cuda_tensor_from_ptr(layout["thread_state_base_ptr"], region_size, access_device)
     return _RuntimeStateLayout(
         thread_state_region=thread_state_region,
         thread_state_stride_bytes=layout["thread_state_stride_bytes"],
         thread_state_header_size_bytes=layout["thread_state_header_size_bytes"],
-        num_sms=layout["num_sms"],
+        num_participants=layout["num_participants"],
         num_threads=layout["num_threads"],
     )
 

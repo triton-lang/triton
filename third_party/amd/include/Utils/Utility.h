@@ -3,8 +3,15 @@
 
 #include "mlir/Support/LLVM.h"
 #include <cassert>
+#include <cstdint>
+#include <limits>
 #include <vector>
 namespace mlir::LLVM::AMD {
+
+// The num_records of the descriptor built for a buffer op with a pointer
+// base, in bytes.
+constexpr int64_t kDefaultBufferNumRecords =
+    std::numeric_limits<int32_t>::max() - 1;
 
 template <typename T, typename U, typename BinaryOp>
 std::vector<unsigned> multiDimElementwise(const ArrayRef<T> &lhs,

@@ -53,7 +53,7 @@ struct PyGlobalState {
   uintptr_t reserveBase = 0;
   uintptr_t globalsBase = 0;
   uint32_t rngSeed = 0;
-  uint32_t numSms = 0;
+  uint32_t numParticipants = 0;
   uint32_t numDevices = 0;
   uint32_t numThreads = 0;
   uint32_t clockBufferSize = 0;
@@ -149,8 +149,8 @@ std::string globalStateStr(const PyGlobalState &s) {
   std::ostringstream oss;
   oss << "GlobalState(reserve_base=" << s.reserveBase
       << ", globals_base=" << s.globalsBase << ", rng_seed=" << s.rngSeed
-      << ", num_sms=" << s.numSms << ", num_devices=" << s.numDevices
-      << ", num_threads=" << s.numThreads
+      << ", num_participants=" << s.numParticipants
+      << ", num_devices=" << s.numDevices << ", num_threads=" << s.numThreads
       << ", clock_buffer_size=" << s.clockBufferSize << ")";
   return oss.str();
 }
@@ -196,7 +196,7 @@ PyGlobalState toPyGlobalState(const gsan::GlobalState &state) {
   out.reserveBase = static_cast<uintptr_t>(state.reserveBase);
   out.globalsBase = static_cast<uintptr_t>(state.globalsBase);
   out.rngSeed = state.rngSeed;
-  out.numSms = state.numSms;
+  out.numParticipants = state.numParticipants;
   out.numDevices = state.numDevices;
   out.numThreads = state.numThreads;
   out.clockBufferSize = state.clockBufferSize;
@@ -205,17 +205,10 @@ PyGlobalState toPyGlobalState(const gsan::GlobalState &state) {
 
 constexpr size_t kThreadStateHeaderSize =
     offsetof(gsan::ThreadState, vectorClock);
-constexpr size_t kThreadStateSize = sizeof(gsan::ThreadState);
-
-inline uintptr_t roundUp(uintptr_t ptr, uintptr_t align) {
-  return (ptr % align) == 0 ? ptr : ptr + align - (ptr % align);
-}
-
+// Same layout as the device runtime and allocator (GSan.h), including the
+// padding of each thread state to ThreadState alignment.
 size_t threadStateStrideBytes(uint16_t numThreads, uint16_t clockBufferSize) {
-  auto clocksPerThread =
-      static_cast<size_t>(gsan::ThreadState::kNumLocalClocks) + clockBufferSize;
-  auto clockWords = static_cast<size_t>(numThreads) * clocksPerThread;
-  return kThreadStateSize + sizeof(gsan::epoch_t) * clockWords;
+  return gsan::getThreadStateStrideBytes(numThreads, clockBufferSize);
 }
 
 PyGSanThreadState decodeThreadStateBytes(const char *bytes, size_t size,
@@ -339,7 +332,8 @@ void init_gsan_testing(py::module_ &m) {
       .def_prop_ro("globals_base",
                    [](const PyGlobalState &s) { return s.globalsBase; })
       .def_prop_ro("rng_seed", [](const PyGlobalState &s) { return s.rngSeed; })
-      .def_prop_ro("num_sms", [](const PyGlobalState &s) { return s.numSms; })
+      .def_prop_ro("num_participants",
+                   [](const PyGlobalState &s) { return s.numParticipants; })
       .def_prop_ro("num_devices",
                    [](const PyGlobalState &s) { return s.numDevices; })
       .def_prop_ro("num_threads",
@@ -433,17 +427,16 @@ void init_gsan_testing(py::module_ &m) {
   m.def(
       "thread_state_address",
       [](uint64_t globalStateAddress, uint64_t numThreads,
-         uint64_t clockBufferSize, uint64_t smid) -> uint64_t {
-        uintptr_t base = static_cast<uintptr_t>(globalStateAddress);
-        base = roundUp(base + sizeof(gsan::GlobalState),
-                       alignof(gsan::ThreadState));
+         uint64_t clockBufferSize, uint64_t participant) -> uint64_t {
+        uintptr_t base = gsan::getThreadStateBaseAddress(
+            static_cast<uintptr_t>(globalStateAddress));
         uintptr_t stride = static_cast<uintptr_t>(
             threadStateStrideBytes(static_cast<uint16_t>(numThreads),
                                    static_cast<uint16_t>(clockBufferSize)));
-        return static_cast<uint64_t>(base + stride * smid);
+        return static_cast<uint64_t>(base + stride * participant);
       },
       py::arg("global_state_address"), py::arg("num_threads"),
-      py::arg("clock_buffer_size"), py::arg("smid"),
+      py::arg("clock_buffer_size"), py::arg("participant"),
       "Return the address of the per-SM ThreadState record for the given SM "
       "index.");
 

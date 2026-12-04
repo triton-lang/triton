@@ -5,6 +5,28 @@
 // produced only at the call boundary. Allocation properties are always the
 // same (pinned, on `device`, exportable as `handleType`), so they are built
 // here rather than at every call site.
+//
+// HIP differences handled here:
+// - hipMemAddressReserve ignores its alignment argument, so addressReserve
+//   over-reserves and aligns the result manually; Reservation remembers the
+//   raw range so addressFree can release all of it.
+// - Some device is always current on HIP, so CurrentDeviceScope selects the
+//   target device around work on a device's memory (memsets, copies) and
+//   restores the previous device afterwards; another device cannot access that
+//   memory.
+// - A failing HIP call leaves a sticky "last error" that makes PyTorch's next
+//   launch check fail. Failures that are expected and handled (out of memory,
+//   which callers handle by freeing cached memory and retrying, and the
+//   host-access probe) clear it, unless an earlier error was already pending,
+//   which must stay visible to the application. Other failures leave it set.
+// - ROCm PyTorch may read user memory directly from the host, so memSetAccess
+//   can also grant host access where the device needs it (needsHostAccess).
+// - Fabric handles are not supported.
+// - HIP 7.2.x has VMM bugs (hipMemSetAccess
+//   failing on reservations with mixed mapping sizes, and hipMemMap reporting
+//   success on failure, which can leave shadow memory silently unmapped).
+//   isSupportedRuntimeVersion refuses runtimes older than 7.16, the first
+//   version validated with those bugs fixed.
 
 #include <cstddef>
 #include <cstdint>
@@ -70,7 +92,29 @@ inline bool isSupportedHandleType(HandleType type) {
          (kHasFabricHandles && type == HandleType::Fabric);
 }
 
+// A virtual address reservation. `base` is the usable, aligned address; the
+// raw range is what the driver actually reserved and what addressFree
+// releases. They differ on HIP, which over-reserves to align `base`.
+struct Reservation {
+  uintptr_t base = 0;
+  uintptr_t rawBase = 0;
+  size_t rawSize = 0;
+};
+
 #if defined(GSAN_BACKEND_HIP)
+
+// Runs `call`, a HIP call whose failures `isExpected` accepts as handled, and
+// clears the sticky last error such a failure leaves; see the header comment.
+// HIP cannot restore an error that was already pending, so then the new error
+// stays in its place.
+template <typename Call, typename IsExpected>
+inline Result clearingExpectedError(Call call, IsExpected isExpected) {
+  const bool errorPending = hipPeekAtLastError() != hipSuccess;
+  Result err = call();
+  if (err != kSuccess && isExpected(err) && !errorPending)
+    (void)hipGetLastError();
+  return err;
+}
 
 inline void *ptr(uintptr_t addr) { return reinterpret_cast<void *>(addr); }
 
@@ -84,6 +128,31 @@ inline hipMemAllocationProp makeProp(int device, HandleType type) {
 }
 
 inline const char *errorString(Result err) { return hipGetErrorString(err); }
+
+// HIP encodes runtime versions as major * 10000000 + minor * 100000 + patch.
+inline constexpr int kMinRuntimeVersion = 7 * 10000000 + 16 * 100000;
+
+inline Result runtimeVersion(int *version) {
+  return hipRuntimeGetVersion(version);
+}
+
+// Whether GSan can use HIP runtime `version`; see the header comment.
+inline bool isSupportedRuntimeVersion(int version) {
+  return version >= kMinRuntimeVersion;
+}
+
+// Whether user memory on `device` should also be host-accessible. ROCm PyTorch
+// reads small caching-allocator tensors (e.g. Tensor.item()) directly from the
+// host only on large-BAR GPUs, assuming device memory is host-mapped as with
+// hipMalloc. HIP has no attribute saying whether VMM mappings support host
+// access, so on large-BAR GPUs granting it remains a probe (see memSetAccess).
+inline Result needsHostAccess(int device, bool *needed) {
+  int largeBar = 0;
+  Result err =
+      hipDeviceGetAttribute(&largeBar, hipDeviceAttributeIsLargeBar, device);
+  *needed = largeBar != 0;
+  return err;
+}
 
 inline Result deviceCount(int *count) { return hipGetDeviceCount(count); }
 
@@ -105,33 +174,57 @@ inline Result allocationGranularity(int device, HandleType type,
 }
 
 // ROCm accepts but ignores the alignment argument, while GSan's address math
-// relies on size-aligned reservations. Over-reserve and return the aligned
-// subrange; reservations are never freed, so the slack is harmless.
-inline Result addressReserve(uintptr_t *addr, size_t size, size_t alignment) {
-  void *base = nullptr;
+// relies on size-aligned reservations. Over-reserve and use the aligned
+// subrange. `alignment` must be zero or a power of two.
+inline Result addressReserve(Reservation *out, size_t size, size_t alignment) {
+  void *raw = nullptr;
   Result err =
-      hipMemAddressReserve(&base, size + alignment, alignment, nullptr, 0);
-  auto raw = reinterpret_cast<uintptr_t>(base);
-  *addr = alignment ? (raw + alignment - 1) & ~(uintptr_t(alignment) - 1) : raw;
-  return err;
+      hipMemAddressReserve(&raw, size + alignment, alignment, nullptr, 0);
+  if (err != kSuccess)
+    return err;
+  auto rawBase = reinterpret_cast<uintptr_t>(raw);
+  out->rawBase = rawBase;
+  out->rawSize = size + alignment;
+  out->base = alignment
+                  ? (rawBase + alignment - 1) & ~(uintptr_t(alignment) - 1)
+                  : rawBase;
+  return kSuccess;
+}
+
+inline Result addressFree(const Reservation &reservation) {
+  return hipMemAddressFree(ptr(reservation.rawBase), reservation.rawSize);
 }
 
 inline Result memCreate(Handle *handle, size_t size, int device,
                         HandleType type) {
   auto prop = makeProp(device, type);
-  return hipMemCreate(handle, size, &prop, 0);
+  return clearingExpectedError(
+      [&] { return hipMemCreate(handle, size, &prop, 0); },
+      [](Result err) { return err == hipErrorOutOfMemory; });
 }
 
 inline Result memMap(uintptr_t addr, size_t size, Handle handle) {
   return hipMemMap(ptr(addr), size, /*offset*/ 0, handle, /*flags*/ 0);
 }
 
-inline Result memSetAccess(uintptr_t addr, size_t size, int device) {
-  hipMemAccessDesc desc = {};
-  desc.location.type = hipMemLocationTypeDevice;
-  desc.location.id = device;
-  desc.flags = hipMemAccessFlagsProtReadWrite;
-  return hipMemSetAccess(ptr(addr), size, &desc, 1);
+// Grants `device` read/write access, and also the host if `hostAccess`.
+// Granting host access is a probe: callers fall back to device-only access
+// when it fails, so any failure then is expected.
+inline Result memSetAccess(uintptr_t addr, size_t size, int device,
+                           bool hostAccess = false) {
+  hipMemAccessDesc descs[2] = {};
+  descs[0].location.type = hipMemLocationTypeDevice;
+  descs[0].location.id = device;
+  descs[0].flags = hipMemAccessFlagsProtReadWrite;
+  descs[1] = descs[0];
+  descs[1].location.type = hipMemLocationTypeHost;
+  descs[1].location.id = 0;
+  auto call = [&] {
+    return hipMemSetAccess(ptr(addr), size, descs, hostAccess ? 2 : 1);
+  };
+  if (!hostAccess)
+    return call();
+  return clearingExpectedError(call, [](Result) { return true; });
 }
 
 inline Result memUnmap(uintptr_t addr, size_t size) {
@@ -159,7 +252,7 @@ inline Result memsetD8Async(uintptr_t addr, size_t size, Stream stream) {
 }
 
 inline Result memcpyHtoD(uintptr_t dst, const void *src, size_t size) {
-  return hipMemcpyHtoD(ptr(dst), src, size);
+  return hipMemcpyHtoD(ptr(dst), const_cast<void *>(src), size);
 }
 
 inline Result streamSynchronize(Stream stream) {
@@ -219,6 +312,12 @@ inline const char *errorString(Result err) {
   return msg;
 }
 
+// CUDA user memory is device-only; ROCm-specific host access is not needed.
+inline Result needsHostAccess(int /*device*/, bool *needed) {
+  *needed = false;
+  return kSuccess;
+}
+
 inline Result deviceCount(int *count) { return cuDeviceGetCount(count); }
 
 inline Result multiprocessorCount(int device, int *count) {
@@ -249,11 +348,18 @@ inline Result allocationGranularity(int device, HandleType type,
                                        CU_MEM_ALLOC_GRANULARITY_MINIMUM);
 }
 
-inline Result addressReserve(uintptr_t *addr, size_t size, size_t alignment) {
+inline Result addressReserve(Reservation *out, size_t size, size_t alignment) {
   CUdeviceptr base = 0;
   Result err = cuMemAddressReserve(&base, size, alignment, /*addr*/ 0, 0);
-  *addr = static_cast<uintptr_t>(base);
-  return err;
+  if (err != kSuccess)
+    return err;
+  out->base = out->rawBase = static_cast<uintptr_t>(base);
+  out->rawSize = size;
+  return kSuccess;
+}
+
+inline Result addressFree(const Reservation &reservation) {
+  return cuMemAddressFree(reservation.rawBase, reservation.rawSize);
 }
 
 inline Result memCreate(Handle *handle, size_t size, int device,
@@ -266,7 +372,11 @@ inline Result memMap(uintptr_t addr, size_t size, Handle handle) {
   return cuMemMap(addr, size, /*offset*/ 0, handle, /*flags*/ 0);
 }
 
-inline Result memSetAccess(uintptr_t addr, size_t size, int device) {
+// Grants `device` read/write access. Host access is not supported here.
+inline Result memSetAccess(uintptr_t addr, size_t size, int device,
+                           bool hostAccess = false) {
+  if (hostAccess)
+    return kErrorNotSupported;
   CUmemAccessDesc desc = {};
   desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
   desc.location.id = device;

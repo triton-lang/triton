@@ -1,12 +1,10 @@
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/TypeUtilities.h"
-#include "third_party/nvidia/include/Dialect/NVGPU/IR/Dialect.h"
-#include "third_party/nvidia/include/TritonNVIDIAGPUToLLVM/AtomicPTXBuilder.h"
-#include "third_party/nvidia/include/TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
-#include "third_party/nvidia/lib/TritonNVIDIAGPUToLLVM/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Conversion/TritonInstrumentToLLVM/GSanTargetHooks.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TMAUtils.h"
 #include "llvm/ADT/SmallString.h"
@@ -194,7 +192,7 @@ std::pair<Value, unsigned>
 prepareTensorStackArg(ConversionPatternRewriter &rewriter, Location loc,
                       ArrayRef<Value> ptrElems, ArrayRef<Value> maskElems,
                       uint32_t regMask, Value threadPred,
-                      unsigned elemIndexStride) {
+                      unsigned elemIndexStride, const GSanTargetHooks &hooks) {
   auto *ctx = rewriter.getContext();
   TritonLLVMOpBuilder b(loc, rewriter);
   Value one = b.i32_val(1);
@@ -209,8 +207,7 @@ prepareTensorStackArg(ConversionPatternRewriter &rewriter, Location loc,
   auto maskArrayTy = array_ty(i8Ty, numElems);
   SmallVector<Type> argsFieldTys = {ptrArrayTy, maskArrayTy};
   auto argsTy = LLVM::LLVMStructType::getLiteral(ctx, argsFieldTys);
-  auto argsBuffer = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), argsTy,
-                                           one, /*alignment=*/0);
+  auto argsBuffer = hooks.createArgBuffer(rewriter, loc, argsTy);
 
   unsigned packedIndex = 0;
   for (unsigned i = 0; i < ptrElems.size(); ++i) {
@@ -238,13 +235,15 @@ void emitTensorAccessRuntimeCall(ConversionPatternRewriter &rewriter,
                                  ArrayRef<Value> ptrElems,
                                  ArrayRef<Value> maskElems, uint32_t regMask,
                                  Value threadPred, int32_t bytesPerElem,
-                                 bool isStore, unsigned elemIndexStride = 1) {
+                                 bool isStore, const GSanTargetHooks &hooks,
+                                 unsigned elemIndexStride = 1) {
   if (ptrElems.empty())
     return;
 
   TritonLLVMOpBuilder b(loc, rewriter);
-  auto [stackPtr, numElems] = prepareTensorStackArg(
-      rewriter, loc, ptrElems, maskElems, regMask, threadPred, elemIndexStride);
+  auto [stackPtr, numElems] =
+      prepareTensorStackArg(rewriter, loc, ptrElems, maskElems, regMask,
+                            threadPred, elemIndexStride, hooks);
   StringRef funcName =
       isStore ? kGSanStoreTensorRuntimeFn : kGSanLoadTensorRuntimeFn;
   auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, funcName);
@@ -408,14 +407,16 @@ public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanTensorAccessOp>::ConvertOpToLLVMPattern;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
   ModuleAxisInfoAnalysis *axisInfoAnalysis;
 
   GSanTensorAccessOpConversion(LLVMTypeConverter &typeConverter,
                                ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                const TargetInfoBase &targetInfo,
+                               std::shared_ptr<const GSanTargetHooks> hooks,
                                PatternBenefit benefit = 1)
       : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(&targetInfo),
-        axisInfoAnalysis(&axisInfoAnalysis) {}
+        hooks(std::move(hooks)), axisInfoAnalysis(&axisInfoAnalysis) {}
 
   unsigned getVecSize(tti::ExperimentalGSanTensorAccessOp op) const {
     return getTensorAccessVecSize(op, *axisInfoAnalysis);
@@ -442,6 +443,9 @@ public:
     auto ctx = op.getContext();
     auto kReg = str_attr("register");
     auto freeVarMasks = getFreeVariableMasks(ptrTy);
+    // Stores keep the backend's redundant-CTA suppression.
+    if (hooks->checksReplicatedLoadsPerCTA() && !op.getIsStore())
+      freeVarMasks[str_attr("block")] = 0;
     auto threadPred = ttg::emitRedundantThreadPredicate(freeVarMasks, rewriter,
                                                         loc, *targetInfo);
     auto gsanGlobalStatePtr = getGSanGlobalStateArg(op, rewriter, loc);
@@ -450,7 +454,7 @@ public:
     emitTensorAccessRuntimeCall(rewriter, loc, *gsanGlobalStatePtr, ptrElems,
                                 maskElems, freeVarMasks.lookup(kReg),
                                 threadPred, bytesPerElem, op.getIsStore(),
-                                mergeVec);
+                                *hooks, mergeVec);
     rewriter.eraseOp(op);
     return success();
   }
@@ -498,12 +502,14 @@ public:
   using ConvertOpToLLVMPattern<AccessOp>::ConvertOpToLLVMPattern;
   using OpAdaptor = typename AccessOp::Adaptor;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
   GSanTensorDescAccessOpConversion(LLVMTypeConverter &typeConverter,
                                    const TargetInfoBase &targetInfo,
+                                   std::shared_ptr<const GSanTargetHooks> hooks,
                                    PatternBenefit benefit = 1)
       : ConvertOpToLLVMPattern<AccessOp>(typeConverter, benefit),
-        targetInfo(&targetInfo) {}
+        targetInfo(&targetInfo), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(AccessOp op, OpAdaptor adaptor,
@@ -514,11 +520,15 @@ public:
       return failure();
 
     auto descTy = op.getDesc().getType();
-    SmallVector<int64_t> blockShape(descTy.getShape());
+    int numCTAs = ttg::lookupNumCTAs(op);
+    SmallVector<Value> ctaOffsets;
+    SmallVector<int64_t> blockShape;
     ttg::MemDescType resultType;
     unsigned rank = op.getCoords().size();
     bool isIm2Col = isa<ttng::TensorDescIm2ColType>(descTy);
     if (isIm2Col) {
+      // Im2col loads are NVIDIA-only. Each CTA checks its own per-CTA block;
+      // the message offsets below place it in the tensor.
       if constexpr (std::is_same_v<AccessOp,
                                    tti::ExperimentalGSanTensorDescAccessOp>) {
         auto dst = op.getResult();
@@ -534,16 +544,24 @@ public:
         return rewriter.notifyMatchFailure(op,
                                            "im2col atomics are unsupported");
       }
-    } else if (blockShape.empty() || blockShape.size() > 5 ||
-               blockShape.size() != rank) {
-      return rewriter.notifyMatchFailure(
-          op, "expected one to five descriptor coordinates");
+    } else {
+      auto slice = hooks->getDescriptorCTASlice(
+          rewriter, loc, cast<tt::TensorDescType>(descTy), numCTAs);
+      ctaOffsets = std::move(slice.coordOffsets);
+      blockShape = std::move(slice.blockShape);
+      if (blockShape.empty() || blockShape.size() > 5 ||
+          blockShape.size() != rank)
+        return rewriter.notifyMatchFailure(
+            op, "expected one to five descriptor coordinates");
     }
 
+    // The runtimes read block extents as unsigned 16-bit values.
+    int64_t maxExtent = std::numeric_limits<uint16_t>::max();
     for (int64_t extent : blockShape)
-      if (extent < 1 || extent > std::numeric_limits<int16_t>::max())
+      if (extent < 1 || extent > maxExtent)
         return rewriter.notifyMatchFailure(
-            op, "descriptor block extent does not fit in int16_t");
+            op,
+            "descriptor block extent does not fit in runtime shape storage");
 
     auto elemTy = descTy.getSignlessBlockType().getElementType();
     if (!elemTy.isIntOrFloat() || elemTy.getIntOrFloatBitWidth() % 8 != 0) {
@@ -554,15 +572,15 @@ public:
     auto *ctx = rewriter.getContext();
     TritonLLVMOpBuilder b(loc, rewriter);
     auto coordsTy = array_ty(i32_ty, rank);
-    Value coords = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), coordsTy,
-                                          b.i32_val(1), /*alignment=*/0);
+    Value coords = hooks->createArgBuffer(rewriter, loc, coordsTy);
     auto shapeTy = array_ty(i16_ty, blockShape.size());
-    Value shape = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), shapeTy,
-                                         b.i32_val(1), /*alignment=*/0);
+    Value shape = hooks->createArgBuffer(rewriter, loc, shapeTy);
     for (auto [dim, coord] : llvm::enumerate(
              adaptor.getCoords().take_front(isIm2Col ? rank - 2 : rank))) {
       Value coordSlot = b.gep(ptr_ty(ctx), coordsTy, coords,
                               ValueRange{b.i32_val(0), b.i32_val(dim)});
+      if (!ctaOffsets.empty())
+        coord = b.add(coord, ctaOffsets[dim]);
       b.store(coord, coordSlot);
     }
     for (auto [dim, extent] : llvm::enumerate(blockShape)) {
@@ -571,14 +589,10 @@ public:
       b.store(b.i16_val(extent), shapeSlot);
     }
 
-    Value warpId = getLaneAndWarpId(rewriter, loc).second;
-    int numWarps = ttg::lookupNumWarps(op);
-    int numCTAs = ttg::lookupNumCTAs(op);
-    if (numCTAs > 1 && !isIm2Col) {
-      Value ctaRank = targetInfo->getClusterCTAId(rewriter, loc);
-      warpId = b.add(b.mul(warpId, b.i32_val(numCTAs)), ctaRank);
-      numWarps *= numCTAs;
-    }
+    // Im2col CTAs check disjoint per-CTA blocks, so only their own warps split
+    // the checks.
+    auto [warpId, numWarps] = hooks->getDescriptorCheckWarp(
+        rewriter, loc, ttg::lookupNumWarps(op), isIm2Col ? 1 : numCTAs);
 
     StringRef funcName;
     if constexpr (std::is_same_v<
@@ -593,17 +607,15 @@ public:
     }
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, funcName);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
-    SmallVector<Value> args{
-        *gsanGlobalStatePtr,
-        castToGenericPointer(rewriter, loc, adaptor.getDesc()), coords,
-        b.i32_val(rank), shape};
+    Value descriptor =
+        hooks->materializeDescriptorArg(rewriter, loc, adaptor.getDesc());
+    SmallVector<Value> args{*gsanGlobalStatePtr, descriptor, coords,
+                            b.i32_val(rank), shape};
     if constexpr (std::is_same_v<AccessOp,
                                  tti::ExperimentalGSanTensorDescAccessOp>) {
       if (isIm2Col) {
         auto offsetsTy = array_ty(i16_ty, rank - 2);
-        Value offsets =
-            LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), offsetsTy,
-                                   b.i32_val(1), /*alignment=*/0);
+        Value offsets = hooks->createArgBuffer(rewriter, loc, offsetsTy);
         for (auto [dim, offset] : llvm::enumerate(adaptor.getOffsets())) {
           Value slot = b.gep(ptr_ty(ctx), offsetsTy, offsets,
                              ValueRange{b.i32_val(0), b.i32_val(dim)});
@@ -657,12 +669,13 @@ public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanIndexedTensorDescAccessOp>::ConvertOpToLLVMPattern;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
-  GSanIndexedTensorDescAccessOpConversion(LLVMTypeConverter &typeConverter,
-                                          const TargetInfoBase &targetInfo,
-                                          PatternBenefit benefit = 1)
-      : ConvertOpToLLVMPattern(typeConverter, benefit),
-        targetInfo(&targetInfo) {}
+  GSanIndexedTensorDescAccessOpConversion(
+      LLVMTypeConverter &typeConverter, const TargetInfoBase &targetInfo,
+      std::shared_ptr<const GSanTargetHooks> hooks, PatternBenefit benefit = 1)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(&targetInfo),
+        hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanIndexedTensorDescAccessOp op,
@@ -674,9 +687,11 @@ public:
       return failure();
 
     auto descTy = cast<tt::TensorDescType>(op.getDesc().getType());
-    ArrayRef<int64_t> blockShape = descTy.getShape();
-    if (blockShape.size() != 2 || blockShape.front() != 1)
-      return rewriter.notifyMatchFailure(op, "expected a 1xN descriptor");
+    auto [ctaOffsets, blockShape] = hooks->getDescriptorCTASlice(
+        rewriter, loc, descTy, ttg::lookupNumCTAs(op));
+    if (!hooks->isSupportedIndexedDescriptorBlock(blockShape))
+      return rewriter.notifyMatchFailure(
+          op, "unsupported indexed descriptor block shape");
 
     auto elemTy = descTy.getSignlessBlockType().getElementType();
     if (!elemTy.isIntOrFloat() || elemTy.getIntOrFloatBitWidth() % 8 != 0) {
@@ -689,8 +704,7 @@ public:
     SmallVector<Value> indexElems =
         unpackUniqueTensorElements(loc, adaptor.getIndices(), rewriter);
     auto indicesTy = array_ty(i32_ty, indexElems.size());
-    Value indices = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                           indicesTy, b.i32_val(1), 0);
+    Value indices = hooks->createArgBuffer(rewriter, loc, indicesTy);
     for (auto [index, elem] : llvm::enumerate(indexElems)) {
       Value slot = b.gep(ptr_ty(ctx), indicesTy, indices,
                          ValueRange{b.i32_val(0), b.i32_val(index)});
@@ -699,6 +713,10 @@ public:
 
     auto freeVarMasks = getFreeVariableMasks(op.getIndices().getType());
     freeVarMasks[StringAttr::get(ctx, "lane")] = 0;
+    // CTAs with their own descriptor slice each check it, even when the
+    // indices are replicated across CTAs.
+    if (!ctaOffsets.empty())
+      freeVarMasks[StringAttr::get(ctx, "block")] = 0;
     Value pred = ttg::emitRedundantThreadPredicate(freeVarMasks, rewriter, loc,
                                                    *targetInfo);
     pred = ttg::maybeAnd(rewriter, loc, pred, adaptor.getPred());
@@ -707,11 +725,15 @@ public:
                                          : kGSanLoadIndexedTensorDescRuntimeFn;
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, funcName);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
+    Value descriptor =
+        hooks->materializeDescriptorArg(rewriter, loc, adaptor.getDesc());
     b.call(runtimeFunc,
-           ValueRange{*gsanGlobalStatePtr,
-                      castToGenericPointer(rewriter, loc, adaptor.getDesc()),
-                      indices, b.i32_val(indexElems.size()),
-                      adaptor.getOffset(), b.i32_val(blockShape.back()),
+           ValueRange{*gsanGlobalStatePtr, descriptor, indices,
+                      b.i32_val(indexElems.size()),
+                      ctaOffsets.empty()
+                          ? adaptor.getOffset()
+                          : b.add(adaptor.getOffset(), ctaOffsets.back()),
+                      b.i32_val(blockShape.back()),
                       b.i32_val(elemTy.getIntOrFloatBitWidth() / 8),
                       materializeI32Bool(rewriter, b, pred), sourceLoc.file,
                       sourceLoc.line});
@@ -726,14 +748,16 @@ public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanAtomicLoadOp>::ConvertOpToLLVMPattern;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
   ModuleAxisInfoAnalysis &axisInfoAnalysis;
 
   GSanAtomicLoadOpConversion(LLVMTypeConverter &typeConverter,
                              const TargetInfoBase &targetInfo,
+                             std::shared_ptr<const GSanTargetHooks> hooks,
                              ModuleAxisInfoAnalysis &axisInfoAnalysis,
                              PatternBenefit benefit = 1)
       : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(&targetInfo),
-        axisInfoAnalysis(axisInfoAnalysis) {}
+        hooks(std::move(hooks)), axisInfoAnalysis(axisInfoAnalysis) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanAtomicLoadOp op, OpAdaptor adaptor,
@@ -765,8 +789,7 @@ public:
                                                          loc, *targetInfo);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1), 0);
+    Value eventState = hooks->createArgBuffer(rewriter, loc, eventStateTy);
     SmallVector<Value> resultVals;
     resultVals.reserve(ptrElements.size());
 
@@ -781,17 +804,24 @@ public:
           maskElements.empty()
               ? threadPred
               : ttg::maybeAnd(rewriter, loc, threadPred, maskElements[i]);
-      emitGSanAtomicBeginCall(
-          rewriter, loc, *gsanGlobalStatePtr, eventState, pred, ptrElements[i],
-          bytesPerElem * vec, bytesPerElem, /*doesRead=*/true,
-          static_cast<int32_t>(sem), static_cast<int32_t>(scope), sourceLoc);
-      Value loaded = targetInfo->loadRelaxed(rewriter, loc, ptrElements[i],
-                                             loadTy, pred, op.getScope());
+      auto results = hooks->emitLockedLaneRegion(
+          rewriter, loc, pred, TypeRange{loadTy}, [&] {
+            emitGSanAtomicBeginCall(
+                rewriter, loc, *gsanGlobalStatePtr, eventState, pred,
+                ptrElements[i], bytesPerElem * vec, bytesPerElem,
+                /*doesRead=*/true, static_cast<int32_t>(sem),
+                static_cast<int32_t>(scope), sourceLoc);
+            Value loaded = targetInfo->loadRelaxed(
+                rewriter, loc, ptrElements[i], loadTy, pred, op.getScope());
+            emitGSanAtomicEndCall(rewriter, loc, eventState, pred,
+                                  b.false_val(), /*isRmw=*/false,
+                                  static_cast<int32_t>(sem),
+                                  static_cast<int32_t>(scope), sourceLoc);
+            return SmallVector<Value>{loaded};
+          });
+      Value loaded = results.front();
       auto values = unpackLLVector(loc, loaded, rewriter);
       resultVals.append(values.begin(), values.end());
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, b.false_val(),
-                            /*isRmw=*/false, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
     }
 
     if (sem == MemSemantic::ACQUIRE)
@@ -809,14 +839,16 @@ public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanAtomicStoreOp>::ConvertOpToLLVMPattern;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
   ModuleAxisInfoAnalysis &axisInfoAnalysis;
 
   GSanAtomicStoreOpConversion(LLVMTypeConverter &typeConverter,
                               const TargetInfoBase &targetInfo,
+                              std::shared_ptr<const GSanTargetHooks> hooks,
                               ModuleAxisInfoAnalysis &axisInfoAnalysis,
                               PatternBenefit benefit = 1)
       : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(&targetInfo),
-        axisInfoAnalysis(axisInfoAnalysis) {}
+        hooks(std::move(hooks)), axisInfoAnalysis(axisInfoAnalysis) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanAtomicStoreOp op, OpAdaptor adaptor,
@@ -851,8 +883,7 @@ public:
                             syncScope);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1), 0);
+    Value eventState = hooks->createArgBuffer(rewriter, loc, eventStateTy);
 
     unsigned vec = getAtomicLoadStoreVectorSize(op.getPtr(), op.getMask(),
                                                 axisInfoAnalysis, *targetInfo);
@@ -863,19 +894,23 @@ public:
           maskElements.empty()
               ? threadPred
               : ttg::maybeAnd(rewriter, loc, threadPred, maskElements[i]);
-      emitGSanAtomicBeginCall(
-          rewriter, loc, *gsanGlobalStatePtr, eventState, pred, ptrElements[i],
-          bytesPerElem * vec, bytesPerElem, /*doesRead=*/false,
-          static_cast<int32_t>(sem), static_cast<int32_t>(scope), sourceLoc);
-      Value value =
-          vec == 1 ? valueElements[i]
-                   : packLLVector(loc, ArrayRef(valueElements).slice(i, vec),
-                                  rewriter);
-      targetInfo->storeRelaxed(rewriter, loc, ptrElements[i], value, pred,
-                               op.getScope());
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
-                            /*isRmw=*/false, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
+      hooks->emitLockedLaneRegion(rewriter, loc, pred, TypeRange{}, [&] {
+        emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
+                                pred, ptrElements[i], bytesPerElem * vec,
+                                bytesPerElem,
+                                /*doesRead=*/false, static_cast<int32_t>(sem),
+                                static_cast<int32_t>(scope), sourceLoc);
+        Value value =
+            vec == 1 ? valueElements[i]
+                     : packLLVector(loc, ArrayRef(valueElements).slice(i, vec),
+                                    rewriter);
+        targetInfo->storeRelaxed(rewriter, loc, ptrElements[i], value, pred,
+                                 op.getScope());
+        emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
+                              /*isRmw=*/false, static_cast<int32_t>(sem),
+                              static_cast<int32_t>(scope), sourceLoc);
+        return SmallVector<Value>{};
+      });
     }
     rewriter.eraseOp(op);
     return success();
@@ -888,12 +923,14 @@ public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanAtomicPollOp>::ConvertOpToLLVMPattern;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
   GSanAtomicPollOpConversion(LLVMTypeConverter &typeConverter,
                              const TargetInfoBase &targetInfo,
+                             std::shared_ptr<const GSanTargetHooks> hooks,
                              PatternBenefit benefit = 1)
-      : ConvertOpToLLVMPattern(typeConverter, benefit),
-        targetInfo(&targetInfo) {}
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(&targetInfo),
+        hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanAtomicPollOp op, OpAdaptor adaptor,
@@ -915,19 +952,21 @@ public:
 
     TritonLLVMOpBuilder b(loc, rewriter);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1),
-                                              /*alignment=*/0);
+    Value eventState = hooks->createArgBuffer(rewriter, loc, eventStateTy);
     for (auto [ptr, success] : llvm::zip_equal(ptrs, matched)) {
       Value pred = ttg::maybeAnd(rewriter, loc, threadPred, success);
-      emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
-                              pred, ptr, bytesPerElem, bytesPerElem,
-                              /*doesRead=*/true,
+      hooks->emitLockedLaneRegion(rewriter, loc, pred, TypeRange{}, [&] {
+        emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
+                                pred, ptr, bytesPerElem, bytesPerElem,
+                                /*doesRead=*/true,
+                                static_cast<int32_t>(op.getSem()),
+                                static_cast<int32_t>(op.getScope()), sourceLoc);
+        emitGSanAtomicEndCall(rewriter, loc, eventState, pred, b.false_val(),
+                              /*isRmw=*/false,
                               static_cast<int32_t>(op.getSem()),
                               static_cast<int32_t>(op.getScope()), sourceLoc);
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, b.false_val(),
-                            /*isRmw=*/false, static_cast<int32_t>(op.getSem()),
-                            static_cast<int32_t>(op.getScope()), sourceLoc);
+        return SmallVector<Value>{};
+      });
     }
 
     rewriter.eraseOp(op);
@@ -941,18 +980,23 @@ public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanAtomicRMWOp>::ConvertOpToLLVMPattern;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
   GSanAtomicRMWOpConversion(LLVMTypeConverter &typeConverter,
                             const TargetInfoBase &targetInfo,
+                            std::shared_ptr<const GSanTargetHooks> hooks,
                             PatternBenefit benefit = 1)
-      : ConvertOpToLLVMPattern(typeConverter, benefit),
-        targetInfo(&targetInfo) {}
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(&targetInfo),
+        hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanAtomicRMWOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto *ctx = rewriter.getContext();
     Location loc = op.getLoc();
+    // Reject unsupported atomics before creating any IR.
+    if (!hooks->supportsUserAtomicRMW(op.getAtomicRmwOp(), op.getSem()))
+      return rewriter.notifyMatchFailure(op, "unsupported GSan atomic RMW");
     auto gsanGlobalStatePtr = getGSanGlobalStateArg(op, rewriter, loc);
     if (failed(gsanGlobalStatePtr))
       return failure();
@@ -982,9 +1026,7 @@ public:
                                                          loc, *targetInfo);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1),
-                                              /*alignment=*/0);
+    Value eventState = hooks->createArgBuffer(rewriter, loc, eventStateTy);
 
     SmallVector<Value> resultVals(elemsPerThread);
 
@@ -995,22 +1037,31 @@ public:
       Value rmwPtr = ptrElements[i];
       Value rmwVal = valElements[i];
 
-      emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
-                              pred, rmwPtr, bytesPerElem, bytesPerElem,
-                              /*doesRead=*/true, static_cast<int32_t>(sem),
-                              static_cast<int32_t>(scope), sourceLoc);
+      bool rmwFailed = false;
+      auto results =
+          hooks->emitLockedLaneRegion(rewriter, loc, pred, valueElemTy, [&] {
+            emitGSanAtomicBeginCall(
+                rewriter, loc, *gsanGlobalStatePtr, eventState, pred, rmwPtr,
+                bytesPerElem, bytesPerElem,
+                /*doesRead=*/true, static_cast<int32_t>(sem),
+                static_cast<int32_t>(scope), sourceLoc);
 
-      SmallVector<Value> rmwVals{rmwVal};
-      auto old =
-          NVIDIA::emitAtomicRMW(rewriter, loc, valueElemTy, rmwPtr, rmwVals,
-                                rmwOp, sem, scope, pred, *targetInfo);
-      if (failed(old))
+            auto old =
+                hooks->emitUserAtomicRMW(rewriter, loc, valueElemTy, rmwPtr,
+                                         rmwVal, rmwOp, sem, scope, pred);
+            if (failed(old)) {
+              rmwFailed = true;
+              return SmallVector<Value>{b.undef(valueElemTy)};
+            }
+
+            emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
+                                  /*isRmw=*/true, static_cast<int32_t>(sem),
+                                  static_cast<int32_t>(scope), sourceLoc);
+            return SmallVector<Value>{*old};
+          });
+      if (rmwFailed)
         return failure();
-
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
-                            /*isRmw=*/true, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
-      resultVals[i] = *old;
+      resultVals[i] = results.front();
     }
 
     finalizeAtomicResults(op, rewriter, resultVals, threadPred, *targetInfo,
@@ -1025,12 +1076,14 @@ public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanAtomicCASOp>::ConvertOpToLLVMPattern;
   const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
   GSanAtomicCASOpConversion(LLVMTypeConverter &typeConverter,
                             const TargetInfoBase &targetInfo,
+                            std::shared_ptr<const GSanTargetHooks> hooks,
                             PatternBenefit benefit = 1)
-      : ConvertOpToLLVMPattern(typeConverter, benefit),
-        targetInfo(&targetInfo) {}
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(&targetInfo),
+        hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanAtomicCASOp op, OpAdaptor adaptor,
@@ -1049,10 +1102,14 @@ public:
     Value llPtr = adaptor.getPtr();
     Value llCmp = adaptor.getCmp();
     Value llVal = adaptor.getVal();
+    Value llMask = adaptor.getMask();
 
     auto ptrElements = unpackUniqueTensorElements(loc, llPtr, rewriter);
     auto cmpElements = unpackUniqueTensorElements(loc, llCmp, rewriter);
     auto valElements = unpackUniqueTensorElements(loc, llVal, rewriter);
+    SmallVector<Value> maskElements;
+    if (llMask)
+      maskElements = unpackUniqueTensorElements(loc, llMask, rewriter);
 
     Type valueElemTy = valElements[0].getType();
     unsigned valueElemNBits = valueElemTy.getIntOrFloatBitWidth();
@@ -1063,36 +1120,41 @@ public:
                                                          loc, *targetInfo);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1),
-                                              /*alignment=*/0);
+    Value eventState = hooks->createArgBuffer(rewriter, loc, eventStateTy);
 
     SmallVector<Value> resultVals(elemsPerThread);
 
     for (size_t i = 0; i < elemsPerThread; ++i) {
-      Value pred = threadPred;
+      Value pred =
+          llMask ? ttg::maybeAnd(rewriter, loc, threadPred, maskElements[i])
+                 : threadPred;
       Value casPtr = ptrElements[i];
       Value casCmp = cmpElements[i];
       Value casVal = valElements[i];
 
-      emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
-                              pred, casPtr, bytesPerElem, bytesPerElem,
-                              /*doesRead=*/true, static_cast<int32_t>(sem),
-                              static_cast<int32_t>(scope), sourceLoc);
+      auto results =
+          hooks->emitLockedLaneRegion(rewriter, loc, pred, valueElemTy, [&] {
+            emitGSanAtomicBeginCall(
+                rewriter, loc, *gsanGlobalStatePtr, eventState, pred, casPtr,
+                bytesPerElem, bytesPerElem,
+                /*doesRead=*/true, static_cast<int32_t>(sem),
+                static_cast<int32_t>(scope), sourceLoc);
 
-      Value old =
-          NVIDIA::emitAtomicCAS(rewriter, loc, valueElemTy, casPtr, casCmp,
-                                casVal, sem, scope, pred, *targetInfo);
+            Value old =
+                hooks->emitUserAtomicCAS(rewriter, loc, valueElemTy, casPtr,
+                                         casCmp, casVal, sem, scope, pred);
 
-      auto oldInt = bitcastToScalarInt(rewriter, loc, old);
-      auto cmpInt = bitcastToScalarInt(rewriter, loc, casCmp);
-      Value didWrite = LLVM::ICmpOp::create(
-          rewriter, loc, i1_ty, LLVM::ICmpPredicate::eq, oldInt, cmpInt);
-      didWrite = ttg::maybeAnd(rewriter, loc, pred, didWrite);
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, didWrite,
-                            /*isRmw=*/true, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
-      resultVals[i] = old;
+            auto oldInt = bitcastToScalarInt(rewriter, loc, old);
+            auto cmpInt = bitcastToScalarInt(rewriter, loc, casCmp);
+            Value didWrite = LLVM::ICmpOp::create(
+                rewriter, loc, i1_ty, LLVM::ICmpPredicate::eq, oldInt, cmpInt);
+            didWrite = ttg::maybeAnd(rewriter, loc, pred, didWrite);
+            emitGSanAtomicEndCall(rewriter, loc, eventState, pred, didWrite,
+                                  /*isRmw=*/true, static_cast<int32_t>(sem),
+                                  static_cast<int32_t>(scope), sourceLoc);
+            return SmallVector<Value>{old};
+          });
+      resultVals[i] = results.front();
     }
 
     finalizeAtomicResults(op, rewriter, resultVals, threadPred, *targetInfo,
@@ -1105,6 +1167,11 @@ struct GSanFenceAsyncGlobalOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalGSanFenceAsyncGlobalOp> {
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanFenceAsyncGlobalOp>::ConvertOpToLLVMPattern;
+  std::shared_ptr<const GSanTargetHooks> hooks;
+
+  GSanFenceAsyncGlobalOpConversion(LLVMTypeConverter &typeConverter,
+                                   std::shared_ptr<const GSanTargetHooks> hooks)
+      : ConvertOpToLLVMPattern(typeConverter), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanFenceAsyncGlobalOp op, OpAdaptor adaptor,
@@ -1115,14 +1182,12 @@ struct GSanFenceAsyncGlobalOpConversion
       return failure();
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(
         rewriter, kGSanFenceAsyncGlobalRuntimeFn);
-    TritonLLVMOpBuilder b(loc, rewriter);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
-    auto threadIdx = mlir::getThreadId(rewriter, loc);
-    auto numThreads = b.i32_val(ttg::lookupNumWarps(op) *
-                                ttg::lookupThreadsPerWarp(rewriter));
-    Value barrierId = tt::nvgpu::WarpGroupBarrierIdOp::create(rewriter, loc);
-    b.call(runtimeFunc, ValueRange{*state, threadIdx, numThreads, barrierId,
-                                   sourceLoc.file, sourceLoc.line});
+    int numThreads =
+        ttg::lookupNumWarps(op) * ttg::lookupThreadsPerWarp(rewriter);
+    hooks->emitStreamClockCall(rewriter, loc, runtimeFunc, ValueRange{*state},
+                               ValueRange{sourceLoc.file, sourceLoc.line},
+                               numThreads);
     rewriter.eraseOp(op);
     return success();
   }
@@ -1133,6 +1198,14 @@ struct GSanInitOpConversion
 public:
   using ConvertOpToLLVMPattern<
       tti::ExperimentalGSanInitOp>::ConvertOpToLLVMPattern;
+  const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
+
+  GSanInitOpConversion(LLVMTypeConverter &typeConverter,
+                       const TargetInfoBase &targetInfo,
+                       std::shared_ptr<const GSanTargetHooks> hooks)
+      : ConvertOpToLLVMPattern(typeConverter), targetInfo(&targetInfo),
+        hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanInitOp op,
@@ -1154,13 +1227,12 @@ public:
 
     TritonLLVMOpBuilder b(loc, rewriter);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
-    auto threadIdx = mlir::getThreadId(rewriter, loc);
-    auto numThreads = b.i32_val(ttg::lookupNumWarps(op) *
-                                ttg::lookupThreadsPerWarp(rewriter));
-    Value barrierId = tt::nvgpu::WarpGroupBarrierIdOp::create(rewriter, loc);
-    b.call(runtimeFunc, ValueRange{*gsanGlobalStatePtr, *launchTablePtr,
-                                   *launchIndex, threadIdx, numThreads,
-                                   barrierId, sourceLoc.file, sourceLoc.line});
+    int numThreads =
+        ttg::lookupNumWarps(op) * ttg::lookupThreadsPerWarp(rewriter);
+    hooks->emitInitCall(
+        rewriter, loc, runtimeFunc,
+        ValueRange{*gsanGlobalStatePtr, *launchTablePtr, *launchIndex},
+        ValueRange{sourceLoc.file, sourceLoc.line}, numThreads);
     b.barrier(ttg::AddrSpace::Local);
     rewriter.eraseOp(op);
     return success();
@@ -1170,6 +1242,14 @@ public:
 template <typename OpTy>
 struct GSanStreamClockOpConversion : public ConvertOpToLLVMPattern<OpTy> {
   using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
+  const TargetInfoBase *targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
+
+  GSanStreamClockOpConversion(LLVMTypeConverter &typeConverter,
+                              const TargetInfoBase &targetInfo,
+                              std::shared_ptr<const GSanTargetHooks> hooks)
+      : ConvertOpToLLVMPattern<OpTy>(typeConverter), targetInfo(&targetInfo),
+        hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(OpTy op, typename OpTy::Adaptor adaptor,
@@ -1188,18 +1268,17 @@ struct GSanStreamClockOpConversion : public ConvertOpToLLVMPattern<OpTy> {
     else
       runtimeFn = kGSanGridDependencyWaitRuntimeFn;
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, runtimeFn);
-    TritonLLVMOpBuilder b(loc, rewriter);
-    auto threadIdx = mlir::getThreadId(rewriter, loc);
-    auto numThreads = b.i32_val(ttg::lookupNumWarps(op) *
-                                ttg::lookupThreadsPerWarp(rewriter));
-    Value barrierId = tt::nvgpu::WarpGroupBarrierIdOp::create(rewriter, loc);
-    SmallVector<Value> args{*gsanGlobalStatePtr, *launchTablePtr, *launchIndex,
-                            threadIdx,           numThreads,      barrierId};
+    int numThreads =
+        ttg::lookupNumWarps(op) * ttg::lookupThreadsPerWarp(rewriter);
+    SmallVector<Value> trailingArgs;
     if constexpr (std::is_same_v<OpTy, tti::ExperimentalGSanKernelExitOp>) {
       auto sourceLoc = materializeSourceLocation(rewriter, loc);
-      args.append({sourceLoc.file, sourceLoc.line});
+      trailingArgs.append({sourceLoc.file, sourceLoc.line});
     }
-    b.call(runtimeFunc, args);
+    hooks->emitStreamClockCall(
+        rewriter, loc, runtimeFunc,
+        ValueRange{*gsanGlobalStatePtr, *launchTablePtr, *launchIndex},
+        trailingArgs, numThreads);
     rewriter.eraseOp(op);
     return success();
   }
@@ -1208,12 +1287,14 @@ struct GSanStreamClockOpConversion : public ConvertOpToLLVMPattern<OpTy> {
 struct GSanClusterBarrierInitOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalGSanClusterBarrierInitOp> {
   const TargetInfoBase &targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
-  GSanClusterBarrierInitOpConversion(LLVMTypeConverter &typeConverter,
-                                     const TargetInfoBase &targetInfo)
+  GSanClusterBarrierInitOpConversion(
+      LLVMTypeConverter &typeConverter, const TargetInfoBase &targetInfo,
+      std::shared_ptr<const GSanTargetHooks> hooks)
       : ConvertOpToLLVMPattern<tti::ExperimentalGSanClusterBarrierInitOp>(
             typeConverter),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanClusterBarrierInitOp op,
@@ -1221,7 +1302,7 @@ struct GSanClusterBarrierInitOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     TritonLLVMOpBuilder b(loc, rewriter);
-    Value elect = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
+    Value elect = hooks->emitElectWarp0Predicate(rewriter, loc);
     Value ctaRank = targetInfo.getClusterCTAId(rewriter, loc);
     Value isCTA0 = b.icmp_eq(ctaRank, b.i32_val(0));
     Value pred = b.and_(elect, isCTA0);
@@ -1237,12 +1318,14 @@ struct GSanClusterBarrierInitOpConversion
 struct GSanClusterBarrierSyncOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalGSanClusterBarrierSyncOp> {
   const TargetInfoBase &targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
-  GSanClusterBarrierSyncOpConversion(LLVMTypeConverter &typeConverter,
-                                     const TargetInfoBase &targetInfo)
+  GSanClusterBarrierSyncOpConversion(
+      LLVMTypeConverter &typeConverter, const TargetInfoBase &targetInfo,
+      std::shared_ptr<const GSanTargetHooks> hooks)
       : ConvertOpToLLVMPattern<tti::ExperimentalGSanClusterBarrierSyncOp>(
             typeConverter),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanClusterBarrierSyncOp op,
@@ -1254,7 +1337,7 @@ struct GSanClusterBarrierSyncOpConversion
       return failure();
 
     TritonLLVMOpBuilder b(loc, rewriter);
-    Value elect = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
+    Value elect = hooks->emitElectWarp0Predicate(rewriter, loc);
     Value ctaRank = targetInfo.getClusterCTAId(rewriter, loc);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(
@@ -1280,16 +1363,16 @@ static Value getMBarrierOffset(Location loc, Value barrier,
 
 static Value
 getMBarrierIssuerPredicate(Location loc, ConversionPatternRewriter &rewriter,
-                           const TargetInfoBase &targetInfo, Value opPred,
+                           const TargetInfoBase &targetInfo,
+                           const GSanTargetHooks &hooks, Value opPred,
                            ttg::MemDescType barrierTy, bool leaderOnly,
                            uint32_t sourceBroadcastMask) {
   TritonLLVMOpBuilder b(loc, rewriter);
-  Value pred = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
+  Value pred = hooks.emitElectWarp0Predicate(rewriter, loc);
   if (opPred)
     pred = b.and_(pred, opPred);
   if (leaderOnly) {
-    if (auto leaderPred =
-            LLVM::NVIDIA::getLeaderCTAPredicate(loc, rewriter, barrierTy))
+    if (auto leaderPred = hooks.getLeaderCTAPredicate(rewriter, loc, barrierTy))
       pred = b.and_(pred, *leaderPred);
   }
   if (sourceBroadcastMask != 0) {
@@ -1303,12 +1386,14 @@ getMBarrierIssuerPredicate(Location loc, ConversionPatternRewriter &rewriter,
 struct GSanMBarrierTableInitOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierTableInitOp> {
   const TargetInfoBase &targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
-  GSanMBarrierTableInitOpConversion(LLVMTypeConverter &typeConverter,
-                                    const TargetInfoBase &targetInfo)
+  GSanMBarrierTableInitOpConversion(
+      LLVMTypeConverter &typeConverter, const TargetInfoBase &targetInfo,
+      std::shared_ptr<const GSanTargetHooks> hooks)
       : ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierTableInitOp>(
             typeConverter),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanMBarrierTableInitOp op,
@@ -1316,7 +1401,7 @@ struct GSanMBarrierTableInitOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     TritonLLVMOpBuilder b(loc, rewriter);
-    Value elect = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
+    Value elect = hooks->emitElectWarp0Predicate(rewriter, loc);
     Value ctaRank = targetInfo.getClusterCTAId(rewriter, loc);
     Value pred = b.and_(elect, b.icmp_eq(ctaRank, b.i32_val(0)));
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(
@@ -1332,12 +1417,14 @@ struct GSanMBarrierTableInitOpConversion
 struct GSanMBarrierInitOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierInitOp> {
   const TargetInfoBase &targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
   GSanMBarrierInitOpConversion(LLVMTypeConverter &typeConverter,
-                               const TargetInfoBase &targetInfo)
+                               const TargetInfoBase &targetInfo,
+                               std::shared_ptr<const GSanTargetHooks> hooks)
       : ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierInitOp>(
             typeConverter),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanMBarrierInitOp op, OpAdaptor adaptor,
@@ -1346,7 +1433,7 @@ struct GSanMBarrierInitOpConversion
     TritonLLVMOpBuilder b(loc, rewriter);
     auto barrierTy = op.getBarrier().getType();
     Value pred = getMBarrierIssuerPredicate(
-        loc, rewriter, targetInfo, /*opPred=*/{}, barrierTy,
+        loc, rewriter, targetInfo, *hooks, /*opPred=*/{}, barrierTy,
         /*leaderOnly=*/true, /*sourceBroadcastMask=*/0);
     Value ctaRank = targetInfo.getClusterCTAId(rewriter, loc);
     Value offset = getMBarrierOffset(loc, adaptor.getBarrier(), rewriter);
@@ -1365,12 +1452,14 @@ struct GSanMBarrierInitOpConversion
 struct GSanMBarrierArriveOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierArriveOp> {
   const TargetInfoBase &targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
   GSanMBarrierArriveOpConversion(LLVMTypeConverter &typeConverter,
-                                 const TargetInfoBase &targetInfo)
+                                 const TargetInfoBase &targetInfo,
+                                 std::shared_ptr<const GSanTargetHooks> hooks)
       : ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierArriveOp>(
             typeConverter),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanMBarrierArriveOp op, OpAdaptor adaptor,
@@ -1383,19 +1472,20 @@ struct GSanMBarrierArriveOpConversion
     TritonLLVMOpBuilder b(loc, rewriter);
     Value ctaRank = targetInfo.getClusterCTAId(rewriter, loc);
     Value pred = getMBarrierIssuerPredicate(
-        loc, rewriter, targetInfo, adaptor.getPred(), op.getBarrier().getType(),
+        loc, rewriter, targetInfo, *hooks, adaptor.getPred(),
+        op.getBarrier().getType(),
         /*leaderOnly=*/false, op.getSourceBroadcastMask());
     Value recipientMask;
     if (!op.getMulticast()) {
       uint32_t broadcastMask =
-          LLVM::NVIDIA::getCGABroadcastMask(op.getBarrier().getType());
+          hooks->getCGABroadcastMask(op.getBarrier().getType());
       Value leaderRank =
           b.and_(ctaRank, b.i32_val(static_cast<uint32_t>(~broadcastMask)));
       recipientMask = b.shl(b.i32_val(1), leaderRank);
     } else {
       for (int32_t mask : op.getMulticastMasks()) {
-        Value nextMask = LLVM::NVIDIA::createMulticastMask(
-            loc, rewriter, static_cast<uint16_t>(mask), ctaRank);
+        Value nextMask = hooks->createMulticastMask(
+            rewriter, loc, static_cast<uint16_t>(mask), ctaRank);
         recipientMask =
             recipientMask ? b.or_(recipientMask, nextMask) : nextMask;
       }
@@ -1420,12 +1510,14 @@ struct GSanMBarrierArriveOpConversion
 struct GSanMBarrierWaitOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierWaitOp> {
   const TargetInfoBase &targetInfo;
+  std::shared_ptr<const GSanTargetHooks> hooks;
 
   GSanMBarrierWaitOpConversion(LLVMTypeConverter &typeConverter,
-                               const TargetInfoBase &targetInfo)
+                               const TargetInfoBase &targetInfo,
+                               std::shared_ptr<const GSanTargetHooks> hooks)
       : ConvertOpToLLVMPattern<tti::ExperimentalGSanMBarrierWaitOp>(
             typeConverter),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), hooks(std::move(hooks)) {}
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalGSanMBarrierWaitOp op, OpAdaptor adaptor,
@@ -1438,7 +1530,7 @@ struct GSanMBarrierWaitOpConversion
     TritonLLVMOpBuilder b(loc, rewriter);
     auto barrierTy = op.getBarrier().getType();
     Value pred = getMBarrierIssuerPredicate(
-        loc, rewriter, targetInfo, adaptor.getPred(), barrierTy,
+        loc, rewriter, targetInfo, *hooks, adaptor.getPred(), barrierTy,
         /*leaderOnly=*/true, /*sourceBroadcastMask=*/0);
     Value ctaRank = targetInfo.getClusterCTAId(rewriter, loc);
     Value offset = getMBarrierOffset(loc, adaptor.getBarrier(), rewriter);
@@ -1459,36 +1551,40 @@ struct GSanMBarrierWaitOpConversion
 
 void mlir::triton::populateGSanToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    ModuleAxisInfoAnalysis &axisInfoAnalysis,
-    const TargetInfoBase &targetInfo) {
-  patterns.add<GSanInitOpConversion, GSanFenceAsyncGlobalOpConversion>(
-      typeConverter);
+    ModuleAxisInfoAnalysis &axisInfoAnalysis, const TargetInfoBase &targetInfo,
+    std::shared_ptr<const GSanTargetHooks> hooks) {
+  patterns.add<GSanInitOpConversion>(typeConverter, targetInfo, hooks);
+  patterns.add<GSanFenceAsyncGlobalOpConversion>(typeConverter, hooks);
   patterns.add<
       GSanStreamClockOpConversion<tti::ExperimentalGSanKernelExitOp>,
       GSanStreamClockOpConversion<tti::ExperimentalGSanGridDependencyWaitOp>>(
-      typeConverter);
-  patterns.add<GSanClusterBarrierInitOpConversion>(typeConverter, targetInfo);
-  patterns.add<GSanClusterBarrierSyncOpConversion>(typeConverter, targetInfo);
-  patterns.add<GSanMBarrierTableInitOpConversion>(typeConverter, targetInfo);
-  patterns.add<GSanMBarrierInitOpConversion>(typeConverter, targetInfo);
-  patterns.add<GSanMBarrierArriveOpConversion>(typeConverter, targetInfo);
-  patterns.add<GSanMBarrierWaitOpConversion>(typeConverter, targetInfo);
+      typeConverter, targetInfo, hooks);
+  patterns.add<GSanClusterBarrierInitOpConversion>(typeConverter, targetInfo,
+                                                   hooks);
+  patterns.add<GSanClusterBarrierSyncOpConversion>(typeConverter, targetInfo,
+                                                   hooks);
+  patterns.add<GSanMBarrierTableInitOpConversion>(typeConverter, targetInfo,
+                                                  hooks);
+  patterns.add<GSanMBarrierInitOpConversion>(typeConverter, targetInfo, hooks);
+  patterns.add<GSanMBarrierArriveOpConversion>(typeConverter, targetInfo,
+                                               hooks);
+  patterns.add<GSanMBarrierWaitOpConversion>(typeConverter, targetInfo, hooks);
   patterns.add<
       GSanTensorDescAccessOpConversion<tti::ExperimentalGSanTensorDescAccessOp>,
       GSanTensorDescAccessOpConversion<
           tti::ExperimentalGSanAtomicTensorDescAccessOp>>(typeConverter,
-                                                          targetInfo);
+                                                          targetInfo, hooks);
   patterns.add<GSanIndexedTensorDescAccessOpConversion>(typeConverter,
-                                                        targetInfo);
-  patterns.add<GSanAtomicLoadOpConversion>(typeConverter, targetInfo,
+                                                        targetInfo, hooks);
+  patterns.add<GSanAtomicLoadOpConversion>(typeConverter, targetInfo, hooks,
                                            axisInfoAnalysis);
-  patterns.add<GSanAtomicPollOpConversion>(typeConverter, targetInfo);
-  patterns.add<GSanAtomicStoreOpConversion>(typeConverter, targetInfo,
+  patterns.add<GSanAtomicPollOpConversion>(typeConverter, targetInfo, hooks);
+  patterns.add<GSanAtomicStoreOpConversion>(typeConverter, targetInfo, hooks,
                                             axisInfoAnalysis);
-  patterns.add<GSanAtomicCASOpConversion>(typeConverter, targetInfo);
-  patterns.add<GSanAtomicRMWOpConversion>(typeConverter, targetInfo);
+  patterns.add<GSanAtomicCASOpConversion>(typeConverter, targetInfo, hooks);
+  patterns.add<GSanAtomicRMWOpConversion>(typeConverter, targetInfo, hooks);
   patterns.add<GSanTensorAccessOpConversion>(typeConverter, axisInfoAnalysis,
-                                             targetInfo);
+                                             targetInfo, hooks);
   patterns.add<GSanRangeOpConversion<tti::ExperimentalGSanLoadRangeOp>,
                GSanRangeOpConversion<tti::ExperimentalGSanStoreRangeOp>>(
       typeConverter);

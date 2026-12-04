@@ -63,6 +63,14 @@ def TritonInstrumentGlobalSanitizer: Pass<"tritoninstrument-global-sanitizer", "
                            "mlir::triton::TritonDialect",
                            "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
                            "mlir::triton::instrument::TritonInstrumentDialect"];
+
+  let options = [
+    Option<"clusterSyncOrdersMemory", "cluster-sync-orders-memory", "bool",
+           /*default*/"true",
+           "Model cluster barriers and cluster-scope mbarriers in multi-CTA "
+           "kernels as memory-ordering synchronization. Disable for targets "
+           "whose cluster barriers only synchronize execution.">
+  ];
 }
 
 #endif // TRITON_INSTRUMENT_PASSES
