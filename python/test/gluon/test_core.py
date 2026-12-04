@@ -9923,3 +9923,41 @@ def test_bulk_async_store_iisan(offset, take_copy, device):
     else:
         assert result.exc is None
         assert result.driver_stderr_output == ""
+
+
+@gluon.jit
+def _pack_e2m1x2_kernel(X, Out):
+    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    result = blackwell.pack_e2m1x2(ttgl.load(X + i), -1.5)
+    ttgl.static_assert(result.dtype == ttgl.uint8)
+    ttgl.store(Out + i, result)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_pack_e2m1x2_rounding_and_order():
+    ties = [0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0]
+    x = torch.tensor(ties + [math.inf] + [-v for v in ties] + [-math.inf], device="cuda").repeat(8)
+    out = torch.empty(128, dtype=torch.uint8, device="cuda")
+    kernel = _pack_e2m1x2_kernel[(1, )](x, out)
+    assert "cvt.rn.satfinite.e2m1x2.f32" in kernel.asm["ptx"]
+    positive = [0, 2, 2, 4, 4, 6, 6, 7]
+    assert out.tolist() == [0xb0 | sign | v for sign in (0, 8) for v in positive] * 8
+
+
+@gluon.jit
+def _pack_e4m3x4_rs_kernel(R, Out):
+    i = ttgl.arange(0, 128, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    result = blackwell.pack_e4m3x4_rs(1.0625, -2.125, 4.25, 1.e30, ttgl.load(R + i))
+    ttgl.static_assert(result.dtype == ttgl.uint32)
+    ttgl.store(Out + i, result)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in [(10, 0), (10, 3), (10, 7)],
+                    reason="Requires Blackwell stochastic rounding")
+def test_pack_e4m3x4_rs_random_bits_and_order():
+    rbits = torch.tensor([0, 0xffff, 0xffff0000, 0xffffffff], dtype=torch.uint32, device="cuda").repeat(32)
+    out = torch.empty_like(rbits)
+    kernel = _pack_e4m3x4_rs_kernel[(1, )](rbits, out)
+    assert "cvt.rs.satfinite.e4m3x4.f32" in kernel.asm["ptx"]
+    # At a midpoint, all-one random bits round away from zero. The last byte saturates.
+    assert out.tolist() == [0x7e48c038, 0x7e48c139, 0x7e49c038, 0x7e49c139] * 32

@@ -38,7 +38,9 @@ __all__ = [
     "min2",
     "mma_v2",
     "mul2",
+    "pack_e2m1x2",
     "pack_e4m3x4",
+    "pack_e4m3x4_rs",
     "sub2",
     "tensor_memory_descriptor",
     "tensor_memory_descriptor_type",
@@ -767,3 +769,36 @@ def tcgen05_commit(barrier, pred=True, descs=(), *, completion="all", _semantic=
     if completion not in ("all", "a_read"):
         raise ValueError("completion must be 'all' or 'a_read'")
     _semantic.builder.create_tcgen05_commit(barrier.handle, pred.handle, descs, completion == "a_read")
+
+
+@builtin
+def pack_e2m1x2(a, b, _semantic=None):
+    """Pack two broadcastable float32 values as E2M1 into uint8, with a in the low nibble.
+
+    Round to nearest with ties to even and saturate to finite values.
+    """
+    from triton.language.extra.cuda import f32_to_e2m1x2_satfinite
+
+    a, b = _semantic.to_tensor(a), _semantic.to_tensor(b)
+    if a.dtype != ttgl.float32 or b.dtype != ttgl.float32:
+        raise TypeError("pack_e2m1x2 requires float32 operands")
+    packed = f32_to_e2m1x2_satfinite(b, a, _semantic=_semantic)
+    return _semantic.cast(packed, ttgl.uint8)
+
+
+@builtin
+def pack_e4m3x4_rs(a, b, c, d, rbits, _semantic=None):
+    """Stochastically round four float32 values to finite E4M3 and pack them into uint32.
+
+    Bytes run from a (least significant) through d (most significant).
+    The low 16 bits of rbits supply randomness for a and b, the high 16 for c and d.
+    All operands broadcast together. Requires sm_100a, sm_103a or sm_107a.
+    """
+    values = [_semantic.to_tensor(x) for x in (d, c, b, a)]
+    rbits = _semantic.to_tensor(rbits)
+    if any(x.dtype != ttgl.float32 for x in values):
+        raise TypeError("pack_e4m3x4_rs requires float32 values")
+    if rbits.dtype not in (ttgl.int32, ttgl.uint32):
+        raise TypeError("rbits must be int32 or uint32")
+    return ttgl.inline_asm_elementwise("cvt.rs.satfinite.e4m3x4.f32 $0, {$1, $2, $3, $4}, $5;", "=r,f,f,f,f,r",
+                                       [*values, rbits], dtype=ttgl.uint32, is_pure=True, pack=1, _semantic=_semantic)
