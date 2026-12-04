@@ -106,21 +106,19 @@ bool NVIDIA::canSkipBarSync(const membar::SMemAccess &source,
     if (isa<ttng::WaitBarrierOp>(after))
       return true;
 
-    // Thread ordering joins the whole region before a scalar signal. With
-    // per-warp signals, each warp finishes its wait before adding its share.
-    // Broadcast waits run only on the leader CTA. If fromCTA skips a CTA,
-    // ordering its wait with a peer's signal needs a cross-CTA handoff.
+    // Thread ordering covers every contributing warp. Ordering a wait with an
+    // arrive with `from_cta` requires explicit cross-CTA synchronization.
     if (isa<ttng::WaitBarrierOp>(before))
       return isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp>(after);
 
     // The remaining contributions commute on a live counter. Check payload
     // hazards separately. An incrementing cp.async arrival must register
     // before the last contribution can complete the phase.
-    auto increments = [](Operation *op) {
+    auto doesNotIncrement = [](Operation *op) {
       auto arrive = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op);
-      return arrive && !arrive.getNoIncrement();
+      return !arrive || arrive.getNoIncrement();
     };
-    return !increments(before) && !increments(after);
+    return doesNotIncrement(before) && doesNotIncrement(after);
   }
 
   // Identical commutative atomics can be reordered when their results
