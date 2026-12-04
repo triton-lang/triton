@@ -4,6 +4,7 @@
 #include "mlir/Analysis/CFGLoopInfo.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "llvm/ADT/PostOrderIterator.h"
@@ -12,6 +13,7 @@
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace mlir {
 
@@ -57,13 +59,6 @@ struct BufferIndexExpr {
 
 namespace {
 
-std::optional<int64_t> getConstantIntValue(Value v) {
-  APInt val;
-  if (matchPattern(v, m_ConstantInt(&val)))
-    return val.getSExtValue();
-  return std::nullopt;
-}
-
 bool allIncomingValues(BlockArgument blockArg,
                        llvm::function_ref<bool(Block *, Value)> check) {
   Block *header = blockArg.getOwner();
@@ -87,88 +82,55 @@ bool allIncomingValues(BlockArgument blockArg,
   return true;
 }
 
-/// Verify that `base` is provably bounded by -1 <= base < N so that
-///   select(cmpi sge/slt (addi(base, 1), N), ...)
-/// truly equals (base + 1) % N. The select form returns 0 on the wrap arm
-/// rather than (base + 1) - N; outside that range the two expressions
-/// diverge and the match would be unsound.
-///
-/// Constants are checked directly. For cf-form loop-carried counters we prove
-/// the bound inductively: incoming values to the loop-header block argument
-/// must each be either an in-range constant or the matched select itself.
-/// Given -1 <= base < N we have 0 <= base + 1 <= N, and the select maps N to 0
-/// and otherwise returns base + 1, so the next value satisfies 0 <= next < N.
-bool isBaseProvablyBounded(Value base, int64_t modulus,
-                           arith::SelectOp selectOp) {
-  assert(modulus > 0);
-
-  if (auto c = getConstantIntValue(base))
-    return *c >= -1 && *c < modulus;
-
-  auto blockArg = dyn_cast<BlockArgument>(base);
-  if (!blockArg)
-    return false;
-
-  return allIncomingValues(blockArg, [&](Block *, Value incoming) {
-    if (incoming == selectOp.getResult())
-      return true;
-    auto c = getConstantIntValue(incoming);
-    return c && *c >= -1 && *c < modulus;
-  });
+// Try the RHS first, then the LHS since addi is commutative.
+std::optional<std::pair<Value, int64_t>> matchConstantAdd(Value value) {
+  if (auto add = value.getDefiningOp<arith::AddIOp>()) {
+    if (auto c = getConstantIntValue(add.getRhs()))
+      return std::pair(add.getLhs(), *c);
+    if (auto c = getConstantIntValue(add.getLhs()))
+      return std::pair(add.getRhs(), *c);
+  }
+  return std::nullopt;
 }
 
-/// Match the one-step modular wrap the pipeliner emits on its iter_arg:
+/// Match the one-step modular wrap the pipeliner emits on its iter_arg.
 ///   select(cmpi sge (addi(base, 1), N), zero, addi(base, 1))
 ///   select(cmpi slt (addi(base, 1), N), addi(base, 1), zero)
-/// Both equal (base + 1) % N only when -1 <= base < N; outside that range
-/// the wrap arm would need to be (base + 1) - N, not 0, so accepting the
-/// match unconditionally would be unsound. We require C == 1 and verify
-/// the range assumption via isBaseProvablyBounded.
-std::optional<BufferIndexExpr> matchModuloPattern(arith::SelectOp selectOp) {
-  auto cmp = selectOp.getCondition().getDefiningOp<arith::CmpIOp>();
+///
+/// Both forms compute (base + 1) % N for -1 <= base < N and constant N > 0.
+/// The wrap arm always returns zero. For example, if base = N = 4, the
+/// select returns zero but the remainder is one.
+std::optional<BufferIndexExpr> matchModuloPattern(arith::SelectOp select) {
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
   if (!cmp)
     return std::nullopt;
-
-  Value wrapVal, noWrapVal;
-  if (cmp.getPredicate() == arith::CmpIPredicate::sge) {
-    wrapVal = selectOp.getTrueValue();
-    noWrapVal = selectOp.getFalseValue();
-  } else if (cmp.getPredicate() == arith::CmpIPredicate::slt) {
-    noWrapVal = selectOp.getTrueValue();
-    wrapVal = selectOp.getFalseValue();
-  } else {
+  Value wrap = select.getTrueValue(), next = select.getFalseValue();
+  if (cmp.getPredicate() == arith::CmpIPredicate::slt)
+    std::swap(wrap, next);
+  else if (cmp.getPredicate() != arith::CmpIPredicate::sge)
     return std::nullopt;
-  }
-
-  auto wrapConst = getConstantIntValue(wrapVal);
-  if (!wrapConst || *wrapConst != 0)
+  if (!matchPattern(wrap, m_Zero()) || cmp.getLhs() != next)
     return std::nullopt;
 
-  auto addOp = noWrapVal.getDefiningOp<arith::AddIOp>();
-  if (!addOp || cmp.getLhs() != addOp.getResult())
-    return std::nullopt;
-
-  // Try constant on RHS then LHS (addi is commutative).
-  std::optional<int64_t> c = getConstantIntValue(addOp.getRhs());
-  Value base = addOp.getLhs();
-  if (!c) {
-    c = getConstantIntValue(addOp.getLhs());
-    base = addOp.getRhs();
-  }
-  if (!c || *c != 1)
-    return std::nullopt;
-
-  // Modulus must be a positive compile-time constant.
+  auto add = matchConstantAdd(next);
   auto mod = getConstantIntValue(cmp.getRhs());
-  if (!mod || *mod <= 0)
+  if (!add || add->second != 1 || !mod || *mod <= 0)
     return std::nullopt;
-
-  // The (base + 1) % N rewrite is only valid for -1 <= base < N.
-  if (!isBaseProvablyBounded(base, *mod, selectOp))
-    return std::nullopt;
-
-  if (auto seed = getConstantIntValue(base))
+  Value base = add->first;
+  // Prove the bound inductively for loop-carried counters. Each incoming
+  // value must be an in-range seed or the result of this select. Given
+  // -1 <= base < N, the increment lies in [0, N] and only N wraps to zero.
+  // The result is therefore in range for the next iteration. A larger
+  // increment could skip past N and lose the remainder on the wrap arm.
+  auto inRange = [&](int64_t seed) { return -1 <= seed && seed < *mod; };
+  if (auto seed = getConstantIntValue(base); seed && inRange(*seed))
     return BufferIndexExpr{nullptr, *seed + 1, *mod};
+  auto arg = dyn_cast<BlockArgument>(base);
+  if (!arg || !allIncomingValues(arg, [&](Block *, Value incoming) {
+        auto seed = getConstantIntValue(incoming);
+        return incoming == select.getResult() || (seed && inRange(*seed));
+      }))
+    return std::nullopt;
   return BufferIndexExpr{base, 1, *mod};
 }
 
@@ -178,20 +140,13 @@ BufferIndexExpr analyzeBufferIndex(Value indexValue) {
   if (auto c = getConstantIntValue(indexValue))
     return BufferIndexExpr{nullptr, *c};
 
-  if (auto addOp = indexValue.getDefiningOp<arith::AddIOp>()) {
-    auto composeWithConstant = [&](Value nonConst,
-                                   int64_t constant) -> BufferIndexExpr {
-      auto baseExpr = analyzeBufferIndex(nonConst);
-      // (x mod N) + C is not represented as (base, offset, mod); keep the
-      // full addi as the expression root.
-      if (baseExpr.modulus)
-        return BufferIndexExpr{indexValue, 0};
-      return {baseExpr.baseValue, baseExpr.constantOffset + constant};
-    };
-    if (auto offset = getConstantIntValue(addOp.getRhs()))
-      return composeWithConstant(addOp.getLhs(), *offset);
-    if (auto offset = getConstantIntValue(addOp.getLhs()))
-      return composeWithConstant(addOp.getRhs(), *offset);
+  if (auto add = matchConstantAdd(indexValue)) {
+    auto base = analyzeBufferIndex(add->first);
+    // (x % N) + C can differ from (x + C) % N. Keep the full addi as
+    // the expression root when its operand already has a modulus.
+    if (!base.modulus)
+      return {base.baseValue, base.constantOffset + add->second};
+    return BufferIndexExpr{indexValue, 0};
   }
 
   if (auto selectOp = indexValue.getDefiningOp<arith::SelectOp>())
