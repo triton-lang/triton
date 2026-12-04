@@ -18,11 +18,8 @@ namespace mlir::triton::gpu {
 namespace {
 using Domain = ThreadDomainAttr;
 
-Domain fullDomain(MLIRContext *ctx) { return Domain::get(ctx, 0, 0, 0); }
-
 Domain ownerDomain(Operation *op, bool atomicDependent = false) {
-  // A zero lane mask keeps every lane of warp zero on the same path.
-  return Domain::get(op->getContext(), /*lane=*/0, lookupNumWarps(op) - 1,
+  return Domain::get(op->getContext(), lookupNumWarps(op) - 1,
                      atomicDependent ? lookupNumCTAs(op) - 1 : 0);
 }
 
@@ -40,12 +37,6 @@ scf::IfOp physicalGuard(Operation *op) {
     if (guardDomain(parent))
       return cast<scf::IfOp>(parent);
   return {};
-}
-
-Domain executionDomain(Operation *op) {
-  if (auto guard = physicalGuard(op))
-    return guardDomain(guard);
-  return fullDomain(op->getContext());
 }
 
 bool isScalar(Type type) {
@@ -169,10 +160,11 @@ struct TensorTail {
   Domain domain;
 };
 
-// Collect escaping values, rejecting full-domain handoffs when disallowed.
-std::optional<SmallVector<Value>>
-getEscapingValues(ArrayRef<Operation *> ops, const TensorTail &tail,
-                  Domain owner, bool allowFullDomainHandoff) {
+// Without a broadcast, escaping values must stay in the owner's tensor tail.
+std::optional<SmallVector<Value>> getEscapingValues(ArrayRef<Operation *> ops,
+                                                    const TensorTail &tail,
+                                                    Domain owner,
+                                                    bool allowBroadcast) {
   SmallVector<Value> outputs;
   Block *block = ops.front()->getBlock();
   assert(llvm::all_of(ops,
@@ -181,7 +173,7 @@ getEscapingValues(ArrayRef<Operation *> ops, const TensorTail &tail,
   auto isExternalUser = [&](Operation *user) {
     return !roots.contains(block->findAncestorOpInBlock(*user));
   };
-  bool canUseTail = !tail.ops.empty() && tail.domain.hasSameWarpAndBlock(owner);
+  bool canUseTail = tail.domain == owner;
   for (Operation *op : ops)
     for (Value result : op->getResults()) {
       auto externalUsers =
@@ -189,7 +181,7 @@ getEscapingValues(ArrayRef<Operation *> ops, const TensorTail &tail,
       if (externalUsers.empty())
         continue;
 
-      if (!allowFullDomainHandoff &&
+      if (!allowBroadcast &&
           (!canUseTail || !llvm::all_of(externalUsers, [&](Operation *user) {
             return tail.ops.contains(user);
           })))
@@ -218,7 +210,7 @@ TensorTail findTensorTail(Operation *first, Domain owner) {
       }
     }
   }
-  tail.domain = Domain::get(owner.getContext(), /*lane=*/0, warp, block);
+  tail.domain = Domain::get(owner.getContext(), warp, block);
   if (tail.domain.isFull())
     return {};
   for (Operation *op : tail.ops)
@@ -269,15 +261,16 @@ void wrapScalarRegion(ArrayRef<Operation *> ops, const RegionEffects &effects,
   };
   if (effects.needsBarrierBefore)
     emitBarrier();
-  auto scope = ThreadScopeOp::create(b, loc, outputs.getTypes(), /*warp=*/true);
+  auto scope = WarpScopeOp::create(b, loc, outputs.getTypes());
   Block *body = b.createBlock(&scope.getBody());
   for (Operation *op : ops)
     op->moveBefore(body, body->end());
-  ThreadYieldOp::create(b, loc, outputs);
+  WarpScopeYieldOp::create(b, loc, outputs);
   scope.walk([](BarrierOp barrier) { barrier.erase(); });
   Operation *region = scope;
   if (!owner.isFull())
     region = wrapThreadRegion({scope}, scope.getResults(), owner);
+  // A separate guard lets Membar synchronize just before the tensor stores.
   if (!tail.ops.empty())
     wrapThreadRegion(tail.ops.getArrayRef(), {}, tail.domain);
   b.setInsertionPointAfter(region);
@@ -287,12 +280,11 @@ void wrapScalarRegion(ArrayRef<Operation *> ops, const RegionEffects &effects,
   if (effects.needsBarrierAfter && !exitsKernel)
     emitBarrier();
   // Cross-warp and cross-CTA handoffs require the full region's participants.
-  // Sinking narrows handoffs whose users share a compatible guard.
+  // Drop the handoff later if all users run in the source domain.
   for (auto [output, result] : llvm::zip_equal(outputs, region->getResults())) {
     Value value = result;
     if (!owner.isFull())
-      value = ThreadHandoffOp::create(b, loc, result, owner,
-                                      fullDomain(owner.getContext()));
+      value = ThreadHandoffOp::create(b, loc, result, owner);
     output.replaceUsesWithIf(value, [&](OpOperand &use) {
       return !region->isProperAncestor(use.getOwner());
     });
@@ -301,10 +293,8 @@ void wrapScalarRegion(ArrayRef<Operation *> ops, const RegionEffects &effects,
 
 void restrictHandoffConsumers(ArrayRef<ThreadHandoffOp> handoffs) {
   for (ThreadHandoffOp handoff : handoffs) {
-    assert(handoff.getDestination().isFull() &&
-           "only handoffs outside physical guards are collected");
     for (Operation *consumer : handoff.getResult().getUsers()) {
-      if (!executionDomain(consumer).isFull())
+      if (physicalGuard(consumer))
         continue;
       auto tail = findTensorTail(consumer, ownerDomain(consumer));
       if (!tail.ops.empty())
@@ -314,27 +304,14 @@ void restrictHandoffConsumers(ArrayRef<ThreadHandoffOp> handoffs) {
 }
 
 Region *findSinkRegion(Operation *op) {
-  if (op->use_empty())
+  if (op->use_empty() || !isMovableArithmetic(op))
     return nullptr;
+  // Keep arithmetic in its current loop and physical execution domain.
   Operation *firstUser = *op->getUsers().begin();
-  scf::IfOp branch;
-  auto handoff = dyn_cast<ThreadHandoffOp>(op);
-  if (handoff) {
-    if (!handoff.getDestination().isFull())
-      return nullptr;
-    branch = physicalGuard(firstUser);
-    if (!branch ||
-        !guardDomain(branch).hasSameWarpAndBlock(handoff.getSource()))
-      return nullptr;
-  } else {
-    if (!isMovableArithmetic(op))
-      return nullptr;
-    // Keep arithmetic in its current loop and physical execution domain.
-    branch = dyn_cast_or_null<scf::IfOp>(
-        op->getBlock()->findAncestorOpInBlock(*firstUser));
-    if (!branch || executionDomain(branch).isFull())
-      return nullptr;
-  }
+  auto branch = dyn_cast_or_null<scf::IfOp>(
+      op->getBlock()->findAncestorOpInBlock(*firstUser));
+  if (!branch || !physicalGuard(branch))
+    return nullptr;
   for (Region &region : branch->getRegions()) {
     if (llvm::all_of(op->getUsers(), [&](Operation *user) {
           return region.isAncestor(user->getParentRegion());
@@ -354,27 +331,23 @@ Region *findSinkRegion(Operation *op) {
 //     a = x + 1
 //     use(a)
 //
-// Sink handoffs into compatible thread guards and narrow their destinations.
-//
-// value = handoff(warp_0_result, destination=all_128_threads)
-// if warp_id == 0:
-//     consume(value)
-// ===>
-// if warp_id == 0:
-//     value = handoff(warp_0_result, destination=warp_0)
-//     consume(value)
+// A handoff is redundant when all users are guarded by its source domain.
 void sinkRegionInputs(ModuleOp mod) {
   // Process users before producers to propagate sinking without a worklist.
   mod.walk<WalkOrder::PostOrder, ReverseIterator>([&](Operation *op) {
-    while (Region *region = findSinkRegion(op)) {
-      if (auto handoff = dyn_cast<ThreadHandoffOp>(op)) {
-        Domain destination = guardDomain(region->getParentOp());
-        assert((destination == handoff.getSource() || !destination.getLane()) &&
-               "generated regions use either the owner lane or every lane");
-        handoff.setDestinationAttr(destination);
+    if (auto handoff = dyn_cast<ThreadHandoffOp>(op)) {
+      if (llvm::all_of(handoff->getUsers(), [&](Operation *user) {
+            auto guard = physicalGuard(user);
+            return guard && guardDomain(guard) == handoff.getSource() &&
+                   guard.getThenRegion().isAncestor(user->getParentRegion());
+          })) {
+        handoff.getResult().replaceAllUsesWith(handoff.getSrc());
+        handoff.erase();
       }
-      op->moveBefore(&region->front(), region->front().begin());
+      return;
     }
+    while (Region *region = findSinkRegion(op))
+      op->moveBefore(&region->front(), region->front().begin());
   });
 }
 
@@ -418,12 +391,12 @@ void optimizeBlock(Block *block) {
     // Only atomic/barrier sequences can eliminate existing synchronization
     // to offset a full-domain handoff. Ordinary loads already have full copies,
     // including inside loops and conditionals.
-    bool allowFullDomainHandoff =
+    bool allowBroadcast =
         atomicDependent || effects.hasAtomic || effects.needsBarrierBefore;
     if (atomicDependent && !canIntroduceClusterBarrier(ops.front())) {
       if (effects.needsBarrierBefore || effects.needsBarrierAfter)
         continue;
-      allowFullDomainHandoff = false;
+      allowBroadcast = false;
     }
     Domain owner = ownerDomain(ops.front(), atomicDependent);
     // A single warp needs no restriction. Keep a scope around atomics to
@@ -437,20 +410,11 @@ void optimizeBlock(Block *block) {
     auto tail = !atomicDependent && atomicDependencies.contains(next)
                     ? TensorTail{}
                     : findTensorTail(next, owner);
-    Operation *resume =
-        tail.ops.empty() ? next : tail.ops.back()->getNextNode();
-    // Fuse tail
-    if (!tail.ops.empty() && tail.domain == owner &&
-        !effects.needsBarrierAfter) {
-      llvm::append_range(ops, tail.ops);
-      tail = {};
-    }
-    // Ordinary scalar loads already produce full copies without shared
-    // memory. Restrict them only when all consumers stay in one warp.
-    auto outputs = getEscapingValues(ops, tail, owner, allowFullDomainHandoff);
+    auto outputs = getEscapingValues(ops, tail, owner, allowBroadcast);
     if (!outputs)
       continue;
-    next = resume;
+    if (!tail.ops.empty())
+      next = tail.ops.back()->getNextNode();
     wrapScalarRegion(ops, effects, tail, *outputs, owner);
   }
 }
@@ -465,7 +429,7 @@ public:
     SmallVector<ThreadHandoffOp> handoffs;
     mod.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
       if (tensorCallbackOps.contains(op) || guardDomain(op) ||
-          isa<ThreadScopeOp>(op))
+          isa<WarpScopeOp>(op))
         return WalkResult::skip();
       for (Region &region : op->getRegions())
         for (Block &block : region)

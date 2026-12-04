@@ -123,10 +123,10 @@ MembarModel::getIndices(FunctionOpInterface function) {
 }
 
 void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
-  // Join pending waits before lanes split. Synchronization inside the
+  // Join pending waits before warps split. Synchronization inside the
   // guarded block cannot order the whole group.
   block.walk([&](Operation *op) {
-    if (isa<ttg::ThreadScopeOp>(op))
+    if (isa<ttg::WarpScopeOp>(op))
       return;
     Node<Facts> nested{.op = op};
     describe(nested);
