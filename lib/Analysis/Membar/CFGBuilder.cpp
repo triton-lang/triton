@@ -265,7 +265,7 @@ void MembarCFGBuilder<Model>::appendWithCallees(MembarCFG<Facts> &cfg,
     next = {callee.entry, true};
   }
   for (auto &node : MutableArrayRef(cfg.nodes).drop_front(entry)) {
-    node.inWorker = roleExit && roleExit->warp == WarpEdge::ExitWorker;
+    node.inWorker = roleExit && roleExit->exitsWorker;
     if (isa<triton::ReturnOp>(node.op))
       node.next = callees.at(node.op->getParentRegion()).continuations;
     else if (roleExit && isa<ttg::WarpYieldOp, ttg::WarpReturnOp>(node.op))
@@ -291,11 +291,9 @@ auto MembarCFGBuilder<Model>::build(Region &root, bool expandWarpRoles)
       // The launch is a non-terminator with one fallthrough edge.
       Edge continuation = cfg.nodes[id].next.pop_back_val();
       for (Region *region : roles) {
-        bool worker = region != roles.front();
         unsigned entry = cfg.nodes.size();
-        cfg.nodes[id].next.push_back(
-            {entry, false, worker ? WarpEdge::EnterWorker : WarpEdge::None});
-        continuation.warp = worker ? WarpEdge::ExitWorker : WarpEdge::None;
+        cfg.nodes[id].next.push_back({entry});
+        continuation.exitsWorker = region != roles.front();
         appendWithCallees(cfg, *region, continuation);
       }
     }
