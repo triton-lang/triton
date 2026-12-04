@@ -95,6 +95,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.inline_asm
     // CHECK-SAME: mov.u32 $0, 0x0;\0A\09@$2 ld.global.b32 { $0 }, [ $1 + 0 ];", "=r,l,b"
     %literal = tt.load %ptr, %mask, %zero : !tt.ptr<i32>
+    // CHECK-NOT: nvvm.shfl
     // CHECK: llvm.inline_asm
     // CHECK-SAME: mov.u32 $0, 0xff;\0A\09@$2 ld.global.b32 { $0 }, [ $1 + 0 ];", "=r,l,b"
     %casted = tt.load %ptr, %mask, %extended : !tt.ptr<i32>
@@ -4426,6 +4427,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @memory_ops_in_warp_scope
   // CHECK: llvm.cond_br
+  // CHECK: %[[PLAIN:.*]] = llvm.inline_asm {{.*}}@$2 ld.global.b32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[PLAIN]],
   // CHECK: %[[LOAD:.*]] = llvm.inline_asm {{.*}}@$2 ld.relaxed.gpu.global.b32
   // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[LOAD]],
   // CHECK: %[[ADD:.*]] = llvm.inline_asm {{.*}}@$3 atom.global.gpu.relaxed.add.u32
@@ -4434,11 +4437,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[CAS]],
   // CHECK: llvm.inline_asm {{.*}}@$2 st.relaxed.gpu.global.b32
   // CHECK: llvm.inline_asm {{.*}}@$2 st.global.b32
-  tt.func public @memory_ops_in_warp_scope(%ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %v: i32) {
+  tt.func public @memory_ops_in_warp_scope(%ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %src: !tt.ptr<i32>) {
     %owner = ttg.thread_predicate <3>
     cf.cond_br %owner, ^owner, ^done
   ^owner:
     ttg.warp_scope {
+      %v = tt.load %src : !tt.ptr<i32>
       %addend = tt.atomic_load relaxed, gpu, %out : (!tt.ptr<i32>) -> i32
       %old = tt.atomic_rmw add, relaxed, gpu, %ptr, %addend : (!tt.ptr<i32>, i32) -> i32
       %prev = tt.atomic_cas acq_rel, gpu, %ptr, %old, %v : (!tt.ptr<i32>, i32, i32) -> i32
