@@ -5,6 +5,7 @@
 #include "mlir/IR/Types.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -3224,6 +3225,96 @@ static void embedTmaOperand(PatternRewriter &rw,
   embedded.insert(readers.begin(), readers.end());
 }
 
+// For a private pipeline buffer, move the pointwise mix to the producer.
+// Synchronous loads/stores put the same payload bits in the same stage slots.
+// Leave all commit groups (including empty ones) and waits in order so the
+// group counts remain correct for copies of any other operand.
+static void embedPipelineOperand(PatternRewriter &rw, ttg::LocalAllocOp alloc,
+                                 DenseSet<Value> &embedded) {
+  auto ty = alloc.getType();
+  auto enc = dyn_cast<ttg::NVMMASharedEncodingAttr>(ty.getEncoding());
+  if (ty.getRank() != 3 || alloc.getSrc() ||
+      alloc->hasAttr("allocation.offset") || !enc || enc.isPaddedFp6() ||
+      (!ty.getElementType().isF16() && !ty.getElementType().isBF16()) ||
+      ttg::lookupNumCTAs(alloc) != 1 ||
+      alloc->getParentOfType<ttg::WarpSpecializeOp>())
+    return;
+  SmallVector<ttg::AsyncCopyGlobalToLocalOp> copies;
+  SmallVector<Value> readers;
+  // Pipelining may also carry a descriptor solely as a wait dependency.
+  auto waitsOnly = [](Value v) {
+    return llvm::all_of(v.getUses(), [](OpOperand &use) {
+      auto wait = dyn_cast<ttng::WaitBarrierOp>(use.getOwner());
+      return wait && wait.getAlloc() != use.get();
+    });
+  };
+  for (Operation *user : alloc.getResult().getUsers()) {
+    if (isa<ttg::LocalDeallocOp>(user))
+      continue;
+    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
+    if (!view)
+      return;
+    for (OpOperand &use : view.getResult().getUses()) {
+      auto *owner = use.getOwner();
+      if (owner->getParentOfType<ttg::WarpSpecializeOp>())
+        return;
+      if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(owner)) {
+        if (copy.getResult() != view.getResult() || copy.getIsVolatile() ||
+            (copy.getOther() && !isZeroFillConst(copy.getOther())) ||
+            !llvm::all_of(copy.getToken().getUsers(), [](Operation *op) {
+              return isa<ttg::AsyncCommitGroupOp>(op);
+            }))
+          return;
+        copies.push_back(copy);
+      } else if (auto mma = dyn_cast<ttng::TCGen5MMAOp>(owner)) {
+        if (!isPlainFloatingMma(mma) ||
+            (mma.getA() != view.getResult() && mma.getB() != view.getResult()))
+          return;
+        readers.push_back(view.getResult());
+      } else if (auto loop = dyn_cast<scf::ForOp>(owner)) {
+        unsigned i = use.getOperandNumber() - loop.getNumControlOperands();
+        if (!waitsOnly(loop.getRegionIterArg(i)) ||
+            !waitsOnly(loop.getResult(i)))
+          return;
+      } else if (auto yield = dyn_cast<scf::YieldOp>(owner)) {
+        auto loop = dyn_cast<scf::ForOp>(yield->getParentOp());
+        unsigned i = use.getOperandNumber();
+        if (!loop || !waitsOnly(loop.getRegionIterArg(i)) ||
+            !waitsOnly(loop.getResult(i)))
+          return;
+      } else if (!isa<ttng::WaitBarrierOp>(owner))
+        return;
+    }
+  }
+  if (copies.empty() || readers.empty())
+    return;
+  OpBuilder::InsertionGuard guard(rw);
+  for (auto copy : copies) {
+    rw.setInsertionPoint(copy);
+    auto loc = copy.getLoc();
+    auto rawTy =
+        cast<RankedTensorType>(tt::getPointeeType(copy.getSrc().getType()));
+    Value other = copy.getOther();
+    // A masked cp.async zero-fills the destination.
+    if (copy.getMask() && !other)
+      other = arith::ConstantOp::create(rw, loc, rw.getZeroAttr(rawTy));
+    Value raw =
+        tt::LoadOp::create(rw, loc, rawTy, copy.getSrc(), copy.getMask(), other,
+                           copy.getCachePolicyAttr(), copy.getIsVolatile());
+    Value bits =
+        tt::BitcastOp::create(rw, loc, rawTy, embedToInt(rw, loc, raw));
+    ttg::LocalStoreOp::create(rw, loc, bits, copy.getResult());
+    while (!copy.getToken().use_empty()) {
+      auto &use = *copy.getToken().use_begin();
+      Operation *commit = use.getOwner();
+      rw.modifyOpInPlace(commit,
+                         [&] { commit->eraseOperand(use.getOperandNumber()); });
+    }
+    rw.eraseOp(copy);
+  }
+  embedded.insert(readers.begin(), readers.end());
+}
+
 struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
   TCGen5MMAPattern(MLIRContext *ctx, TmemScratchManager *scratch)
       : OpRewritePattern(ctx), scratch(scratch) {}
@@ -3816,6 +3907,9 @@ public:
     DenseSet<Value> embedded;
     getOperation().walk([&](ttng::AsyncTMACopyGlobalToLocalOp copy) {
       embedTmaOperand(rw, copy, embedded);
+    });
+    getOperation().walk([&](ttg::LocalAllocOp alloc) {
+      embedPipelineOperand(rw, alloc, embedded);
     });
 
     // MMA emulation can redistribute accumulator elements across all CTAs.

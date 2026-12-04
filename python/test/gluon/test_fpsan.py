@@ -3883,6 +3883,35 @@ def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector):
     np.testing.assert_array_equal(decoded.cpu().numpy(), _unmix_payload_to_float_bits(bits.astype(np.uint64), dtype))
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="TCGen5")
+@pytest.mark.parametrize("stages,bk,k", [(1, 16, 48), (1, 64, 192), (3, 64, 128), (3, 64, 288)])
+@pytest.mark.parametrize("dtype", ["bf16", "e4m3"])
+def test_fpsan_pipelined_dot_payload(device, fresh_knobs, stages, bk, k, dtype):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    if dtype == "e4m3" and bk < 32:
+        pytest.skip("FP8 TCGen5 uses a K multiple of 32")
+
+    @triton.jit
+    def kernel(A, B, Out, K: tl.constexpr, BK: tl.constexpr):
+        row = tl.arange(0, 128)
+        acc = tl.full((128, 128), 1, tl.float32)
+        for i in range(tl.cdiv(K, BK)):
+            r = i * BK + tl.arange(0, BK)
+            a = tl.load(A + row[:, None] * K + r[None, :], mask=r[None, :] < K, other=0.0)
+            b = tl.load(B + row[:, None] * K + r[None, :], mask=r[None, :] < K, other=0.0)
+            acc = tl.dot(a, tl.trans(b), acc)
+        tl.store(Out + row[:, None] * 128 + row[None, :], acc)
+
+    rng = np.random.RandomState(711)
+    a, b = [_random_float_bits(rng, (128, k), dtype) for _ in range(2)]
+    _, x = _as_float_bits_tensor(a, dtype)
+    _, y = _as_float_bits_tensor(b, dtype)
+    out = torch.empty((128, 128), dtype=torch.float32, device=device)
+    kernel[(1, )](x, y, out, k, bk, num_stages=stages)
+    initial = np.ones((128, 128), dtype=np.float32).view(np.int32)
+    _assert_payload_equal(out, _mm_payload_bits(a, b.T, initial, dtype, dtype, "f32"))
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="TCGen5 descriptor loads")
 @pytest.mark.parametrize("observe", [False, True])
 def test_fpsan_descriptor_dot_reuse(device, fresh_knobs, observe):
