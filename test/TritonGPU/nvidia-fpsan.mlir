@@ -180,8 +180,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NEXT: scf.for
     // CHECK: tti.experimental_local_load_tile
     // CHECK: tti.experimental_local_load_tile
-    // CHECK: tti.dot_i16
-    // CHECK-NOT: tti.dot_i16
+    // One low, two cross, and one high byte product per K iteration.
+    // CHECK-COUNT-4: tti.dot_i8
+    // CHECK-NOT: tti.dot_i8
+    // CHECK: scf.yield {{.*}} : tensor<64x64xi32, {{.*}}>, tensor<64x64xi32, {{.*}}>, tensor<64x64xi32,
+    // CHECK: arith.shli
+    // CHECK: arith.shli
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
     // CHECK: ttng.arrive_barrier
