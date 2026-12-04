@@ -2135,6 +2135,9 @@ _TCGEN05_MMA_CASES = [
         pytest.param(*dtypes, 64, 8, _native_mma_k(dtypes[0]), False, id=f"{'-'.join(dtypes)}-minimum")
         for dtypes in _TCGEN05_FLOAT_DTYPES
     ],
+    # Exercise the short byte MMA with both narrow and multi-byte accumulations.
+    pytest.param("f16", "f16", "f16", 64, 64, 16, False, id="k16-f16-acc"),
+    pytest.param("f32", "f32", "f32", 64, 64, 16, False, id="k16-f32-inputs"),
     pytest.param("bf16", "bf16", "f32", 64, 64, 64, True, id="nonzero-shared-subviews"),
     # FPSan tiles A in M but loads the entire transposed B subview.
     pytest.param("bf16", "bf16", "f32", 128, 64, 32, True, id="whole-and-tiled-subviews"),
