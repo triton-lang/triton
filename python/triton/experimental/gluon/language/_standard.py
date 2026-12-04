@@ -1,7 +1,7 @@
 from typing import TypeVar
 from triton.runtime.jit import JITFunction
 import triton.language.standard as tl_standard
-from triton.language.extra.cuda.utils import _cuda_capability, f32_to_e2m1x2_satfinite, f32_to_e4m3x2_satfinite
+from triton.language.extra.cuda.utils import _cuda_capability, _dp4a_s32, f32_to_e2m1x2_satfinite, f32_to_e4m3x2_satfinite
 from .._runtime import GluonJITFunction, jit
 from triton import knobs
 from . import _core as ttgl
@@ -84,6 +84,17 @@ def zeros_like(input, shape=None, dtype=None, layout=None):
         tensor: A tensor where every element is zero.
     """
     return full_like(input, 0, shape=shape, dtype=dtype, layout=layout)
+
+
+@jit
+def dp4a_s32(a, b, acc):
+    """Multiply corresponding signed bytes of a and b and add all four products to acc.
+
+    The int32 or uint32 operands broadcast together. The int32 result wraps
+    modulo ``2**32``. Requires NVIDIA compute capability 6.1 or higher.
+    """
+    ttgl.static_assert(_cuda_capability() >= 61, "dp4a_s32 requires NVIDIA SM61 or newer")
+    return _dp4a_s32(a, b, acc)
 
 
 @jit

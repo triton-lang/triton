@@ -136,6 +136,7 @@ from ._standard import (
     cdiv,
     cumprod,
     cumsum,
+    dp4a_s32,
     full_like,
     max,
     min,

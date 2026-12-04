@@ -5052,7 +5052,7 @@ def _dp4a_kernel(A, B, Acc, Out):
     j = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
     a = ttgl.load(A + i)
     b = ttgl.load(B + j)
-    result = ttgl.nvidia.ampere.dp4a_s32(a[:, None], b[None, :], ttgl.load(Acc))
+    result = ttgl.dp4a_s32(a[:, None], b[None, :], ttgl.load(Acc))
     ttgl.static_assert(result.dtype == ttgl.int32)
     ttgl.store(Out + i[:, None] * 32 + j[None, :], result)
 
@@ -5135,13 +5135,15 @@ def test_nvidia_packed_ops_invalid_dtype(op):
 
 
 @pytest.mark.parametrize("op, target, min_sm", [
+    ("dp4a_s32", GPUTarget("hip", "gfx950", 64), 61),
     ("pack_e4m3x4", GPUTarget("hip", "gfx950", 64), 89),
     ("pack_e2m1x2", GPUTarget("hip", "gfx950", 64), 100),
     ("pack_e2m1x2", HOPPER_TARGET, 100),
 ])
-def test_pack_float_unsupported_target(op, target, min_sm):
+def test_packed_ops_unsupported_target(op, target, min_sm):
     fn = getattr(ttgl, op)
-    src = gluon.GluonASTSource(fn, {name: "fp32" for name in fn.arg_names}, {})
+    dtype = "i32" if op == "dp4a_s32" else "fp32"
+    src = gluon.GluonASTSource(fn, {name: dtype for name in fn.arg_names}, {})
     with pytest.raises(CompilationError, match=f"{op} requires NVIDIA SM{min_sm} or newer"):
         triton.compile(src, target=target)
 

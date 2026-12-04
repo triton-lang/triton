@@ -93,11 +93,7 @@ def prmt(a, b, selector, _semantic=None):
 
 
 @core.extern
-def dp4a_s32(a, b, acc, _semantic=None):
-    """Add the dot product of four signed int8 lanes in each word of ``a`` and ``b`` to ``acc``.
-
-    The 32-bit operands broadcast together. The int32 result wraps modulo ``2**32``.
-    """
+def _dp4a_s32(a, b, acc, _semantic=None):
     return _word_intrinsic("llvm.nvvm.idp4a.s.s", [a, b, acc], core.int32, _semantic)
 
 

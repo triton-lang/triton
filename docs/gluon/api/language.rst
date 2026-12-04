@@ -140,6 +140,7 @@ Math Ops
     clmul
     cos
     div_rn
+    dp4a_s32
     erf
     exp
     exp2

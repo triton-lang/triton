@@ -25,7 +25,6 @@ rejected on unsupported targets before instrumentation and lowering.
 
     add2
     allocate_tensor_memory
-    dp4a_s32
     fence_async_global
     fence_async_shared
     fma2
