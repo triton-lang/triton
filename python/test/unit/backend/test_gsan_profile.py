@@ -445,6 +445,19 @@ def test_gsan_profile_tma_observes_whole_rows(num_ctas, fresh_knobs, with_alloca
         assert row["bytes_written"] == source.numel() * source.element_size()
 
 
+@pytest.mark.skipif("not is_hopper_or_newer()", reason="Async proxy fences require Hopper or newer")
+def test_gsan_profile_global_proxy_fence(fresh_knobs):
+    from triton.experimental.gluon.language.nvidia.hopper import fence_async_global
+
+    @gluon.jit
+    def kernel():
+        fence_async_global()
+
+    with AllocationProfile():
+        compiled = kernel[(1, )]()
+    assert "fence.proxy.async.global" in compiled.asm["ptx"]
+
+
 @pytest.mark.parametrize("replays", [1, 2])
 def test_gsan_profile_cuda_graph_replay_detects_overwrite(replays, fresh_knobs):
     with AllocationProfile() as profile:
@@ -1532,7 +1545,7 @@ def test_gsan_profile_bulk_store_observes_whole_range(words, take_copy, fresh_kn
         smem = gl.allocate_shared_memory(gl.int32, [256], gl.SwizzledSharedLayout(1, 1, 1, [0]),
                                          gl.full((256, ), 17, gl.int32, layout))
         hopper.bulk.async_store(out + 4, smem, WORDS, pred=pred)
-        hopper.bulk.store_wait(0, read_only=False)
+        hopper.bulk.store_wait(0, read_only=False, deps=[smem])
 
     with AllocationProfile() as profile:
         out = torch.empty(264, dtype=torch.int32, device="cuda")

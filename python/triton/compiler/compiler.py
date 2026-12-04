@@ -513,7 +513,7 @@ class CompiledKernel:
         return self._run
 
     def launch_metadata(self, grid, stream, *args):
-        if knobs.runtime.launch_enter_hook is None:
+        if not knobs.runtime.launch_enter_hook.calls and not knobs.runtime.launch_exit_hook.calls:
             return None
         self._init_handles()
         ret = LazyDict({"name": self.name, "function": self.function, "stream": stream})

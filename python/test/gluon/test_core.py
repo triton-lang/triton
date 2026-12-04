@@ -81,6 +81,198 @@ def test_inline_asm_shared_amd_compilation(elementwise):
     assert "ds_read_b32" in compiled.asm["amdgcn"]
 
 
+HOPPER_TARGET = GPUTarget("cuda", 90, 32)
+BLACKWELL_TARGET = GPUTarget("cuda", 100, 32)
+
+
+@pytest.mark.parametrize("target,mode", [(HOPPER_TARGET, "scalar"), (HOPPER_TARGET, "broadcast"),
+                                         (BLACKWELL_TARGET, "per_range")])
+def test_bulk_prefetch_codegen(target, mode):
+
+    @gluon.jit
+    def kernel(src, num_bytes, active, MODE: ttgl.constexpr):
+        if MODE == "scalar":
+            async_copy.wait_group(0)
+            hopper.bulk.prefetch(src, 16384)
+        else:
+            layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+            idx = ttgl.arange(0, 256, layout=layout)
+            sizes = ttgl.where(idx + 1 == active, num_bytes, 16384) if MODE == "per_range" else num_bytes
+            hopper.bulk.prefetch(src + idx * 16384, sizes, pred=idx < active)
+
+    source = gluon.GluonASTSource(kernel, {"src": "*u8", "num_bytes": "u32", "active": "i32"}, {"MODE": mode})
+    ptx = triton.compile(source, target=target).asm["ptx"]
+    # Two distinct ranges per thread in the vector case, one range per program in the scalar case.
+    assert len(re.findall(r"@%?\w+\s+cp\.async\.bulk\.prefetch\.L2\.global\s", ptx)) == (1 if mode == "scalar" else 2)
+    if mode == "scalar":
+        assert ptx.index("cp.async.wait_group") < ptx.index("cp.async.bulk.prefetch.L2.global")
+        assert not re.search(r"\bbar(?:rier)?\.sync\b", ptx)
+
+
+def test_bulk_prefetch_noinline_consan():
+
+    @gluon.jit(noinline=True)
+    def prefetch(src):
+        hopper.bulk.prefetch(src, 64)
+
+    @gluon.jit
+    def kernel(src):
+        prefetch(src)
+
+    source = gluon.GluonASTSource(kernel, {"src": "*u8"}, {})
+    compiled = triton.compile(source, target=HOPPER_TARGET, options={"instrumentation_mode": "consan"})
+    assert "cp.async.bulk.prefetch.L2.global" in compiled.asm["ptx"]
+
+
+@pytest.mark.parametrize("num_bytes", [-16, 15, 1 << 32])
+def test_bulk_prefetch_invalid_byte_count(num_bytes):
+
+    @gluon.jit
+    def kernel(src, NUM_BYTES: ttgl.constexpr):
+        hopper.bulk.prefetch(src, NUM_BYTES)
+
+    source = gluon.GluonASTSource(kernel, {"src": "*u8"}, {"NUM_BYTES": num_bytes})
+    with pytest.raises(CompilationError, match="multiple of 16"):
+        triton.compile(source, target=HOPPER_TARGET)
+
+
+@gluon.jit
+def _bulk_codegen_kernel(src, out, pred):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+    smem = ttgl.allocate_shared_memory(ttgl.int32, [4096], ttgl.SwizzledSharedLayout(1, 1, 1, [0]))
+    bar = hopper.mbarrier.allocate_mbarrier()
+    hopper.mbarrier.init(bar, count=1)
+    hopper.mbarrier.expect(bar, 10240, pred=pred)
+    hopper.bulk.async_load(smem, src, 2560, bar, pred=pred)
+    hopper.mbarrier.wait(bar, phase=0, pred=pred)
+    offsets = ttgl.arange(0, 4096, layout)
+    ttgl.store(out + offsets, smem.load(layout), (offsets < 2560) & pred)
+    hopper.mbarrier.invalidate(bar)
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_bulk_async_load_codegen(capability):
+    source = gluon.GluonASTSource(_bulk_codegen_kernel, {"src": "*i32", "out": "*i32", "pred": "i1"}, {})
+    compiled = triton.compile(source, target=GPUTarget("cuda", capability, 32))
+    ptx = compiled.asm["ptx"]
+    assert ptx.count("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes") == 1
+    assert re.search(r"@%?\w+ cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.*(0x2800|10240)", ptx)
+    assert "mbarrier.try_wait.parity" in ptx
+
+
+@pytest.mark.parametrize("capability,ptx_version,message", [
+    (80, 86, "compute capability 9.0"),
+    (90, 85, "PTX 8.6"),
+])
+def test_bulk_async_load_unsupported_target(capability, ptx_version, message, capfd):
+    source = gluon.GluonASTSource(_bulk_codegen_kernel, {"src": "*i32", "out": "*i32", "pred": "i1"}, {})
+    with pytest.raises(RuntimeError):
+        triton.compile(source, target=GPUTarget("cuda", capability, 32), options={"ptx_version": ptx_version})
+    assert message in capfd.readouterr().err
+
+
+def test_bulk_async_load_requires_compile_time_count():
+
+    @gluon.jit
+    def kernel(src, num_elements):
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [128], ttgl.SwizzledSharedLayout(1, 1, 1, [0]))
+        bar = hopper.mbarrier.allocate_mbarrier()
+        hopper.bulk.async_load(smem, src, num_elements, bar)
+
+    source = gluon.GluonASTSource(kernel, {"src": "*i32", "num_elements": "i32"}, {})
+    with pytest.raises(CompilationError, match="num_elements must be a compile-time integer"):
+        triton.compile(source, target=GPUTarget("cuda", 90, 32))
+
+
+@pytest.mark.parametrize("cga,multicast", [([[1]], False), ([[0]], True), ([[1], [0]], True), ([[0], [1]], False)])
+@pytest.mark.parametrize("num_elements", [128, 256])
+@pytest.mark.parametrize("pred", [False, True])
+def test_bulk_async_load_cluster_count(cga, multicast, num_elements, pred):
+
+    @gluon.jit
+    def kernel(src, SHARED: ttgl.constexpr, NUM_ELEMENTS: ttgl.constexpr, PRED: ttgl.constexpr,
+               MULTICAST: ttgl.constexpr):
+        allocation = ttgl.allocate_shared_memory(ttgl.int32, [2, 256], SHARED)
+        smem = allocation.index(1)
+        bar = hopper.mbarrier.allocate_mbarrier()
+        hopper.mbarrier.init(bar, count=1)
+        hopper.mbarrier.expect(bar, NUM_ELEMENTS * smem.nbytes_per_cta // smem.numel, pred=PRED)
+        hopper.bulk.async_load(smem, src, NUM_ELEMENTS, bar, pred=PRED, multicast=MULTICAST)
+        hopper.mbarrier.wait(bar, phase=0, pred=PRED)
+        hopper.mbarrier.invalidate(bar)
+
+    shared = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=cga)
+    source = gluon.GluonASTSource(
+        kernel, {"src": "*i32"}, {"SHARED": shared, "NUM_ELEMENTS": num_elements, "PRED": pred, "MULTICAST": multicast})
+    target = GPUTarget("cuda", 90, 32)
+    options = {"num_ctas": 2**len(cga)}
+    if num_elements != 256:
+        with pytest.raises(CompilationError, match="num_elements must equal smem.numel for multi-CTA copies"):
+            triton.compile(source, target=target, options=options)
+    else:
+        # The whole indexed view is sufficient; the allocation is twice as large.
+        compiled = triton.compile(source, target=target, options=options)
+        assert ("cp.async.bulk" in compiled.asm["ptx"]) == pred
+
+
+@gluon.jit
+def _bulk_store_codegen_kernel(src, out, pred):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+    values = ttgl.load(src + ttgl.arange(0, 4096, layout))
+    smem = ttgl.allocate_shared_memory(ttgl.int32, [4096], ttgl.SwizzledSharedLayout(1, 1, 1, [0]), values)
+    hopper.bulk.async_store(out, smem, 2560, pred=pred)
+    hopper.bulk.store_wait(0, read_only=False, deps=[smem])
+
+
+@pytest.mark.parametrize("capability,ptx_version", [(90, 80), (90, 86), (100, 86), (103, 88)])
+def test_bulk_async_store_codegen(capability, ptx_version):
+    source = gluon.GluonASTSource(_bulk_store_codegen_kernel, {"src": "*i32", "out": "*i32", "pred": "i1"}, {})
+    compiled = triton.compile(source, target=GPUTarget("cuda", capability, 32), options={"ptx_version": ptx_version})
+    ptx = compiled.asm["ptx"]
+    assert ptx.count("cp.async.bulk.global.shared::cta.bulk_group") == 1
+    assert re.search(r"@%?\w+ cp.async.bulk.global.shared::cta.bulk_group.*(0x2800|10240)", ptx)
+    assert re.search(r"@%?\w+ cp.async.bulk.commit_group", ptx)
+    assert re.search(r"cp\.async\.bulk\.wait_group\s+0;", ptx)
+    assert "fence.proxy.async.shared::cta" in ptx
+
+
+@pytest.mark.parametrize("num_elements", [0, 3, 129, None])
+def test_bulk_async_store_invalid_count(num_elements):
+
+    @gluon.jit
+    def kernel(out, count, COUNT: ttgl.constexpr):
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [128], ttgl.SwizzledSharedLayout(1, 1, 1, [0]))
+        hopper.bulk.async_store(out, smem, count if COUNT is None else COUNT)
+        hopper.bulk.store_wait(0, deps=[smem])
+
+    source = gluon.GluonASTSource(kernel, {"out": "*i32", "count": "i32"}, {"COUNT": num_elements})
+    with pytest.raises((CompilationError, RuntimeError)):
+        triton.compile(source, target=GPUTarget("cuda", 90, 32))
+
+
+@pytest.mark.parametrize("cga", [[[1]], [[0]], [[0], [1]]])
+def test_bulk_async_store_partial_cluster_rejected(cga):
+
+    @gluon.jit
+    def kernel(out, SHARED: ttgl.constexpr):
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [256], SHARED)
+        hopper.bulk.async_store(out, smem, 128)
+        hopper.bulk.store_wait(0, deps=[smem])
+
+    source = gluon.GluonASTSource(kernel, {"out": "*i32"},
+                                  {"SHARED": ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=cga)})
+    with pytest.raises(CompilationError, match="num_elements must equal smem.numel"):
+        triton.compile(source, target=GPUTarget("cuda", 90, 32), options={"num_ctas": 2**len(cga)})
+
+
+@pytest.mark.parametrize("capability,ptx_version,message", [(80, 80, "compute capability 9.0"), (90, 78, "PTX 8.0")])
+def test_bulk_async_store_unsupported_target(capability, ptx_version, message, capfd):
+    source = gluon.GluonASTSource(_bulk_store_codegen_kernel, {"src": "*i32", "out": "*i32", "pred": "i1"}, {})
+    with pytest.raises(RuntimeError):
+        triton.compile(source, target=GPUTarget("cuda", capability, 32), options={"ptx_version": ptx_version})
+    assert message in capfd.readouterr().err
+
+
 @pytest.mark.parametrize("target, binary", [(GPUTarget("cuda", 80, 32), "cubin"),
                                             (GPUTarget("hip", "gfx942", 64), "hsaco")])
 def test_gluon_ast_source_without_driver(target, binary, monkeypatch, fresh_triton_cache):
@@ -657,14 +849,13 @@ def tma_kernel(desc):
     value = ttgl.full(desc.block_shape, 0, desc.dtype, layout)
     alloc = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout, value)
     tma.async_store(desc, [0, 0], alloc)
-    tma.store_wait(0)
-    alloc._keep_alive()
+    tma.store_wait(0, deps=[alloc])
 
 
 @gluon.jit(noinline=True)
 def noinline_tma_store(desc, alloc):
     tma.async_store(desc, [0, 0], alloc)
-    tma.store_wait(0)
+    tma.store_wait(0, deps=[alloc])
 
 
 @gluon.jit
@@ -714,7 +905,7 @@ def tma_im2col_kernel(in_desc, out_desc, MULTICAST: ttgl.constexpr, POLICY: ttgl
     mbarrier.wait(bar, phase=0)
     mbarrier.invalidate(bar)
     tma.async_store(out_desc, [0, 0], smem)
-    tma.store_wait(pendings=0)
+    tma.store_wait(pendings=0, deps=[smem])
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
@@ -772,8 +963,7 @@ def tma_round_f32_to_tf32_kernel(in_desc, out_desc):
     mbarrier.wait(bar, phase=0, deps=[smem])
     mbarrier.invalidate(bar)
     tma.async_store(out_desc, [0, 0], smem)
-    tma.store_wait(0)
-    smem._keep_alive()
+    tma.store_wait(0, deps=[smem])
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
@@ -821,10 +1011,9 @@ def tma_multicast_copy_kernel(in_desc, out_desc, POLICY: ttgl.constexpr = None):
     mbarrier.wait(bar, phase=0, deps=[smem])
 
     tma.async_store(out_desc, [0, 0], smem)
-    tma.store_wait(0)
+    tma.store_wait(0, deps=[smem])
 
     mbarrier.invalidate(bar)
-    smem._keep_alive()
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
@@ -883,9 +1072,7 @@ def tma_gather_scatter_kernel(in_desc, gather_out_desc, scatter_out_desc, gather
     scatter_offsets = ttgl.load(scatter_idx_ptr + ttgl.arange(0, BLOCK_M, layout=x_offsets_layout))
     tma.async_store(gather_out_desc, [0, 0], smem, cache_policy=POLICY)
     blackwell_tma.async_scatter(scatter_out_desc, scatter_offsets, 0, smem, cache_policy=POLICY)
-    tma.store_wait(0)
-
-    smem._keep_alive()
+    tma.store_wait(0, deps=[smem])
 
 
 def get_split_dim(cga_layout, dim):
@@ -985,7 +1172,7 @@ def tma_gather_scatter_subslice_kernel(in_desc, out_desc, parent_out, KIND: ttgl
 
     if KIND == "row" or KIND == "column":
         blackwell_tma.async_scatter(out_desc, (indices + 1) % 64, 0, tile)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[tile])
 
     values = parent.load(parent_layout)
     offsets = ttgl.arange(0, shape[0])[:, None] * shape[1] + ttgl.arange(0, shape[1])[None, :]
@@ -1363,6 +1550,381 @@ def test_mbarrier_dynamic_index_gsan(fresh_knobs, num_ctas, two_ctas, batch, sim
         torch.cuda.synchronize()
 
 
+@gluon.jit
+def _gsan_tma_load(desc, out, offsets):
+    smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+    bar = mbarrier.allocate_mbarrier()
+    mbarrier.init(bar, count=1)
+    mbarrier.expect(bar, desc.nbytes_per_cta)
+    tma.async_load(desc, [0, 0], bar, smem)
+    mbarrier.wait(bar, phase=0, deps=[smem])
+    ttgl.store(out + offsets, smem.load(offsets.type.layout))
+    mbarrier.invalidate(bar)
+
+
+@gluon.jit
+def _gsan_tma_local_kernel(ptr, desc, out, FENCE: ttgl.constexpr, ACCESS: ttgl.constexpr,
+                           GENERIC_ATOMIC: ttgl.constexpr = False):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if FENCE == "before_store":
+        hopper.fence_async_global()
+    if GENERIC_ATOMIC:
+        # Both atomics commute even without cross-proxy ordering.
+        ttgl.atomic_add(ptr + offsets, offsets + 17, sem="release")
+    else:
+        ttgl.store(ptr + offsets, offsets + 17)
+    if FENCE == "global" or FENCE == "new_store":
+        hopper.fence_async_global()
+    elif FENCE == "shared":
+        hopper.fence_async_shared()
+    if FENCE == "new_store":
+        ttgl.store(ptr + offsets, offsets + 19)
+    if ACCESS == "load":
+        _gsan_tma_load(desc, out, offsets)
+    else:
+        smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout, offsets + 23)
+        hopper.fence_async_shared()
+        if ACCESS == "store":
+            tma.async_store(desc, [0, 0], smem)
+        else:
+            tma.async_atomic_add(desc, [0, 0], smem)
+        tma.store_wait(0)
+
+
+@gluon.jit
+def _gsan_tma_acquire_kernel(ptr, desc, out, flags, FENCE: ttgl.constexpr, SCOPE: ttgl.constexpr, unrelated_desc,
+                             WAIT: ttgl.constexpr):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if ttgl.program_id(0) == 0:
+        # Force both CTAs to be resident, on distinct SMs under GSan. This flag
+        # only controls scheduling and does not carry a happens-before edge.
+        while not ttgl.atomic_poll(flags + 1, 1, sem="relaxed", scope=SCOPE):
+            pass
+        ttgl.store(ptr + offsets, offsets + 17)
+        if FENCE == "producer":
+            hopper.fence_async_global()
+        ttgl.atomic_store(flags, 1, sem="release", scope=SCOPE)
+    else:
+        if FENCE == "before_acquire":
+            hopper.fence_async_global()
+        if WAIT == "load":
+            unrelated = ttgl.allocate_shared_memory(unrelated_desc.dtype, unrelated_desc.block_shape,
+                                                    unrelated_desc.layout)
+            bar = mbarrier.allocate_mbarrier()
+            mbarrier.init(bar, count=1)
+            mbarrier.expect(bar, unrelated_desc.nbytes_per_cta)
+            tma.async_load(unrelated_desc, [0, 0], bar, unrelated)
+        elif WAIT == "store":
+            unrelated = ttgl.allocate_shared_memory(unrelated_desc.dtype, unrelated_desc.block_shape,
+                                                    unrelated_desc.layout, offsets + 23)
+            hopper.fence_async_shared()
+            tma.async_store(unrelated_desc, [0, 0], unrelated)
+        ttgl.atomic_store(flags + 1, 1, sem="relaxed", scope=SCOPE)
+        while ttgl.atomic_load(flags, sem="acquire", scope=SCOPE) != 1:
+            pass
+        # The acquire is sufficient for this generic read, even in the cases
+        # where the following TMA read must fail.
+        ttgl.store(out + 256 + offsets, ttgl.load(ptr + offsets))
+        # Completion of this earlier, unrelated operation must not import the
+        # newly acquired generic stores into the consumer's async proxy vector clock.
+        if WAIT == "load":
+            mbarrier.wait(bar, phase=0, deps=[unrelated])
+            ttgl.store(out + 512 + offsets, unrelated.load(layout))
+            mbarrier.invalidate(bar)
+        elif WAIT == "store":
+            tma.store_wait(0, read_only=False)
+        if FENCE == "consumer":
+            hopper.fence_async_global()
+        _gsan_tma_load(desc, out, offsets)
+
+
+@gluon.jit
+def _gsan_tma_completion_kernel(ptr, desc, out, ACCESS: ttgl.constexpr):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if ACCESS == "load":
+        _gsan_tma_load(desc, out, offsets)
+        # The completed TMA read permits overwriting its global source.
+        ttgl.store(ptr + offsets, offsets + 17)
+    else:
+        smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout, offsets + 23)
+        hopper.fence_async_shared()
+        if ACCESS == "store":
+            tma.async_store(desc, [0, 0], smem)
+        else:
+            tma.async_atomic_add(desc, [0, 0], smem)
+        # A source-read-only wait would not make the global writes visible.
+        tma.store_wait(0, read_only=False)
+        ttgl.store(out + offsets, ttgl.load(ptr + offsets))
+
+
+@gluon.jit
+def _gsan_tma_roundtrip_kernel(ptr, desc, out, GENERIC_READ: ttgl.constexpr):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if GENERIC_READ:
+        ttgl.store(out + offsets, ttgl.load(ptr + offsets))
+    smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+    bar = mbarrier.allocate_mbarrier()
+    mbarrier.init(bar, count=1)
+    mbarrier.expect(bar, desc.nbytes_per_cta)
+    tma.async_load(desc, [0, 0], bar, smem)
+    mbarrier.wait(bar, phase=0, deps=[smem])
+    # A TMA read must not replace the generic read's shadow entry. Without a
+    # generic read, this same-proxy round trip needs no global proxy fence.
+    tma.async_store(desc, [0, 0], smem)
+    tma.store_wait(0)
+    mbarrier.invalidate(bar)
+
+
+def _run_gsan_tma_case(kind, fence, access="load", scope="gpu", granularity=4, write_once=False, wait="none"):
+    from triton.experimental.gsan import create_mem_pool
+    from triton.experimental.gsan._testing_utils import shadow_cell_from_address, thread_state_from_smid
+
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+    pool = create_mem_pool(shadow_granularity=granularity, write_once=write_once)
+    auxiliary_pool = create_mem_pool(shadow_granularity=4)
+    with torch.cuda.use_mem_pool(pool):
+        target = torch.full((16, 16), 7, device="cuda", dtype=torch.int32)
+    with torch.cuda.use_mem_pool(auxiliary_pool):
+        out = torch.empty((3, 16, 16), device="cuda", dtype=torch.int32)
+        flags = torch.zeros(2, device="cuda", dtype=torch.int32)
+        if wait != "none":
+            unrelated = torch.full_like(target, 11)
+    layout = ttgl.NVMMASharedLayout.get_default_for([16, 16], ttgl.int32)
+    desc = TensorDescriptor.from_tensor(target, [16, 16], layout)
+    if kind in ("local", "atomic"):
+        compiled = _gsan_tma_local_kernel[(1, )](target, desc, out, fence, access, kind == "atomic")
+    elif kind == "acquire":
+        unrelated_desc = TensorDescriptor.from_tensor(unrelated, [16, 16], layout) if wait != "none" else None
+        compiled = _gsan_tma_acquire_kernel[(2, )](target, desc, out, flags, fence, scope, unrelated_desc, wait)
+    elif kind == "completion":
+        compiled = _gsan_tma_completion_kernel[(1, )](target, desc, out, access)
+    else:
+        compiled = _gsan_tma_roundtrip_kernel[(1, )](target, desc, out, fence == "generic_read")
+    torch.cuda.synchronize()
+    if kind == "roundtrip":
+        torch.testing.assert_close(target, torch.full_like(target, 7))
+        return
+    expected = torch.arange(256, device="cuda", dtype=torch.int32).reshape(16, 16)
+    if kind == "completion":
+        assert "fence.proxy.async.global" not in compiled.asm["ptx"]
+        if access == "load":
+            torch.testing.assert_close(out[0], torch.full_like(target, 7))
+            torch.testing.assert_close(target, expected + 17)
+        else:
+            assert re.search(r"cp\.async\.bulk\.wait_group\s+0;", compiled.asm["ptx"])
+            torch.testing.assert_close(out[0], expected + (23 if access == "store" else 30))
+        return
+    if access == "store":
+        torch.testing.assert_close(target, expected + 23)
+    elif access == "reduce":
+        torch.testing.assert_close(target, 2 * expected + (47 if kind == "atomic" else 40))
+    else:
+        torch.testing.assert_close(out[0], expected + (24 if kind == "atomic" else 17))
+    assert ("fence.proxy.async.global" in compiled.asm["ptx"]) == (fence != "none")
+    if kind == "atomic" and access == "reduce":
+        clock = shadow_cell_from_address(target.data_ptr()).write_clock
+        assert clock.is_tma
+        assert not clock.is_release
+    if kind == "acquire":
+        torch.testing.assert_close(out[1], expected + 17)
+        if wait == "load":
+            torch.testing.assert_close(out[2], torch.full_like(target, 11))
+        elif wait == "store":
+            torch.testing.assert_close(unrelated, expected + 23)
+        cell = shadow_cell_from_address(target.data_ptr())
+        writer = cell.write_clock.thread_id
+        readers = [c for c in cell.read_clocks if c.epoch]
+        assert {c.is_tma for c in readers} == {False, True}
+        assert all(c.thread_id != writer for c in readers)
+        consumer = thread_state_from_smid(readers[0].thread_id)
+        assert consumer.async_proxy_vector_clock[writer] >= cell.write_clock.epoch
+
+
+@gluon.jit
+def _gsan_tma_launch_producer(ptr, ready, SIGNAL: ttgl.constexpr):
+    offsets = ttgl.program_id(0) * 64 + ttgl.arange(0, 64, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    ttgl.store(ptr + offsets, offsets + 17)
+    # Force four distinct resident SMs under GSan. No payload ordering is
+    # provided by these relaxed atomics; the launch dependency must provide it.
+    ttgl.atomic_add(ready, 1, sem="relaxed")
+    while not ttgl.atomic_poll(ready, 4, sem="relaxed"):
+        pass
+    if SIGNAL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@gluon.jit
+def _gsan_tma_launch_consumer(desc, out, WAIT: ttgl.constexpr):
+    if WAIT:
+        tl.extra.cuda.gdc_wait()
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    _gsan_tma_load(desc, out, rows[:, None] * 16 + cols[None, :])
+
+
+def _run_gsan_tma_launch_case(dependency):
+    from triton.experimental.gsan import create_mem_pool, graph
+    from triton.experimental.gsan._testing_utils import ExplicitGraph, shadow_cell_from_address, thread_state_from_smid
+
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+    pool = create_mem_pool(shadow_granularity=4)
+    with torch.cuda.use_mem_pool(pool):
+        target = torch.empty((16, 16), device="cuda", dtype=torch.int32)
+        out = torch.empty_like(target)
+        ready = torch.zeros(1, device="cuda", dtype=torch.int32)
+    layout = ttgl.NVMMASharedLayout.get_default_for([16, 16], ttgl.int32)
+    desc = TensorDescriptor.from_tensor(target, [16, 16], layout)
+    pdl = dependency == "pdl"
+    if dependency == "event":
+        producer_stream, consumer_stream = torch.cuda.Stream(), torch.cuda.Stream()
+        producer_stream.wait_stream(torch.cuda.current_stream())
+        event = torch.cuda.Event()
+        with torch.cuda.stream(producer_stream):
+            _gsan_tma_launch_producer[(4, )](target, ready, False)
+            completion = graph.record_completion(torch.cuda.current_device(), producer_stream.cuda_stream)
+            event.record()
+        with torch.cuda.stream(consumer_stream):
+            consumer_stream.wait_event(event)
+            # External event waits must explicitly import their GSan snapshot;
+            # the snapshot itself does not establish the CUDA dependency.
+            graph.acquire_completions(torch.cuda.current_device(), consumer_stream.cuda_stream, (completion, ))
+            compiled = _gsan_tma_launch_consumer[(1, )](desc, out, False)
+    elif dependency == "graph":
+        producer = _gsan_tma_launch_producer.warmup(target, ready, False, grid=(4, ))
+        plan = graph.GraphPlan(torch.cuda.current_device(), [graph.GraphNode()])
+        with ExplicitGraph(plan) as executable:
+            executable.add_kernel(producer, (target, ready), 4)
+            executable.instantiate()
+            completion = executable.launch()
+            # Import the graph's completion before the following eager TMA
+            # consumer, just as the native same-stream dependency requires.
+            graph.acquire_completions(torch.cuda.current_device(),
+                                      torch.cuda.current_stream().cuda_stream, (completion, ))
+            compiled = _gsan_tma_launch_consumer[(1, )](desc, out, False)
+    else:
+        _gsan_tma_launch_producer[(4, )](target, ready, pdl)
+        compiled = _gsan_tma_launch_consumer[(1, )](desc, out, pdl, launch_pdl=pdl)
+    torch.cuda.synchronize()
+    expected = torch.arange(256, device="cuda", dtype=torch.int32).reshape(16, 16) + 17
+    torch.testing.assert_close(out, expected)
+    assert "fence.proxy.async.global" not in compiled.asm["ptx"]
+    if pdl:
+        assert "griddepcontrol.wait" in compiled.asm["ptx"]
+    cells = [shadow_cell_from_address(target.data_ptr() + offset * 4) for offset in range(0, 256, 64)]
+    assert len({cell.write_clock.thread_id for cell in cells}) == 4
+    reader = next(clock for clock in cells[0].read_clocks if clock.epoch)
+    assert reader.is_tma
+    state = thread_state_from_smid(reader.thread_id)
+    # At least three writers differ from the consumer's SM. This must exercise
+    # importing remote epochs, rather than just the persistent local epoch.
+    for cell in cells:
+        writer = cell.write_clock
+        assert not writer.is_tma
+        assert state.async_proxy_vector_clock[writer.thread_id] >= writer.epoch
+
+
+def _check_gsan_tma_case(*args, error=None, runner=_run_gsan_tma_case, **kwargs):
+    if is_compile_warmup():
+        pytest.skip("GSan assertion tests require isolated GPU processes")
+    # These tests check source locations even when CI disables line information.
+    result = run_in_process(runner, args, kwargs, env={"TRITON_DISABLE_LINE_INFO": "0"})
+    if error is None:
+        assert result.exc is None, (result.exc, result.driver_stderr_output)
+        assert "race detected" not in result.driver_stderr_output
+    else:
+        assert isinstance(result.exc, RuntimeError), (result.exc, result.driver_stderr_output)
+        assert error in result.driver_stderr_output
+        assert "test_core.py:" in result.driver_stderr_output
+        assert "GSanLibrary.cu" not in result.driver_stderr_output
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+def test_tma_global_proxy_fence(fresh_knobs):
+    triton.knobs.compilation.instrumentation_mode = ""
+    target = torch.empty((16, 16), device="cuda", dtype=torch.int32)
+    output = torch.empty_like(target)
+    layout = ttgl.NVMMASharedLayout.get_default_for([16, 16], ttgl.int32)
+    desc = TensorDescriptor.from_tensor(target, [16, 16], layout)
+    compiled = _gsan_tma_local_kernel[(1, )](target, desc, output, "global", "load")
+    torch.testing.assert_close(output, torch.arange(256, device="cuda", dtype=torch.int32).reshape(16, 16) + 17)
+    assert "fence.proxy.async.global" in compiled.asm["ptx"]
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "shared", "before_store", "new_store", "global"])
+@pytest.mark.parametrize("access", ["load", "store", "reduce"])
+def test_tma_gsan_local_proxy_fence(fence, access):
+    error = None if fence == "global" else f"{'Write' if access == 'store' else 'Read'} after write race detected"
+    _check_gsan_tma_case("local", fence, access, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "global"])
+@pytest.mark.parametrize("access", ["load", "store", "reduce"])
+def test_tma_gsan_generic_atomic_proxy_fence(fence, access):
+    error = None
+    if fence == "none" and access != "reduce":
+        error = "Write after read race detected" if access == "store" else "Read after write race detected"
+    _check_gsan_tma_case("atomic", fence, access, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "producer", "before_acquire", "consumer"])
+@pytest.mark.parametrize("scope", ["gpu", "sys"])
+def test_tma_gsan_acquire_proxy_fence(fence, scope):
+    error = None if fence == "consumer" else "Read after write race detected"
+    _check_gsan_tma_case("acquire", fence, scope=scope, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("access", ["load", "store", "reduce"])
+def test_tma_gsan_completion_implicit_proxy_fence(access):
+    _check_gsan_tma_case("completion", "none", access)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("wait", ["load", "store"])
+@pytest.mark.parametrize("fence", ["none", "consumer"])
+@pytest.mark.parametrize("scope", ["gpu", "sys"])
+def test_tma_gsan_unrelated_wait_does_not_fence_acquire(wait, fence, scope):
+    error = None if fence == "consumer" else "Read after write race detected"
+    _check_gsan_tma_case("acquire", fence, scope=scope, wait=wait, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("dependency", ["stream", "event", "graph", "pdl"])
+def test_tma_gsan_launch_dependency_implicit_proxy_fence(dependency):
+    _check_gsan_tma_case(dependency, runner=_run_gsan_tma_launch_case)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "global"])
+@pytest.mark.parametrize("granularity,write_once", [(16, False), (4, True)])
+def test_tma_gsan_proxy_fence_pool_layout(fence, granularity, write_once):
+    error = None if fence == "global" else "Read after write race detected"
+    _check_gsan_tma_case("local", fence, granularity=granularity, write_once=write_once, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("generic_read", [False, True])
+def test_tma_gsan_same_proxy_roundtrip(generic_read):
+    error = "Write after read race detected" if generic_read else None
+    _check_gsan_tma_case("roundtrip", "generic_read" if generic_read else "none", error=error)
+
+
 def test_warp_specialize_without_workers(device):
 
     @gluon.jit
@@ -1701,20 +2263,19 @@ def test_mbarrier_automatic_warp_arrivals(producer_warps, num_ctas):
     out = torch.empty_like(inp)
     compiled = kernel.warmup(inp, out, iterations, block, producer_warps, grid=(8, ), num_warps=4, num_ctas=num_ctas)
 
-    scale = max(4, producer_warps)
     ptx = compiled.asm["ptx"]
     init_counts = re.findall(r"mbarrier\.init\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
-    # Both empty slots collect the bootstrap or consumer credits. After a
-    # producer rendezvous, one lane can signal ready for the entire partition.
+    # Each empty slot counts four consumer warps. Producers can signal per warp
+    # when each warp owns its writes. Replicated writes require a region join.
+    ready_count = producer_warps if block >= num_ctas * producer_warps * 32 else 1
     actual_inits = Counter(map(int, init_counts))
     # Warp-specialization cluster barriers can introduce additional mbarriers.
-    assert any(Counter([scale, scale, ready, ready]) <= actual_inits for ready in (1, producer_warps))
+    assert Counter([4, 4, ready_count, ready_count]) <= actual_inits
     arrive_counts = re.findall(r"mbarrier\.arrive\.shared::(?:cta|cluster)\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?;", ptx)
-    # The launch rendezvous covers the first bootstrap arrival's full count.
-    # A CTA barrier before the consumer's arrival can also fold its full count.
-    expected_arrivals = [scale, scale // producer_warps, 1]
+    # The launch rendezvous covers both scalar bootstrap arrivals. Each
+    # contributes four credits. The two loop arrivals contribute one per issuer.
     actual_arrivals = Counter(int(count or 1) for count in arrive_counts)
-    assert any(Counter(expected_arrivals + [count]) <= actual_arrivals for count in (scale // 4, scale))
+    assert Counter([4, 4, 1, 1]) <= actual_arrivals
     assert "bar.warp.sync" in ptx
     kernel[(8, )](inp, out, iterations, block, producer_warps, num_warps=4, num_ctas=num_ctas)
     torch.testing.assert_close(out, inp + 1)
@@ -1957,8 +2518,7 @@ def test_device_tma_store():
             layout=smem_layout,
         )
         tma.async_store(out_desc, [0, 0], alloc)
-        tma.store_wait(0)
-        alloc._keep_alive()
+        tma.store_wait(0, deps=[alloc])
 
     XBLOCK = 16
     out = torch.ones((XBLOCK, XBLOCK), dtype=torch.float16, device="cuda")
@@ -2017,7 +2577,7 @@ def test_device_tma_stride_alignment():
 @gluon.jit
 def mma_kernel(a, b, out, M: ttgl.constexpr, N: ttgl.constexpr, K: ttgl.constexpr, block_layout_a: ttgl.constexpr,
                block_layout_b: ttgl.constexpr, cga_layout_c: ttgl.constexpr, acc_layout: ttgl.constexpr,
-               shared_layout_a: ttgl.constexpr, shared_layout_b: ttgl.constexpr, acc_dtype: ttgl.constexpr,
+               mem_layout_a: ttgl.constexpr, shared_layout_b: ttgl.constexpr, acc_dtype: ttgl.constexpr,
                ASYNC: ttgl.constexpr, USE_TCGEN05: ttgl.constexpr):
     a_offs_m = ttgl.arange(0, M)[:, None]
     a_offs_k = ttgl.arange(0, K)[None, :]
@@ -2030,7 +2590,11 @@ def mma_kernel(a, b, out, M: ttgl.constexpr, N: ttgl.constexpr, K: ttgl.constexp
     a_tile = ttgl.load(ttgl.set_auto_layout(a_ptrs, block_layout_a))
     b_tile = ttgl.load(ttgl.set_auto_layout(b_ptrs, block_layout_b))
 
-    smem_a = ttgl.allocate_shared_memory(operand_dtype, [M, K], shared_layout_a, a_tile)
+    if isinstance(mem_layout_a, TensorMemoryLayout):
+        lhs = allocate_tensor_memory(operand_dtype, [M, K], mem_layout_a)
+        lhs.store(ttgl.convert_layout(a_tile, lhs.get_reg_layout()))
+    else:
+        lhs = ttgl.allocate_shared_memory(operand_dtype, [M, K], mem_layout_a, a_tile)
     smem_b = ttgl.allocate_shared_memory(operand_dtype, [K, N], shared_layout_b, b_tile)
 
     if USE_TCGEN05:
@@ -2041,14 +2605,14 @@ def mma_kernel(a, b, out, M: ttgl.constexpr, N: ttgl.constexpr, K: ttgl.constexp
 
         acc_tmem = allocate_tensor_memory(acc_dtype, [M, N], acc_layout)
 
-        tcgen05_mma(smem_a, smem_b, acc_tmem, use_acc=False, mbarriers=[mma_barrier])
-        mbarrier.wait(mma_barrier, phase=0, deps=[smem_a, smem_b])
+        tcgen05_mma(lhs, smem_b, acc_tmem, use_acc=False, mbarriers=[mma_barrier])
+        mbarrier.wait(mma_barrier, phase=0, deps=[lhs, smem_b])
         mbarrier.invalidate(mma_barrier)
 
         acc = acc_tmem.load()
     else:
         acc = ttgl.zeros([M, N], dtype=acc_dtype, layout=acc_layout)
-        acc = hopper.warpgroup_mma(smem_a, smem_b, acc, is_async=ASYNC)
+        acc = hopper.warpgroup_mma(lhs, smem_b, acc, is_async=ASYNC)
 
         if ASYNC:
             acc = hopper.warpgroup_mma_wait(num_outstanding=0, deps=[acc])
@@ -2094,6 +2658,32 @@ def test_warpgroup_mma(ASYNC):
     ref = torch.matmul(a, b)
 
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-1)
+
+
+@pytest.mark.skipif(not is_hopper(), reason="Requires Hopper")
+def test_warpgroup_mma_partial_accumulation():
+
+    @gluon.jit
+    def kernel(out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        mma: ttgl.constexpr = ttgl.NVMMADistributedLayout([3, 0], [4, 1], [16, 32, 32])
+        a = ttgl.full([64, 128], 1., ttgl.float32, layout).to(ttgl.float8e4nv)
+        b = ttgl.full([128, 32], 1., ttgl.float32, layout).to(ttgl.float8e4nv)
+        sa = ttgl.allocate_shared_memory(a.dtype, a.shape, ttgl.NVMMASharedLayout(128, 8), a)
+        sb = ttgl.allocate_shared_memory(b.dtype, b.shape, ttgl.NVMMASharedLayout(128, 8, transposed=True), b)
+        hopper.fence_async_shared()
+        acc = ttgl.full([64, 32], 7., ttgl.float32, mma)
+        pid = ttgl.program_id(0)
+        result = hopper.warpgroup_mma(sa, sb, acc, use_acc=pid == 1, max_num_imprecise_acc=64)
+        m = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, mma))
+        n = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, mma))
+        ttgl.store(out + pid * 64 * 32 + m[:, None] * 32 + n[None, :], result)
+
+    out = torch.empty((2, 64, 32), device="cuda", dtype=torch.float32)
+    kernel[(2, )](out, num_warps=4)
+    # Both programs sum two partials of 64. Only the second includes the initial 7.
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 128))
+    torch.testing.assert_close(out[1], torch.full_like(out[1], 135))
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -2346,8 +2936,7 @@ def tma_mma_shared_inputs_kernel(a_desc, b_desc, out_ptr, out_desc, gather_idx_p
         scatter_offsets = ttgl.load(scatter_idx_ptr + ttgl.arange(0, BLOCK_M, layout=scatter_offsets_layout))
         acc_smem = ttgl.allocate_shared_memory(out_desc.dtype, [BLOCK_M, BLOCK_N], out_desc.layout, acc)
         blackwell_tma.async_scatter(out_desc, scatter_offsets, 0, acc_smem)
-        tma.store_wait(0)
-        acc_smem._keep_alive()
+        tma.store_wait(0, deps=[acc_smem])
     else:
         offs_m = ttgl.arange(0, BLOCK_M)[:, None]
         offs_n = ttgl.arange(0, BLOCK_N)[None, :]
@@ -3539,22 +4128,19 @@ def test_tmem_store_before_scalar_atomic(device, fresh_knobs, sem, peer_offset):
     torch.testing.assert_close(out, data + int(peer_offset is not None))
     torch.testing.assert_close(flags, torch.ones_like(flags))
 
-    # The worker can observe columns 0–1. Private stores can wait at the
-    # join after the guarded atomic, just before the TMEM load.
+    # Only stores overlapping the worker's columns 0–1 need to complete
+    # before publication. The following load is pipelined with the store.
     ptx = compiled.asm["ptx"]
     atomic = ptx.index(f".{sem}.cta.global.add")
     store = ptx.rindex("tcgen05.st.sync", 0, atomic)
     load = ptx.index("tcgen05.ld.sync", atomic)
-    waits = list(re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load))
-    assert len(waits) == 1
-    wait = waits[0].start()
+    waits = [m.start() for m in re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load)]
+    assert len(waits) == int(peer_offset == 0)
     barriers = [m.start() for m in re.compile(r"\bbar(?:rier)?\.sync\b").finditer(ptx, store, load)]
     assert len(barriers) == int(sem == "release")
+    assert all(barrier < atomic for barrier in barriers)
     if peer_offset == 0:
-        assert wait < barriers[0] < atomic
-    else:
-        assert all(barrier < atomic for barrier in barriers)
-        assert atomic < wait < load
+        assert waits[0] < barriers[0]
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -3668,7 +4254,7 @@ def test_tmem_wait_predicated_store(pred, iterations):
             # Register users and disjoint stores need no load wait.
             b.store(values + 1)
             c.store(values + 2, pred=pred_value)
-            # Complete the load before overwriting its source.
+            # Overwrite the source independently of the loaded values.
             a.store(ttgl.full([128, 16], -7, ttgl.float32, layout=a.get_reg_layout()))
         ttgl.store(out + offsets, parent.load())
 
@@ -3863,21 +4449,34 @@ def test_tcgen05_mma_zero_n_bases(K, N, mn_major, storage_n, block_n, scaled, tw
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("block_m", [64, 128])
-def test_tcgen05_mma_projected_tmem_layout(block_m):
-    M, N, K = 2 * block_m, 16, 128
-    cga_a, cga_b = ((1, 0), ), ((0, 0), )
+@pytest.mark.parametrize("M,N,block_m,two_ctas,tmem_lhs", [
+    (128, 16, 64, True, False),
+    (256, 16, 128, True, False),
+    # A is duplicated across row 64. D either repeats or advances along N.
+    (128, 16, 64, True, True),
+    (128, 32, 64, True, True),
+    (256, 32, 64, True, True),
+    # Both A and D use row 16 for the second M tile.
+    (128, 64, 64, False, True),
+])
+def test_tcgen05_mma_projected_tmem_layout(M, N, block_m, two_ctas, tmem_lhs):
+    K = 128
+    cga_a = ((1, 0), ) if two_ctas else ()
+    cga_b = ((0, int(N == 32)), ) if two_ctas else ()
     a_layout = ttgl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0], cga_layout=cga_a)
     b_layout = ttgl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0], cga_layout=cga_b)
-    a_shared = ttgl.NVMMASharedLayout(128, 8, cga_layout=cga_a)
+    if tmem_lhs:
+        a_mem = TensorMemoryLayout((block_m, 2 * K if two_ctas else K), 1, cga_layout=cga_a, two_ctas=two_ctas)
+    else:
+        a_mem = ttgl.NVMMASharedLayout(128, 8, cga_layout=cga_a)
     b_shared = ttgl.NVMMASharedLayout(32, 8, transposed=True, cga_layout=cga_b)
-    acc_layout = TensorMemoryLayout((block_m, 32), 1, cga_layout=cga_a, two_ctas=True)
+    acc_layout = TensorMemoryLayout((block_m, 32), 1, cga_layout=cga_a, two_ctas=two_ctas)
     torch.manual_seed(0)
     a = (torch.randint(-8, 9, (M, K), device="cuda").float() / 4).to(torch.float8_e4m3fn)
     b = (torch.randint(-8, 9, (K, N), device="cuda").float() / 4).to(torch.float8_e4m3fn)
     out = torch.empty((M, N), device="cuda", dtype=torch.float32)
-    mma_kernel[(1, )](a, b, out, M, N, K, a_layout, b_layout, cga_a, acc_layout, a_shared, b_shared, ttgl.float32,
-                      False, True, num_warps=4, num_ctas=2)
+    mma_kernel[(1, )](a, b, out, M, N, K, a_layout, b_layout, cga_a, acc_layout, a_mem, b_shared, ttgl.float32, False,
+                      True, num_warps=4, num_ctas=2 if two_ctas else 1)
     torch.testing.assert_close(out, a.float() @ b.float(), atol=0, rtol=0)
 
 
@@ -4067,8 +4666,7 @@ def test_proxy_fence_nested_multibuffer_prefix(fresh_knobs):
         # The runtime merge prevents folding the nested slices. With choose=1,
         # their offsets add to stage 2, whose TMA read needs a proxy fence.
         tma.async_store(desc, [0, 0], parent.index(2))
-        tma.store_wait(0)
-        parent._keep_alive()
+        tma.store_wait(0, deps=[parent])
 
     values = torch.arange(1024, device="cuda", dtype=torch.float32).reshape(32, 32)
     output = torch.empty_like(values)
@@ -4135,7 +4733,7 @@ def test_tma_slice():
         smem_slice0.store(ttgl.zeros((XBLOCK, YBLOCK), dtype=ttgl.float32, layout=blocked))
 
         tma.async_store(out_desc, [0, 0], smem_slice1)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[smem_slice1])
 
     input = torch.rand((XBLOCK, YBLOCK), dtype=torch.float32, device="cuda")
     output = torch.empty_like(input)
@@ -5192,15 +5790,7 @@ def _fp6_store_tile(src, dst, desc, ROWS: ttgl.constexpr, WIDTH: ttgl.constexpr)
     stage = ttgl.allocate_shared_memory(ttgl.uint8, [ROWS, WIDTH], fmt, lanes)
     fence_async_shared()
     tma.async_store(desc, [pid * (ROWS + 1) + 1, 0], stage)
-    tma.store_wait(0)
-
-
-def test_fp6_tma_store_reshaped_source_sm100():
-    layout = ttgl.NVMMASharedLayout(0, 8, padding="b6p2x16")
-    desc_type = f"tensordesc<u8[1,128],{layout!r}>"
-    signature = {"src": "*u8", "dst": "*u8", "desc": desc_type, "ROWS": "constexpr", "WIDTH": "constexpr"}
-    source = gluon.GluonASTSource(_fp6_store_tile, signature, {"ROWS": 2, "WIDTH": 64})
-    triton.compile(source, target=GPUTarget("cuda", 100, 32))
+    tma.store_wait(0, deps=[stage])
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability() not in ((10, 0), (10, 3)),
@@ -8037,7 +8627,7 @@ def mma_scaled_tcgen05_copy_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_scale
     acc_smem = ttgl.allocate_shared_memory(c_desc.dtype, c_desc.block_type.shape, c_desc.layout)
     acc_smem.store(acc)
     tma.async_store(c_desc, [off_m, off_n], acc_smem)
-    tma.store_wait(0)
+    tma.store_wait(0, deps=[acc_smem])
 
 
 def mma_scaled_tcgen05_copy(A, B, A_scale, B_scale, VEC_SIZE, BLOCK_M, BLOCK_N, BLOCK_K, ctas_per_cga, multicast,
@@ -8144,6 +8734,60 @@ def test_tcgen05_mma_scaled_k96_subtiling(fmt, vec_size, block_n, m, n, k, block
     use_k96 = block_k >= 256 and block_m == 256
     expected_mmas = (triton.cdiv(block_k, 96) if use_k96 else block_k // 64) * (block_m // 256)
     assert compiled.asm["ptx"].count("tcgen05.mma.") == expected_mmas
+
+
+@pytest.mark.skipif(not is_blackwell() or is_rubin(), reason="Requires Blackwell K64 or K96 MMA")
+@pytest.mark.parametrize("fmt, vec_size", [("nvfp4", 16), ("mxfp4", 32)])
+@pytest.mark.parametrize("block_k,block_n", [(128, 128), (256, 128), (256, 256), (512, 128)])
+def test_tcgen05_mma_scaled_single_cta_k96(fmt, vec_size, block_k, block_n):
+    torch.manual_seed(0)
+    a, a_scale, a_ref = random_quantized_tensor(256, 1024, fmt)
+    b, b_scale, b_ref = random_quantized_tensor(256, 1024, fmt)
+    a_scale = swizzle_scales_packed_block(a_scale, vec_size)
+    b_scale = swizzle_scales_packed_block(b_scale, vec_size)
+    actual, compiled = mma_scaled_tcgen05_copy(a, b, a_scale, b_scale, vec_size, 128, block_n, block_k, (1, 1), False,
+                                               out_dtype=torch.float32, return_kernel=True)
+    torch.testing.assert_close(actual, a_ref @ b_ref.T, atol=1e-3, rtol=1e-3)
+    use_k96 = is_blackwell_ultra() and block_k >= 256
+    expected_mmas = triton.cdiv(block_k, 96) if use_k96 else block_k // 64
+    assert compiled.asm["ptx"].count("tcgen05.mma.cta_group::1.") == expected_mmas
+    if use_k96:
+        paired = mma_scaled_tcgen05_copy(a, b, a_scale, b_scale, vec_size, 256, block_n, block_k, (2, 1), False,
+                                         out_dtype=torch.float32)
+        torch.testing.assert_close(actual, paired, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_blackwell() or is_rubin(), reason="Requires Blackwell K64 or K96 MMA")
+@pytest.mark.parametrize("scale_rows", [64, 128])
+def test_tcgen05_mma_scaled_single_cta_k96_rhs_stride(scale_rows):
+
+    @gluon.jit
+    def kernel(out, SCALE_ROWS: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.NVMMASharedLayout(128, 8)
+        regs: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+        a = ttgl.allocate_shared_memory(ttgl.uint8, [128, 128], layout, ttgl.full([128, 128], 0x22, ttgl.uint8, regs))
+        b = a.slice(0, 64).permute((1, 0))
+        sa = allocate_tensor_memory(ttgl.uint8, [128, 8], TensorMemoryScalesLayout())
+        sb = allocate_tensor_memory(ttgl.uint8, [SCALE_ROWS, 8], TensorMemoryScalesLayout())
+        sa.store(ttgl.full([128, 8], 127, ttgl.uint8, sa.get_reg_layout()))
+        k = ttgl.arange(0, 8, layout=ttgl.SliceLayout(0, sb.get_reg_layout()))
+        sb.store(ttgl.full([SCALE_ROWS, 8], 127, ttgl.uint8, sb.get_reg_layout()) + k[None, :].to(ttgl.uint8))
+        acc = allocate_tensor_memory(ttgl.float32, [128, 64], TensorMemoryLayout([128, 64], col_stride=1))
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        fence_async_shared()
+        tcgen05_mma_scaled(a, b, acc, sa, sb, "e2m1", "e2m1", use_acc=False, mbarriers=[bar])
+        mbarrier.wait(bar, phase=0, deps=[a])
+        mbarrier.invalidate(bar)
+        offsets = ttgl.arange(0, 128)[:, None] * 64 + ttgl.arange(0, 64)[None, :]
+        ttgl.store(out + offsets, acc.load())
+
+    out = torch.empty((128, 64), device="cuda")
+    compiled = kernel[(1, )](out, scale_rows)
+    # Each K block contributes 32 ones scaled by 2**k.
+    torch.testing.assert_close(out, torch.full_like(out, 32 * 255), rtol=0, atol=0)
+    expected_mmas = 3 if scale_rows == 128 and is_blackwell_ultra() else 4
+    assert compiled.asm["ptx"].count("tcgen05.mma.cta_group::1.") == expected_mmas
 
 
 @gluon.jit
@@ -8314,8 +8958,7 @@ def tma_cache_policy_copy_kernel(in_desc, out_desc, Flag, POLICY: ttgl.constexpr
         blackwell_tma.async_scatter(out_desc, offsets, 0, smem, cache_policy=POLICY)
     else:
         tma.async_store(out_desc, [0] * len(shape), smem)
-    tma.store_wait(0)
-    smem._keep_alive()
+    tma.store_wait(0, deps=[smem])
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
@@ -8849,7 +9492,7 @@ def _bulk_store_kernel(src, out, take_copy, COUNT: ttgl.constexpr, BLOCK: ttgl.c
     smem = allocation.index(1)
     smem.store(ttgl.load(src + offsets))
     hopper.bulk.async_store(out + OFFSET, smem, COUNT, pred=take_copy)
-    hopper.bulk.store_wait(0, read_only=False)
+    hopper.bulk.store_wait(0, read_only=False, deps=[smem])
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
@@ -8905,8 +9548,8 @@ def _bulk_store_reuse(out, take_copy):
     for i in range(4):
         smem.store(ttgl.full((128, ), i, ttgl.int32, layout))
         hopper.bulk.async_store(out + i * 128, smem, 128, pred=take_copy)
-        hopper.bulk.store_wait(0)
-    hopper.bulk.store_wait(0, read_only=False)
+        hopper.bulk.store_wait(0, deps=[smem])
+    hopper.bulk.store_wait(0, read_only=False, deps=[smem])
     # Full completion must make writes visible to an ordinary load in this CTA.
     offsets = ttgl.arange(0, 128, layout)
     ttgl.store(out + 512 + offsets, ttgl.load(out + 384 + offsets))
@@ -8952,7 +9595,7 @@ def test_bulk_async_store_swizzled_layout(shared, mode, device, fresh_knobs):
         smem = ttgl.allocate_shared_memory(ttgl.int32, [16, 32], SHARED,
                                            ttgl.load(src + rows[:, None] * 32 + cols[None, :]))
         hopper.bulk.async_store(out, smem, 512)
-        hopper.bulk.store_wait(0, read_only=False)
+        hopper.bulk.store_wait(0, read_only=False, deps=[smem])
 
     src = torch.arange(512, device=device, dtype=torch.int32)
     reference = torch.empty_like(src)
@@ -8980,11 +9623,11 @@ def test_bulk_async_store_tma_queue(bulk_first, mode, device, fresh_knobs):
         else:
             hopper.tma.async_store(desc, [0, 0], a)
             hopper.bulk.async_store(out, b, 4096)
-        hopper.bulk.store_wait(1)
+        hopper.bulk.store_wait(1, deps=[a])
         a.store(ttgl.full((16, 256), 17, ttgl.int32, layout))
-        hopper.tma.store_wait(0)
+        hopper.tma.store_wait(0, deps=[b])
         b.store(ttgl.full((16, 256), 19, ttgl.int32, layout))
-        hopper.bulk.store_wait(0, read_only=False)
+        hopper.bulk.store_wait(0, read_only=False, deps=[a, b])
 
     out = torch.empty((16, 256), device=device, dtype=torch.int32)
     tensor_out = torch.empty_like(out)

@@ -1222,7 +1222,7 @@ struct AsyncCopyGlobalToLocalOpConversion
                        "cp.async does not support non-trivial block dimension");
     }
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, dstTy);
-    auto maskSpanAffineOffset = SharedMemoryObject::getMaskSpanOffsets(dstTy);
+    auto maskSpanAffineOffset = ttg::getSharedSubviewMasks(dstTy).offset;
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
     lowerLdSt(loc, ctx, cvt, vals, resElemTy, smemObj.getBase(),
               /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
@@ -1257,6 +1257,44 @@ FailureOr<Value> createTMACachePolicy(Operation *op, Attribute attr,
   return createCachePolicy(*cachePolicy, rewriter, op->getLoc(),
                            computeCapability, op);
 }
+
+struct PrefetchBulkOpConversion
+    : public ConvertOpToLLVMPattern<ttng::PrefetchBulkOp> {
+  const NVIDIA::TargetInfo &targetInfo;
+
+  PrefetchBulkOpConversion(LLVMTypeConverter &converter,
+                           const NVIDIA::TargetInfo &targetInfo,
+                           PatternBenefit benefit)
+      : ConvertOpToLLVMPattern(converter, benefit), targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(ttng::PrefetchBulkOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (targetInfo.getComputeCapability() < 90)
+      return op.emitError(
+          "bulk prefetch requires compute capability 9.0 or newer");
+    if (targetInfo.getPtxVersion() < 80)
+      return op.emitError("bulk prefetch requires PTX 8.0 or newer");
+
+    auto loc = op.getLoc();
+    auto ptrs = unpackUniqueTensorElements(loc, adaptor.getPtr(), rewriter);
+    auto sizes =
+        unpackUniqueTensorElements(loc, adaptor.getNumBytes(), rewriter);
+    auto preds = unpackUniqueTensorElements(loc, adaptor.getPred(), rewriter);
+    auto freeVarMasks = getFreeVariableMasks(op.getPtr().getType());
+    Value issuer =
+        ttg::emitMemoryThreadPredicate(op, freeVarMasks, rewriter, targetInfo);
+    for (auto [ptr, size, pred] : llvm::zip_equal(ptrs, sizes, preds)) {
+      PTXBuilder ptx;
+      auto &prefetch = *ptx.create("cp.async.bulk.prefetch.L2.global");
+      prefetch(ptx.newAddrOperand(ptr, "l"), ptx.newOperand(size, "r"))
+          .predicate(ttg::maybeAnd(rewriter, loc, issuer, pred));
+      ptx.launch(rewriter, loc, void_ty(op.getContext()));
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
 
 struct AsyncBulkCopyGlobalToLocalOpConversion
     : public ConvertOpToLLVMPattern<ttng::AsyncBulkCopyGlobalToLocalOp> {
@@ -1430,7 +1468,7 @@ struct AsyncTMACopyGlobalToLocalOpConversion
         typeConverter->convertType(barrierTy.getElementType()), rewriter);
     auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getResult(), llvmElemTy, rewriter);
-    uint64_t affineBlockMask = ttng::getTMASubviewCTAMask(dstTy);
+    uint64_t affineBlockMask = ttg::getSharedSubviewMasks(dstTy).block;
 
     auto voidTy = void_ty(op->getContext());
     auto id = getThreadId(rewriter, loc);
@@ -1780,7 +1818,7 @@ static void iterateGatherScatterIndices(
   Type llvmElemTy = typeConverter.convertType(smemType.getElementType());
   auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, smemObjValue,
                                                        llvmElemTy, rewriter);
-  bool crossCTA = ttng::getTMASubviewCTAMask(smemType);
+  bool crossCTA = ttg::getSharedSubviewMasks(smemType).block;
 
   Value warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
   Value blockId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
@@ -1878,7 +1916,7 @@ LogicalResult AsyncTMAGatherOpConversion::matchAndRewrite(
     barrierPtr =
         LLVM::NVIDIA::getLeaderAddress(loc, rewriter, barrierPtr, barrierTy);
   }
-  bool crossCTA = ttng::getTMASubviewCTAMask(op.getResult().getType());
+  bool crossCTA = ttg::getSharedSubviewMasks(op.getResult().getType()).block;
 
   std::string ctaGroup;
   if (getModuleTwoCTAs(op)) {
@@ -2105,7 +2143,7 @@ void mlir::triton::NVIDIA::populateLoadStoreOpToLLVMPatterns(
   patterns.add<AsyncCopyGlobalToLocalOpConversion, AtomicCASOpConversion,
                AtomicRMWOpConversion>(typeConverter, targetInfo,
                                       axisInfoAnalysis, benefit);
-  patterns.add<AsyncBulkCopyGlobalToLocalOpConversion,
+  patterns.add<PrefetchBulkOpConversion, AsyncBulkCopyGlobalToLocalOpConversion,
                AsyncBulkCopyLocalToGlobalOpConversion>(typeConverter,
                                                        targetInfo, benefit);
   patterns.add<LoadOpConversion, StoreOpConversion>(

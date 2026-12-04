@@ -1,5 +1,6 @@
 from __future__ import annotations  # remove after python 3.11
 import builtins
+import itertools
 import warnings
 
 from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
@@ -215,15 +216,21 @@ class TritonSemantic(Generic[TensorTy]):
         args = (a, b, c)
         # Combine the tensor and scalar types separately so every scalar is
         # compared with the actual tensor kind, independently of operand order.
-        tensor_dtype = scalar_dtype = None
+        tensor_dtypes = []
+        scalar_dtype = None
         for arg in args:
             if isinstance(arg, numbers.Number):
                 arg_dtype = self.to_tensor_type(arg)
                 scalar_dtype = arg_dtype if scalar_dtype is None else self.computation_type_impl(
                     scalar_dtype, True, arg_dtype, True, False)
             else:
-                tensor_dtype = arg.dtype if tensor_dtype is None else self.computation_type_impl(
-                    tensor_dtype, False, arg.dtype, False, False)
+                tensor_dtypes.append(arg.dtype)
+        # Promotion is not associative, so consider every original tensor pair.
+        tensor_dtype = tensor_dtypes[0] if len(tensor_dtypes) == 1 else None
+        for lhs, rhs in itertools.combinations(tensor_dtypes, 2):
+            pair_dtype = self.computation_type_impl(lhs, False, rhs, False, False)
+            tensor_dtype = pair_dtype if tensor_dtype is None else self.computation_type_impl(
+                tensor_dtype, False, pair_dtype, False, False)
         if tensor_dtype is None:
             dtype = scalar_dtype
         elif scalar_dtype is None:
@@ -1939,6 +1946,15 @@ class TritonSemantic(Generic[TensorTy]):
         if not is_enabled(self.builder.options, "fpsan"):
             return input
         return self.make_tensor(self.builder.create_fpsan_barrier(input.handle), input.type)
+
+    def fpsan_compact_exp2(self, input: TensorTy) -> TensorTy:
+        if not input.dtype.is_fp32():
+            raise ValueError(f"fpsan.compact_exp2 requires an FP32 input, got {input.dtype}")
+        if is_enabled(self.builder.options, "fpsan"):
+            handle = self.builder.create_fpsan_compact_exp2(input.handle)
+        else:
+            handle = self.builder.create_exp2(input.handle)
+        return self.make_tensor(handle, input.type)
 
     def fpsan_homomorphic_cast(self, input: TensorTy, dst_ty: tl.dtype,
                                fp_downcast_rounding: Optional[str] = None) -> TensorTy:

@@ -132,8 +132,9 @@ constexpr int kDefaultClockBufferSize = 1024;
 
 size_t getPerSMStateSize(int numThreads, int clockBufferSize) {
   auto clockSizeBytes = sizeof(gsan::epoch_t) * numThreads;
-  // 1 local clock + the circular clock buffer
-  auto clocksPerThread = 1 + static_cast<size_t>(clockBufferSize);
+  // Generic and async proxy vector clocks + the generic circular clock buffer
+  auto clocksPerThread =
+      gsan::ThreadState::kNumLocalClocks + static_cast<size_t>(clockBufferSize);
   return roundUp(sizeof(gsan::ThreadState) + clockSizeBytes * clocksPerThread,
                  alignof(gsan::ThreadState));
 }
@@ -157,10 +158,11 @@ int getMaxClockBufferSize(int numSMs, int numThreads) {
     return 0;
   size_t clocksPerThread = (perSMBudget - sizeof(gsan::ThreadState)) /
                            (sizeof(gsan::epoch_t) * numThreads);
-  if (clocksPerThread < 2)
+  if (clocksPerThread <= gsan::ThreadState::kNumLocalClocks)
     return 0;
   return static_cast<int>(
-      std::min<size_t>(clocksPerThread - 1, kMaxClockBufferSize));
+      std::min<size_t>(clocksPerThread - gsan::ThreadState::kNumLocalClocks,
+                       kMaxClockBufferSize));
 }
 
 AllocNode *findAllocation(uintptr_t address) {

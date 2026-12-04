@@ -1,7 +1,7 @@
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar | FileCheck %s
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar -test-print-membar | FileCheck %s
-// RUN: triton-opt %s -split-input-file -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-SCF
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-CF
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar | FileCheck %s --check-prefixes=CHECK,COMMON
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-print-membar -test-print-membar | FileCheck %s --check-prefixes=CHECK,COMMON
+// RUN: triton-opt %s -split-input-file -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-SCF,COMMON
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf -test-tritonamdgpu-membar | FileCheck %s --check-prefixes=FLOW,FLOW-CF,COMMON
 
 #AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #A_SHARED = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 4, order = [1, 0]}>
@@ -408,13 +408,13 @@ tt.func @tma_special_cases_cf(%arg1: !tt.tensordesc<256x64xf16, #shared>, %i1 : 
     ttng.barrier_expect %barrier, 49152, %true : !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>
     ttng.wait_barrier %barrier, %c0 : !ttg.memdesc<1xi64, #shared1, #ttg.shared_memory, mutable>
   } else {
-    //  CHECK-NOT: ttg.barrier local
+    //  CHECK-NOT: ttg.barrier
     //      CHECK: ttg.local_store
-    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttg.barrier warp local
     // CHECK-NEXT: cf.br
     ttg.local_store %arg2, %alloc : tensor<256x64xf16, #blocked> -> !ttg.memdesc<256x64xf16, #shared, #ttg.shared_memory, mutable>
   }
-  //  CHECK-NOT: ttg.barrier local
+  //  CHECK-NOT: ttg.barrier
   //      CHECK: ttg.local_load
   %t = ttg.local_load %alloc : !ttg.memdesc<256x64xf16, #shared, #ttg.shared_memory, mutable> -> tensor<256x64xf16, #blocked>
   tt.return %t : tensor<256x64xf16, #blocked>
@@ -644,10 +644,36 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
 !barrier = !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
 !ptrs = tensor<128x!tt.ptr<i32>, #blocked>
 !values = tensor<128xi32, #blocked>
+!slot = !ttg.memdesc<128xi32, #bar, #ttg.shared_memory, mutable>
 !row_tile = tensor<16x16xf32, #rows>
 !col_tile = tensor<16x16xf32, #cols>
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func private @write_slot(%slot: !slot, %input: !values) attributes {noinline = true} {
+    ttg.local_store %input, %slot : !values -> !slot
+    tt.return
+  }
+
+  // The callee writes only the second slot in the caller's frame.
+  // Its entry is disjoint from the first store. Its exit conflicts with the gather.
+  // COMMON-LABEL: @caller_owned_slots
+  // COMMON: ttg.local_store
+  // COMMON-NEXT: tt.call @write_slot
+  // COMMON-NEXT: ttg.barrier local
+  // COMMON-NEXT: {{.*}} = ttg.local_gather
+  tt.func @caller_owned_slots(%input: !values, %indices: !values) -> (!values, !values) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %slots = ttg.local_alloc : () -> !ttg.memdesc<2x128xi32, #bar, #ttg.shared_memory, mutable>
+    %first = ttg.memdesc_index %slots[%c0] : !ttg.memdesc<2x128xi32, #bar, #ttg.shared_memory, mutable> -> !slot
+    %second = ttg.memdesc_index %slots[%c1] : !ttg.memdesc<2x128xi32, #bar, #ttg.shared_memory, mutable> -> !slot
+    ttg.local_store %input, %first : !values -> !slot
+    tt.call @write_slot(%second, %input) : (!slot, !values) -> ()
+    %gather = ttg.local_gather %second[%indices] {axis = 0 : i32} : !slot, !values -> !values
+    %load = ttg.local_load %first : !slot -> !values
+    tt.return %gather, %load : !values, !values
+  }
+
   // Counter waits do not require known allocation origins.
   // CHECK-LABEL: @consecutive_waits_argument
   // CHECK: ttng.wait_barrier
@@ -740,6 +766,32 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.return
   }
 
+  // A summary containing a general effect already includes global-read events.
+  // Both waits share one rendezvous before the load.
+  // FLOW-LABEL: @full_and_readonly_completions_in_loop
+  // FLOW: ttg.barrier local
+  // FLOW-NEXT: {{.*}} = tt.load
+  // FLOW-NEXT: tt.store
+  tt.func @full_and_readonly_completions_in_loop(%n: i32, %m: i32, %src: !tt.ptr<i32>, %dst: !tt.ptr<i32>, %wait_reads: i1) {
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    tt.store %dst, %zero : !tt.ptr<i32>
+    scf.for %i = %zero to %n step %one : i32 {
+      %wait = arith.cmpi slt, %i, %m : i32
+      scf.if %wait {
+        scf.for %j = %zero to %i step %one : i32 {
+          ttng.async_tma_store_wait {pendings = 0 : i32}
+        }
+        scf.if %wait_reads {
+          ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
+        }
+      }
+      %v = tt.load %src : !tt.ptr<i32>
+      tt.store %dst, %v : !tt.ptr<i32>
+    }
+    tt.return
+  }
+
   // Every thread must finish the wait before the guard's single lane signals.
   // CHECK-LABEL: @wait_before_guarded_notification
   // FLOW-LABEL: @wait_before_guarded_notification
@@ -784,6 +836,37 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     %observed = tt.atomic_load relaxed, cta, %flag : (!tt.ptr<i32>) -> i32
     tt.atomic_store relaxed, cta, %flag, %value : !tt.ptr<i32>
     tt.return
+  }
+
+  // Publish the global descriptor acquire and the local initialization
+  // together, before signaling the counter.
+  // CHECK-LABEL: @acquire_before_local_init
+  // CHECK: ttng.tensormap_fenceproxy_acquire
+  // CHECK-NEXT: ttng.init_barrier
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.arrive_barrier
+  tt.func @acquire_before_local_init(%desc: !tt.ptr<i8>) {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !barrier
+    ttng.tensormap_fenceproxy_acquire %desc : !tt.ptr<i8>
+    ttng.init_barrier %bar, 1 : !barrier
+    ttng.arrive_barrier %bar, 1 : !barrier
+    ttng.wait_barrier %bar, %phase : !barrier
+    ttng.inval_barrier %bar : !barrier
+    tt.return
+  }
+
+  // The conversion only touches shared scratch. Its internal rendezvous
+  // publishes the descriptor acquire before the global load.
+  // CHECK-LABEL: @acquire_before_scratch
+  // CHECK: ttng.tensormap_fenceproxy_acquire
+  // CHECK-NEXT: {{.*}} = ttg.convert_layout
+  // CHECK-NEXT: {{.*}} = tt.load
+  tt.func private @acquire_before_scratch(%desc: !tt.ptr<i8>, %src: !tt.ptr<i32>, %input: !row_tile) -> (!col_tile, i32) {
+    ttng.tensormap_fenceproxy_acquire %desc : !tt.ptr<i8>
+    %converted = ttg.convert_layout %input : !row_tile -> !col_tile
+    %value = tt.load %src : !tt.ptr<i32>
+    tt.return %converted, %value : !col_tile, i32
   }
 
   // Publish an external completion before entering the loop, so its first

@@ -5,6 +5,7 @@ from triton._C.libtriton.gluon_ir import (
 )
 
 from ..._core import builtin, int8, uint8, _unwrap_if_constexpr
+from triton.language.core import _shape_check_impl
 from ..._layouts import DotOperandLayout
 from .._layouts import AMDMFMALayout
 from .._ops import _load_shared_fp4_repacked, _mma_scaled, _scaled_upcast, scaled_downcast
@@ -106,8 +107,8 @@ def load_shared_fp4_repacked(mem_desc, layout, _semantic=None):
     return _load_shared_fp4_repacked(mem_desc, layout, _semantic, parent_type=AMDMFMALayout)
 
 
-def _get_mfma_scale_layout_impl(*args, **kwargs):
-    return _get_mfma_scale_layout(*args, **kwargs)
+def _get_mfma_scale_layout_impl(op_idx, shape, *args):
+    return _get_mfma_scale_layout(op_idx, _shape_check_impl(shape), *args)
 
 
 _get_mfma_scale_layout_impl.__triton_builtin__ = True
@@ -134,8 +135,8 @@ def get_mfma_scale_layout(dot_operand_layout, shape, scale_factor=32):
     return _get_mfma_scale_layout_impl(op_idx, shape, mdim, tiles_per_warp, warps_per_cta)
 
 
-def _compute_efficient_padded_shared_layout_impl(*args, **kwargs):
-    return _compute_efficient_padded_shared_layout(*args, **kwargs)
+def _compute_efficient_padded_shared_layout_impl(*args, shape, bitwidth, is_k_contig):
+    return _compute_efficient_padded_shared_layout(*args, _shape_check_impl(shape), bitwidth, is_k_contig)
 
 
 _compute_efficient_padded_shared_layout_impl.__triton_builtin__ = True
@@ -150,7 +151,8 @@ def compute_efficient_padded_shared_layout(dot_operand_layout, shape, dtype, is_
             that will be copied to shared memory with padding. Must have an
             AMDMFMALayout v4 (CDNA4) parent.
         shape (List[int]): Shared memory tile shape for the dot operand —
-            ``[BM, BK]`` for operand A or ``[BK, BN]`` for operand B.
+            ``[BM, BK]`` for operand A or ``[BK, BN]`` for operand B. Each
+            dimension must be a power of two.
         dtype (dtype): Element type of the tensor that will live in this
             shared memory allocation (e.g. ``ttgl.float16``, ``ttgl.float8e4nv``).
             Only types with bitwidth in {4, 8, 16} are supported. For packed
@@ -162,6 +164,11 @@ def compute_efficient_padded_shared_layout(dot_operand_layout, shape, dtype, is_
         Common reasons for ``None``: ``k_width`` not in {4, 8, 16}; element
         bitwidth not in {4, 8, 16}; or an MFMA instruction shape or kWidth
         combination not handled by the underlying algorithm.
+
+    Raises:
+        TypeError: if a ``shape`` dimension is not an integer.
+        ValueError: if a ``shape`` dimension is not a power of two, or the
+            shape exceeds Triton's maximum tensor size.
     """
     parent = dot_operand_layout.parent
     assert isinstance(parent, AMDMFMALayout), \
@@ -178,9 +185,9 @@ def compute_efficient_padded_shared_layout(dot_operand_layout, shape, dtype, is_
         list(parent.tiles_per_warp),
         parent.element_bitwidth,
         list(parent.cga_layout),
-        list(shape),
-        dtype.primitive_bitwidth,
-        is_k_contig,
+        shape=shape,
+        bitwidth=dtype.primitive_bitwidth,
+        is_k_contig=is_k_contig,
     )
 
 
