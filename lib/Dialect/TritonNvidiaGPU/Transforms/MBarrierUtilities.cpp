@@ -25,7 +25,8 @@ bool isCrossCTALoadStore(ttg::MemDescType memDescTy, RankedTensorType regTy,
   LinearLayout conversion =
       isStore ? invertAndComposeStore(sharedLayout, regLayout)
               : invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
-  return !conversion.isIdentityOnOutDim(kBlock);
+  return !conversion.isIdentityOnOutDim(kBlock) ||
+         ttg::getSharedSubviewMasks(memDescTy).block;
 }
 
 bool isCrossCTAGatherScatter(ttg::MemDescType memDescTy, RankedTensorType regTy,

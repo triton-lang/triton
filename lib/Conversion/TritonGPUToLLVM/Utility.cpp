@@ -622,7 +622,8 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
   for (uint32_t i = 0; i < idxValues.size(); ++i)
     registerIndices.push_back(i);
   LinearLayout cvt = getGatherScatterLayout(sharedLayout, regLayout, axisDim);
-  bool crossCTA = !cvt.isIdentityOnOutDim(kBlock);
+  bool crossCTA = !cvt.isIdentityOnOutDim(kBlock) ||
+                  triton::gpu::getSharedSubviewMasks(memDescTy).block;
   bool blockAffectsOffset = !cvt.sublayoutIsZero({kBlock}, {kOffset});
 
   Value blockId = b.i32_val(0);
@@ -657,30 +658,19 @@ materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,
   // Get the subslice affine offset and target CTA.
   auto [affineOffset, affineBlockOffset] =
       smemObj.getShmemOffsetAndBlock(loc, rewriter, memDescTy);
-  bool hasAffineBlock =
-      triton::gpu::getSharedSubviewMasks(memDescTy).block != 0;
   auto bitwidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
   SmallVector<LocalSharedMemoryAddress> addrs;
   addrs.reserve(offsetAndBlock.size());
   for (auto [offset, blockId] : offsetAndBlock) {
-    // For subslices, the physical offset and target CTA are computed as:
-    //   physical_offset = L⁻¹(coords) ⊕ L⁻¹(subslice_logical_offset)
-    //   target_cta = block(L⁻¹(coords)) ⊕
-    //                block(L⁻¹(subslice_logical_offset))
-    //
-    // We use XOR for consistency with lowerLdSt. MemDescSubsliceOp::verify()
-    // enforces:
-    // 1. Subslice offsets must be multiples of the tile size
-    // 2. Subslice offsets must map to power-of-2 physical offsets
-    //
-    // These constraints ensure the bit ranges of L⁻¹(coords) and
-    // L⁻¹(subslice_offset) are disjoint, so XOR and addition are equivalent.
+    // MemDescSubsliceOp aligns the origin to the tile size, so the origin
+    // and the coordinates within the view use disjoint logical bits.
+    // For allocation layout L, combine their images as in lowerLdSt.
+    //   (offset, CTA) = L⁻¹(coords) ⊕ L⁻¹(origin)
+    // The physical bits can overlap. For example, the origin can flip the
+    // low CTA bit, giving issuingCTA ^ 1 even for an identity CTA mapping.
     offset = b.xor_(offset, affineOffset);
-    if (hasAffineBlock) {
-      if (!blockId)
-        blockId = b.i32_val(0);
+    if (blockId)
       blockId = b.xor_(blockId, affineBlockOffset);
-    }
 
     // Add padding offset for padded layouts (non-linear component)
     Value ptr;
@@ -837,7 +827,7 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
   auto kOffset = str_attr("offset");
   auto kPartition = str_attr("partition");
   auto bitwidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
-  bool crossCTA = !cvt.isIdentityOnOutDim(kBlock);
+  bool crossCTA = maskSpanAffineBlock || !cvt.isIdentityOnOutDim(kBlock);
 
   // Either we have multiple bases with a matching partition dimension,
   // or we have a single base.
@@ -899,12 +889,11 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
       LinearLayout::zeros1D(bitwidth / 8, kReg, kOffset, bitwidth / 8);
   auto i8AddrLayout = i8Tile * addrLayout;
 
-  bool layoutUsesBlockId = !reps.isTrivialOver({kBlock});
-  bool useBlockId = layoutUsesBlockId || maskSpanAffineBlock != 0;
-  Value blockId = b.i32_val(0);
-  if (layoutUsesBlockId) {
-    blockId = targetInfo.getClusterCTAId(rewriter, loc);
-  }
+  // An identity block mapping still needs the issuing CTA when the
+  // subview origin can change the destination.
+  Value blockId = maskSpanAffineBlock || !reps.isTrivialOver({kBlock})
+                      ? targetInfo.getClusterCTAId(rewriter, loc)
+                      : b.i32_val(0);
 
   auto baseI8AndCTA = applyLinearLayout(loc, rewriter, i8AddrLayout,
                                         {{kReg, b.i32_val(0)},
