@@ -6776,6 +6776,38 @@ def test_shared_gather_cga(num_ctas, broadcast_mask):
     torch.testing.assert_close(out, expected)
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
+def test_shared_reinterpret_resets_cta_offset():
+
+    @gluon.jit
+    def offsets(layout: ttgl.constexpr):
+        row = ttgl.arange(0, 2, layout=ttgl.SliceLayout(1, layout))[:, None]
+        col = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))[None, :]
+        return ttgl.program_id(0) * 256 + row * 128 + col
+
+    @gluon.jit
+    def kernel(x, y, parent: ttgl.constexpr, child: ttgl.constexpr, writer: ttgl.constexpr, reader: ttgl.constexpr):
+        buf = ttgl.allocate_shared_memory(ttgl.int32, [8, 128], parent)
+        # Reinterpret starts a new layout at word 256 in each CTA. Both
+        # views access the same local words, with different warp owners.
+        dst = buf.slice(6, 2)
+        src = buf.slice(4, 4).reinterpret(layout=child).slice(0, 2)
+        dst.store(ttgl.load(x + offsets(writer)))
+        ttgl.store(y + offsets(reader), src.load(reader))
+
+    cols = [[0, 1 << i] for i in range(7)]
+    parent = ttgl.SharedLinearLayout(cols + [[3, 0], [6, 0]], [[2, 0]])
+    child = ttgl.SharedLinearLayout(cols + [[3, 0]], [[2, 0]])
+    writer = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[1, 0]])
+    reader = ttgl.DistributedLinearLayout([], cols[2:], cols[:2], [[1, 0]], [2, 128])
+    x = torch.arange(64 * 256, device="cuda", dtype=torch.int32)
+    y = torch.empty_like(x)
+    compiled = kernel[(64, )](x, y, parent, child, writer, reader, num_ctas=2, num_warps=4)
+    ptx = compiled.asm["ptx"]
+    assert re.search(r"\bbar(?:rier)?\.sync\b", ptx[ptx.index("st.shared"):ptx.index("ld.shared")])
+    torch.testing.assert_close(y, x)
+
+
 @gluon.jit
 def shared_subslice_two_ctas_kernel(
     inp,
