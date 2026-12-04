@@ -2010,11 +2010,14 @@ def test_atomic_poll_timeout(initial_value, expected, num_warps, device):
         fence_sem = "acq_rel" if torch.cuda.get_device_capability()[0] < 9 else "acquire"
         assert ptx.count(f"fence.{fence_sem}.gpu;") == 1
         assert ptx.count("%globaltimer") == 2
-        assert_no_collectives_in_ptx_loop(ptx)
+        assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") == 2
+        assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires CUDA")
-def test_atomic_poll_waits_for_remote_cta(device):
+@pytest.mark.parametrize("num_warps, num_ctas", [(4, 1), (1, 2)])
+def test_atomic_poll_waits_for_remote_cta(num_warps, num_ctas, device):
+    skip_if_unsupported_cluster_size(num_ctas)
 
     @triton.jit
     def kernel(flag, payload, out):
@@ -2028,7 +2031,7 @@ def test_atomic_poll_waits_for_remote_cta(device):
     flag = torch.zeros(1, dtype=torch.int32, device=device)
     payload = torch.zeros_like(flag)
     out = torch.zeros_like(flag)
-    kernel[(2, )](flag, payload, out, num_warps=4)
+    kernel[(2, )](flag, payload, out, num_warps=num_warps, num_ctas=num_ctas)
 
     assert flag.item() == 1
     assert out.item() == 42

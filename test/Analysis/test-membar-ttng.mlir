@@ -743,7 +743,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.store %ptrs, %value : tensor<32x!tt.ptr<i32>, #blocked>
     cf.br ^exit
   ^split:
-    %warp = ttg.thread_predicate <0, 3>
+    %warp = ttg.thread_predicate <3>
     cf.cond_br %warp, ^store(%a : tensor<32xi32, #blocked>), ^exit
   ^exit:
     tt.return
@@ -792,7 +792,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.return
   }
 
-  // Every thread must finish the wait before the guard's single lane signals.
+  // Every thread must finish the wait before lane zero of the guarded warp signals.
   // CHECK-LABEL: @wait_before_guarded_notification
   // FLOW-LABEL: @wait_before_guarded_notification
   // FLOW: ttng.wait_barrier
@@ -811,11 +811,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     // CHECK-NOT: ttg.barrier
     // CHECK: tt.atomic_rmw exch, relaxed
     ttng.wait_barrier %ready, %phase : !barrier
-    %owner = ttg.thread_predicate <31, 3>
+    %owner = ttg.thread_predicate <3>
     scf.if %owner {
-      ttg.thread_scope {
+      ttg.warp_scope {
         %old = tt.atomic_rmw exch, relaxed, cta, %flag, %one : (!tt.ptr<i32>, i32) -> i32
-        ttg.thread_yield
+        ttg.warp_scope_yield
       }
     }
     tt.return

@@ -314,31 +314,17 @@ Value emitRedundantThreadPredicate(
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo) {
-  if (auto scope = op->getParentOfType<ThreadScopeOp>()) {
+  if (op->getParentOfType<WarpScopeOp>()) {
     auto block = StringAttr::get(op->getContext(), "block");
+    auto lane = StringAttr::get(op->getContext(), "lane");
     llvm::MapVector<StringAttr, int32_t> residualMasks;
-    if (scope.getWarp()) {
-      auto lane = StringAttr::get(op->getContext(), "lane");
-      residualMasks[lane] = freeVarMasks.lookup(lane);
-    }
+    residualMasks[lane] = freeVarMasks.lookup(lane);
     residualMasks[block] = freeVarMasks.lookup(block) & (lookupNumCTAs(op) - 1);
     return emitRedundantThreadPredicate(residualMasks, rewriter, op->getLoc(),
                                         targetInfo);
   }
   return emitRedundantThreadPredicate(freeVarMasks, rewriter, op->getLoc(),
                                       targetInfo);
-}
-
-Value emitThreadPredicate(ThreadDomainAttr domain,
-                          ConversionPatternRewriter &rewriter, Location loc,
-                          const TargetInfoBase &targetInfo) {
-  auto *ctx = domain.getContext();
-  llvm::MapVector<StringAttr, int32_t> masks;
-  masks[StringAttr::get(ctx, "lane")] = domain.getLane();
-  masks[StringAttr::get(ctx, "warp")] = domain.getWarp();
-  masks[StringAttr::get(ctx, "block")] = domain.getBlock();
-  Value pred = emitRedundantThreadPredicate(masks, rewriter, loc, targetInfo);
-  return pred ? pred : TritonLLVMOpBuilder(loc, rewriter).true_val();
 }
 
 } // namespace triton::gpu
@@ -1289,7 +1275,7 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
                                   MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo) {
   // The region's entry/exit barriers already provide this ordering.
-  if (op->getParentOfType<triton::gpu::ThreadScopeOp>())
+  if (op->getParentOfType<triton::gpu::WarpScopeOp>())
     return;
   auto emitBarrier = [&] {
     if (triton::gpu::lookupNumCTAs(op) == 1)
@@ -1316,10 +1302,11 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
   }
 }
 
-void shuffleFromCanonicalLane(Location loc, MutableArrayRef<Value> values,
-                              uint32_t laneMask,
-                              ConversionPatternRewriter &rewriter,
-                              const TargetInfoBase &targetInfo) {
+static void shuffleFromCanonicalLane(Location loc,
+                                     MutableArrayRef<Value> values,
+                                     uint32_t laneMask,
+                                     ConversionPatternRewriter &rewriter,
+                                     const TargetInfoBase &targetInfo) {
   if (!laneMask)
     return;
   auto b = TritonLLVMOpBuilder(loc, rewriter);
