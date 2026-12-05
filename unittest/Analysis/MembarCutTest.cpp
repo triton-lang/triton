@@ -320,6 +320,31 @@ TEST(MembarCut, MoveRegionBarrierToCheaperSite) {
               cut->sites.test(site(2, SyncKind::RegionBarrier)));
 }
 
+TEST(MembarCut, PruneEquivalentSitesAfterDiscoveringPaths) {
+  // Each pair can share a barrier at either of two sites. Enumerating all
+  // combinations repeats the same handoff search 2^32 times.
+  constexpr unsigned pairs = 32, start = 4 * pairs;
+  llvm::SmallVector<unsigned> costs(start + 1, 1);
+  costs.append(6, 2);
+  costs.append(3, 1);
+  auto cfg = linearCFG(costs);
+  llvm::SmallVector<Demand> demands;
+  for (unsigned i = 0; i < start; i += 4) {
+    demands.push_back({i, i + 3, SyncKind::RegionBarrier});
+    demands.push_back({i + 1, i + 4, SyncKind::RegionBarrier});
+  }
+  // A wait before the first barrier costs as much as a late wait and a
+  // second barrier. A path discovered during refinement distinguishes them.
+  demands.push_back({start, start + 6, SyncKind::RegionBarrier});
+  demands.push_back(
+      {start + 3, start + 9, SyncKind::WaitLoad, Path::WaitThenOrder});
+  auto cut = solveMembarCut(cfg, demands);
+  ASSERT_TRUE(cut);
+  EXPECT_EQ(cut->cost, pairs + 4);
+  EXPECT_EQ(cut->lowerBound, cut->cost);
+  EXPECT_EQ(cut->sites.count(), pairs + 2);
+}
+
 TEST(MembarCut, ReportEachUncoveredOptionalSinkOnce) {
   auto cfg = linearCFG({0, 0, 0});
   cfg.nodes[2].next.push_back({1, true});

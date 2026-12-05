@@ -284,6 +284,10 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
     return;
   SmallVector<Score> slack;
   llvm::BitVector selected(costs.size()), excluded(costs.size());
+  llvm::BitVector uncoveredSites(costs.size());
+  auto covered = [&](const SiteList &row) {
+    return llvm::any_of(row, [&](unsigned id) { return selected.test(id); });
+  };
 
   auto visit = [&](auto &&self, Score paid, ArrayRef<Demand> pending) -> void {
     if (paid >= upper)
@@ -303,7 +307,7 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
     SiteList branch, available;
     auto bestRank = std::tuple(true, true, std::numeric_limits<size_t>::max());
     for (const auto &row : rows) {
-      if (llvm::any_of(row, [&](unsigned id) { return selected.test(id); }))
+      if (covered(row))
         continue;
       available.clear();
       for (unsigned id : row)
@@ -344,11 +348,26 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
 
     // Partition the remaining placements by their first selected site in
     // this row. Each child fixes that site to one and earlier sites to zero.
-    for (unsigned id : branch) {
+    for (auto [i, id] : llvm::enumerate(branch)) {
+      if (excluded.test(id))
+        continue;
       selected.set(id);
       Score child = paid;
       addScore(child, costs[id]);
       self(self, child, pending);
+      // The rows, including those discovered by this child, now rule out a
+      // better score with id. Skip siblings we could replace with id without
+      // increasing the score or uncovering any of these rows.
+      if (i + 1 < branch.size()) {
+        uncoveredSites.reset();
+        for (const auto &row : rows)
+          if (!covered(row))
+            for (unsigned site : row)
+              uncoveredSites.set(site);
+        for (unsigned sibling : ArrayRef(branch).drop_front(i + 1))
+          if (costs[sibling] >= costs[id] && !uncoveredSites.test(sibling))
+            excluded.set(sibling);
+      }
       selected.reset(id);
       excluded.set(id);
     }
