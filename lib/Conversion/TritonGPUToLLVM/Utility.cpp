@@ -283,7 +283,7 @@ Value maybeAnd(OpBuilder &builder, Location loc, Value a, Value b) {
 Value emitRedundantThreadPredicate(
     const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, Location loc,
-    const TargetInfoBase &targetInfo) {
+    const TargetInfoBase &targetInfo, bool omitUniformHint) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto ctx = rewriter.getContext();
   auto kLane = str_attr("lane");
@@ -293,7 +293,7 @@ Value emitRedundantThreadPredicate(
   Value zero = b.i32_val(0);
   Value laneId = zero, warpId = zero;
   if (freeVarMasks.lookup(kLane) || freeVarMasks.lookup(kWarp))
-    std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc);
+    std::tie(laneId, warpId) = getLaneAndWarpId(rewriter, loc, omitUniformHint);
   Value blockId = freeVarMasks.lookup(kBlock) == 0
                       ? zero
                       : targetInfo.getClusterCTAId(rewriter, loc);
@@ -457,7 +457,8 @@ Value getThreadId(OpBuilder &rewriter, Location loc) {
   return tid;
 }
 
-std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc) {
+std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc,
+                                         bool omitUniformHint) {
   TritonLLVMOpBuilder b(loc, rewriter);
   Value tid = getThreadId(rewriter, loc);
   int threadsPerWarp = triton::gpu::lookupThreadsPerWarp(rewriter);
@@ -472,8 +473,8 @@ std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc) {
     warpId = b.i32_val(0);
   } else {
     laneId = b.urem(tid, warpSizeVal);
-    warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc,
-                                                 /*omitUniformHint=*/true);
+    warpId =
+        mlir::triton::gpu::WarpIdOp::create(rewriter, loc, omitUniformHint);
   }
 
   return {laneId, warpId};

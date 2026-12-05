@@ -397,7 +397,7 @@ Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x);
 Value emitRedundantThreadPredicate(
     const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, Location loc,
-    const TargetInfoBase &targetInfo);
+    const TargetInfoBase &targetInfo, bool omitUniformHint = true);
 
 // Inside a warp scope, only redundant lanes and CTAs need a predicate.
 // An empty value means all participating threads can execute the operation.
@@ -599,7 +599,8 @@ Value getThreadId(OpBuilder &rewriter, Location loc);
 Value getLaneId(OpBuilder &rewriter, Location loc);
 
 // Get the lane ID and warp ID.
-std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc);
+std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc,
+                                         bool omitUniformHint = true);
 
 // -----------------------------------------------------------------------
 // Shared memory utilities
