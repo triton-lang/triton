@@ -12,9 +12,10 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <algorithm>
-#include <numeric>
+#include <limits>
 #include <optional>
 
 // Some notes:
@@ -379,11 +380,16 @@ int64_t
 TritonIntegerRangeAnalysis::getTotalLoopTripCount(LoopLikeOpInterface loop) {
   SmallVector<LoopLikeOpInterface> loops{loop};
   getEnclosingLoops(*loop, loops);
-  return std::accumulate(loops.begin(), loops.end(), (int64_t)1,
-                         [this](int64_t accum, LoopLikeOpInterface loop) {
-                           return accum * maybeGetTripCount(loop).value_or(
-                                              kDefaultMaxTripCount + 1);
-                         });
+  int64_t total = 1;
+  for (LoopLikeOpInterface enclosing : loops) {
+    int64_t tripCount =
+        maybeGetTripCount(enclosing).value_or(kDefaultMaxTripCount + 1);
+    // Saturate on overflow: callers treat anything above kDefaultMaxTripCount
+    // as too large, while a wrapped-around product could look small.
+    if (llvm::MulOverflow(total, tripCount, total))
+      total = std::numeric_limits<int64_t>::max();
+  }
+  return total;
 }
 
 int64_t
