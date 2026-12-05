@@ -274,7 +274,9 @@ struct ThreadPredicateOpConversion
     masks[str_attr("warp")] = op.getDomain().getWarp();
     masks[str_attr("block")] = op.getDomain().getBlock();
     auto loc = op.getLoc();
-    Value pred = emitRedundantThreadPredicate(masks, rewriter, loc, targetInfo);
+    // Let ptxas see that all lanes take the same branch into the warp scope.
+    Value pred = emitRedundantThreadPredicate(masks, rewriter, loc, targetInfo,
+                                              /*omitUniformHint=*/false);
     rewriter.replaceOp(
         op, pred ? pred : TritonLLVMOpBuilder(loc, rewriter).true_val());
     return success();
