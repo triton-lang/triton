@@ -1374,7 +1374,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK: ttg.local_store
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttg.local_store
-  tt.func @shared_shifted_origins(%values: !tile) {
+  // CHECK: ttg.local_store
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  tt.func @shared_shifted_origins(%values: !tile, %choose: i1) -> tensor<128xi64, #lanes> {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable>
     %lo = ttg.memdesc_subslice %buf [0, 0] : !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable> -> !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32>
     %hi = ttg.memdesc_subslice %buf [1, 0] : !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable> -> !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32>
@@ -1382,7 +1385,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %second = ttg.memdesc_reinterpret %hi : !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32> -> !mem
     ttg.local_store %values, %first : !tile -> !mem
     ttg.local_store %values, %second : !tile -> !mem
-    tt.return
+    %selected = arith.select %choose, %first, %second : !mem
+    ttg.local_store %values, %selected : !tile -> !mem
+    %v = ttg.local_load %selected : !mem -> tensor<128xi64, #lanes>
+    tt.return %v : tensor<128xi64, #lanes>
   }
 
   // All four warps access the same 32 elements.

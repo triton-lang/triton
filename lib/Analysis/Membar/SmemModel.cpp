@@ -43,24 +43,19 @@ void SMemData::merge(const SMemData &other) {
   threads.merge(other.threads);
 }
 
-bool SMemAccess::sameWarp(const SMemAccess &sink) const {
+bool SMemAccess::sameWarp(const SMemAccess &sink, bool rebound) const {
   if (!warpLayout || !sink.warpLayout ||
       warpLayout->descriptor != sink.warpLayout->descriptor ||
       warpLayout->elementToWarp != sink.warpLayout->elementToWarp)
     return false;
-  if (!footprint || !sink.footprint || footprint->regionInfo.views.empty() ||
-      sink.footprint->regionInfo.views.empty())
-    return false;
   // Equal layouts and origins map each common byte to the same element.
   // Padding can map several offsets to that element, all with the same owner.
-  for (const auto &a : footprint->regionInfo.views)
-    for (const auto &b : sink.footprint->regionInfo.views) {
-      if (a.allocationFrame != b.allocationFrame)
-        return false;
-      if (!a.hasSameOrigin(b) && a.region.intersects(b.region))
-        return false;
-    }
-  return true;
+  // Two uses of the same SSA binding select the same origin even when the
+  // footprint lists several possible views.
+  return (!rebound && footprint && footprint == sink.footprint) ||
+         !mayOverlap(
+             footprint, sink.footprint,
+             [](const auto &a, const auto &b) { return !a.hasSameOrigin(b); });
 }
 
 const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op) {
@@ -89,23 +84,18 @@ SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
           .relative = relative};
 }
 
-bool SMemAccess::hasStorageHazard(const SMemAccess &sink,
-                                  AllocationOrigin origin,
+bool SMemAccess::hasStorageHazard(const SMemAccess &sink, ViewFilter filter,
                                   Operation *sourceAllocation) const {
   return exit != None && (exit == Write || sink.entry == Write) &&
-         mayOverlap(footprint, sink.footprint, origin, sourceAllocation);
+         mayOverlap(footprint, sink.footprint, filter, sourceAllocation);
 }
 
-Conflict SMemAccess::conflict(const SMemAccess &sink,
-                              const MembarFilterFn &filter,
-                              Allocation &allocation) const {
-  if (!hasStorageHazard(sink, AllocationOrigin::Any) ||
-      (filter && issuer && sink.issuer && filter(*this, sink, allocation)))
-    return Conflict::None;
+bool SMemAccess::conflicts(const SMemAccess &sink, const MembarFilterFn &filter,
+                           Allocation &allocation, bool rebound) const {
   // Only relative disjointness can expire on a backedge or call entry.
-  if (relative.disjoint(sink.relative))
-    return Conflict::AfterRebind;
-  return Conflict::Always;
+  return hasStorageHazard(sink) &&
+         (rebound || !relative.disjoint(sink.relative)) &&
+         !(filter && issuer && sink.issuer && filter(*this, sink, allocation));
 }
 
 namespace {

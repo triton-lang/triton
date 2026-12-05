@@ -100,8 +100,6 @@ namespace triton::membar {
 
 struct FixedSync;
 
-enum class Conflict { None, AfterRebind, Always };
-
 struct SMemWarpLayout {
   Type descriptor;
   LinearLayout elementToWarp;
@@ -133,11 +131,11 @@ struct SMemAccess {
   // The caller supplies physical storage in its own coordinate system.
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
                                    RelativeAddress relative);
-  bool sameWarp(const SMemAccess &sink) const;
-  bool hasStorageHazard(const SMemAccess &sink, AllocationOrigin origin,
+  bool sameWarp(const SMemAccess &sink, bool rebound) const;
+  bool hasStorageHazard(const SMemAccess &sink, ViewFilter filter = {},
                         Operation *sourceAllocation = nullptr) const;
-  Conflict conflict(const SMemAccess &sink, const MembarFilterFn &filter,
-                    Allocation &allocation) const;
+  bool conflicts(const SMemAccess &sink, const MembarFilterFn &filter,
+                 Allocation &allocation, bool rebound) const;
   auto operator<=>(const SMemAccess &) const = default;
 };
 
