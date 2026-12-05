@@ -977,7 +977,10 @@ void init_gluon_ir(py::module_ &m) {
              int numBanks = targetInfo.getSharedMemoryBanks(vecBitwidth);
              auto [loadTile, storeTile] =
                  targetInfo.getSharedLdStTiles(vecBitwidth);
-             auto laneTile = isLoad ? loadTile : storeTile;
+             // Separate load and store estimates are only validated on gfx950;
+             // other targets use the load tile for both.
+             bool isGfx950 = targetInfo.getBaseArch() == "gfx950";
+             auto laneTile = isLoad || !isGfx950 ? loadTile : storeTile;
 
              if (padded)
                return bankConflictsMemDescPadded(regLayout, padded, bitwidth,
