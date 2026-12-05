@@ -57,8 +57,8 @@ static bool isCrossCTA(AsyncSharedStoreOp store) {
 bool mayHaveCrossCTAAccess(Operation *op) {
   // tc_gen5_commit uses descriptor layouts only to route mbarrier arrivals.
   if (isa<TCGen5CommitOp, TMEMAllocOp, TMEMLoadOp, TMEMStoreOp, WarpGroupDotOp,
-          AsyncStoreOpInterface, CLCLoadResultOp, ttg::AsyncCopyGlobalToLocalOp,
-          ttg::LocalDeallocOp>(op))
+          WarpGroupDotWaitOp, AsyncStoreOpInterface, CLCLoadResultOp,
+          ttg::AsyncCopyGlobalToLocalOp, ttg::LocalDeallocOp>(op))
     return false;
   // The instruction's CTA group covers both its shared and tensor operands.
   if (auto mma = dyn_cast<MMAv5OpInterface>(op))
