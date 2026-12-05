@@ -435,6 +435,11 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   } else {
     fixed = FixedSync::fromStages(getLocalBarrierStages(op, hasScratch),
                                   fullBarrier);
+    // Multi-warp queries finish with a partition-scoped completion reduction,
+    // even though their result transport does not use shared scratch.
+    if (isa<ttng::BarrierTestWaitReportOp>(op) &&
+        triton::gpu::lookupNumWarps(op) > 1)
+      fixed.after = fullBarrier;
   }
   if (mode == Mode::SynchronizationOnly)
     return {};

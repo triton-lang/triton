@@ -61,9 +61,11 @@ void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
                  dyn_cast<nvidia_gpu::AsyncCopyMbarrierArriveOp>(op)) {
     facts.event = Event::CopyArrival;
     facts.completionBarrier = getFootprint(arrive.getBarrier());
-  } else if (auto wait = dyn_cast<nvidia_gpu::WaitBarrierOp>(op)) {
+  } else if (isa<nvidia_gpu::WaitBarrierOp,
+                 nvidia_gpu::BarrierTestWaitReportOp>(op)) {
     facts.event = Event::WaitBarrier;
-    facts.completionBarrier = getFootprint(wait.getBarrier());
+    facts.completionBarrier =
+        getFootprint(cast<gpu::MBarrierOpInterface>(op).getBarrier());
   }
   for (const MemoryAccess &access : getMemoryAccesses(op)) {
     if (!access.isShared() || access.isShared(gpu::SharedKind::Barrier))
