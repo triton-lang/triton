@@ -144,3 +144,27 @@ We may want to consider adding more memory primitives:
 3. Atomic reduce operations e.g. `tl.reduce_add(ptr, 1, sem=”release”, scope=”sys”)`
 
 These would allow more efficient communication patterns by minimizing the synchronization effects of operations. For example, fence \+ relaxed atomic store allows more memory ops to be placed in-between without causing over-synchronization.
+
+# **5\. AMD support**
+
+GSan also runs on AMD gfx950 (wave64) and gfx1250 (wave32) with a single GPU and HIP runtime 7.16 or newer.
+Enable it the same way as on NVIDIA: set `triton.knobs.compilation.instrumentation_mode = "gsan"` and allocate tensors from `create_mem_pool()`.
+It checks global loads, stores, and atomics, AMD buffer loads, stores, and atomics, direct global/LDS copies, and on gfx1250 TDM copies (rectangular, gather, scatter, and fused loads).
+As on NVIDIA, asynchronous copies are checked when issued.
+Kernels using operations GSan cannot check fail to compile.
+
+Differences from NVIDIA:
+
+* Workgroups can be preempted and resumed on another CU, so CU ids cannot identify participants.
+  Each block instead acquires a slot from a fixed table at kernel entry (`num_slots` or `TRITON_GSAN_NUM_SLOTS`).
+  A block that reuses a slot inherits its predecessor's epoch, so a race between two blocks that never run concurrently can be missed.
+* Cluster arrive/wait only synchronize execution; they do not order memory between CTAs.
+  Loads replicated across CTAs are checked in every reading CTA.
+* Instrumented kernels reserve the maximum LDS, which limits occupancy.
+
+Limitations:
+
+* Event waits and host synchronization between streams are not tracked; same-stream order and the explicit graph interface (`triton.experimental.gsan.graph.GraphPlan`) are. Implicit graph capture is not supported.
+* A buffer descriptor must be created by `make_buffer_descriptor` in the function that uses it.
+* When a descriptor's `num_records` cuts a multi-dword buffer access, GSan counts every in-bounds dword, although the hardware may drop some of them.
+* On gfx950, an active buffer atomic element wider than 4 bytes must be entirely in bounds.
