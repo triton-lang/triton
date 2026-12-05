@@ -1,5 +1,6 @@
 #include "triton/Analysis/Membar/Solver.h"
 #include "triton/Analysis/Membar/AsyncFenceModel.h"
+#include "llvm/ADT/IntEqClasses.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SparseSet.h"
 #include <limits>
@@ -270,34 +271,27 @@ Score chargeRow(ArrayRef<unsigned> row, MutableArrayRef<Score> slack) {
   return charge;
 }
 
-// One binary variable per site. Every uncovered path gives a valid covering
-// inequality: at least one site on the witness must be selected. For an ordered
-// handoff this splits the path at its last rendezvous: any feasible placement
-// has a wait up to that point or a rendezvous after it, even if it moves both.
-// Keep these inequalities across branches and separate only when all are met.
-template <typename Facts>
-void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
-                              SmallVectorImpl<SiteList> &rows,
-                              ArrayRef<Score> costs) const {
-  Score upper = score(best);
-  if (upper == Score{best.lowerBound, 0})
-    return;
-  // Charge paths requiring a wait or a barrier before paths that accept
-  // either. Otherwise a mixed row can consume credit from both for one charge.
-  std::stable_partition(rows.begin(), rows.end(), [&](const SiteList &row) {
-    unsigned common = ~0u;
+// Minimize the cost of covering these rows. The greedy cut restricted to
+// their sites is a feasible upper bound and wins ties.
+void solveGroup(ArrayRef<ArrayRef<unsigned>> rows, ArrayRef<Score> costs,
+                const llvm::BitVector &greedy, llvm::BitVector &placement) {
+  llvm::BitVector best(costs.size());
+  for (auto row : rows)
     for (unsigned id : row)
-      common &= coverage(actions[id % actions.size()]);
-    return common != 0;
-  });
+      best.set(id);
+  placement.reset(best);
+  best &= greedy;
+  Score upper{};
+  for (unsigned id : best.set_bits())
+    addScore(upper, costs[id]);
   SmallVector<Score> slack;
   llvm::BitVector selected(costs.size()), excluded(costs.size());
   llvm::BitVector uncoveredSites(costs.size());
-  auto covered = [&](const SiteList &row) {
+  auto covered = [&](ArrayRef<unsigned> row) {
     return llvm::any_of(row, [&](unsigned id) { return selected.test(id); });
   };
 
-  auto visit = [&](auto &&self, Score paid, ArrayRef<Demand> pending) -> void {
+  auto visit = [&](auto &&self, Score paid) -> void {
     if (paid >= upper)
       return;
 
@@ -341,17 +335,9 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
     }
 
     if (branch.empty()) {
-      auto cut = search(selected, pending);
-      if (!cut) {
-        upper = paid;
-        best.sites = selected;
-        best.cost = paid.first;
-        return;
-      }
-      for (unsigned id : *cut)
-        if (!excluded.test(id) && canImprove(id))
-          branch.push_back(id);
-      rows.push_back(std::move(*cut));
+      upper = paid;
+      best = selected;
+      return;
     }
 
     // Partition the remaining placements by their first selected site in
@@ -362,10 +348,9 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
       selected.set(id);
       Score child = paid;
       addScore(child, costs[id]);
-      self(self, child, pending);
-      // The rows, including those discovered by this child, now rule out a
-      // better score with id. Skip siblings we could replace with id without
-      // increasing the score or uncovering any of these rows.
+      self(self, child);
+      // Skip siblings we could replace with id without increasing the score
+      // or uncovering a row in this group.
       if (i + 1 < branch.size()) {
         uncoveredSites.reset();
         for (const auto &row : rows)
@@ -382,7 +367,69 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
     for (unsigned id : branch)
       excluded.reset(id);
   };
-  visit(visit, {}, required);
+  visit(visit, {});
+  placement |= best;
+}
+
+// One binary variable per site. Every uncovered path gives a valid covering
+// inequality: at least one site on the witness must be selected. For an ordered
+// handoff this splits the path at its last rendezvous: any feasible placement
+// has a wait up to that point or a rendezvous after it, even if it moves both.
+// Keep these inequalities across branches and separate only when all are met.
+template <typename Facts>
+void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
+                              SmallVectorImpl<SiteList> &rows,
+                              ArrayRef<Score> costs) const {
+  Score upper = score(best);
+  if (upper == Score{best.lowerBound, 0})
+    return;
+  // Charge paths requiring a wait or a barrier before paths that accept
+  // either. Otherwise a mixed row can consume credit from both for one charge.
+  std::stable_partition(rows.begin(), rows.end(), [&](const SiteList &row) {
+    unsigned common = ~0u;
+    for (unsigned id : row)
+      common &= coverage(actions[id % actions.size()]);
+    return common != 0;
+  });
+
+  // Rows that share no sites can be solved independently. Their minima
+  // sum to a lower bound until the combined cut covers every CFG path.
+  llvm::IntEqClasses groups(costs.size());
+  auto join = [&](ArrayRef<unsigned> row) {
+    for (unsigned id : row.drop_front())
+      groups.join(row.front(), id);
+    return groups.findLeader(row.front());
+  };
+  for (const auto &row : rows)
+    join(row);
+
+  llvm::BitVector placement(costs.size());
+  unsigned changed = unseen;
+  for (;;) {
+    DenseMap<unsigned, SmallVector<ArrayRef<unsigned>, 4>> paths;
+    for (const auto &row : rows) {
+      unsigned group = groups.findLeader(row.front());
+      if (changed == unseen || group == changed)
+        paths[group].push_back(row);
+    }
+    for (const auto &[group, pathsInGroup] : paths)
+      solveGroup(pathsInGroup, costs, best.sites, placement);
+
+    if (placement == best.sites)
+      break;
+    auto pending = required;
+    auto cut = search(placement, pending);
+    if (!cut) {
+      best.sites = std::move(placement);
+      best.cost = 0;
+      for (unsigned id : best.sites.set_bits())
+        best.cost += costs[id].first;
+      break;
+    }
+    // A new path may join groups. Only their union needs to be solved again.
+    changed = join(*cut);
+    rows.push_back(std::move(*cut));
+  }
   best.lowerBound = best.cost;
 }
 

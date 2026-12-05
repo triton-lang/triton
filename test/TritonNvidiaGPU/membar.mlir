@@ -275,35 +275,37 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !values = tensor<128xi32, #store>
 !buffer = !ttg.memdesc<128xi32, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  // The updates need only warp barriers. Placing the CTA barrier on the
-  // other arm should not require trying both scopes at every update.
+  // Each loop needs four warp barriers for scratch and a CTA barrier on
+  // the other arm. The explicit barrier separates consecutive loops.
   // PREP-LABEL: @independent_warp_barriers
-  // PREP-COUNT-34: ttg.barrier warp local
+  // PREP-COUNT-64: ttg.barrier warp local
   // PREP: ttg.barrier local
   // PREP-NEXT: {{.*}}ttg.local_load
   // PREP-NOT: ttg.barrier
-  // PREP: tt.return
+  // PREP: ttg.barrier local
+  // PREP-NEXT: tt.return
   tt.func @independent_warp_barriers(%x: !values, %out: tensor<128x!tt.ptr<i32>, #store>, %other: tensor<128x!tt.ptr<i32>, #load>, %n: i32, %update: i1) {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
     %c16 = arith.constant 16 : i32
-    %scratch = ttg.local_alloc : () -> !buffer
-    %input = ttg.local_alloc %x : (!values) -> !buffer
-    scf.for %i = %c0 to %n step %c1 : i32 {
-      ttg.local_store %x, %scratch : !values -> !buffer
-      scf.if %update {
-        scf.for %j = %c0 to %c16 step %c1 : i32 {
+    scf.for %i = %c0 to %c16 step %c1 : i32 {
+      %scratch = ttg.local_alloc : () -> !buffer
+      %input = ttg.local_alloc %x : (!values) -> !buffer
+      scf.for %j = %c0 to %n step %c1 : i32 {
+        ttg.local_store %x, %scratch : !values -> !buffer
+        scf.if %update {
           %v = ttg.local_load %scratch : !buffer -> !values
           %sum = arith.addi %v, %x : !values
           ttg.local_store %sum, %scratch : !values -> !buffer
-        } {tt.loop_unroll_factor = 16 : i32}
-      } else {
-        %y = ttg.local_load %input : !buffer -> tensor<128xi32, #load>
-        tt.store %other, %y : tensor<128x!tt.ptr<i32>, #load>
+        } else {
+          %y = ttg.local_load %input : !buffer -> tensor<128xi32, #load>
+          tt.store %other, %y : tensor<128x!tt.ptr<i32>, #load>
+        }
+        %result = ttg.local_load %scratch : !buffer -> !values
+        tt.store %out, %result : tensor<128x!tt.ptr<i32>, #store>
       }
-      %result = ttg.local_load %scratch : !buffer -> !values
-      tt.store %out, %result : tensor<128x!tt.ptr<i32>, #store>
-    }
+      ttg.barrier local
+    } {tt.loop_unroll_factor = 16 : i32}
     tt.return
   }
 
