@@ -63,17 +63,15 @@ bool SMemAccess::sameWarp(const SMemAccess &sink) const {
   return true;
 }
 
-const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op,
-                                               const MemoryAccess &access) {
+const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op) {
   auto transfer = gpu::LocalLoadStore::create(op);
   if (!transfer)
     return nullptr;
   auto [it, inserted] = warpLayouts.try_emplace(*transfer);
   if (!inserted)
     return it->second.get();
-  if (mayCrossCTA(op, access))
-    return nullptr;
-  // Matrix instructions only permute within a warp.
+  // Within each issuing CTA, routing to peer storage preserves the warp
+  // that owns the element. Matrix instructions only permute within a warp.
   auto owners = getWarpOwners(gpu::toLinearLayout(transfer->regTy));
   if (owners)
     it->second =
@@ -482,7 +480,7 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
       if (access.isMBarrier && !isRegionLocal(effect.value))
         data.threads.joins |= ThreadEffects::PeerInit;
     } else {
-      access.warpLayout = getWarpLayout(op, effect);
+      access.warpLayout = getWarpLayout(op);
     }
     data.accesses.push_back(access);
   }
