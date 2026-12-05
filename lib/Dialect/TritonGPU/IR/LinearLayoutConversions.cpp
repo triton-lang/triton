@@ -122,8 +122,8 @@ AMDRotatingSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   assert(shape.size() >= 2);
   int colDim = shared.getOrder()[0];
   int rowDim = shared.getOrder()[1];
-  int numCols = shape[colDim];
-  int numRows = shape[rowDim];
+  int numCols = shapePerCTA[colDim];
+  int numRows = shapePerCTA[rowDim];
   StringAttr colDimName = outDimNames[colDim];
   StringAttr rowDimName = outDimNames[rowDim];
 
@@ -148,7 +148,7 @@ AMDRotatingSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   for (int i = 2; i < rank; i++) {
     int dim = shared.getOrder()[i];
     ctaLayout *=
-        LinearLayout::identity1D(shape[dim], S("offset"), outDimNames[dim]);
+        LinearLayout::identity1D(shapePerCTA[dim], S("offset"), outDimNames[dim]);
   }
 
   return combineCtaCgaWithShape(ctaLayout, shared.getCGALayout(), shape);
