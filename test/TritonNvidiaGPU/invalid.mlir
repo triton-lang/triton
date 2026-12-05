@@ -2669,3 +2669,85 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [3, 0]], block = [[1, 0]]}, alignment = 16>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!tile = !ttg.memdesc<2x32xi32, #shared, #ttg.shared_memory, mutable, 4x32>
+!bar = !ttg.memdesc<2xi64, #bar, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
+  tt.func @bulk_load_remote_origin(%src: !tt.ptr<i32>, %dst: !tile, %bar: !bar, %pred: i1) {
+    // expected-error @below {{destination subview may have an origin in another CTA}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 256, %bar, %pred : !tt.ptr<i32>, !tile, !bar
+    tt.return
+  }
+  tt.func @bulk_store_remote_origin(%dst: !tt.ptr<i32>, %src: !tile, %pred: i1) {
+    // expected-error @below {{source subview may have an origin in another CTA}}
+    ttng.async_bulk_copy_local_to_global %dst, %src, 256, %pred : !tt.ptr<i32>, !tile
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [0, 4], [0, 8], [0, 16], [384, 0]], block = [[128, 0]]}, alignment = 16>
+#scales = #ttng.tensor_memory_scales_encoding<CGALayout = [[1, 0]]>
+!src = !ttg.memdesc<256x32xi8, #shared, #ttg.shared_memory, mutable, 512x32>
+!dst = !ttg.memdesc<256x32xi8, #scales, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @tmem_copy_remote_origin(%src: !src, %dst: !dst) {
+    // expected-error @below {{source subview may have an origin in another CTA}}
+    ttng.tmem_copy %src, %dst : !src, !dst
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16, CGALayout = [[0, 1]]}>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 16, CGALayout = [[0, 0]]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16], CGALayout = [[0, 0]]}>
+!a = !ttg.memdesc<128x32xf16, #a, #ttg.shared_memory, mutable, 128x64>
+!b = !ttg.memdesc<32x64xf16, #b, #ttg.shared_memory>
+!d = tensor<128x64xf32, #mma>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+  tt.func @wgmma_remote_origin(%a: !a, %b: !b, %acc: !d) {
+    // expected-error @below {{A subview may have an origin in another CTA}}
+    %out = ttng.warp_group_dot %a, %b, %acc {inputPrecision = 0 : i32} : !a * !b -> !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [1, 0], [2, 8], [4, 16], [8, 0], [16, 0], [32, 0], [64, 0], [384, 0]], block = [[128, 0]]}, alignment = 128>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 16, CGALayout = [[0, 0]]}>
+#d = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1, CGALayout = [[1, 0]]>
+!a = !ttg.memdesc<256x32xf16, #a, #ttg.shared_memory, mutable, 512x32>
+!b = !ttg.memdesc<32x64xf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<256x64xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @tcgen5_mma_remote_origin(%a: !a, %b: !b, %acc: !d, %pred: i1) {
+    // expected-error @below {{A subview may have an origin in another CTA}}
+    ttng.tc_gen5_mma %a, %b, %acc, %pred, %pred : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 8, CGALayout = [[1, 0]]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1, CGALayout = [[0, 0]]>
+#scales = #ttng.tensor_memory_scales_encoding<CGALayout = [[0, 0]]>
+!a = !ttg.memdesc<128x256xf8E5M2, #tmem, #ttng.tensor_memory>
+!b = !ttg.memdesc<256x128xf8E5M2, #shared, #ttg.shared_memory, 512x128>
+!d = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!scale = !ttg.memdesc<128x8xi8, #scales, #ttng.tensor_memory>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @tcgen5_mma_scaled_remote_origin(%a: !a, %b: !b, %acc: !d, %sa: !scale, %sb: !scale, %pred: i1) {
+    // expected-error @below {{B subview may have an origin in another CTA}}
+    ttng.tc_gen5_mma_scaled %a, %b, %acc, %sa, %sb, %pred, %pred lhs = e5m2 rhs = e5m2 : !a, !b, !d, !scale, !scale
+    tt.return
+  }
+}

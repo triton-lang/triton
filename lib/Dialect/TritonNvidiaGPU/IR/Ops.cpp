@@ -305,6 +305,9 @@ LogicalResult WarpGroupDotOp::verify() {
   if (!isa<NVMMASharedEncodingAttr, SharedLinearEncodingAttr>(
           getB().getType().getEncoding()))
     return emitOpError("WGMMA B operand must have NVMMA shared layout");
+  if (failed(verifyLocalSharedSubview(*this, getA().getType(), "A")) ||
+      failed(verifyLocalSharedSubview(*this, getB().getType(), "B")))
+    return failure();
 
   auto numWarps = gpu::lookupNumWarps(getOperation());
   if (numWarps % 4)
@@ -787,9 +790,7 @@ static LogicalResult verifyAsyncTMAStoreOp(Operation *op,
     return op->emitOpError("does not support fp4_padded operands");
   if (failed(verifyTMAEncoding(op, desc.getType(), srcType)))
     return failure();
-  if (getSharedSubviewMasks(srcType).block)
-    return op->emitOpError("source subview may have an origin in another CTA");
-  return success();
+  return verifyLocalSharedSubview(op, srcType, "source");
 }
 
 static LogicalResult verifyAsyncTMAGatherScatterOp(Operation *op,
@@ -1001,6 +1002,8 @@ static LogicalResult verifyBulkCopy(Operation *op, gpu::MemDescType sharedTy,
   auto block = StringAttr::get(op->getContext(), "block");
   if (!llvm::all_of(linear.getBases().lookup(block), withinView))
     return emitOpError(role + " view must not slice across CTAs");
+  if (failed(verifyLocalSharedSubview(op, sharedTy, role)))
+    return failure();
   auto layout = getBulkCopyLayout(sharedTy);
   unsigned elements = layout.bytesPerCTA / elementBytes;
   auto offset = StringAttr::get(op->getContext(), "offset");
@@ -2073,6 +2076,8 @@ LogicalResult TMEMCopyOp::verify() {
     return emitOpError("The source must be a shared memory buffer");
 
   auto srcTy = cast<triton::gpu::MemDescType>(getSrc().getType());
+  if (failed(verifyLocalSharedSubview(*this, srcTy, "source")))
+    return failure();
   auto dstTy = cast<triton::gpu::MemDescType>(getDst().getType());
   if (srcTy.getShape() != dstTy.getShape())
     return emitOpError("source shape ")

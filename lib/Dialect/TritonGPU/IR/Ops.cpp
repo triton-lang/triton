@@ -925,6 +925,16 @@ LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
   return success();
 }
 
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role) {
+  auto memDesc = dyn_cast<MemDescType>(type);
+  if (memDesc && isa<SharedMemorySpaceAttr>(memDesc.getMemorySpace()) &&
+      lookupNumCTAs(op) > 1 && getSharedSubviewMasks(memDesc).block)
+    return op->emitOpError()
+           << role << " subview may have an origin in another CTA";
+  return success();
+}
+
 LogicalResult verifyAllocOp(Operation *op, Value src, MemDescType dstTy) {
   if (dstTy.getShape() != dstTy.getAllocShape())
     return op->emitOpError("result shape and its alloc shape must match");
@@ -1179,6 +1189,8 @@ LogicalResult AsyncCopyGlobalToLocalOp::verify() {
   if (srcTy.getShape() != dstTy.getShape())
     return emitOpError("source and destination shapes must match");
   if (failed(verifySharedMemoryRank(*this, srcTy, dstTy, "source")))
+    return failure();
+  if (failed(verifyLocalSharedSubview(*this, dstTy, "destination")))
     return failure();
   // Gluon may still be inferring the source layout.
   if (lookupNumCTAs(*this) > 1 &&
