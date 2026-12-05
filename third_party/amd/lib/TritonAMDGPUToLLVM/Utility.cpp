@@ -901,20 +901,6 @@ canCoalesceWriteIntoSharedMemory(MLIRContext *ctx,
   return divideLeft(srcToSharedLayout, coalescedLayout).has_value();
 }
 
-// On architectures supporting scattering into LDS we are only constraint by the
-// minimal vector size. On architectures not support scattering, e.g. gfx9,
-// direct to LDS loads do not support per lane shared offsets. We need to ensure
-// that each warp writes coalesced into shared memory. This means we cannot
-// exceed the supported load width because splitting them would cause strided
-// (non coalesced) writes. Additionally:
-// 1. For *non* swizzled shared encodings we check if they result in coalesced
-//    writes and can then lower them directly to the intrinsics.
-// 2. For swizzled shared encodings we need to transfer the swizzling to the
-//    source pointers. For now this is done by swizzling the pointers
-//    between the lane of a warp via permute. This only works if the swizzle
-//    pattern does not exchange elements between warps which holds for all
-//    our swizzle patterns. There is still a check performed to not silently
-//    produce wrong results if we invalidate the condition in the future
 std::optional<DsReadTrTiling>
 getDsReadTrTiling(const LinearLayout &cvt,
                   const triton::AMD::TargetInfo::LDSTransLoadParams &params,
@@ -979,7 +965,7 @@ getDsReadTrIssueLayout(const triton::AMD::TargetInfo &targetInfo,
                        const LinearLayout &cvt, unsigned bitWidth,
                        std::optional<int> paddedMinInterval) {
   // Mirrors the checks TransLocalLoadOpConversion makes for a local_load.
-  if (bitWidth != 16 && bitWidth != 8)
+  if (targetInfo.getBaseArch() != "gfx950" || (bitWidth != 16 && bitWidth != 8))
     return std::nullopt;
   auto *ctx = cvt.getInDimNames().begin()->getContext();
   auto S = [ctx](StringRef v) { return StringAttr::get(ctx, v); };
@@ -1012,6 +998,20 @@ getDsReadTrIssueLayout(const triton::AMD::TargetInfo &targetInfo,
   return std::nullopt;
 }
 
+// On architectures supporting scattering into LDS we are only constraint by the
+// minimal vector size. On architectures not support scattering, e.g. gfx9,
+// direct to LDS loads do not support per lane shared offsets. We need to ensure
+// that each warp writes coalesced into shared memory. This means we cannot
+// exceed the supported load width because splitting them would cause strided
+// (non coalesced) writes. Additionally:
+// 1. For *non* swizzled shared encodings we check if they result in coalesced
+//    writes and can then lower them directly to the intrinsics.
+// 2. For swizzled shared encodings we need to transfer the swizzling to the
+//    source pointers. For now this is done by swizzling the pointers
+//    between the lane of a warp via permute. This only works if the swizzle
+//    pattern does not exchange elements between warps which holds for all
+//    our swizzle patterns. There is still a check performed to not silently
+//    produce wrong results if we invalidate the condition in the future
 bool canLoadDirectToLDS(const triton::AMD::TargetInfo &targetInfo,
                         RankedTensorType srcTy, Attribute dstEnc,
                         ArrayRef<int64_t> dstAllocShape, unsigned &vectorSize,

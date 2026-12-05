@@ -141,13 +141,13 @@ getDsReadTrTiling(const LinearLayout &cvt,
                   const triton::AMD::TargetInfo::LDSTransLoadParams &params,
                   unsigned warpSize);
 
-// If a local_load of |bitWidth|-bit elements whose register-to-shared layout
-// is |cvt| (padding ignored) lowers to ds_read_tr*, returns the layout as the
-// issuing lanes see it: register bases move within the contiguous chunk one
-// lane reads, lane bases move between the addresses the lanes provide, and
-// warp bases move between warps. Returns std::nullopt otherwise.
-// |paddedMinInterval| is the minimum padding interval of a padded shared
-// layout.
+// On gfx950, if a local_load of |bitWidth|-bit elements whose
+// register-to-shared layout is |cvt| (padding ignored) lowers to ds_read_tr*,
+// returns the layout as the issuing lanes see it: register bases move within
+// the contiguous chunk one lane reads, lane bases move between the addresses
+// the lanes provide, and warp bases move between warps. Returns std::nullopt
+// otherwise. |paddedMinInterval| is the minimum padding interval of a padded
+// shared layout.
 std::optional<LinearLayout>
 getDsReadTrIssueLayout(const triton::AMD::TargetInfo &targetInfo,
                        const LinearLayout &cvt, unsigned bitWidth,
