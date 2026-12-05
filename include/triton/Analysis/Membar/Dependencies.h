@@ -24,42 +24,37 @@ struct MembarDemands {
   SmallVector<Demand> optional;
 };
 
-using EdgeTransfer = llvm::function_ref<unsigned(Edge, unsigned)>;
-using SyncTransfer = llvm::function_ref<unsigned(unsigned, unsigned)>;
-
 // Start after the producer and visit each (point, state) once before internal
 // sync. The visitor returns the next state or std::nullopt to stop the path.
-// A sync transfer returns zero when it covers the producer. Completion walks
-// omit the transfer so zero can represent an uncommitted copy.
-template <typename Facts, typename Visit>
+// onEdge sees the fixed synchronization between visits.
+template <typename State, typename Facts, typename Visit>
 void walkEdges(const MembarCFG<Facts> &cfg, const Node<Facts> &producer,
-               unsigned state, Visit visit, SyncTransfer apply = {},
-               EdgeTransfer onEdge = {}) {
-  llvm::SmallSetVector<std::pair<unsigned, unsigned>, 16> arrivals;
-  auto enqueue = [&](ArrayRef<Edge> edges, unsigned state, bool worker) {
+               State state, Visit visit, unsigned stopMask = 0,
+               llvm::function_ref<void(Edge, unsigned, State &)> onEdge = {}) {
+  stopMask = cfg.requiredMask(stopMask);
+  llvm::SmallSetVector<std::pair<unsigned, State>, 16> arrivals;
+  auto enqueue = [&](ArrayRef<Edge> edges, State state, bool worker,
+                     unsigned fixed) {
     for (Edge edge : edges) {
       bool nextWorker = worker;
-      if (!edge.follow(nextWorker))
+      unsigned sync = fixed | cfg.nodes[edge.to].fixed.before;
+      if ((sync & stopMask) || !edge.follow(nextWorker))
         continue;
-      unsigned live =
-          apply ? apply(state, cfg.nodes[edge.to].fixed.before) : state;
-      if (!apply || live)
-        arrivals.insert(
-            {2 * edge.to + nextWorker, onEdge ? onEdge(edge, live) : live});
+      State next = state;
+      if (onEdge)
+        onEdge(edge, sync, next);
+      arrivals.insert({2 * edge.to + nextWorker, next});
     }
   };
-  enqueue(producer.next, apply ? apply(state, producer.fixed.after) : state,
-          producer.inWorker);
+  enqueue(producer.next, state, producer.inWorker, producer.fixed.after);
   for (unsigned i = 0; i != arrivals.size(); ++i) {
     auto [arrival, incoming] = arrivals[i];
     unsigned point = arrival / 2;
     const auto &node = cfg.nodes[point];
     bool canExitWorker = arrival & 1;
     if (auto next = visit(point, incoming, canExitWorker))
-      enqueue(node.next,
-              apply ? apply(apply(*next, node.fixed.inside), node.fixed.after)
-                    : *next,
-              canExitWorker);
+      enqueue(node.next, *next, canExitWorker,
+              node.fixed.inside | node.fixed.after);
   }
 }
 
@@ -67,8 +62,9 @@ void coalesceDemands(SmallVectorImpl<Demand> &demands);
 
 MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
                               Allocation &allocation,
-                              const MembarFilterFn &sharedFilter,
-                              TMemModel *tmem);
+                              const MembarFilterFn &sharedFilter);
+
+SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg);
 
 } // namespace mlir::triton::membar
 

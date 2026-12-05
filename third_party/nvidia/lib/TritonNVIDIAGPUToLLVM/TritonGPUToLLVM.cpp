@@ -73,16 +73,16 @@ public:
                triton::gpu::WarpSpecializePartitionsOp,
                triton::gpu::WarpReturnOp>();
     // Preserve scope ancestry until memory lowering has finished.
-    addLegalOp<triton::gpu::ThreadScopeOp, triton::gpu::ThreadYieldOp>();
+    addLegalOp<triton::gpu::WarpScopeOp, triton::gpu::WarpScopeYieldOp>();
   }
 };
 
 // Memory lowering no longer needs scope ownership. Inline the CFG directly,
 // forwarding yields through continuation block arguments.
-void inlineThreadScopes(ModuleOp mod) {
-  llvm::SmallVector<triton::gpu::ThreadScopeOp> scopes;
+void inlineWarpScopes(ModuleOp mod) {
+  llvm::SmallVector<triton::gpu::WarpScopeOp> scopes;
   mod.walk<WalkOrder::PostOrder>(
-      [&](triton::gpu::ThreadScopeOp scope) { scopes.push_back(scope); });
+      [&](triton::gpu::WarpScopeOp scope) { scopes.push_back(scope); });
 
   // Splitting blocks invalidates the walk's sibling iterators.
   IRRewriter rewriter(mod.getContext());
@@ -94,7 +94,7 @@ void inlineThreadScopes(ModuleOp mod) {
 
     for (Block &block : scope.getBody()) {
       if (auto yield =
-              dyn_cast<triton::gpu::ThreadYieldOp>(block.getTerminator())) {
+              dyn_cast<triton::gpu::WarpScopeYieldOp>(block.getTerminator())) {
         rewriter.setInsertionPoint(yield);
         rewriter.replaceOpWithNewOp<cf::BranchOp>(yield, after,
                                                   yield.getValues());
@@ -146,8 +146,9 @@ struct ConvertTritonGPUToLLVM
 
   ConvertTritonGPUToLLVM(int32_t computeCapability)
       : ConvertTritonGPUToLLVMBase({computeCapability}) {}
-  ConvertTritonGPUToLLVM(int32_t computeCapability, int32_t ptxVersion)
-      : ConvertTritonGPUToLLVMBase({computeCapability, ptxVersion}) {}
+  ConvertTritonGPUToLLVM(int32_t computeCapability, int32_t ptxVersion,
+                         bool conSan)
+      : ConvertTritonGPUToLLVMBase({computeCapability, ptxVersion, conSan}) {}
   void runOnOperation() override;
 
 private:
@@ -197,9 +198,11 @@ void ConvertTritonGPUToLLVM::runOnOperation() {
   // these large struct types. The normal verifier still checks the cleaned IR.
   RewritePatternSet patterns(mod.getContext());
   LLVM::InsertValueOp::getCanonicalizationPatterns(patterns, mod.getContext());
-  (void)applyPatternsGreedily(
-      mod, std::move(patterns),
-      GreedyRewriteConfig().setUseTopDownTraversal(true));
+  GreedyRewriteConfig config;
+  config.setUseTopDownTraversal(true);
+  if (conSan)
+    config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+  (void)applyPatternsGreedily(mod, std::move(patterns), config);
 }
 
 LogicalResult ConvertTritonGPUToLLVM::lowerFunctions(
@@ -294,7 +297,7 @@ LogicalResult ConvertTritonGPUToLLVM::lowerTritonGPUOps(
 LogicalResult
 ConvertTritonGPUToLLVM::lowerControlFlow(ModuleOp mod,
                                          LLVMTypeConverter &typeConverter) {
-  inlineThreadScopes(mod);
+  inlineWarpScopes(mod);
   MLIRContext *context = mod.getContext();
   NvidiaLLVMConversionTarget target(*context);
   target.addIllegalDialect<cf::ControlFlowDialect>();
@@ -331,10 +334,10 @@ createConvertTritonGPUToLLVMPass(int32_t computeCapability) {
   return std::make_unique<ConvertTritonGPUToLLVM>(computeCapability);
 }
 std::unique_ptr<OperationPass<ModuleOp>>
-createConvertTritonGPUToLLVMPass(int32_t computeCapability,
-                                 int32_t ptxVersion) {
-  return std::make_unique<ConvertTritonGPUToLLVM>(computeCapability,
-                                                  ptxVersion);
+createConvertTritonGPUToLLVMPass(int32_t computeCapability, int32_t ptxVersion,
+                                 bool conSan) {
+  return std::make_unique<ConvertTritonGPUToLLVM>(computeCapability, ptxVersion,
+                                                  conSan);
 }
 
 } // namespace mlir::triton

@@ -101,10 +101,9 @@ LogicalResult lowerLdStMatrix(
   if (isa<PaddedSharedEncodingAttr>(memDescType.getEncoding())) {
     return failure();
   }
-  if (SharedMemoryObject::getMaskSpanOffsetsAndBlocks(memDescType).second !=
-      0) {
+  auto masks = getSharedSubviewMasks(memDescType);
+  if (masks.block)
     return failure();
-  }
   auto memLayout = toLinearLayout(memDescType);
   auto cvt = regLayout.invertAndCompose(memLayout);
   auto kBlock = str_attr("block");
@@ -116,11 +115,10 @@ LogicalResult lowerLdStMatrix(
   cvt = maybeSublayout.value();
   auto smemBase = smemObj.getBase();
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
-  auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
   for (bool transpose : {false, true}) {
     auto result = LLVM::NVIDIA::lowerLdStMatrix(
-        loc, cvt, transpose, vals, smemBase, affineOffset, maskSpanAffineOffset,
+        loc, cvt, transpose, vals, smemBase, affineOffset, masks.offset,
         llvmElemTy, rewriter, targetInfo);
     if (succeeded(result)) {
       return result;
