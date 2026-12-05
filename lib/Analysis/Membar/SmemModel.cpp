@@ -132,8 +132,8 @@ uint8_t publicationIssuer(Operation *op) {
 
 } // namespace
 
-// Follow views, selects and branch arguments within this region. For calls,
-// record which results carry each descriptor argument back to the caller.
+// Follow a descriptor through its uses in this region. For calls, record
+// which results carry each descriptor argument back to the caller.
 static bool
 usesStayLocal(Value root,
               DenseMap<Value, SmallVector<unsigned>> &calleeReturns) {
@@ -150,6 +150,10 @@ usesStayLocal(Value root,
       }
       if (user->getParentRegion() != root.getParentRegion())
         return false;
+      if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(user)) {
+        worklist.insert(wait.getResult(use.getOperandNumber()));
+        continue;
+      }
       if (auto branch = dyn_cast<BranchOpInterface>(user)) {
         auto arg = branch.getSuccessorBlockArgument(use.getOperandNumber());
         if (!arg)

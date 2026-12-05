@@ -1530,6 +1530,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // -----
 
 #barrierFromCTA = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[0]]}>
+!acc = tensor<128xf32, #blocked>
 #smem = #ttg.shared_memory
 !counter = !ttg.memdesc<2xi64, #barrierFromCTA, #smem, mutable>
 
@@ -1560,6 +1562,33 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.arrive_barrier %second, 1 {fromCTA = 0 : i32} : !counter
     ttng.wait_barrier %first, %c0 : !counter
     ttng.wait_barrier %second, %c0 : !counter
+    tt.return
+  }
+
+  // Result #1 is used only within its CTA. Both remote counter inits can
+  // share one cluster barrier before the routed arrival through result #2.
+  // CHECK-LABEL: @dot_wait_forwards_descriptors
+  // CHECK: %[[WAIT:[0-9]+]]:3 = ttng.warp_group_dot_wait
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: ttng.arrive_barrier %[[WAIT]]#1,
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: ttng.init_barrier
+  // CHECK: ttng.fence_mbarrier_init_release_cluster
+  // CHECK-NEXT: ttng.cluster_barrier {relaxed = true}
+  // CHECK: ttng.arrive_barrier %[[WAIT]]#2, {{.*}}fromCTA
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: ttng.arrive_barrier {{.*}}fromCTA
+  tt.func @dot_wait_forwards_descriptors(%acc: !acc) {
+    %local = ttg.local_alloc : () -> !counter
+    %first = ttg.local_alloc : () -> !counter
+    %second = ttg.local_alloc : () -> !counter
+    %waited:3 = ttng.warp_group_dot_wait %acc, %local, %first {pendings = 0 : i32} : !acc, !counter, !counter
+    ttng.init_barrier %local, 1 : !counter
+    ttng.init_barrier %first, 1 : !counter
+    ttng.arrive_barrier %waited#1, 1 : !counter
+    ttng.init_barrier %second, 1 : !counter
+    ttng.arrive_barrier %waited#2, 1 {fromCTA = 0 : i32} : !counter
+    ttng.arrive_barrier %second, 1 {fromCTA = 0 : i32} : !counter
     tt.return
   }
 
