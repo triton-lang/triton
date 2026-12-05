@@ -24,18 +24,12 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
   using namespace nvidia_gpu;
   // Init, inval and wait execute on the CTA that owns the mbarrier.
   if (gpu::lookupNumCTAs(op) == 1 ||
-      isa<InitBarrierOp, InvalBarrierOp, WaitBarrierOp, CLCLoadResultOp,
-          gpu::AsyncCopyGlobalToLocalOp>(op))
+      isa<InitBarrierOp, InvalBarrierOp, WaitBarrierOp>(op))
     return false;
   if (access.isShared(gpu::SharedKind::Barrier))
     return hasCrossCTAMBarrierUse(cast<gpu::MBarrierOpInterface>(op)) ||
            hasCGABroadcast(cast<gpu::MemDescType>(access.value.getType()));
-  if (access.isShared(gpu::SharedKind::Async))
-    return hasCrossCTAAsyncSharedAccess(op);
-  if (auto store = dyn_cast<AsyncSharedStoreOp>(op))
-    return isCrossCTALoadStore(store.getDst().getType(),
-                               store.getSrc().getType());
-  return hasCrossCTASharedAccess(op).value_or(true);
+  return mayHaveCrossCTAAccess(op);
 }
 
 void SMemData::merge(const SMemData &other) {
@@ -171,10 +165,6 @@ usesStayLocal(Value root,
         calleeReturns.at(root).push_back(use.getOperandNumber());
         continue;
       }
-      // TMEM loads and stores only access the issuing CTA's tensor memory.
-      if (isa<triton::gpu::LocalDeallocOp, ttng::TMEMLoadOp, ttng::TMEMStoreOp>(
-              user))
-        continue;
       // Wait dependencies only keep allocations live.
       if (auto wait = dyn_cast<ttng::WaitBarrierOp>(user);
           wait && wait.getAlloc() != value)
@@ -187,7 +177,7 @@ usesStayLocal(Value root,
           return false;
         continue;
       }
-      if (ttng::hasCrossCTASharedAccess(user).value_or(true))
+      if (ttng::mayHaveCrossCTAAccess(user))
         return false;
     }
   }
@@ -195,7 +185,7 @@ usesStayLocal(Value root,
 }
 
 bool hasRegionLocalUses(Value root) {
-  if (ttng::hasCrossCTASharedAccess(root.getDefiningOp()).value_or(false))
+  if (ttng::mayHaveCrossCTAAccess(root.getDefiningOp()))
     return false;
   DenseMap<Value, SmallVector<unsigned>> calleeReturns;
   return usesStayLocal(root, calleeReturns);
