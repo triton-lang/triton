@@ -2742,6 +2742,22 @@ def test_bank_conflicts(reg_layout, shared_layout, shape, bitwidth, ref_conflict
      ttgl.PaddedSharedLayout.with_identity_for([[64, 4]], [256, 64], [1, 0]), [256, 64], 16, 1),
     (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2]), k_width=4),
      ttgl.PaddedSharedLayout.with_identity_for([[64, 8]], [256, 64], [1, 0]), [256, 64], 16, 0),
+    # MN-contiguous layouts that lower to ds_read_b64_tr_b8 / ds_read_b64_tr_b16:
+    (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [16, 16, 64], True, [4, 1]), k_width=16),
+     ttgl.SwizzledSharedLayout(16, 2, 8, order=[0, 1]), [128, 128], 8, 1),
+    (ttgl.DotOperandLayout(1, ttgl.amd.AMDMFMALayout(4, [32, 32, 16], True, [2, 2]), k_width=8),
+     ttgl.SwizzledSharedLayout(8, 2, 8, order=[1, 0]), [128, 128], 8, 3),
+    (ttgl.DotOperandLayout(1, ttgl.amd.AMDMFMALayout(4, [32, 32, 16], True, [2, 2]), k_width=8),
+     ttgl.SwizzledSharedLayout(8, 1, 16, order=[1, 0]), [64, 128], 16, 3),
+    (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [32, 32, 8], True, [2, 2]), k_width=4),
+     ttgl.SwizzledSharedLayout(4, 1, 16, order=[0, 1]), [128, 64], 16, 3),
+    (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2]), k_width=8),
+     ttgl.PaddedSharedLayout([[512, 16]], [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [0, 16], [0, 32],
+                                           [0, 1], [0, 2], [0, 8], [0, 4]], [], [128, 64]), [128, 64], 16, 0),
+    (ttgl.DotOperandLayout(1, ttgl.amd.AMDMFMALayout(4, [16, 16, 64], True, [2, 2]), k_width=16),
+     ttgl.PaddedSharedLayout(
+         [[1024, 16]], [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [8, 0], [32, 0], [64, 0], [1, 0],
+                        [2, 0], [4, 0], [16, 0]], [], [128, 128]), [128, 128], 8, 0),
 ])
 def test_bank_conflicts_amd(reg_layout, shared_layout, shape, bitwidth, ref_conflicts):
     dtype = {8: ttgl.int8, 16: ttgl.float16, 32: ttgl.float32}[bitwidth]

@@ -16,6 +16,7 @@
 #include "mlir/IR/Types.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
+#include "third_party/amd/lib/TritonAMDGPUToLLVM/Utility.h"
 #include "third_party/amd/lib/TritonAMDGPUTransforms/Utility.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
@@ -922,6 +923,25 @@ void init_gluon_ir(py::module_ &m) {
                  padded ? std::optional<int>(padded.getMinInterval())
                         : std::nullopt;
              auto cvt = regLayout.invertAndCompose(smemLayout);
+             // A local_load that lowers to ds_read_tr* reads one contiguous
+             // chunk per issuing lane and spreads it across lanes, so its
+             // conflicts depend on the addresses the lanes issue, not on the
+             // elements each lane receives. The query does not say whether the
+             // access is a load or a store; like the lane tile below, this
+             // assumes a local_load, which is the only op that uses
+             // ds_read_tr*.
+             if (auto issue = LLVM::AMD::getDsReadTrIssueLayout(
+                     targetInfo, cvt, bitwidth, maybeMaxVecElems)) {
+               auto kOffset = StringAttr::get(mod.getContext(), "offset");
+               auto offsetToCoords = smemLayout.sublayout(
+                   {kOffset}, llvm::to_vector(smemLayout.getOutDimNames()));
+               auto issueReg = issue->compose(offsetToCoords);
+               if (padded)
+                 return bankConflictsMemDescPadded(issueReg, padded, bitwidth,
+                                                   numBanks);
+               return ttg::bankConflictsMemDesc(issueReg, smemLayout, bitwidth,
+                                                numBanks);
+             }
              auto [elemsPerVec, perm] = tt::largestVectorisation(
                  mod.getContext(), cvt, bitwidth, maybeMaxVecElems);
              constexpr int maxVecBitwidth = 128;
