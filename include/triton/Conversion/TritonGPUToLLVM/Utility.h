@@ -399,11 +399,7 @@ Value emitRedundantThreadPredicate(
     ConversionPatternRewriter &rewriter, Location loc,
     const TargetInfoBase &targetInfo);
 
-Value emitThreadPredicate(ThreadDomainAttr domain,
-                          ConversionPatternRewriter &rewriter, Location loc,
-                          const TargetInfoBase &targetInfo);
-
-// Inside an owner's branch, only redundant CTAs need a predicate.
+// Inside a warp scope, only redundant lanes and CTAs need a predicate.
 // An empty value means all participating threads can execute the operation.
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
@@ -794,11 +790,6 @@ emitPredicated(RewriterBase &rewriter, Location loc, Value pred,
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
                                   MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo);
-
-void shuffleFromCanonicalLane(Location loc, MutableArrayRef<Value> values,
-                              uint32_t laneMask,
-                              ConversionPatternRewriter &rewriter,
-                              const TargetInfoBase &targetInfo);
 
 Value broadcastScalarResult(Operation *op, Value resultVal,
                             ConversionPatternRewriter &rewriter,

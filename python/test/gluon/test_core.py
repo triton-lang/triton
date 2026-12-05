@@ -11,6 +11,7 @@ from triton import CompilationError
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
+    count_ptx_loop_instructions,
     is_compile_warmup,
     run_in_process,
     is_cuda,
@@ -4132,7 +4133,7 @@ def test_tmem_store_before_scalar_atomic(device, fresh_knobs, sem, peer_offset):
     # Only stores overlapping the worker's columns 0–1 need to complete
     # before publication. The following load is pipelined with the store.
     ptx = compiled.asm["ptx"]
-    atomic = ptx.index(f".{sem}.cta.global.add")
+    atomic = ptx.index(f".global.cta.{sem}.add")
     store = ptx.rindex("tcgen05.st.sync", 0, atomic)
     load = ptx.index("tcgen05.ld.sync", atomic)
     waits = [m.start() for m in re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load)]
@@ -4177,7 +4178,7 @@ def test_tmem_scalar_atomic_peer_handoff(device, fresh_knobs):
     ptx = compiled.asm["ptx"]
     # Complete the store before the peer reads, and the load before the peer overwrites.
     for access, atomic in [("st", "exch"), ("ld", "add")]:
-        release = ptx.index(f".release.cta.global.{atomic}")
+        release = ptx.index(f".global.cta.release.{atomic}")
         issue = ptx.rindex(f"tcgen05.{access}.sync", 0, release)
         wait = ptx.index(f"tcgen05.wait::{access}", issue, release)
         assert re.search(r"\bbar(?:rier)?\.sync\b", ptx[wait:release])
@@ -9309,6 +9310,49 @@ def test_thread_regions_map_elementwise_callees(call_depth, device, fresh_knobs)
     assert compiled.metadata.shared == 0
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="requires warp specialization")
+@pytest.mark.parametrize("worker_warps", [1, 4])
+@pytest.mark.parametrize("use_poll, timeout_ns, target", [
+    pytest.param(False, None, 7, id="while"),
+    pytest.param(True, None, 7, id="atomic-poll"),
+    pytest.param(True, 10_000_000_000, 7, id="matched"),
+    pytest.param(True, 1, 8, id="timed-out"),
+])
+def test_thread_regions_worker_poll(worker_warps, use_poll, timeout_ns, target, device, fresh_knobs):
+    fresh_knobs.compilation.instrumentation_mode = ""
+
+    @gluon.jit
+    def publish(Flag, Data):
+        ttgl.store(Data, 42)
+        ttgl.atomic_store(Flag, 7, sem="release", scope="cta")
+
+    @gluon.jit
+    def consume(Flag, Data, Out, target, USE_POLL: ttgl.constexpr, TIMEOUT: ttgl.constexpr):
+        if USE_POLL:
+            ready = ttgl.atomic_poll(Flag, target, sem="acquire", scope="cta", timeout_ns=TIMEOUT)
+        else:
+            value = 0
+            while value != target:
+                value = ttgl.atomic_load(Flag, sem="acquire", scope="cta")
+            ready = True
+        if ready:
+            ttgl.store(Out, ttgl.load(Data))
+
+    @gluon.jit
+    def kernel(Flag, Data, Out, target, WARPS: ttgl.constexpr, USE_POLL: ttgl.constexpr, TIMEOUT: ttgl.constexpr):
+        ttgl.warp_specialize([(publish, (Flag, Data)), (consume, (Flag, Data, Out, target, USE_POLL, TIMEOUT))],
+                             [WARPS])
+
+    flag, data, out = torch.zeros(3, dtype=torch.int32, device=device).unbind()
+    compiled = kernel[(1, )](flag, data, out, target, worker_warps, use_poll, timeout_ns, num_warps=4)
+    assert out.item() == (42 if target == 7 else 0)
+    # The worker broadcasts the match and, when present, the timeout decision.
+    decisions = 1 + (timeout_ns is not None)
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync") == decisions
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
+
+
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="requires warp specialization and CTA clusters")
 def test_thread_regions_multi_cta_noinline_worker(device, fresh_knobs):
     skip_if_unsupported_cluster_size(2)
@@ -9375,7 +9419,7 @@ def test_thread_regions_multi_cta_loop(num_ctas, tile, replicated, atomic, devic
     compiled = kernel[(1, )](values, out, 3, width, layout, atomic, num_warps=4, num_ctas=num_ctas)
     torch.testing.assert_close(out, torch.full_like(out, 31))
     assert values[0].item() == (10 if atomic else 7)
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"], allow_shuffle=True)
     if tile == 128 and atomic:
         assert compiled.metadata.shared > 0
     if not atomic:

@@ -270,7 +270,7 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
   }
 
   if (auto atomic = dyn_cast<triton::AtomicOpInterface>(op)) {
-    if (op->getParentOfType<triton::gpu::ThreadScopeOp>())
+    if (op->getParentOfType<triton::gpu::WarpScopeOp>())
       return stages;
     // Atomic result broadcast uses a scratch write, rendezvous, and read for
     // every memory semantic, including relaxed.
