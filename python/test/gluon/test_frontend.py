@@ -2802,6 +2802,22 @@ def test_bank_conflicts_amd_load_store(reg_layout, shared_layout, shape, bitwidt
     run_parser(kernel, args=args, target=HIP_TARGET_CDNA4)
 
 
+def test_bank_conflicts_amd_store_matches_load_off_gfx950():
+    # On gfx950 this layout pair gives load 0 and store 1; other targets use the load count for both.
+    dtype, shape = ttgl.float32, [64, 64]
+    args = (ttgl.distributed_type(dtype, shape, ttgl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])),
+            ttgl.shared_memory_descriptor_type(dtype, shape, ttgl.SwizzledSharedLayout(4, 2, 8, order=[1, 0]), shape))
+
+    @gluon.jit
+    def kernel(reg_type: ttgl.constexpr, shared_type: ttgl.constexpr):
+        load_conflicts: ttgl.constexpr = ttgl.bank_conflicts(reg_type, shared_type)
+        store_conflicts: ttgl.constexpr = ttgl.bank_conflicts(reg_type, shared_type, is_load=False)
+        ttgl.static_assert(load_conflicts == 0)
+        ttgl.static_assert(store_conflicts == 0)
+
+    run_parser(kernel, args=args, target=HIP_TARGET_CDNA3)
+
+
 @pytest.mark.parametrize(
     "layout, shape",
     [

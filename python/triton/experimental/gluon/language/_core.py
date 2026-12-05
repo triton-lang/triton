@@ -813,7 +813,8 @@ def bank_conflicts(distr_ty, shared_ty, is_load=True, _semantic=None) -> int:
         is_load (bool): Whether to count the conflicts of reading the tensor from
             shared memory (``local_load``) or of writing it (``local_store``).
             The two can differ because the instructions differ, e.g. on CDNA4 some
-            loads lower to ``ds_read_b64_tr_*``, which no store uses. Defaults to True.
+            loads lower to ``ds_read_b64_tr_*``, which no store uses. Only gfx950
+            distinguishes the two; other targets return the load count. Defaults to True.
 
     Returns:
         int: The number of bank conflicts.
