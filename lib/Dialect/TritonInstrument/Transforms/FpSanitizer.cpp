@@ -1592,6 +1592,13 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
   auto compactLoadTy = RankedTensorType::get(
       compactShape, scaleTileTy.getElementType(), compactLoadLayout);
 
+  // A single K group can be loaded directly in its final operand layout.
+  bool broadcastGroup =
+      groups == 1 &&
+      ttg::lookupNumCTAs(rewriter.getInsertionBlock()->getParentOp()) == 1;
+  if (broadcastGroup)
+    compactLoadTy = compactLoadTy.cloneWithEncoding(targetTy.getEncoding());
+
   Value tilePtr =
       tt::AddPtrOp::create(rewriter, loc, ptr.getType(), ptr, tileIdx);
   Value factor = arith::ConstantOp::create(
@@ -1607,6 +1614,9 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
                                        /*stride1=*/isLhs ? scaleStride : 1);
   compact = getMmaScalePayload(rewriter, loc, compact, scale,
                                targetTy.getElementType());
+
+  if (broadcastGroup)
+    return tt::BroadcastOp::create(rewriter, loc, targetTy, compact);
 
   auto expandedShape = compactShape;
   expandedShape.insert(expandedShape.begin() + expandAxis, 1);
@@ -2013,6 +2023,51 @@ struct BinaryFloatToIntPattern : public OpRewritePattern<OpF> {
     auto resI = OpI::create(rewriter, loc, lhsI, rhsI);
     auto resF = unembedToFloat(rewriter, loc, resI, op.getType());
     rewriter.replaceOp(op, resF);
+    return success();
+  }
+};
+
+// Keep the accumulator in payload space across the entire reduction. Otherwise
+// each combine unembeds its result only for the next combine to embed it again.
+struct PayloadReducePattern : OpRewritePattern<tt::ReduceOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(tt::ReduceOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getNumOperands() != 1 || !isFloatLike(op.getOperand(0).getType()))
+      return failure();
+    Block &body = op.getCombineOp().front();
+    auto unembed = body.getTerminator()
+                       ->getOperand(0)
+                       .getDefiningOp<ExperimentalFPSanUnembedOp>();
+    if (!unembed ||
+        unembed.getVal().getType() !=
+            getIntTypeLike(body.getArgument(0).getType()) ||
+        !llvm::all_of(body.getArguments(), [](BlockArgument arg) {
+          return llvm::all_of(arg.getUsers(), [](Operation *user) {
+            auto embed = dyn_cast<ExperimentalFPSanEmbedOp>(user);
+            return embed &&
+                   embed.getType() == getIntTypeLike(embed.getVal().getType());
+          });
+        }))
+      return failure();
+
+    auto loc = op.getLoc();
+    Value input = embedToInt(rewriter, loc, op.getOperand(0));
+    auto reduce =
+        tt::ReduceOp::create(rewriter, loc, ValueRange{input}, op.getAxis());
+    reduce->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+    rewriter.inlineRegionBefore(op.getCombineOp(), reduce.getCombineOp(),
+                                reduce.getCombineOp().end());
+    for (BlockArgument arg : body.getArguments()) {
+      arg.setType(getIntTypeLike(arg.getType()));
+      for (Operation *user : llvm::make_early_inc_range(arg.getUsers()))
+        rewriter.replaceOp(user, arg);
+    }
+    rewriter.modifyOpInPlace(body.getTerminator(), [&] {
+      body.getTerminator()->setOperand(0, unembed.getVal());
+    });
+    rewriter.replaceOp(op, unembedToFloat(rewriter, loc, reduce->getResult(0),
+                                          op->getResult(0).getType()));
     return success();
   }
 };
@@ -3544,20 +3599,20 @@ public:
     bool sharedClusterState = ttg::lookupNumCTAs(getOperation()) > 1;
     TmemScratchManager scratch(sharedClusterState);
     RewritePatternSet patterns(&getContext());
-    patterns
-        .add<BinaryFloatToIntPattern<arith::AddFOp, arith::AddIOp>,
-             BinaryFloatToIntPattern<arith::SubFOp, arith::SubIOp>,
-             BinaryFloatToIntPattern<arith::MulFOp, arith::MulIOp>,
-             BinaryFloatToIntPattern<arith::MinimumFOp, arith::MinSIOp>,
-             BinaryFloatToIntPattern<arith::MaximumFOp, arith::MaxSIOp>,
-             BinaryFloatToIntPattern<arith::MinNumFOp, arith::MinSIOp>,
-             BinaryFloatToIntPattern<arith::MaxNumFOp, arith::MaxSIOp>,
-             ClampFOpPattern, NegFOpPattern, AbsFOpPattern, DivFOpPattern,
-             TritonDivFOpPattern<tt::PreciseDivFOp>,
-             TritonDivFOpPattern<tt::ApproxDivFOp>, RemFOpPattern, FmaPattern,
-             ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern,
-             ExtFOpPattern, TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern,
-             PackedArithPattern, DotPattern, DotScaledPattern>(&getContext());
+    patterns.add<
+        BinaryFloatToIntPattern<arith::AddFOp, arith::AddIOp>,
+        BinaryFloatToIntPattern<arith::SubFOp, arith::SubIOp>,
+        BinaryFloatToIntPattern<arith::MulFOp, arith::MulIOp>,
+        BinaryFloatToIntPattern<arith::MinimumFOp, arith::MinSIOp>,
+        BinaryFloatToIntPattern<arith::MaximumFOp, arith::MaxSIOp>,
+        BinaryFloatToIntPattern<arith::MinNumFOp, arith::MinSIOp>,
+        BinaryFloatToIntPattern<arith::MaxNumFOp, arith::MaxSIOp>,
+        PayloadReducePattern, ClampFOpPattern, NegFOpPattern, AbsFOpPattern,
+        DivFOpPattern, TritonDivFOpPattern<tt::PreciseDivFOp>,
+        TritonDivFOpPattern<tt::ApproxDivFOp>, RemFOpPattern, FmaPattern,
+        ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern, ExtFOpPattern,
+        TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern, PackedArithPattern,
+        DotPattern, DotScaledPattern>(&getContext());
     patterns.add<UnaryPattern<math::LogOp>>(&getContext(), UnaryOpId::Log);
     patterns.add<UnaryPattern<math::Log2Op>>(&getContext(), UnaryOpId::Log2);
     patterns.add<UnaryPattern<math::SqrtOp>>(&getContext(), UnaryOpId::Sqrt);
