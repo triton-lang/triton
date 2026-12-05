@@ -1,9 +1,9 @@
 triton.experimental.gluon.language.nvidia.rubin.tma.tensor\_descriptor\_type
 ============================================================================
 
-.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin
+.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin.tma
 
-.. autoclass:: tma.tensor_descriptor_type
+.. autoclass:: tensor_descriptor_type
 
    
    .. automethod:: __init__
@@ -13,8 +13,8 @@ triton.experimental.gluon.language.nvidia.rubin.tma.tensor\_descriptor\_type
 
    .. autosummary::
    
-      ~tma.tensor_descriptor_type.__init__
-      ~tma.tensor_descriptor_type.mangle
+      ~tensor_descriptor_type.__init__
+      ~tensor_descriptor_type.mangle
    
    
 
@@ -24,10 +24,10 @@ triton.experimental.gluon.language.nvidia.rubin.tma.tensor\_descriptor\_type
 
    .. autosummary::
    
-      ~tma.tensor_descriptor_type.nbytes_per_cta
-      ~tma.tensor_descriptor_type.block_type
-      ~tma.tensor_descriptor_type.shape_type
-      ~tma.tensor_descriptor_type.strides_type
-      ~tma.tensor_descriptor_type.layout
+      ~tensor_descriptor_type.nbytes_per_cta
+      ~tensor_descriptor_type.block_type
+      ~tensor_descriptor_type.shape_type
+      ~tensor_descriptor_type.strides_type
+      ~tensor_descriptor_type.layout
    
    

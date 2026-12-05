@@ -1,9 +1,9 @@
 triton.experimental.gluon.language.nvidia.rubin.tma.tensor\_descriptor
 ======================================================================
 
-.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin
+.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin.tma
 
-.. autoclass:: tma.tensor_descriptor
+.. autoclass:: tensor_descriptor
 
    
    .. automethod:: __init__
@@ -13,7 +13,7 @@ triton.experimental.gluon.language.nvidia.rubin.tma.tensor\_descriptor
 
    .. autosummary::
    
-      ~tma.tensor_descriptor.__init__
+      ~tensor_descriptor.__init__
    
    
 
@@ -23,11 +23,11 @@ triton.experimental.gluon.language.nvidia.rubin.tma.tensor\_descriptor
 
    .. autosummary::
    
-      ~tma.tensor_descriptor.block_shape
-      ~tma.tensor_descriptor.block_type
-      ~tma.tensor_descriptor.dtype
-      ~tma.tensor_descriptor.layout
-      ~tma.tensor_descriptor.nbytes_per_cta
-      ~tma.tensor_descriptor.type
+      ~tensor_descriptor.block_shape
+      ~tensor_descriptor.block_type
+      ~tensor_descriptor.dtype
+      ~tensor_descriptor.layout
+      ~tensor_descriptor.nbytes_per_cta
+      ~tensor_descriptor.type
    
    

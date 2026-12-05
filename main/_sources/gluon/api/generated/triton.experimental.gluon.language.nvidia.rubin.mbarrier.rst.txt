@@ -17,6 +17,7 @@
    expect
    init
    invalidate
+   test_wait_validity
    wait
 
 

@@ -1,6 +1,6 @@
 triton.experimental.gluon.language.nvidia.rubin.tma.async\_atomic\_max
 ======================================================================
 
-.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin
+.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin.tma
 
-.. autofunction:: tma.async_atomic_max
+.. autofunction:: async_atomic_max

@@ -1,0 +1,6 @@
+triton.experimental.gluon.language.nvidia.rubin.mbarrier.test\_wait\_validity
+=============================================================================
+
+.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin.mbarrier
+
+.. autofunction:: test_wait_validity

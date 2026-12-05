@@ -28,7 +28,7 @@
     <script src="../../../_static/js/theme.js"></script>
     <link rel="index" title="Index" href="../../../genindex.html" />
     <link rel="search" title="Search" href="../../../search.html" />
-    <link rel="next" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_store" href="triton.experimental.gluon.language.nvidia.rubin.tma.async_store.html" />
+    <link rel="next" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_scatter" href="triton.experimental.gluon.language.nvidia.rubin.tma.async_scatter.html" />
     <link rel="prev" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_load" href="triton.experimental.gluon.language.nvidia.rubin.tma.async_load.html" /> 
 </head>
 
@@ -158,6 +158,33 @@
              
   <section id="triton-experimental-gluon-language-nvidia-rubin-tma-async-load-im2col">
 <h1>triton.experimental.gluon.language.nvidia.rubin.tma.async_load_im2col<a class="headerlink" href="#triton-experimental-gluon-language-nvidia-rubin-tma-async-load-im2col" title="Link to this heading"></a></h1>
+<dl class="py function">
+<dt class="sig sig-object py" id="triton.experimental.gluon.language.nvidia.rubin.tma.async_load_im2col">
+<span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.nvidia.rubin.tma.</span></span><span class="sig-name descname"><span class="pre">async_load_im2col</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">tensor_desc</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">coord</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">offsets</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">barrier</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">result</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pred</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">multicast</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cache_policy</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.nvidia.rubin.tma.async_load_im2col" title="Link to this definition"></a></dt>
+<dd><p>Load data from global memory to shared memory using TMA in im2col mode.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>tensor_desc</strong> – Tensor descriptor (im2col)</p></li>
+<li><p><strong>coord</strong> – Coordinates in the source tensor</p></li>
+<li><p><strong>offsets</strong> – Im2col offsets (must be i16 values)
+- For 3D tensors: 1 offset
+- For 4D tensors: 2 offsets
+- For 5D tensors: 3 offsets</p></li>
+<li><p><strong>barrier</strong> – Barrier for synchronization. In a two-CTA kernel, use a
+two-CTA barrier when this TMA load feeds a tcgen05 op; otherwise
+use a barrier allocated with <code class="docutils literal notranslate"><span class="pre">two_ctas=False</span></code>.</p></li>
+<li><p><strong>result</strong> – Destination memory descriptor</p></li>
+<li><p><strong>pred</strong> – Predicate for conditional execution</p></li>
+<li><p><strong>multicast</strong> – Enable multicast</p></li>
+<li><p><strong>cache_policy</strong> – A compile-time <code class="docutils literal notranslate"><span class="pre">CachePolicy</span></code> containing only an L2
+eviction policy. None leaves the policy unspecified. Cache policies
+are performance hints and do not affect synchronization.</p></li>
+</ul>
+</dd>
+</dl>
+</dd></dl>
+
 </section>
 
 
@@ -165,7 +192,7 @@
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
         <a href="triton.experimental.gluon.language.nvidia.rubin.tma.async_load.html" class="btn btn-neutral float-left" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_load" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="triton.experimental.gluon.language.nvidia.rubin.tma.async_store.html" class="btn btn-neutral float-right" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_store" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="triton.experimental.gluon.language.nvidia.rubin.tma.async_scatter.html" class="btn btn-neutral float-right" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_scatter" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>

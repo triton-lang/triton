@@ -220,20 +220,20 @@
 <li class="toctree-l4"><a class="reference internal" href="#id55">Results:</a></li>
 </ul>
 </li>
-<li class="toctree-l3"><a class="reference internal" href="#ttg-thread-scope-triton-gpu-threadscopeop"><code class="docutils literal notranslate"><span class="pre">ttg.thread_scope</span></code> (triton::gpu::ThreadScopeOp)</a><ul>
-<li class="toctree-l4"><a class="reference internal" href="#id56">Results:</a></li>
-</ul>
-</li>
-<li class="toctree-l3"><a class="reference internal" href="#ttg-thread-yield-triton-gpu-threadyieldop"><code class="docutils literal notranslate"><span class="pre">ttg.thread_yield</span></code> (triton::gpu::ThreadYieldOp)</a><ul>
-<li class="toctree-l4"><a class="reference internal" href="#id57">Operands:</a></li>
-</ul>
-</li>
 <li class="toctree-l3"><a class="reference internal" href="#ttg-warp-id-triton-gpu-warpidop"><code class="docutils literal notranslate"><span class="pre">ttg.warp_id</span></code> (triton::gpu::WarpIdOp)</a><ul>
-<li class="toctree-l4"><a class="reference internal" href="#id58">Attributes:</a></li>
-<li class="toctree-l4"><a class="reference internal" href="#id59">Results:</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#id56">Attributes:</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#id57">Results:</a></li>
 </ul>
 </li>
 <li class="toctree-l3"><a class="reference internal" href="#ttg-warp-return-triton-gpu-warpreturnop"><code class="docutils literal notranslate"><span class="pre">ttg.warp_return</span></code> (triton::gpu::WarpReturnOp)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#ttg-warp-scope-triton-gpu-warpscopeop"><code class="docutils literal notranslate"><span class="pre">ttg.warp_scope</span></code> (triton::gpu::WarpScopeOp)</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#id58">Results:</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="#ttg-warp-scope-yield-triton-gpu-warpscopeyieldop"><code class="docutils literal notranslate"><span class="pre">ttg.warp_scope_yield</span></code> (triton::gpu::WarpScopeYieldOp)</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#id59">Operands:</a></li>
+</ul>
+</li>
 <li class="toctree-l3"><a class="reference internal" href="#ttg-warp-specialize-triton-gpu-warpspecializeop"><code class="docutils literal notranslate"><span class="pre">ttg.warp_specialize</span></code> (triton::gpu::WarpSpecializeOp)</a><ul>
 <li class="toctree-l4"><a class="reference internal" href="#id60">Attributes:</a></li>
 <li class="toctree-l4"><a class="reference internal" href="#id61">Results:</a></li>
@@ -1402,16 +1402,13 @@ representing a transposed view of the buffer.</p>
 <h2><code class="docutils literal notranslate"><span class="pre">ttg.thread_handoff</span></code> (triton::gpu::ThreadHandoffOp)<a class="headerlink" href="#ttg-thread-handoff-triton-gpu-threadhandoffop" title="Link to this heading"></a></h2>
 <p><em>Distribute a scalar at the boundary of a thread region</em></p>
 <p>Syntax:</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `ttg.thread_handoff` $src $source `-&gt;` $destination attr-dict `:` type($src)
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `ttg.thread_handoff` $src $source attr-dict `:` type($src)
 </pre></div>
 </div>
-<p>The source scalar is available in <code class="docutils literal notranslate"><span class="pre">source</span></code> and is copied to <code class="docutils literal notranslate"><span class="pre">destination</span></code>.
-Lane and warp coordinates are relative to the enclosing warp-specialized
-partition; CTA coordinates are relative to the cluster.
-The destination may only widen the source domain. Lane transfers execute
-with every lane of the destination warps participating. Cross-warp transfers
-execute with all lanes and warps in each participating CTA. Cross-CTA
-transfers broadcast from CTA zero to the full enclosing domain.
+<p>Broadcast a scalar from warp zero to the full enclosing domain. If <code class="docutils literal notranslate"><span class="pre">source</span></code>
+selects CTA zero, broadcast across the cluster. Otherwise each CTA
+broadcasts its own value. Warp coordinates are relative to the enclosing
+warp-specialized partition and CTA coordinates are relative to the cluster.
 This operation may synchronize and must not be speculated or eliminated.</p>
 <p>Traits: <code class="docutils literal notranslate"><span class="pre">SameOperandsAndResultType</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
 <p>Interfaces: <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code></p>
@@ -1420,25 +1417,6 @@ This operation may synchronize and must not be speculated or eliminated.</p>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>source</code></td><td>::mlir::triton::gpu::ThreadDomainAttr</td><td><details><summary></summary>{{% markdown %}}
-TritonGPU tensors differ from usual tensors in that they contain a _layout_ attribute which determines
-how the data should be partitioned across CUDA threads. Formally speaking, we define a layout as a function
-\mathcal{L} that maps a multi-dimensional tensor index $i \in \mathbb{Z}^d$ to a set of integers T corresponding
-to the indices of the CUDA threads allowed to access some data at index $i$.
-<p>For example, let us consider the layout function:
-\mathcal{L}(0, 0) = {0, 4}
-\mathcal{L}(0, 1) = {1, 5}
-\mathcal{L}(1, 0) = {2, 6}
-\mathcal{L}(1, 1) = {3, 7}</p>
-<p>Then, attaching $\mathcal{L} to a tensor $T$ would mean that:</p>
-<ul class="simple">
-<li><p>T[0,0] is owned by both cuda thread 0 and 4</p></li>
-<li><p>T[0,1] is owned by both cuda thread 1 and 5</p></li>
-<li><p>T[1,0] is owned by both cuda thread 2 and 6</p></li>
-<li><p>T[1,1] is owned by both cuda thread 3 and 7</p></li>
-</ul>
-<p>Right now, Triton implements two main classes of layouts: shared, and distributed.
-{{% /markdown %}}</details></td></tr></p>
-<tr><td><code>destination</code></td><td>::mlir::triton::gpu::ThreadDomainAttr</td><td><details><summary></summary>{{% markdown %}}
 TritonGPU tensors differ from usual tensors in that they contain a _layout_ attribute which determines
 how the data should be partitioned across CUDA threads. Formally speaking, we define a layout as a function
 \mathcal{L} that maps a multi-dimensional tensor index $i \in \mathbb{Z}^d$ to a set of integers T corresponding
@@ -1544,62 +1522,6 @@ to the indices of the CUDA threads allowed to access some data at index $i$.
 </table>
 </section>
 </section>
-<section id="ttg-thread-scope-triton-gpu-threadscopeop">
-<h2><code class="docutils literal notranslate"><span class="pre">ttg.thread_scope</span></code> (triton::gpu::ThreadScopeOp)<a class="headerlink" href="#ttg-thread-scope-triton-gpu-threadscopeop" title="Link to this heading"></a></h2>
-<p><em>Preserve a compiler-generated single-thread scope during lowering</em></p>
-<p>Syntax:</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `ttg.thread_scope` (`-&gt;` `(` type($results)^ `)`)? $body attr-dict
-</pre></div>
-</div>
-<p>The body executes unconditionally within an enclosing guard that selects
-the canonical thread of each participating CTA. Entry/exit synchronization
-remains outside the guard.
-This wrapper survives control-flow lowering so memory operations can query
-their enclosing scope, and is inlined after memory operations are lowered.</p>
-<p>Traits: <code class="docutils literal notranslate"><span class="pre">RecursiveMemoryEffects</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
-<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">RegionBranchOpInterface</span></code></p>
-<section id="id56">
-<h3>Results:<a class="headerlink" href="#id56" title="Link to this heading"></a></h3>
-<table class="docutils align-default">
-<thead>
-<tr class="row-odd"><th class="head text-center"><p>Result</p></th>
-<th class="head"><p>Description</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td class="text-center"><p><code class="docutils literal notranslate"><span class="pre">results</span></code></p></td>
-<td><p>variadic of any non-token type</p></td>
-</tr>
-</tbody>
-</table>
-</section>
-</section>
-<section id="ttg-thread-yield-triton-gpu-threadyieldop">
-<h2><code class="docutils literal notranslate"><span class="pre">ttg.thread_yield</span></code> (triton::gpu::ThreadYieldOp)<a class="headerlink" href="#ttg-thread-yield-triton-gpu-threadyieldop" title="Link to this heading"></a></h2>
-<p><em>Yield results from a single-thread scope</em></p>
-<p>Syntax:</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `ttg.thread_yield` ($values^)? attr-dict (`:` type($values)^)?
-</pre></div>
-</div>
-<p>Traits: <code class="docutils literal notranslate"><span class="pre">AlwaysSpeculatableImplTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">HasParent&lt;ThreadScopeOp&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">ReturnLike</span></code>, <code class="docutils literal notranslate"><span class="pre">Terminator</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
-<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">ConditionallySpeculatable</span></code>, <code class="docutils literal notranslate"><span class="pre">NoMemoryEffect</span> <span class="pre">(MemoryEffectOpInterface)</span></code>, <code class="docutils literal notranslate"><span class="pre">RegionBranchTerminatorOpInterface</span></code></p>
-<p>Effects: <code class="docutils literal notranslate"><span class="pre">MemoryEffects::Effect{}</span></code></p>
-<section id="id57">
-<h3>Operands:<a class="headerlink" href="#id57" title="Link to this heading"></a></h3>
-<table class="docutils align-default">
-<thead>
-<tr class="row-odd"><th class="head text-center"><p>Operand</p></th>
-<th class="head"><p>Description</p></th>
-</tr>
-</thead>
-<tbody>
-<tr class="row-even"><td class="text-center"><p><code class="docutils literal notranslate"><span class="pre">values</span></code></p></td>
-<td><p>variadic of any non-token type</p></td>
-</tr>
-</tbody>
-</table>
-</section>
-</section>
 <section id="ttg-warp-id-triton-gpu-warpidop">
 <h2><code class="docutils literal notranslate"><span class="pre">ttg.warp_id</span></code> (triton::gpu::WarpIdOp)<a class="headerlink" href="#ttg-warp-id-triton-gpu-warpidop" title="Link to this heading"></a></h2>
 <p><em>Return the GPU warp ID</em></p>
@@ -1614,15 +1536,15 @@ omit emitting nvvm.shfl.sync idx 0 for LLVM.</p>
 <p>Traits: <code class="docutils literal notranslate"><span class="pre">AlwaysSpeculatableImplTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
 <p>Interfaces: <code class="docutils literal notranslate"><span class="pre">ConditionallySpeculatable</span></code>, <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code>, <code class="docutils literal notranslate"><span class="pre">NoMemoryEffect</span> <span class="pre">(MemoryEffectOpInterface)</span></code></p>
 <p>Effects: <code class="docutils literal notranslate"><span class="pre">MemoryEffects::Effect{}</span></code></p>
-<section id="id58">
-<h3>Attributes:<a class="headerlink" href="#id58" title="Link to this heading"></a></h3>
+<section id="id56">
+<h3>Attributes:<a class="headerlink" href="#id56" title="Link to this heading"></a></h3>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>omitUniformHint</code></td><td>::mlir::UnitAttr</td><td>unit attribute</td></tr>
 </table>
 </section>
-<section id="id59">
-<h3>Results:<a class="headerlink" href="#id59" title="Link to this heading"></a></h3>
+<section id="id57">
+<h3>Results:<a class="headerlink" href="#id57" title="Link to this heading"></a></h3>
 <table class="docutils align-default">
 <thead>
 <tr class="row-odd"><th class="head text-center"><p>Result</p></th>
@@ -1651,6 +1573,62 @@ regions cannot return anything.</p>
 <p>Traits: <code class="docutils literal notranslate"><span class="pre">AlwaysSpeculatableImplTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">HasParent&lt;WarpSpecializePartitionsOp&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">ReturnLike</span></code>, <code class="docutils literal notranslate"><span class="pre">Terminator</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
 <p>Interfaces: <code class="docutils literal notranslate"><span class="pre">ConditionallySpeculatable</span></code>, <code class="docutils literal notranslate"><span class="pre">NoMemoryEffect</span> <span class="pre">(MemoryEffectOpInterface)</span></code>, <code class="docutils literal notranslate"><span class="pre">RegionBranchTerminatorOpInterface</span></code></p>
 <p>Effects: <code class="docutils literal notranslate"><span class="pre">MemoryEffects::Effect{}</span></code></p>
+</section>
+<section id="ttg-warp-scope-triton-gpu-warpscopeop">
+<h2><code class="docutils literal notranslate"><span class="pre">ttg.warp_scope</span></code> (triton::gpu::WarpScopeOp)<a class="headerlink" href="#ttg-warp-scope-triton-gpu-warpscopeop" title="Link to this heading"></a></h2>
+<p><em>Preserve a compiler-generated warp scope during lowering</em></p>
+<p>Syntax:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `ttg.warp_scope` (`-&gt;` `(` type($results)^ `)`)? $body attr-dict
+</pre></div>
+</div>
+<p>All lanes of warp zero in each participating CTA execute the body.
+Scalar memory accesses elect lane zero and broadcast their results.
+Entry/exit synchronization remains outside the scope.
+This wrapper survives control-flow lowering so memory operations can query
+their enclosing scope, and is inlined after memory operations are lowered.</p>
+<p>Traits: <code class="docutils literal notranslate"><span class="pre">RecursiveMemoryEffects</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
+<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">RegionBranchOpInterface</span></code></p>
+<section id="id58">
+<h3>Results:<a class="headerlink" href="#id58" title="Link to this heading"></a></h3>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head text-center"><p>Result</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td class="text-center"><p><code class="docutils literal notranslate"><span class="pre">results</span></code></p></td>
+<td><p>variadic of any non-token type</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+</section>
+<section id="ttg-warp-scope-yield-triton-gpu-warpscopeyieldop">
+<h2><code class="docutils literal notranslate"><span class="pre">ttg.warp_scope_yield</span></code> (triton::gpu::WarpScopeYieldOp)<a class="headerlink" href="#ttg-warp-scope-yield-triton-gpu-warpscopeyieldop" title="Link to this heading"></a></h2>
+<p><em>Yield results from a warp scope</em></p>
+<p>Syntax:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `ttg.warp_scope_yield` ($values^)? attr-dict (`:` type($values)^)?
+</pre></div>
+</div>
+<p>Traits: <code class="docutils literal notranslate"><span class="pre">AlwaysSpeculatableImplTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">HasParent&lt;WarpScopeOp&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">ReturnLike</span></code>, <code class="docutils literal notranslate"><span class="pre">Terminator</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyMemDescLayoutsTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
+<p>Interfaces: <code class="docutils literal notranslate"><span class="pre">ConditionallySpeculatable</span></code>, <code class="docutils literal notranslate"><span class="pre">NoMemoryEffect</span> <span class="pre">(MemoryEffectOpInterface)</span></code>, <code class="docutils literal notranslate"><span class="pre">RegionBranchTerminatorOpInterface</span></code></p>
+<p>Effects: <code class="docutils literal notranslate"><span class="pre">MemoryEffects::Effect{}</span></code></p>
+<section id="id59">
+<h3>Operands:<a class="headerlink" href="#id59" title="Link to this heading"></a></h3>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head text-center"><p>Operand</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td class="text-center"><p><code class="docutils literal notranslate"><span class="pre">values</span></code></p></td>
+<td><p>variadic of any non-token type</p></td>
+</tr>
+</tbody>
+</table>
+</section>
 </section>
 <section id="ttg-warp-specialize-triton-gpu-warpspecializeop">
 <h2><code class="docutils literal notranslate"><span class="pre">ttg.warp_specialize</span></code> (triton::gpu::WarpSpecializeOp)<a class="headerlink" href="#ttg-warp-specialize-triton-gpu-warpspecializeop" title="Link to this heading"></a></h2>

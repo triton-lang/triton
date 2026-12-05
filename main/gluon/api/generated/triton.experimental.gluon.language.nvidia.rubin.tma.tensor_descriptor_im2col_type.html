@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global &mdash; Triton  documentation</title>
+  <title>triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type &mdash; Triton  documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../../_static/sg_gallery.css?v=c83e6b79" />
@@ -28,8 +28,8 @@
     <script src="../../../_static/js/theme.js"></script>
     <link rel="index" title="Index" href="../../../genindex.html" />
     <link rel="search" title="Search" href="../../../search.html" />
-    <link rel="next" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_load" href="triton.experimental.gluon.language.nvidia.rubin.tma.async_load.html" />
-    <link rel="prev" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared" href="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared.html" /> 
+    <link rel="next" title="triton.experimental.gluon.language.nvidia.rubin.add2" href="triton.experimental.gluon.language.nvidia.rubin.add2.html" />
+    <link rel="prev" title="triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_type" href="triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_type.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -146,9 +146,9 @@
           <li class="breadcrumb-item"><a href="../nvidia.html">NVIDIA</a></li>
           <li class="breadcrumb-item"><a href="../nvidia.rubin.html">NVIDIA Rubin</a></li>
           <li class="breadcrumb-item"><a href="triton.experimental.gluon.language.nvidia.rubin.tma.html">triton.experimental.gluon.language.nvidia.rubin.tma</a></li>
-      <li class="breadcrumb-item active">triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global</li>
+      <li class="breadcrumb-item active">triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type</li>
       <li class="wy-breadcrumbs-aside">
-            <a href="../../../_sources/gluon/api/generated/triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global.rst.txt" rel="nofollow"> View page source</a>
+            <a href="../../../_sources/gluon/api/generated/triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type.rst.txt" rel="nofollow"> View page source</a>
       </li>
   </ul>
   <hr/>
@@ -156,16 +156,58 @@
           <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
            <div itemprop="articleBody">
              
-  <section id="triton-experimental-gluon-language-nvidia-rubin-tma-async-copy-shared-to-global">
-<h1>triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global<a class="headerlink" href="#triton-experimental-gluon-language-nvidia-rubin-tma-async-copy-shared-to-global" title="Link to this heading"></a></h1>
+  <section id="triton-experimental-gluon-language-nvidia-rubin-tma-tensor-descriptor-im2col-type">
+<h1>triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type<a class="headerlink" href="#triton-experimental-gluon-language-nvidia-rubin-tma-tensor-descriptor-im2col-type" title="Link to this heading"></a></h1>
+<dl class="py class">
+<dt class="sig sig-object py" id="triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type">
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.nvidia.rubin.tma.</span></span><span class="sig-name descname"><span class="pre">tensor_descriptor_im2col_type</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">self</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">block_type</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">block_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">shape_type</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">strides_type</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">layout</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="triton.experimental.gluon.language.NVMMASharedLayout.html#triton.experimental.gluon.language.NVMMASharedLayout" title="triton.experimental.gluon.language._layouts.NVMMASharedLayout"><span class="pre">NVMMASharedLayout</span></a></span></em>, <em class="sig-param"><span class="n"><span class="pre">_type_name</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">'tensor_descriptor_im2col'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_mangle_prefix</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">'TDI'</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type" title="Link to this definition"></a></dt>
+<dd><p>Type for im2col tensor descriptors (convolution-friendly access patterns).</p>
+<dl class="py method">
+<dt class="sig sig-object py" id="triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type.__init__">
+<span class="sig-name descname"><span class="pre">__init__</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">self</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">block_type</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">block_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">shape_type</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">strides_type</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">tuple_type</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">layout</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference internal" href="triton.experimental.gluon.language.NVMMASharedLayout.html#triton.experimental.gluon.language.NVMMASharedLayout" title="triton.experimental.gluon.language._layouts.NVMMASharedLayout"><span class="pre">NVMMASharedLayout</span></a></span></em>, <em class="sig-param"><span class="n"><span class="pre">_type_name</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">'tensor_descriptor_im2col'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_mangle_prefix</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">str</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">'TDI'</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">None</span></span></span><a class="headerlink" href="#triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type.__init__" title="Link to this definition"></a></dt>
+<dd></dd></dl>
+
+<p class="rubric">Methods</p>
+<table class="autosummary longtable docutils align-default">
+<tbody>
+<tr class="row-odd"><td><p><a class="reference internal" href="#triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type.__init__" title="triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_im2col_type.__init__"><code class="xref py py-obj docutils literal notranslate"><span class="pre">__init__</span></code></a>(self, block_type, shape_type, ...)</p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">mangle</span></code>(self)</p></td>
+<td><p></p></td>
+</tr>
+</tbody>
+</table>
+<p class="rubric">Attributes</p>
+<table class="autosummary longtable docutils align-default">
+<tbody>
+<tr class="row-odd"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">nbytes_per_cta</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">block_type</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">shape_type</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">strides_type</span></code></p></td>
+<td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="xref py py-obj docutils literal notranslate"><span class="pre">layout</span></code></p></td>
+<td><p></p></td>
+</tr>
+</tbody>
+</table>
+</dd></dl>
+
 </section>
 
 
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared.html" class="btn btn-neutral float-left" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="triton.experimental.gluon.language.nvidia.rubin.tma.async_load.html" class="btn btn-neutral float-right" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_load" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_type.html" class="btn btn-neutral float-left" title="triton.experimental.gluon.language.nvidia.rubin.tma.tensor_descriptor_type" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="triton.experimental.gluon.language.nvidia.rubin.add2.html" class="btn btn-neutral float-right" title="triton.experimental.gluon.language.nvidia.rubin.add2" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>

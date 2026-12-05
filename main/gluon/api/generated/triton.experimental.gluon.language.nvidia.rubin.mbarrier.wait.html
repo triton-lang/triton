@@ -29,7 +29,7 @@
     <link rel="index" title="Index" href="../../../genindex.html" />
     <link rel="search" title="Search" href="../../../search.html" />
     <link rel="next" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.MBarrierLayout" href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.MBarrierLayout.html" />
-    <link rel="prev" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate" href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate.html" /> 
+    <link rel="prev" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity" href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -160,14 +160,16 @@
 <h1>triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait<a class="headerlink" href="#triton-experimental-gluon-language-nvidia-rubin-mbarrier-wait" title="Link to this heading"></a></h1>
 <dl class="py function">
 <dt class="sig sig-object py" id="triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait">
-<span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.nvidia.rubin.mbarrier.</span></span><span class="sig-name descname"><span class="pre">wait</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mbarrier</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">phase</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pred</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">deps</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">()</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait" title="Link to this definition"></a></dt>
-<dd><p>Wait until the mbarrier object completes its current phase.</p>
+<span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.nvidia.rubin.mbarrier.</span></span><span class="sig-name descname"><span class="pre">wait</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mbarrier</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">phase</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pred</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">phase_type</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'primary'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">deps</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">()</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait" title="Link to this definition"></a></dt>
+<dd><p>Wait until the mbarrier object completes the requested phase.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>mbarrier</strong> (<a class="reference internal" href="triton.experimental.gluon.language.shared_memory_descriptor.html#triton.experimental.gluon.language.shared_memory_descriptor" title="triton.experimental.gluon.language.shared_memory_descriptor"><em>shared_memory_descriptor</em></a>) – The barrier object to wait on.</p></li>
-<li><p><strong>phase</strong> (<em>int</em>) – The phase index to wait for.</p></li>
+<li><p><strong>phase</strong> (<em>int</em>) – The phase/parity value to wait for.</p></li>
 <li><p><strong>pred</strong> (<em>bool</em>) – Predicate. Operation is skipped if predicate is False. Defaults to True.</p></li>
+<li><p><strong>phase_type</strong> (<em>str</em>) – Barrier phase type to wait on. Supported values are
+<code class="docutils literal notranslate"><span class="pre">&quot;primary&quot;</span></code> and <code class="docutils literal notranslate"><span class="pre">&quot;conditional&quot;</span></code>. Defaults to <code class="docutils literal notranslate"><span class="pre">&quot;primary&quot;</span></code>.</p></li>
 <li><p><strong>deps</strong> (<em>Sequence</em><em>[</em><a class="reference internal" href="triton.experimental.gluon.language.shared_memory_descriptor.html#triton.experimental.gluon.language.shared_memory_descriptor" title="triton.experimental.gluon.language.shared_memory_descriptor"><em>shared_memory_descriptor</em></a><em>]</em>) – Dependent allocations barrier is waiting on. Used to track liveness of dependent allocations. Defaults to ().</p></li>
 </ul>
 </dd>
@@ -180,7 +182,7 @@
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate.html" class="btn btn-neutral float-left" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity.html" class="btn btn-neutral float-left" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
         <a href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.MBarrierLayout.html" class="btn btn-neutral float-right" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.MBarrierLayout" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 

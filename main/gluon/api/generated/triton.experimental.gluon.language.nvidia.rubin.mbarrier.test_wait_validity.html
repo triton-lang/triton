@@ -6,7 +6,7 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared &mdash; Triton  documentation</title>
+  <title>triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity &mdash; Triton  documentation</title>
       <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=03e43079" />
       <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=9edc463e" />
       <link rel="stylesheet" type="text/css" href="../../../_static/sg_gallery.css?v=c83e6b79" />
@@ -28,8 +28,8 @@
     <script src="../../../_static/js/theme.js"></script>
     <link rel="index" title="Index" href="../../../genindex.html" />
     <link rel="search" title="Search" href="../../../search.html" />
-    <link rel="next" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global" href="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global.html" />
-    <link rel="prev" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_atomic_xor" href="triton.experimental.gluon.language.nvidia.rubin.tma.async_atomic_xor.html" /> 
+    <link rel="next" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait" href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait.html" />
+    <link rel="prev" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate" href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate.html" /> 
 </head>
 
 <body class="wy-body-for-nav"> 
@@ -82,8 +82,8 @@
 <li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.clc.html">triton.experimental.gluon.language.nvidia.rubin.clc</a></li>
 <li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.cluster.html">triton.experimental.gluon.language.nvidia.rubin.cluster</a></li>
 <li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.gdc.html">triton.experimental.gluon.language.nvidia.rubin.gdc</a></li>
-<li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.html">triton.experimental.gluon.language.nvidia.rubin.mbarrier</a></li>
-<li class="toctree-l4 current"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.tma.html">triton.experimental.gluon.language.nvidia.rubin.tma</a></li>
+<li class="toctree-l4 current"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.html">triton.experimental.gluon.language.nvidia.rubin.mbarrier</a></li>
+<li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.tma.html">triton.experimental.gluon.language.nvidia.rubin.tma</a></li>
 <li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.add2.html">triton.experimental.gluon.language.nvidia.rubin.add2</a></li>
 <li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.add4.html">triton.experimental.gluon.language.nvidia.rubin.add4</a></li>
 <li class="toctree-l4"><a class="reference internal" href="triton.experimental.gluon.language.nvidia.rubin.allocate_tensor_memory.html">triton.experimental.gluon.language.nvidia.rubin.allocate_tensor_memory</a></li>
@@ -145,10 +145,10 @@
           <li class="breadcrumb-item"><a href="../index.html">API Reference</a></li>
           <li class="breadcrumb-item"><a href="../nvidia.html">NVIDIA</a></li>
           <li class="breadcrumb-item"><a href="../nvidia.rubin.html">NVIDIA Rubin</a></li>
-          <li class="breadcrumb-item"><a href="triton.experimental.gluon.language.nvidia.rubin.tma.html">triton.experimental.gluon.language.nvidia.rubin.tma</a></li>
-      <li class="breadcrumb-item active">triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared</li>
+          <li class="breadcrumb-item"><a href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.html">triton.experimental.gluon.language.nvidia.rubin.mbarrier</a></li>
+      <li class="breadcrumb-item active">triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity</li>
       <li class="wy-breadcrumbs-aside">
-            <a href="../../../_sources/gluon/api/generated/triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared.rst.txt" rel="nofollow"> View page source</a>
+            <a href="../../../_sources/gluon/api/generated/triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity.rst.txt" rel="nofollow"> View page source</a>
       </li>
   </ul>
   <hr/>
@@ -156,16 +156,46 @@
           <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
            <div itemprop="articleBody">
              
-  <section id="triton-experimental-gluon-language-nvidia-rubin-tma-async-copy-global-to-shared">
-<h1>triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_global_to_shared<a class="headerlink" href="#triton-experimental-gluon-language-nvidia-rubin-tma-async-copy-global-to-shared" title="Link to this heading"></a></h1>
+  <section id="triton-experimental-gluon-language-nvidia-rubin-mbarrier-test-wait-validity">
+<h1>triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity<a class="headerlink" href="#triton-experimental-gluon-language-nvidia-rubin-mbarrier-test-wait-validity" title="Link to this heading"></a></h1>
+<dl class="py function">
+<dt class="sig sig-object py" id="triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity">
+<span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.nvidia.rubin.mbarrier.</span></span><span class="sig-name descname"><span class="pre">test_wait_validity</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mbarrier</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">phase</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pred</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.nvidia.rubin.mbarrier.test_wait_validity" title="Link to this definition"></a></dt>
+<dd><p>Test primary completion and validity of a report-validity TMA attempt.</p>
+<p>This operation is supported only when <code class="docutils literal notranslate"><span class="pre">num_ctas</span> <span class="pre">==</span> <span class="pre">1</span></code>. <code class="docutils literal notranslate"><span class="pre">pred</span></code> must be
+uniform among the participating threads. If the current warp-specialized
+partition contains multiple warps, all of them must execute this operation
+convergently.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>mbarrier</strong> (<a class="reference internal" href="triton.experimental.gluon.language.shared_memory_descriptor.html#triton.experimental.gluon.language.shared_memory_descriptor" title="triton.experimental.gluon.language.shared_memory_descriptor"><em>shared_memory_descriptor</em></a>) – The report-validity barrier to test.</p></li>
+<li><p><strong>phase</strong> (<em>int</em>) – The primary phase/parity value to test.</p></li>
+<li><p><strong>pred</strong> (<em>bool</em>) – Predicate. If False, both results are false. Defaults to True.</p></li>
+</ul>
+</dd>
+<dt class="field-even">Returns<span class="colon">:</span></dt>
+<dd class="field-even"><p><dl class="simple">
+<dt>Scalar int1 tensors <code class="docutils literal notranslate"><span class="pre">(done,</span> <span class="pre">valid)</span></code>. <code class="docutils literal notranslate"><span class="pre">done</span></code></dt><dd><p>is true after primary completion. <code class="docutils literal notranslate"><span class="pre">valid</span></code> is true only when the
+attempt is complete and produced no validity report.</p>
+</dd>
+</dl>
+</p>
+</dd>
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>tuple[<a class="reference internal" href="triton.experimental.gluon.language.tensor.html#triton.experimental.gluon.language.tensor" title="triton.experimental.gluon.language.tensor">tensor</a>, <a class="reference internal" href="triton.experimental.gluon.language.tensor.html#triton.experimental.gluon.language.tensor" title="triton.experimental.gluon.language.tensor">tensor</a>]</p>
+</dd>
+</dl>
+</dd></dl>
+
 </section>
 
 
            </div>
           </div>
           <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
-        <a href="triton.experimental.gluon.language.nvidia.rubin.tma.async_atomic_xor.html" class="btn btn-neutral float-left" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_atomic_xor" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
-        <a href="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global.html" class="btn btn-neutral float-right" title="triton.experimental.gluon.language.nvidia.rubin.tma.async_copy_shared_to_global" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+        <a href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate.html" class="btn btn-neutral float-left" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.invalidate" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait.html" class="btn btn-neutral float-right" title="triton.experimental.gluon.language.nvidia.rubin.mbarrier.wait" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
     </div>
 
   <hr/>

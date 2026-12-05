@@ -1731,6 +1731,11 @@ The combiner and its callees may contain memory-effect-free operations,
 `llvm.intr.assume`, `tt.assert`, and `tt.print`.
 These operations must lower without shared-memory scratch.
 
+`in_thread_reduction` selects how register-resident values are combined
+for each independent result during lowering. `tree` (the default)
+preserves the target's existing tree-based lowering; `sequential` uses
+one accumulator chain.
+
 Traits: `AlwaysSpeculatableImplTrait`, `SameOperandsEncoding`, `SameOperandsShape`, `SingleBlock`, `TensorSizeTrait`, `VerifyTensorLayoutsTrait`
 
 Interfaces: `ConditionallySpeculatable`, `InferTypeOpInterface`, `NoMemoryEffect (MemoryEffectOpInterface)`
@@ -1742,6 +1747,7 @@ Effects: `MemoryEffects::Effect{}`
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>axis</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute</td></tr>
+<tr><td><code>in_thread_reduction</code></td><td>::mlir::triton::InThreadReductionAttr</td><td>in-thread reduction strategy</td></tr>
 </table>
 
 #### Operands:

@@ -1,6 +1,6 @@
 triton.experimental.gluon.language.nvidia.rubin.tma.async\_atomic\_add
 ======================================================================
 
-.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin
+.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin.tma
 
-.. autofunction:: tma.async_atomic_add
+.. autofunction:: async_atomic_add

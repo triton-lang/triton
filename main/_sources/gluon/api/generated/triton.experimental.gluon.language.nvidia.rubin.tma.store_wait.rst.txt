@@ -1,6 +1,6 @@
 triton.experimental.gluon.language.nvidia.rubin.tma.store\_wait
 ===============================================================
 
-.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin
+.. currentmodule:: triton.experimental.gluon.language.nvidia.rubin.tma
 
-.. autofunction:: tma.store_wait
+.. autofunction:: store_wait

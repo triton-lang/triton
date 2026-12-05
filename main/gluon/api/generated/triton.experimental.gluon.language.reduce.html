@@ -147,24 +147,22 @@
 <h1>triton.experimental.gluon.language.reduce<a class="headerlink" href="#triton-experimental-gluon-language-reduce" title="Link to this heading"></a></h1>
 <dl class="py function">
 <dt class="sig sig-object py" id="triton.experimental.gluon.language.reduce">
-<span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.</span></span><span class="sig-name descname"><span class="pre">reduce</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">axis</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">combine_fn</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keep_dims</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_generator</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.reduce" title="Link to this definition"></a></dt>
-<dd><p>Applies the combine_fn to all elements in <code class="code docutils literal notranslate"><span class="pre">input</span></code> tensors along the provided <code class="code docutils literal notranslate"><span class="pre">axis</span></code></p>
+<span class="sig-prename descclassname"><span class="pre">triton.experimental.gluon.language.</span></span><span class="sig-name descname"><span class="pre">reduce</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">axis</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">combine_fn</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">keep_dims</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">in_thread_reduction</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'tree'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_generator</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.experimental.gluon.language.reduce" title="Link to this definition"></a></dt>
+<dd><p>Reduce a tensor or tuple of tensors with an associative, commutative combiner.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>input</strong> (<em>Tensor</em>) – the input tensor, or tuple of tensors</p></li>
-<li><p><strong>axis</strong> (<em>int</em><em> | </em><em>None</em>) – the dimension along which the reduction should be done. If None, reduce all dimensions</p></li>
-<li><p><strong>combine_fn</strong> (<em>Callable</em>) – a function to combine two groups of scalar tensors (must be marked with &#64;triton.jit).
-The function and its callees must be pure, except for <code class="code docutils literal notranslate"><span class="pre">assume</span></code>,
-<code class="code docutils literal notranslate"><span class="pre">device_assert</span></code>, and <code class="code docutils literal notranslate"><span class="pre">device_print</span></code>.
-They must lower without shared-memory scratch.</p></li>
-<li><p><strong>keep_dims</strong> (<em>bool</em>) – if true, keep the reduced dimensions with length 1</p></li>
+<li><p><strong>input</strong> – input tensor, or tuple of tensors with the same shape and layout.</p></li>
+<li><p><strong>axis</strong> – dimension to reduce, or None to reduce all dimensions.</p></li>
+<li><p><strong>combine_fn</strong> – pure function marked with <code class="docutils literal notranslate"><span class="pre">&#64;gluon.jit</span></code>. It may use
+<code class="docutils literal notranslate"><span class="pre">assume</span></code>, <code class="docutils literal notranslate"><span class="pre">device_assert</span></code> and <code class="docutils literal notranslate"><span class="pre">device_print</span></code>, but no shared-memory scratch.</p></li>
+<li><p><strong>keep_dims</strong> – retain reduced dimensions with length one.</p></li>
+<li><p><strong>in_thread_reduction</strong> – how to combine register-resident values for each
+independent result: <code class="docutils literal notranslate"><span class="pre">&quot;tree&quot;</span></code> (default) preserves the target’s existing
+tree-based lowering; <code class="docutils literal notranslate"><span class="pre">&quot;sequential&quot;</span></code> uses one accumulator chain.</p></li>
 </ul>
 </dd>
 </dl>
-<p>This function can also be called as a member function on <a class="reference internal" href="triton.experimental.gluon.language.tensor.html#triton.experimental.gluon.language.tensor" title="triton.experimental.gluon.language.tensor"><code class="xref py py-class docutils literal notranslate"><span class="pre">tensor</span></code></a>,
-as <code class="code docutils literal notranslate"><span class="pre">x.reduce(...)</span></code> instead of
-<code class="code docutils literal notranslate"><span class="pre">reduce(x,</span> <span class="pre">...)</span></code>.</p>
 </dd></dl>
 
 </section>

@@ -2579,6 +2579,10 @@ format are generated automatically from the arguments.</p>
 <p>The combiner and its callees may contain memory-effect-free operations,
 <code class="docutils literal notranslate"><span class="pre">llvm.intr.assume</span></code>, <code class="docutils literal notranslate"><span class="pre">tt.assert</span></code>, and <code class="docutils literal notranslate"><span class="pre">tt.print</span></code>.
 These operations must lower without shared-memory scratch.</p>
+<p><code class="docutils literal notranslate"><span class="pre">in_thread_reduction</span></code> selects how register-resident values are combined
+for each independent result during lowering. <code class="docutils literal notranslate"><span class="pre">tree</span></code> (the default)
+preserves the target’s existing tree-based lowering; <code class="docutils literal notranslate"><span class="pre">sequential</span></code> uses
+one accumulator chain.</p>
 <p>Traits: <code class="docutils literal notranslate"><span class="pre">AlwaysSpeculatableImplTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">SameOperandsEncoding</span></code>, <code class="docutils literal notranslate"><span class="pre">SameOperandsShape</span></code>, <code class="docutils literal notranslate"><span class="pre">SingleBlock</span></code>, <code class="docutils literal notranslate"><span class="pre">TensorSizeTrait</span></code>, <code class="docutils literal notranslate"><span class="pre">VerifyTensorLayoutsTrait</span></code></p>
 <p>Interfaces: <code class="docutils literal notranslate"><span class="pre">ConditionallySpeculatable</span></code>, <code class="docutils literal notranslate"><span class="pre">InferTypeOpInterface</span></code>, <code class="docutils literal notranslate"><span class="pre">NoMemoryEffect</span> <span class="pre">(MemoryEffectOpInterface)</span></code></p>
 <p>Effects: <code class="docutils literal notranslate"><span class="pre">MemoryEffects::Effect{}</span></code></p>
@@ -2587,6 +2591,7 @@ These operations must lower without shared-memory scratch.</p>
 <table>
 <tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
 <tr><td><code>axis</code></td><td>::mlir::IntegerAttr</td><td>32-bit signless integer attribute</td></tr>
+<tr><td><code>in_thread_reduction</code></td><td>::mlir::triton::InThreadReductionAttr</td><td>in-thread reduction strategy</td></tr>
 </table>
 </section>
 <section id="id102">
