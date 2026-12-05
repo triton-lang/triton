@@ -902,7 +902,7 @@ void init_gluon_ir(py::module_ &m) {
       .def("get_shared_bank_conflicts",
            [](GluonOpBuilder &self, Attribute regLayoutAttr,
               Attribute sharedLayoutAttr, std::vector<int64_t> &shape,
-              int bitwidth) -> int {
+              int bitwidth, bool isLoad) -> int {
              auto regLayout = ttg::toLinearLayout(shape, regLayoutAttr);
              auto smemLayout =
                  ttg::toLinearLayoutIgnoringPadding(shape, sharedLayoutAttr);
@@ -926,12 +926,11 @@ void init_gluon_ir(py::module_ &m) {
              // A local_load that lowers to ds_read_tr* reads one contiguous
              // chunk per issuing lane and spreads it across lanes, so its
              // conflicts depend on the addresses the lanes issue, not on the
-             // elements each lane receives. The query does not say whether the
-             // access is a load or a store; like the lane tile below, this
-             // assumes a local_load, which is the only op that uses
-             // ds_read_tr*.
-             if (auto issue = LLVM::AMD::getDsReadTrIssueLayout(
-                     targetInfo, cvt, bitwidth, maybeMaxVecElems)) {
+             // elements each lane receives. Only local_load uses ds_read_tr*.
+             if (auto issue =
+                     isLoad ? LLVM::AMD::getDsReadTrIssueLayout(
+                                  targetInfo, cvt, bitwidth, maybeMaxVecElems)
+                            : std::nullopt) {
                auto kOffset = StringAttr::get(mod.getContext(), "offset");
                auto offsetToCoords = smemLayout.sublayout(
                    {kOffset}, llvm::to_vector(smemLayout.getOutDimNames()));
@@ -947,16 +946,15 @@ void init_gluon_ir(py::module_ &m) {
              constexpr int maxVecBitwidth = 128;
              auto vecBitwidth =
                  std::clamp(elemsPerVec * bitwidth, 32, maxVecBitwidth);
-             auto [dstTile, srcTile] =
+             auto [loadTile, storeTile] =
                  targetInfo.getSharedLdStTiles(vecBitwidth);
-             assert(srcTile.laneAddr.empty() && srcTile.laneMask.empty() &&
-                    "srcTile should be empty");
+             auto laneTile = isLoad ? loadTile : storeTile;
 
              if (padded)
                return bankConflictsMemDescPadded(regLayout, padded, bitwidth,
-                                                 numBanks, dstTile);
+                                                 numBanks, laneTile);
              return ttg::bankConflictsMemDesc(regLayout, smemLayout, bitwidth,
-                                              numBanks, dstTile);
+                                              numBanks, laneTile);
            })
       .def(
           "create_local_dealloc",
