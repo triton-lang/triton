@@ -357,9 +357,10 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
     return threads;
   }
   if (auto wait = dyn_cast<ttng::WarpGroupDotWaitOp>(op)) {
-    // WGMMA waits only synchronize the issuing warp group.
+    // WGMMA waits only synchronize the issuing warp group. Independent
+    // global reads can overlap other groups finishing their shared reads.
     if (!wait.getWarpGroupLocal() && gpu::lookupNumWarps(op) > 4)
-      threads.pending |= ThreadEffects::Completions;
+      threads.pending |= ThreadEffects::SharedCompletion;
     return threads;
   }
   if (mode == Mode::Cluster)

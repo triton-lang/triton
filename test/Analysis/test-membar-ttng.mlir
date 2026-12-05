@@ -53,16 +53,19 @@ tt.func @warpgroup_wait_followed_by_barrier_expect(%acc: tensor<256xf32, #blocke
   tt.return
 }
 
+// Independent global reads can overlap other warp groups finishing their shared reads.
 // CHECK-LABEL: @warpgroup_wait_before_memory_effect
-tt.func @warpgroup_wait_before_memory_effect(%acc: tensor<256xf32, #blocked>) {
+tt.func @warpgroup_wait_before_memory_effect(%acc: tensor<256xf32, #blocked>, %src: !tt.ptr<i32>) -> i32 {
   %allocation = ttg.local_alloc : () -> !ttg.memdesc<256xf32, #shared, #smem, mutable>
   // CHECK: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
+  // CHECK-NEXT: {{.*}} = tt.load
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttg.local_store
   %wait = ttng.warp_group_dot_wait %acc {pendings = 0 : i32} : tensor<256xf32, #blocked>
-  ttg.local_store %acc, %allocation : tensor<256xf32, #blocked> -> !ttg.memdesc<256xf32, #shared, #smem, mutable>
+  %value = tt.load %src : !tt.ptr<i32>
+  ttg.local_store %wait, %allocation : tensor<256xf32, #blocked> -> !ttg.memdesc<256xf32, #shared, #smem, mutable>
   ttg.barrier local
-  tt.return
+  tt.return %value : i32
 }
 
 // CHECK-LABEL: @warpgroup_wait_before_barrier_invalidation
