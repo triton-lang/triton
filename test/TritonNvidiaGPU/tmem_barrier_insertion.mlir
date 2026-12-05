@@ -1637,11 +1637,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
-  tt.func private @swap_tiles(%private: !tile, %worker: !tile) -> (!tile, !tile) attributes {noinline = true} {
-    tt.return %worker, %private : !tile, !tile
+  tt.func private @rotate_tiles(%a: !tile, %b: !tile, %worker: !tile, %n: i32) -> (!tile, !tile) attributes {noinline = true} {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %tiles:2 = scf.for %i = %c0 to %n step %c1 iter_args(%x = %a, %y = %b) -> (!tile, !tile) : i32 {
+      scf.yield %y, %x : !tile, !tile
+    }
+    tt.return %worker, %tiles#0 : !tile, !tile
   }
 
-  // The worker captures the first result. Only its store needs a wait before release.
+  // The worker captures the first result, so its store must finish before
+  // release. The second result selects one of two private loop-carried tiles.
   // GUARD-LABEL: @publish_returned_tiles
   // GUARD: ttng.tmem_store
   // GUARD: ttng.tmem_wait store
@@ -1653,13 +1659,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // GUARD: ttng.tmem_load
   // GUARD: ttng.tmem_wait store
   // GUARD-NEXT: ttg.warp_specialize
-  tt.func public @publish_returned_tiles(%flag: !tt.ptr<i32>) {
+  tt.func public @publish_returned_tiles(%flag: !tt.ptr<i32>, %n: i32) {
     %true = arith.constant true
     %one = arith.constant 1 : i32
     %ones = arith.constant dense<1> : !data
     %a = ttng.tmem_alloc {tensor_memory_col_offset = 4 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tile
     %b = ttng.tmem_alloc {tensor_memory_col_offset = 8 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tile
-    %worker, %private = tt.call @swap_tiles(%a, %b) : (!tile, !tile) -> (!tile, !tile)
+    %c = ttng.tmem_alloc {tensor_memory_col_offset = 12 : i32, tensor_memory_row_offset = 0 : i32} : () -> !tile
+    %worker, %private = tt.call @rotate_tiles(%a, %c, %b, %n) : (!tile, !tile, !tile, i32) -> (!tile, !tile)
     ttng.tmem_store %ones, %worker, %true : !data -> !tile
     %first = tt.atomic_rmw add, release, cta, %flag, %one : (!tt.ptr<i32>, i32) -> i32
     ttng.tmem_store %ones, %private, %true : !data -> !tile
