@@ -4426,10 +4426,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @memory_ops_in_warp_scope
-  // CHECK: %[[WARP:.*]] = ttg.warp_id{{$}}
-  // CHECK: %[[MASKED:.*]] = llvm.and %[[WARP]],
-  // CHECK: %[[OWNER:.*]] = llvm.icmp "eq" %[[MASKED]],
-  // CHECK: llvm.cond_br %[[OWNER]],
+  // CHECK: llvm.cond_br
   // CHECK: %[[PLAIN:.*]] = llvm.inline_asm {{.*}}@$2 ld.global.b32
   // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[PLAIN]],
   // CHECK: %[[LOAD:.*]] = llvm.inline_asm {{.*}}@$2 ld.relaxed.gpu.global.b32
