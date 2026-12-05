@@ -282,6 +282,14 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
   Score upper = score(best);
   if (upper == Score{best.lowerBound, 0})
     return;
+  // Charge paths requiring a wait or a barrier before paths that accept
+  // either. Otherwise a mixed row can consume credit from both for one charge.
+  std::stable_partition(rows.begin(), rows.end(), [&](const SiteList &row) {
+    unsigned common = ~0u;
+    for (unsigned id : row)
+      common &= coverage(actions[id % actions.size()]);
+    return common != 0;
+  });
   SmallVector<Score> slack;
   llvm::BitVector selected(costs.size()), excluded(costs.size());
   llvm::BitVector uncoveredSites(costs.size());
@@ -416,7 +424,8 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
       return best;
   }
 
-  rows.clear();
+  // The two greedy orders can expose different paths through the same
+  // handoff. Keep both sets of constraints for refinement.
   auto other = solver.choose(required, true, rows);
   assert(other && "changing ties cannot change feasibility");
   if (solver.score(*other) < bestScore)

@@ -321,28 +321,30 @@ TEST(MembarCut, MoveRegionBarrierToCheaperSite) {
 }
 
 TEST(MembarCut, PruneEquivalentSitesAfterDiscoveringPaths) {
-  // Each pair can share a barrier at either of two sites. Enumerating all
-  // combinations repeats the same handoff search 2^32 times.
-  constexpr unsigned pairs = 32, start = 4 * pairs;
-  llvm::SmallVector<unsigned> costs(start + 1, 1);
-  costs.append(6, 2);
-  costs.append(3, 1);
+  constexpr unsigned pairs = 32, start = 6 * pairs;
+  llvm::SmallVector<unsigned> costs(start + 5, 2);
+  costs.append(2, 1);
   auto cfg = linearCFG(costs);
   llvm::SmallVector<Demand> demands;
-  for (unsigned i = 0; i < start; i += 4) {
-    demands.push_back({i, i + 3, SyncKind::RegionBarrier});
-    demands.push_back({i + 1, i + 4, SyncKind::RegionBarrier});
+  for (unsigned i = 0; i < start; i += 6) {
+    // Wait for the conditional store on its own arm and share the barrier
+    // at the join (cost 3). The load then has three placements of cost 4.
+    cfg.nodes[i + 1].next.push_back({i + 4});
+    cfg.nodes[i + 2].insertionCost = cfg.nodes[i + 3].insertionCost = 1;
+    demands.push_back({i, i + 4, SyncKind::RegionBarrier});
+    demands.push_back({i + 2, i + 4, SyncKind::WaitStore, Path::WaitThenOrder});
+    demands.push_back({i + 4, i + 6, SyncKind::WaitLoad, Path::WaitThenOrder});
   }
   // A wait before the first barrier costs as much as a late wait and a
   // second barrier. A path discovered during refinement distinguishes them.
-  demands.push_back({start, start + 6, SyncKind::RegionBarrier});
+  demands.push_back({start, start + 4, SyncKind::RegionBarrier});
   demands.push_back(
-      {start + 3, start + 9, SyncKind::WaitLoad, Path::WaitThenOrder});
+      {start + 2, start + 6, SyncKind::WaitLoad, Path::WaitThenOrder});
   auto cut = solveMembarCut(cfg, demands);
   ASSERT_TRUE(cut);
-  EXPECT_EQ(cut->cost, pairs + 4);
+  EXPECT_EQ(cut->cost, 7 * pairs + 4);
   EXPECT_EQ(cut->lowerBound, cut->cost);
-  EXPECT_EQ(cut->sites.count(), pairs + 2);
+  EXPECT_EQ(cut->sites.count(), 4 * pairs + 2);
 }
 
 TEST(MembarCut, ReportEachUncoveredOptionalSinkOnce) {

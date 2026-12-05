@@ -1,5 +1,5 @@
 // RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering --convert-scf-to-cf --allocate-shared-memory -test-print-membar | FileCheck %s
-// RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering --convert-scf-to-cf --allocate-shared-memory --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=80' | FileCheck %s --check-prefixes=PREP,FOLD,CLEANUP
+// RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering --triton-loop-unroll --convert-scf-to-cf --allocate-shared-memory --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=80' | FileCheck %s --check-prefixes=PREP,FOLD,CLEANUP
 
 #shared0 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
@@ -272,7 +272,41 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 #store = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #load = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #smem = #ttg.shared_memory
+!values = tensor<128xi32, #store>
+!buffer = !ttg.memdesc<128xi32, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // The updates need only warp barriers. Placing the CTA barrier on the
+  // other arm should not require trying both scopes at every update.
+  // PREP-LABEL: @independent_warp_barriers
+  // PREP-COUNT-34: ttg.barrier warp local
+  // PREP: ttg.barrier local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  // PREP-NOT: ttg.barrier
+  // PREP: tt.return
+  tt.func @independent_warp_barriers(%x: !values, %out: tensor<128x!tt.ptr<i32>, #store>, %other: tensor<128x!tt.ptr<i32>, #load>, %n: i32, %update: i1) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c16 = arith.constant 16 : i32
+    %scratch = ttg.local_alloc : () -> !buffer
+    %input = ttg.local_alloc %x : (!values) -> !buffer
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      ttg.local_store %x, %scratch : !values -> !buffer
+      scf.if %update {
+        scf.for %j = %c0 to %c16 step %c1 : i32 {
+          %v = ttg.local_load %scratch : !buffer -> !values
+          %sum = arith.addi %v, %x : !values
+          ttg.local_store %sum, %scratch : !values -> !buffer
+        } {tt.loop_unroll_factor = 16 : i32}
+      } else {
+        %y = ttg.local_load %input : !buffer -> tensor<128xi32, #load>
+        tt.store %other, %y : tensor<128x!tt.ptr<i32>, #load>
+      }
+      %result = ttg.local_load %scratch : !buffer -> !values
+      tt.store %out, %result : tensor<128x!tt.ptr<i32>, #store>
+    }
+    tt.return
+  }
+
   // FOLD-LABEL: @map_diagnostics_before_arrival
   // FOLD: tt.map_elementwise.return
   // FOLD-NOT: ttg.barrier
