@@ -24,7 +24,7 @@ struct InsertRemoteSharedStoreBarriersPass
 
     mod.walk([](Operation *op) {
       if (!isa<ttg::LocalStoreOp, ttg::LocalAllocOp>(op) ||
-          !mayHaveCrossCTAAccess(op))
+          !hasCrossCTASharedAccess(op).value_or(false))
         return;
 
       OpBuilder builder(op);

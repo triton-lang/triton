@@ -15,8 +15,6 @@ namespace ttng = mlir::triton::nvidia_gpu;
 
 bool isCrossCTALoadStore(ttg::MemDescType memDescTy, RankedTensorType regTy,
                          bool isStore) {
-  if (ttg::getNumCTAs(memDescTy.getEncoding()) == 1)
-    return false;
   auto kRegister = StringAttr::get(memDescTy.getContext(), "register");
   auto kBlock = StringAttr::get(memDescTy.getContext(), "block");
   LinearLayout regLayout =
@@ -31,8 +29,6 @@ bool isCrossCTALoadStore(ttg::MemDescType memDescTy, RankedTensorType regTy,
 
 bool isCrossCTAGatherScatter(ttg::MemDescType memDescTy, RankedTensorType regTy,
                              unsigned axis) {
-  if (ttg::getNumCTAs(memDescTy.getEncoding()) == 1)
-    return false;
   MLIRContext *ctx = memDescTy.getContext();
   LinearLayout sharedLayout = ttg::toLinearLayoutIgnoringPadding(memDescTy);
   auto axisDim = standardOutDimNames(ctx, memDescTy.getRank())[axis];
@@ -48,34 +44,12 @@ bool isCrossCTAGatherScatter(ttg::MemDescType memDescTy, RankedTensorType regTy,
          ttg::getSharedSubviewMasks(memDescTy).block;
 }
 
-// st.async routes the payload and the completion to the same CTA.
-static bool isCrossCTA(AsyncSharedStoreOp store) {
-  return isCrossCTALoadStore(store.getDst().getType(),
-                             store.getSrc().getType());
-}
-
-bool mayHaveCrossCTAAccess(Operation *op) {
-  // tc_gen5_commit uses descriptor layouts only to route mbarrier arrivals.
-  if (isa<TCGen5CommitOp, TMEMAllocOp, TMEMLoadOp, TMEMStoreOp, WarpGroupDotOp,
-          AsyncStoreOpInterface, CLCLoadResultOp, ttg::AsyncCopyGlobalToLocalOp,
-          ttg::LocalDeallocOp>(op))
+std::optional<bool> hasCrossCTASharedAccess(Operation *op) {
+  if (isa<ttg::LocalLoadOp, ttg::LocalStoreOp, ttg::LocalAllocOp,
+          ttg::LocalGatherOp, ttg::LocalScatterOp, ttg::LocalAtomicScatterRMWOp,
+          ttng::TMALoadLikeOpInterface>(op) &&
+      ttg::lookupNumCTAs(op) == 1)
     return false;
-  // The instruction's CTA group covers both its shared and tensor operands.
-  if (auto mma = dyn_cast<MMAv5OpInterface>(op))
-    return mma.getTwoCtas();
-  if (isa<TMEMCopyOp>(op))
-    return getModuleTwoCTAs(op);
-  if (auto store = dyn_cast<AsyncSharedStoreOp>(op))
-    return isCrossCTA(store);
-  if (auto bulk = dyn_cast<AsyncBulkCopyGlobalToLocalOp>(op))
-    return bulk.getMulticast();
-  if (isa<CLCTryCancelOp>(op))
-    return ttg::lookupNumCTAs(op) > 1;
-  if (auto tma = dyn_cast<TMALoadLikeOpInterface>(op)) {
-    auto type = cast<ttg::MemDescType>(tma.getResult().getType());
-    return ttg::lookupNumCTAs(op) > 1 &&
-           (tma.getMulticast() || ttg::getSharedSubviewMasks(type).block);
-  }
   if (auto transfer = ttg::LocalLoadStore::create(op))
     return isCrossCTALoadStore(transfer->memTy, transfer->regTy,
                                transfer->isStore);
@@ -92,7 +66,9 @@ bool mayHaveCrossCTAAccess(Operation *op) {
     return isCrossCTAGatherScatter(atomic.getDst().getType(),
                                    atomic.getValues().getType(),
                                    atomic.getAxis());
-  return true;
+  if (isa<ttng::AsyncLoadOpInterface>(op))
+    return hasCrossCTAAsyncSharedAccess(op);
+  return std::nullopt;
 }
 
 bool hasTCGen5CommitCrossCTA(Operation *op) {
@@ -116,7 +92,8 @@ bool hasCrossCTAMBarrierUse(ttg::MBarrierOpInterface barrier) {
   if (isa<ttng::CLCTryCancelOp>(op))
     return true;
   if (auto store = dyn_cast<ttng::AsyncSharedStoreOp>(op))
-    return isCrossCTA(store);
+    return isCrossCTALoadStore(store.getDst().getType(),
+                               store.getSrc().getType());
   if (auto expect = dyn_cast<ttng::BarrierExpectOp>(op))
     return expect.getFromCTA().value_or(numCTAs - 1) != numCTAs - 1;
   if (auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op))
