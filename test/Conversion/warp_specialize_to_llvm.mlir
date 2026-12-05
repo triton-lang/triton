@@ -285,7 +285,7 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // CHECK: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: "default"
-  // CHECK-NEXT: llvm.br [[AFTER:\^.*]]
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
 
   // AMD: [[WID:%.*]] = rocdl.wave.id : i32
   // AMD-NEXT: [[IS_DEFAULT:%.*]] = llvm.icmp "ult" [[WID]], [[C4]]
@@ -348,7 +348,7 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // AMD: rocdl.barrier
   // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: "default"
-  // AMD-NEXT: llvm.br [[AFTER:\^bb[0-9]+]]
+  // AMD-NEXT: rocdl.barrier
 
   "before"() : () -> ()
   %false = llvm.mlir.constant(false) : i1
@@ -371,8 +371,6 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
     "partition2"() : () -> ()
     ttg.warp_return
   } : () -> ()
-  // CHECK: [[AFTER]]:
-  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: "after"
 
   // CHECK: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
@@ -393,8 +391,6 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: llvm.return
 
-  // AMD: [[AFTER:\^bb[0-9]+]]:
-  // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: "after"
 
   // AMD: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
@@ -991,7 +987,6 @@ llvm.func @type_conversion_results() attributes {allocation.offset = 0 : i32} {
   %0 = builtin.unrealized_conversion_cast %cap : !llvm.ptr<1> to !tt.ptr<i32>
   %1 = ttg.warp_specialize(%0) attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4>}
   default {
-    // COMMON: llvm.br [[AFTER:\^.*]]([[CAP]] : !llvm.ptr<1>)
     ttg.warp_yield %0 : !tt.ptr<i32>
   }
   partition0(%arg1: !tt.ptr<i32>) num_warps(2) {
@@ -999,9 +994,8 @@ llvm.func @type_conversion_results() attributes {allocation.offset = 0 : i32} {
     %4 = llvm.load %3 : !llvm.ptr<1> -> i32
     ttg.warp_return
   } : (!tt.ptr<i32>) -> !tt.ptr<i32>
-  // COMMON: [[AFTER]]([[OUT:%.*]]: !llvm.ptr<1>):
   %2 = builtin.unrealized_conversion_cast %1 : !tt.ptr<i32> to !llvm.ptr<1>
-  // COMMON: "use"([[OUT]])
+  // COMMON: "use"([[CAP]])
   "use"(%2) : (!llvm.ptr<1>) -> ()
   llvm.return
 }
@@ -1056,12 +1050,13 @@ llvm.func @trivial_remat() attributes {allocation.offset = 0 : i32} {
     ttg.warp_yield
   }
   partition0(%arg0: i32, %arg1: !llvm.ptr<3>) num_warps(4) {
-  // CHECK: ^bb4:
+    // CHECK: nvvm.barrier
     // CHECK-NEXT: "use"([[CAP0]], [[CAP1]])
-  // AMD: ^bb4:
+    // AMD: rocdl.barrier
     // AMD-NEXT: "use"([[CAP0]], [[CAP1]])
     "use"(%arg0, %arg1) : (i32, !llvm.ptr<3>) -> ()
-    // COMMON-NEXT: llvm.br
+    // CHECK-NEXT: nvvm.barrier
+    // AMD-NEXT: rocdl.barrier
     ttg.warp_return
   } : (i32, !llvm.ptr<3>) -> ()
   llvm.return
@@ -1081,20 +1076,21 @@ llvm.func @remat_subgraph(%arg0: i32, %arg1: i32) attributes {allocation.offset 
     ttg.warp_yield
   }
   partition0(%arg2: !llvm.ptr<3>, %arg3: i32) num_warps(4) {
-  // CHECK: ^bb4:
+    // CHECK: nvvm.barrier
     // CHECK-NEXT: [[ADD:%.*]] = llvm.add %arg0, %arg1 : i32
     // CHECK-NEXT: [[MUL:%.*]] = llvm.mul [[ADD]], %arg1 : i32
     // CHECK-NEXT: [[UREM:%.*]] = llvm.urem [[ADD]], [[MUL]] : i32
     // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[ADDR]][%arg0]
     // CHECK-NEXT: "use"([[PTR]], [[UREM]])
-  // AMD: ^bb4:
+    // CHECK-NEXT: nvvm.barrier
+    // AMD: rocdl.barrier
     // AMD-NEXT: [[ADD:%.*]] = llvm.add %arg0, %arg1 : i32
     // AMD-NEXT: [[MUL:%.*]] = llvm.mul [[ADD]], %arg1 : i32
     // AMD-NEXT: [[UREM:%.*]] = llvm.urem [[ADD]], [[MUL]] : i32
     // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[ADDR]][%arg0]
     // AMD-NEXT: "use"([[PTR]], [[UREM]])
+    // AMD-NEXT: rocdl.barrier
     "use"(%arg2, %arg3) : (!llvm.ptr<3>, i32) -> ()
-    // COMMON-NEXT: llvm.br
     ttg.warp_return
   } : (!llvm.ptr<3>, i32) -> ()
   llvm.return
@@ -1199,10 +1195,10 @@ llvm.func @dynamic_register_reallocation_overalloc() attributes {allocation.offs
   // CHECK-NEXT: 8: [[HIGH:\^bb[0-9]+]]
   // CHECK: 15: [[HIGH]]
 
+  // The low group holds only partition0, so its blocks merge into one.
   // CHECK: [[LOW]]:
   // CHECK-NEXT: nvvm.setmaxregister decrease 24
-  // CHECK-NEXT: llvm.br [[PARTITION0:\^bb[0-9]+]]
-  // CHECK: [[LOW_DONE:\^bb[0-9]+]]:
+  // CHECK-NEXT: "partition0"()
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: nvvm.setmaxregister increase 80
 
@@ -1219,9 +1215,6 @@ llvm.func @dynamic_register_reallocation_overalloc() attributes {allocation.offs
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: nvvm.setmaxregister decrease 80
 
-  // CHECK: [[PARTITION0]]:
-  // CHECK-NEXT: "partition0"()
-  // CHECK-NEXT: llvm.br [[LOW_DONE]]
   // CHECK: [[PARTITION1]]:
   // CHECK-NEXT: "partition1"()
   // CHECK-NEXT: llvm.br [[HIGH_DONE]]
