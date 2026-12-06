@@ -792,6 +792,12 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
                                   MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo);
 
+/// Extend an acquire atomic's ordering to every warp after the barrier that
+/// follows it or hands out its result. No-op for non-atomic or non-acquire ops.
+void acquireAfterAtomicBarrier(Operation *op, MemSemantic memOrdering,
+                               RewriterBase &rewriter,
+                               const TargetInfoBase &targetInfo);
+
 Value broadcastScalarResult(Operation *op, Value resultVal,
                             ConversionPatternRewriter &rewriter,
                             Value threadPred, const TargetInfoBase &targetInfo);
