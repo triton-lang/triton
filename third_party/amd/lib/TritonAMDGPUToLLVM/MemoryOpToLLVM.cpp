@@ -653,6 +653,17 @@ public:
   LogicalResult
   matchAndRewrite(triton::gpu::BarrierOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    // A barrier that only completes global loads (Membar.cpp's replicated
+    // load rule) waits for this warp's loads and meets the others; a release
+    // fence would also wait for its stores.
+    // TODO: other targets with a load-only counter could use it too.
+    if (!op.isWarp() &&
+        op.getAddrSpace() == triton::gpu::AddrSpace::GlobalRead &&
+        targetInfo.getISAFamily() == mlir::triton::amdgpu::ISAFamily::CDNA5) {
+      ROCDL::WaitLoadcntOp::create(rewriter, op.getLoc(), 0);
+      rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
+      return success();
+    }
     // A local-only fence omits the vector cache invalidate. This is safe only
     // when all waves share one L0, so an acquire in one wave covers the others.
     auto isaFamily = targetInfo.getISAFamily();

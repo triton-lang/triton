@@ -11,6 +11,8 @@
 #include "triton/Analysis/BufferRegion.h"
 #include "triton/Analysis/Membar/Pass.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "llvm/ADT/TypeSwitch.h"
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_TRITONAMDGPUMEMBAR
@@ -19,6 +21,103 @@ namespace mlir::triton {
 
 namespace mlir::triton {
 namespace {
+
+// A layout that replicates an element across warps lowers a global load to a
+// load in every replica warp, but a global store or atomic to an access by one
+// owner warp. Nothing orders the replicas' loads with the owner's write, so in
+// an in-place update (load then store of one address, triton-lang/triton
+// #12616) a replica can load the value the owner already stored, though the
+// source program has no cross-element dependence. Order them: before a global
+// write that follows a warp-replicated global load with no global-read barrier
+// between on some path, insert a barrier that completes the loads. Layouts
+// without warp replication add nothing.
+bool isReplicatedLoad(Operation *op) {
+  Type type = llvm::TypeSwitch<Operation *, Type>(op)
+                  .Case<LoadOp, amdgpu::BufferLoadOp>(
+                      [](auto op) { return op.getResult().getType(); })
+                  .Default([](Operation *) { return Type(); });
+  return type && getFreeVariableMasks(type).lookup(
+                     StringAttr::get(type.getContext(), "warp")) != 0;
+}
+
+// A load whose value only leaves its block, as a pipelined loop's prefetch for
+// the next iteration does, precedes in the source only what runs after the
+// block: count it as pending from the block's end.
+// A hand-written prefetch that loads what the same iteration then stores is
+// missed.
+bool isDeferred(Operation *load) {
+  Operation *terminator = load->getBlock()->getTerminator();
+  return !load->use_empty() &&
+         llvm::all_of(load->getUsers(),
+                      [&](Operation *user) { return user == terminator; });
+}
+
+template <typename Effect> bool mayAccessGlobal(Operation *op) {
+  auto iface = dyn_cast<MemoryEffectOpInterface>(op);
+  if (!iface)
+    return isa<CallOpInterface>(op);
+  SmallVector<MemoryEffects::EffectInstance> effects;
+  iface.getEffects(effects);
+  return llvm::any_of(effects, [](const MemoryEffects::EffectInstance &e) {
+    return isa<GlobalMemory>(e.getResource()) && isa<Effect>(e.getEffect());
+  });
+}
+
+// Run one block from `pending` (a replicated load may be in flight) and
+// return the state at its end. With `insert`, add the barriers. A barrier
+// waits for every load its warp issued, so put it before the first load issued
+// after the pending ones (a pipelined prefetch, say), else before the write.
+bool transferBlock(Block &block, bool pending, bool insert) {
+  Operation *nextLoad = nullptr; // first global read since `pending` was set
+  bool deferred = false;
+  for (Operation &op : llvm::make_early_inc_range(block)) {
+    if (auto barrier = dyn_cast<gpu::BarrierOp>(op);
+        barrier && !barrier.isWarp() && barrier.hasGlobalRead()) {
+      pending = false;
+      continue;
+    }
+    if (pending && mayAccessGlobal<MemoryEffects::Write>(&op)) {
+      if (insert) {
+        OpBuilder builder(nextLoad ? nextLoad : &op);
+        gpu::BarrierOp::create(builder, op.getLoc(),
+                               gpu::AddrSpace::GlobalRead);
+      }
+      pending = false;
+    }
+    if (isReplicatedLoad(&op) && !isDeferred(&op)) {
+      pending = true;
+      nextLoad = nullptr;
+      continue;
+    }
+    deferred |= isReplicatedLoad(&op);
+    if (pending && !nextLoad && mayAccessGlobal<MemoryEffects::Read>(&op))
+      nextLoad = &op;
+  }
+  return pending || deferred;
+}
+
+void orderReplicatedGlobalAccesses(FunctionOpInterface func) {
+  if (func.isExternal() || gpu::maybeLookupNumWarps(func).value_or(1) <= 1)
+    return;
+  // Runs on the CFG (make_llir converts scf to cf first). An op with nested
+  // regions is transferred as one op, so an access inside one is unseen.
+  Region &body = func.getFunctionBody();
+  DenseMap<Block *, bool> in{{&body.front(), false}};
+  SmallVector<Block *> work{&body.front()};
+  while (!work.empty()) {
+    Block *block = work.pop_back_val();
+    bool out = transferBlock(*block, in[block], /*insert=*/false);
+    for (Block *succ : block->getSuccessors()) {
+      auto [it, inserted] = in.try_emplace(succ, out);
+      if (inserted || (out && !it->second)) {
+        it->second |= out;
+        work.push_back(succ);
+      }
+    }
+  }
+  for (auto [block, pending] : in)
+    transferBlock(*block, pending, /*insert=*/true);
+}
 
 struct TritonAMDGPUMembar
     : public impl::TritonAMDGPUMembarBase<TritonAMDGPUMembar> {
@@ -60,6 +159,9 @@ struct TritonAMDGPUMembar
     // Reschedule local rendezvous while waits and memory effects are explicit,
     // before ConSan and LLVM lowering.
     AMD::scheduleMembarBarriers(mod);
+
+    mod.walk(
+        [](FunctionOpInterface func) { orderReplicatedGlobalAccesses(func); });
   }
 };
 
