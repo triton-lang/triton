@@ -115,3 +115,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// CHECK-LABEL: linear_to_dot_op_unfactorable_cga
+// CHECK-NEXT: ttg.convert_layout
+#linear = #ttg.linear<{register = [[0, 0, 1], [1, 0, 0], [0, 1, 0]], lane = [[0, 0, 2], [0, 0, 4], [0, 4, 0], [0, 8, 0], [0, 16, 0]], warp = [[0, 0, 8], [2, 0, 0]], block = [[0, 2, 0]]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [2, 1, 2], CGALayout = [[1, 0, 0]], instrShape = [1, 16, 8]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @linear_to_dot_op_unfactorable_cga(%arg0: tensor<4x32x16xf16, #linear>) {
+    %0 = ttg.convert_layout %arg0 : tensor<4x32x16xf16, #linear> -> tensor<4x32x16xf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
+    tt.return
+  }
+}
