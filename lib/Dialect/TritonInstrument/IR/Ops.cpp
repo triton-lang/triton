@@ -115,12 +115,35 @@ void addPushFPSanThroughViewPatterns(RewritePatternSet &patterns,
   patterns.add<PushFPSanThroughViewPattern<ttg::ConvertLayoutOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::TransOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::ReshapeOp, FPSanOp>,
-               PushFPSanThroughViewPattern<tt::BroadcastOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::ExpandDimsOp, FPSanOp>>(context);
 }
 
+// Keep the mixer on the compact side of a broadcast or splat. This also
+// exposes inverse embed/unembed pairs across reductions followed by a splat.
+template <typename ExpandOp>
+struct EmbedBeforeBroadcast : OpRewritePattern<ExperimentalFPSanEmbedOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(ExperimentalFPSanEmbedOp op,
+                                PatternRewriter &rewriter) const override {
+    auto expand = op.getVal().getDefiningOp<ExpandOp>();
+    if (!expand)
+      return failure();
+    Value src = expand->getOperand(0);
+    auto dstTy = cast<RankedTensorType>(op.getType());
+    Type payloadTy = dstTy.getElementType();
+    if (auto srcTy = dyn_cast<RankedTensorType>(src.getType()))
+      payloadTy = srcTy.clone(payloadTy);
+    auto payload =
+        ExperimentalFPSanEmbedOp::create(rewriter, op.getLoc(), payloadTy, src);
+    rewriter.replaceOpWithNewOp<ExpandOp>(op, dstTy, payload);
+    return success();
+  }
+};
+
 void ExperimentalFPSanEmbedOp::getCanonicalizationPatterns(
     RewritePatternSet &patterns, MLIRContext *context) {
+  patterns.add<EmbedBeforeBroadcast<tt::BroadcastOp>,
+               EmbedBeforeBroadcast<tt::SplatOp>>(context);
   // view(embed(x)) -> embed(view(x))
   addPushFPSanThroughViewPatterns<ExperimentalFPSanEmbedOp>(patterns, context);
 }
@@ -134,6 +157,9 @@ OpFoldResult ExperimentalFPSanEmbedOp::fold(FoldAdaptor adaptor) {
 
 void ExperimentalFPSanUnembedOp::getCanonicalizationPatterns(
     RewritePatternSet &patterns, MLIRContext *context) {
+  patterns.add<
+      PushFPSanThroughViewPattern<tt::BroadcastOp, ExperimentalFPSanUnembedOp>>(
+      context);
   // view(unembed(x)) -> unembed(view(x))
   addPushFPSanThroughViewPatterns<ExperimentalFPSanUnembedOp>(patterns,
                                                               context);
