@@ -53,7 +53,7 @@ std::optional<bool> hasCrossCTASharedAccess(Operation *op) {
   if (auto transfer = ttg::LocalLoadStore::create(op))
     return isCrossCTALoadStore(transfer->memTy, transfer->regTy,
                                transfer->isStore);
-  if (isa<ttg::LocalAllocOp>(op))
+  if (isa<ttg::LocalAllocOp, ttng::WarpGroupDotWaitOp>(op))
     return false;
   if (auto gather = dyn_cast<ttg::LocalGatherOp>(op))
     return isCrossCTAGatherScatter(gather.getSrc().getType(), gather.getType(),
