@@ -4,6 +4,8 @@
 #include "TargetInfo.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Conversion/TritonInstrumentToLLVM/GSanTargetHooks.h"
+#include <memory>
 
 namespace mlir {
 namespace triton {
@@ -87,6 +89,9 @@ void populateTensorMemoryOpToLLVMPattern(LLVMTypeConverter &typeConverter,
 void populateTensorMemorySubviewOpToLLVMPattern(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     PatternBenefit benefit);
+
+std::shared_ptr<const GSanTargetHooks>
+createGSanTargetHooks(const TargetInfo &targetInfo);
 } // namespace NVIDIA
 } // namespace triton
 } // namespace mlir

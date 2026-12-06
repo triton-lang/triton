@@ -431,7 +431,7 @@ class CUDABackend(BaseBackend):
 
         if is_enabled(options, "gsan") or is_enabled(options, "gsan-profile"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
-            passes.ttgpuir.add_global_sanitizer(pm)
+            passes.ttgpuir.add_global_sanitizer(pm, True)
 
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
         passes.ttgpuir.add_allocate_warp_groups(pm, consan)

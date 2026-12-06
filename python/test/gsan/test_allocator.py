@@ -9,9 +9,10 @@ from triton._C.libtriton import gsan_testing
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from triton._internal_testing import is_cuda, run_in_process
+from triton._internal_testing import is_cuda, is_hip, is_hip_cdna5, run_in_process
 from triton.experimental.gsan import ShareableHandleType, configure, create_mem_pool, freeze_config, get_allocator, has_live_allocations, reset
 from triton.experimental.gsan import _stream_sync
+from triton._C.libtriton.gsan_testing import PER_DEVICE_STATE_STRIDE_BYTES
 from triton.experimental.gsan._testing import shadow_granularity as get_shadow_granularity, shadow_cell_address
 from triton.experimental.gsan._allocator import (
     export_allocation_handles,
@@ -22,6 +23,7 @@ from triton.experimental.gsan._allocator import (
     get_global_state_pointer,
     get_reserve_pointer,
     get_reserve_size,
+    get_runtime_state_layout,
     gsan_free,
     gsan_malloc,
     import_allocation_handles,
@@ -30,8 +32,17 @@ from triton.experimental.gsan._allocator import (
     supports_fabric_handles,
 )
 from triton.experimental.gsan._testing_utils import (global_state, shadow_cell_from_address, shadow_tensor_for,
-                                                     thread_state_from_smid)
+                                                     store_one_i32, thread_state_from_participant)
 from triton.experimental.gsan._utils import uint8_cuda_tensor_from_ptr
+
+
+def has_gsan_allocator():
+    return is_cuda() or is_hip()
+
+
+# Allocator and ordinary GSan lifecycle tests also run on HIP.
+# Fabric handles and CUDA-specific configuration retain their own guards.
+requires_gsan_allocator = pytest.mark.skipif(not has_gsan_allocator(), reason="requires CUDA or HIP backend")
 
 # With 2 MiB pages, this rounds to a 6 MiB allocation inside an 8 MiB tree node.
 # This tests cases where AllocNode.size != AllocNode.allocSize
@@ -79,6 +90,55 @@ def _run_configure_runtime_fields_check(shadow_granularity: int) -> None:
         assert state.clock_buffer_size == 17
     finally:
         gsan_free(ptr, device, 0, 0)
+
+
+def _run_malloc_non_current_device_check() -> None:
+    # The first allocation on a device initializes its runtime state and
+    # zeroes its shadow on the null stream, which must target that device.
+    torch.cuda.set_device(0)
+    device = 1
+    configure(rng_seed=12345)
+
+    ptr = gsan_malloc(4096, device)
+    assert ptr != 0
+    try:
+        assert torch.cuda.current_device() == 0
+        torch.cuda.synchronize(device)
+        assert global_state(device_index=device).rng_seed == 12345
+        shadow = uint8_cuda_tensor_from_ptr(shadow_cell_address(ptr), 64, device)
+        assert int(shadow.sum().item()) == 0
+    finally:
+        gsan_free(ptr, device)
+    assert torch.cuda.current_device() == 0
+
+
+def _run_default_clock_buffer_fits_check() -> None:
+    device = torch.cuda.current_device()
+    ptr = gsan_malloc(1, device)
+    assert ptr != 0
+    try:
+        layout = get_runtime_state_layout(get_device_rank(device))
+    finally:
+        gsan_free(ptr, device)
+    size = layout["clock_buffer_size"]
+    num_participants, num_threads = layout["num_participants"], layout["num_threads"]
+    state_end = layout["thread_state_base_ptr"] + layout["thread_state_stride_bytes"] * num_participants
+    if "slot_table_ptr" in layout:
+        # HIP: the slot table follows the thread states.
+        state_end = layout["slot_table_ptr"] + num_participants * layout["slot_entry_bytes"]
+    used = state_end - layout["global_state_ptr"]
+    assert 0 < size <= 1024
+    assert used <= PER_DEVICE_STATE_STRIDE_BYTES
+    if size < 1024:
+        # Only shrunk because one more entry per participant (plus alignment) would not fit.
+        assert used + num_participants * (2 * num_threads + 16) > PER_DEVICE_STATE_STRIDE_BYTES
+
+
+def _run_clock_buffer_size_must_fit_check() -> None:
+    with pytest.raises(ValueError, match=r"clock_buffer_size must be in \[1, 65535\]"):
+        configure(clock_buffer_size=65536)
+    configure(clock_buffer_size=65535)
+    assert gsan_malloc(1, torch.cuda.current_device()) == 0
 
 
 def _run_freeze_config_check() -> None:
@@ -152,7 +212,7 @@ def _run_reset_rejects_live_allocations_check(shadow_granularity) -> None:
             clocks_before = stream_state.clocks.cpu()
             shadow_before = shadow_tensor_for(target).cpu()
             thread_id = shadow_cell_from_address(ptr).write_clock.thread_id
-            thread_state_before = thread_state_from_smid(thread_id)
+            thread_state_before = thread_state_from_participant(thread_id)
             assert stream_state.next_kernel_id == 1
 
             with pytest.raises(AssertionError, match="GSan allocations are still live"):
@@ -164,7 +224,7 @@ def _run_reset_rejects_live_allocations_check(shadow_granularity) -> None:
             assert stream_state.next_kernel_id == 1
             assert torch.equal(stream_state.clocks.cpu(), clocks_before)
             assert torch.equal(shadow_tensor_for(target).cpu(), shadow_before)
-            assert thread_state_from_smid(thread_id).vector_clock == thread_state_before.vector_clock
+            assert thread_state_from_participant(thread_id).vector_clock == thread_state_before.vector_clock
 
             _store_reset_target[(1, )](target, WIDTH=target.numel(), num_warps=1)
             torch.cuda.synchronize()
@@ -206,7 +266,7 @@ def _run_reset_reinitializes_runtime_state_check(shadow_granularity) -> None:
     torch.cuda.synchronize()
 
     thread_id = shadow_cell_from_address(ptr).write_clock.thread_id
-    old_thread_state = thread_state_from_smid(thread_id)
+    old_thread_state = thread_state_from_participant(thread_id)
     assert old_thread_state.globals_ptr != 0
     assert old_thread_state.vector_clock[thread_id] != 0
     assert _stream_sync._launch_stream_state.cache_info().currsize == 1
@@ -226,7 +286,7 @@ def _run_reset_reinitializes_runtime_state_check(shadow_granularity) -> None:
     with pytest.raises(RuntimeError, match="configuration is already frozen"):
         configure(rng_seed=12345)
 
-    new_thread_state = thread_state_from_smid(thread_id)
+    new_thread_state = thread_state_from_participant(thread_id)
     assert new_thread_state.globals_ptr == 0
     assert all(epoch == 0 for epoch in new_thread_state.vector_clock)
 
@@ -351,8 +411,8 @@ def _run_export_import_fabric_handles_check(explicit_config: bool, shadow_granul
 
 @pytest.fixture
 def _direct_allocator(shadow_granularity):
-    if not is_cuda():
-        pytest.skip("requires CUDA backend")
+    if not has_gsan_allocator():
+        pytest.skip("requires CUDA or HIP backend")
     device = torch.cuda.current_device()
     stream = 0
     reserve_ptr = get_reserve_pointer()
@@ -378,7 +438,7 @@ def _direct_allocator(shadow_granularity):
             gsan_free(ptr, device, 0, stream)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_malloc_edge_cases(_direct_allocator):
     malloc, free, reserve_ptr, reserve_size = _direct_allocator
 
@@ -392,7 +452,7 @@ def test_malloc_edge_cases(_direct_allocator):
 
 
 @pytest.mark.xdist_group("gsan-multi-gpu")
-@pytest.mark.skipif(not is_cuda() or torch.cuda.device_count() < 2, reason="requires at least two CUDA devices")
+@pytest.mark.skipif(not has_gsan_allocator() or torch.cuda.device_count() < 2, reason="requires at least two GPUs")
 def test_configure_supports_swapped_cuda_device_ids():
     device_ranks = {0: 1, 1: 0}
     result = run_in_process(_run_configure_check, args=(device_ranks, 2))
@@ -400,73 +460,99 @@ def test_configure_supports_swapped_cuda_device_ids():
 
 
 @pytest.mark.xdist_group("gsan-multi-gpu")
-@pytest.mark.skipif(not is_cuda() or torch.cuda.device_count() < 2, reason="requires at least two CUDA devices")
+@pytest.mark.skipif(not has_gsan_allocator() or torch.cuda.device_count() < 2, reason="requires at least two GPUs")
 def test_configure_supports_sparse_global_device_ids():
     device_ranks = {0: 2, 1: 3}
     result = run_in_process(_run_configure_check, args=(device_ranks, 4))
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_configure_exposes_runtime_fields(shadow_granularity):
     result = run_in_process(_run_configure_runtime_fields_check, args=(shadow_granularity, ))
     assert result.exc is None
 
 
+@requires_gsan_allocator
+def test_default_clock_buffer_fits_runtime_state():
+    result = run_in_process(_run_default_clock_buffer_fits_check)
+    assert result.exc is None
+
+
+# On HIP, an explicit clock buffer size shrinks the automatic slot count
+# instead; see test_explicit_clock_buffer_size_shrinks_default_slots.
 @pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+def test_clock_buffer_size_must_fit_runtime_state():
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    num_threads = num_sms * torch.cuda.device_count()
+    if num_sms * num_threads * 2 * 65536 <= PER_DEVICE_STATE_STRIDE_BYTES:
+        pytest.skip("a 65535-entry clock buffer fits on this topology")
+    result = run_in_process(_run_clock_buffer_size_must_fit_check)
+    assert result.exc is None
+    assert "does not fit" in result.driver_stderr_output
+
+
+@requires_gsan_allocator
 def test_freeze_config_rejects_later_changes():
     result = run_in_process(_run_freeze_config_check)
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_allocator_initialization_rejects_later_config(shadow_granularity):
     result = run_in_process(_run_allocator_freezes_config_check, args=(shadow_granularity, ))
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_has_live_allocations(shadow_granularity):
     result = run_in_process(_run_has_live_allocations_check, args=(shadow_granularity, ))
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_reset_rejects_live_allocations(shadow_granularity):
     result = run_in_process(_run_reset_rejects_live_allocations_check, args=(shadow_granularity, ))
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_reset_collects_unreachable_allocations(shadow_granularity):
     result = run_in_process(_run_reset_collects_unreachable_allocations_check, args=(shadow_granularity, ))
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_reset_reinitializes_runtime_state(shadow_granularity):
     result = run_in_process(_run_reset_reinitializes_runtime_state_check, args=(shadow_granularity, ))
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 @pytest.mark.parametrize("num_pools", [1, 2])
 def test_reset_releases_cached_pool_clocks(num_pools, shadow_granularity):
     result = run_in_process(_run_reset_releases_cached_pool_clocks_check, args=(num_pools, shadow_granularity))
     assert result.exc is None
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_launch_stream_clocks_use_private_pool(shadow_granularity):
     result = run_in_process(_run_launch_stream_clocks_use_private_pool_check, args=(shadow_granularity, ))
     assert result.exc is None
 
 
 @pytest.mark.xdist_group("gsan-multi-gpu")
-@pytest.mark.skipif(not is_cuda() or torch.cuda.device_count() < 2, reason="requires at least two CUDA devices")
+@pytest.mark.skipif(not has_gsan_allocator() or torch.cuda.device_count() < 2, reason="requires at least two GPUs")
 def test_default_topology_uses_cuda_device_indices():
     assert get_device_rank(0) == 0
     assert get_device_rank(1) == 1
+
+
+@pytest.mark.xdist_group("gsan-multi-gpu")
+@pytest.mark.skipif(not has_gsan_allocator() or torch.cuda.device_count() < 2, reason="requires at least two GPUs")
+def test_malloc_non_current_device():
+    result = run_in_process(_run_malloc_non_current_device_check)
+    assert result.exc is None
 
 
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
@@ -489,7 +575,7 @@ def test_malloc_free(_direct_allocator, shadow_granularity):
     assert p3 == p1
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_malloc_fragmentation_reuse_and_coalesce(_direct_allocator):
     malloc, free, _, _ = _direct_allocator
 
@@ -516,7 +602,7 @@ def test_malloc_fragmentation_reuse_and_coalesce(_direct_allocator):
     torch.cuda.synchronize()
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_malloc_free_large_odd_size(_direct_allocator):
     malloc, free, _, _ = _direct_allocator
 
@@ -527,7 +613,7 @@ def test_malloc_free_large_odd_size(_direct_allocator):
     torch.cuda.synchronize()
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_free_invalid_pointer_and_double_free(_direct_allocator):
     malloc, free, _, _ = _direct_allocator
 
@@ -547,7 +633,7 @@ def test_free_invalid_pointer_and_double_free(_direct_allocator):
     torch.cuda.synchronize()
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_mem_pool(shadow_granularity):
     pool = create_mem_pool(shadow_granularity=shadow_granularity)
@@ -582,7 +668,7 @@ def test_mem_pool(shadow_granularity):
     torch.cuda.synchronize()
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_export_allocation_memhandle_regions_identifies_real_and_shadow(_direct_allocator):
     malloc, free, _, _ = _direct_allocator
     device = torch.cuda.current_device()
@@ -605,7 +691,7 @@ def test_export_allocation_memhandle_regions_identifies_real_and_shadow(_direct_
         free(real_ptr)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_export_allocation_memhandle_regions_accepts_interior_pointer(_direct_allocator):
     malloc, free, _, _ = _direct_allocator
     device = torch.cuda.current_device()
@@ -630,7 +716,7 @@ def test_export_allocation_memhandle_regions_accepts_interior_pointer(_direct_al
 
 
 # Check each granularity, and allocation-size handling independently at the default.
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 @pytest.mark.parametrize("shadow_granularity,size",
                          [(g, 4096) for g in (1, 2, 4, 8, 16)] + [(4, _ODD_LARGE_ALLOCATION_SIZE)],
                          indirect=["shadow_granularity"])
@@ -699,7 +785,7 @@ def test_mem_pool_rejects_invalid_granularity(factory, granularity):
         factory(shadow_granularity=granularity)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+@requires_gsan_allocator
 def test_mem_pools_have_distinct_regions():
     tensors = []
     combinations = [(g, w) for g in (1, 2, 4, 8, 16) for w in (False, True)]
@@ -736,6 +822,7 @@ def test_export_import_fabric_handles(explicit_config, allocator_config, write_o
     assert result.exc is None
 
 
+@requires_gsan_allocator
 @pytest.mark.parametrize("write_once", [False, True])
 @pytest.mark.parametrize("shadow_granularity,size",
                          [(g, 513) for g in (1, 2, 4, 8, 16)] + [(4, _ODD_LARGE_ALLOCATION_SIZE)],
@@ -774,6 +861,7 @@ def _store_write_once_cell(ptr, WIDTH: gl.constexpr):
     gl.store(ptr + offsets, 1)
 
 
+@pytest.mark.skipif(not is_cuda(), reason="HIP write-once handle sharing awaits multi-process/peer-GPU support")
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_write_once_export_import_preserves_shadow(fresh_knobs, shadow_granularity):
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -821,6 +909,404 @@ def _run_write_once_live_allocation_check(shadow_granularity):
     reset()
 
 
+@requires_gsan_allocator
 def test_write_once_live_allocation_blocks_reset(shadow_granularity):
     result = run_in_process(_run_write_once_live_allocation_check, args=(shadow_granularity, ))
     assert result.exc is None, result.exc
+
+
+def _run_mem_pool_item_check() -> None:
+    pool = create_mem_pool()
+    with torch.cuda.use_mem_pool(pool):
+        x = torch.ones(4, device="cuda")
+        total = x.sum()
+        # ROCm PyTorch reads caching-allocator tensors directly from the host
+        # on large-BAR GPUs, so GSan memory must be host-accessible there.
+        assert total.item() == 4.0
+
+
+@requires_gsan_allocator
+def test_mem_pool_tensor_item():
+    result = run_in_process(_run_mem_pool_item_check)
+    assert result.exc is None
+
+
+# The whole 512 GiB real region of the write-once, 16-byte-granularity pool.
+# Its real and shadow memory together exceed any current AMD GPU's memory, so
+# allocating it fails with out-of-memory, a failure callers handle by freeing
+# cached memory and retrying.
+_HIP_OOM_SIZE = 512 << 30
+_HIP_OOM_KWARGS = {"write_once": True, "shadow_granularity": 16}
+
+
+def _hip_runtime():
+    import ctypes
+    from triton.backends.amd.driver import _get_path_to_hip_runtime_dylib
+    return ctypes.CDLL(_get_path_to_hip_runtime_dylib())
+
+
+def _skip_unless_hip_oom_possible():
+    if not is_hip():
+        pytest.skip("HIP sticky last error is HIP-only")
+    if torch.cuda.get_device_properties(0).total_memory >= _HIP_OOM_SIZE * 3 // 2:
+        pytest.skip("device memory fits the out-of-memory allocation")
+
+
+def _run_oom_then_launch_check() -> None:
+    device = torch.cuda.current_device()
+    x = torch.ones(4, device="cuda")
+    assert gsan_malloc(_HIP_OOM_SIZE, device, **_HIP_OOM_KWARGS) == 0
+    # PyTorch checks HIP's sticky last error after each launch.
+    x.add_(1)
+    torch.cuda.synchronize()
+    assert _hip_runtime().hipPeekAtLastError() == 0
+
+
+def test_hip_out_of_memory_does_not_fail_next_launch():
+    _skip_unless_hip_oom_possible()
+    result = run_in_process(_run_oom_then_launch_check)
+    assert result.exc is None
+
+
+def _run_pending_error_survives_oom_check() -> None:
+    device = torch.cuda.current_device()
+    hip = _hip_runtime()
+    # The application leaves an error unchecked before GSan allocates.
+    assert hip.hipSetDevice(torch.cuda.device_count()) != 0
+    assert gsan_malloc(_HIP_OOM_SIZE, device, **_HIP_OOM_KWARGS) == 0
+    assert hip.hipPeekAtLastError() != 0
+    hip.hipGetLastError()
+
+
+def test_hip_out_of_memory_keeps_pending_error():
+    _skip_unless_hip_oom_possible()
+    result = run_in_process(_run_pending_error_survives_oom_check)
+    assert result.exc is None
+
+
+def _run_unexpected_failure_stays_visible_check() -> None:
+    hip = _hip_runtime()
+    assert hip.hipPeekAtLastError() == 0
+    # Selecting a nonexistent device is not a failure the allocator handles.
+    assert gsan_malloc(1, torch.cuda.device_count()) == 0
+    assert hip.hipPeekAtLastError() != 0
+    hip.hipGetLastError()
+
+
+@pytest.mark.skipif(not is_hip(), reason="HIP sticky last error is HIP-only")
+def test_hip_unexpected_allocator_failure_leaves_error_pending():
+    result = run_in_process(_run_unexpected_failure_stays_visible_check)
+    assert result.exc is None
+
+
+def _hip_version(major: int, minor: int, patch: int) -> int:
+    # The encoding returned by hipRuntimeGetVersion.
+    return major * 10_000_000 + minor * 100_000 + patch
+
+
+@pytest.mark.skipif(not is_hip(), reason="HIP runtime version check is HIP-only")
+@pytest.mark.parametrize(
+    "version, supported",
+    [
+        # HIP 7.2.x VMM bugs can leave shadow memory silently unmapped.
+        (_hip_version(7, 2, 53211), False),
+        # Not validated: anything older than 7.16.
+        (_hip_version(7, 15, 99999), False),
+        (_hip_version(7, 16, 0), True),
+        (_hip_version(8, 0, 0), True),
+    ],
+)
+def test_hip_runtime_version_support(version, supported):
+    from triton.experimental.gsan._allocator import _load_gsan_module
+    assert _load_gsan_module().is_supported_hip_runtime_version(version) is supported
+
+
+def _run_num_slots_layout_check(num_slots: int | None) -> None:
+    device = torch.cuda.current_device()
+    if num_slots is not None:
+        configure(num_slots=num_slots, clock_buffer_size=8)
+    ptr = gsan_malloc(1, device)
+    assert ptr != 0
+    slot_table = None
+    try:
+        expected_slots = num_slots if num_slots is not None else int(os.environ["TRITON_GSAN_NUM_SLOTS"])
+        layout = get_runtime_state_layout(device)
+        assert layout["num_slots"] == expected_slots
+        assert layout["num_participants"] == expected_slots
+        state = global_state(device_index=device)
+        assert state.num_participants == expected_slots
+        assert state.num_threads == expected_slots * state.num_devices
+
+        thread_states_end = layout["thread_state_base_ptr"] + expected_slots * layout["thread_state_stride_bytes"]
+        slot_table_ptr = layout["slot_table_ptr"]
+        assert thread_states_end <= slot_table_ptr < thread_states_end + 8
+        assert slot_table_ptr % 8 == 0
+        slot_table_bytes = expected_slots * layout["slot_entry_bytes"]
+        slot_table = uint8_cuda_tensor_from_ptr(slot_table_ptr, slot_table_bytes, device)
+        assert torch.count_nonzero(slot_table).item() == 0
+
+        slot_table.fill_(0xFF)
+        torch.cuda.synchronize()
+    finally:
+        gsan_free(ptr, device)
+    del slot_table
+    reset()
+    slot_table = uint8_cuda_tensor_from_ptr(slot_table_ptr, slot_table_bytes, device)
+    assert torch.count_nonzero(slot_table).item() == 0
+
+
+@pytest.mark.skipif(not is_hip(), reason="slot table is HIP-only")
+def test_num_slots_configures_slot_table():
+    result = run_in_process(_run_num_slots_layout_check, args=(64, ))
+    assert result.exc is None
+
+
+@pytest.mark.skipif(not is_hip(), reason="slot table is HIP-only")
+def test_num_slots_from_environment():
+    result = run_in_process(_run_num_slots_layout_check, args=(None, ), env={"TRITON_GSAN_NUM_SLOTS": "32"})
+    assert result.exc is None
+
+
+def _state_layout_after_malloc(device: int) -> dict:
+    ptr = gsan_malloc(4096, device)
+    assert ptr != 0
+    try:
+        layout = get_runtime_state_layout(device)
+    finally:
+        gsan_free(ptr, device)
+    slot_table_end = layout["slot_table_ptr"] + layout["num_slots"] * layout["slot_entry_bytes"]
+    assert slot_table_end - layout["global_state_ptr"] <= _PER_DEVICE_STATE_STRIDE
+    return layout
+
+
+def _run_explicit_num_slots_shrinks_default_clock_check() -> None:
+    device = torch.cuda.current_device()
+    configure(device_ranks={device: 0}, num_devices=1)
+    layout = _state_layout_after_malloc(device)
+    # Explicit slots are kept; the automatic clock buffer shrinks to fit them.
+    assert layout["num_slots"] == 4096
+    assert 0 < layout["clock_buffer_size"] < 1024
+
+
+@pytest.mark.skipif(not is_hip(), reason="slot table is HIP-only")
+def test_explicit_num_slots_shrinks_default_clock_buffer():
+    result = run_in_process(_run_explicit_num_slots_shrinks_default_clock_check, env={"TRITON_GSAN_NUM_SLOTS": "4096"})
+    assert result.exc is None
+    assert "clock buffer size" in result.driver_stderr_output
+
+
+def _run_explicit_clock_buffer_size_shrinks_default_slots_check() -> None:
+    device = torch.cuda.current_device()
+    configure(device_ranks={device: 0}, num_devices=1, clock_buffer_size=65535)
+    layout = _state_layout_after_malloc(device)
+    # The explicit clock buffer is kept; the automatic slot count shrinks
+    # (below the 512 default, and on gfx950 below the CU count) to fit it.
+    assert layout["clock_buffer_size"] == 65535
+    assert 0 < layout["num_slots"] < 512
+
+
+@pytest.mark.skipif(not is_hip(), reason="slot table is HIP-only")
+def test_explicit_clock_buffer_size_shrinks_default_slots():
+    result = run_in_process(_run_explicit_clock_buffer_size_shrinks_default_slots_check)
+    assert result.exc is None
+
+
+def _run_thread_state_lookup_unaligned_stride_check() -> None:
+    device = torch.cuda.current_device()
+    # 511 slots x 9 clocks x 2 B is not a multiple of 8, so thread states are
+    # padded to their alignment. With several visible GPUs, the default slot
+    # count gives such strides too (e.g. 2 GPUs: 511 slots, 1022 threads).
+    # One device, so the thread count (and thus the stride) is as computed above.
+    configure(device_ranks={device: 0}, num_devices=1, num_slots=511, clock_buffer_size=8)
+    ptr = gsan_malloc(4, device)
+    target = uint8_cuda_tensor_from_ptr(ptr, 4, device).view(torch.int32)
+    try:
+        with triton.knobs.compilation.scope():
+            triton.knobs.compilation.instrumentation_mode = "gsan"
+            # Several launches, so blocks land in slots other than 0.
+            for _ in range(8):
+                store_one_i32[(1, )](target, num_warps=1)
+                torch.cuda.synchronize()
+                write = shadow_cell_from_address(ptr).write_clock
+                # The writer's own vector-clock entry, read through the test
+                # helpers, is the epoch the device recorded for the write.
+                assert thread_state_from_participant(write.thread_id).vector_clock[write.thread_id] == write.epoch
+    finally:
+        del target
+        gsan_free(ptr, device)
+
+
+@pytest.mark.skipif(not is_hip(), reason="num_slots is HIP-only")
+def test_thread_state_lookup_with_padded_thread_state_stride():
+    result = run_in_process(_run_thread_state_lookup_unaligned_stride_check)
+    assert result.exc is None, result.exc
+
+
+_PER_DEVICE_STATE_STRIDE = 1 << 30
+
+
+def _run_default_num_slots_check(num_devices: int) -> None:
+    device = torch.cuda.current_device()
+    num_cus = torch.cuda.get_device_properties(device).multi_processor_count
+    configure(device_ranks={device: 0}, num_devices=num_devices)
+    layout = _state_layout_after_malloc(device)
+    num_slots, clock_buffer_size = layout["num_slots"], layout["clock_buffer_size"]
+    assert num_slots * num_devices <= 4096
+    if num_devices == 1:
+        assert (num_slots, clock_buffer_size) == (512, 1024)
+    # Slots shrink first, but not below one per CU; only then does the clock
+    # buffer shrink.
+    assert num_slots >= min(num_cus, 4096 // num_devices)
+    if clock_buffer_size < 1024:
+        assert num_slots == min(num_cus, 4096 // num_devices)
+
+
+@pytest.mark.skipif(not is_hip(), reason="slot table is HIP-only")
+@pytest.mark.parametrize("num_devices", [1, 2, 8])
+def test_default_num_slots_fits_state_region(num_devices):
+    result = run_in_process(_run_default_num_slots_check, args=(num_devices, ))
+    assert result.exc is None
+
+
+def _run_configure_rejects_num_slots_check(num_slots: int, num_devices: int, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        configure(device_ranks={torch.cuda.current_device(): 0}, num_devices=num_devices, num_slots=num_slots,
+                  clock_buffer_size=1024)
+
+
+@pytest.mark.skipif(not is_hip(), reason="slot table is HIP-only")
+@pytest.mark.parametrize(
+    ("num_slots", "num_devices", "match"),
+    [
+        # 1024 slots x (1 + 1024) clocks x 1024 epochs x 2 B exceeds 1 GiB.
+        pytest.param(1024, 1, "runtime state per device", id="state-size"),
+        pytest.param(2048, 4, "thread-state limit", id="thread-ids"),
+    ],
+)
+def test_configure_rejects_unusable_num_slots(num_slots, num_devices, match):
+    result = run_in_process(_run_configure_rejects_num_slots_check, args=(num_slots, num_devices, match))
+    assert result.exc is None
+
+
+def _run_env_state_too_large_check() -> None:
+    device = torch.cuda.current_device()
+    configure(device_ranks={device: 0}, num_devices=1)
+    assert gsan_malloc(4096, device) == 0
+
+
+@pytest.mark.skipif(not is_hip(), reason="slot table is HIP-only")
+def test_env_sizing_too_large_for_state_region_fails_allocation():
+    # Both sizes are explicit, so neither may shrink to fit.
+    result = run_in_process(_run_env_state_too_large_check,
+                            env={"TRITON_GSAN_NUM_SLOTS": "1024", "TRITON_GSAN_CLOCK_BUFFER_SIZE": "1024"})
+    assert result.exc is None
+    assert "does not fit" in result.driver_stderr_output
+
+
+@pytest.mark.skipif(not is_hip(), reason="fabric handles are rejected only on HIP")
+def test_fabric_handles_rejected_on_hip():
+    with pytest.raises(ValueError, match="handle_type"):
+        configure(handle_type=ShareableHandleType.FABRIC)
+
+
+def _run_graph_capture_is_rejected_check() -> None:
+    pool = create_mem_pool()
+    with torch.cuda.use_mem_pool(pool):
+        target = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with triton.knobs.compilation.scope():
+        triton.knobs.compilation.instrumentation_mode = "gsan"
+        store_one_i32[(1, )](target, num_warps=1)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with pytest.raises(RuntimeError, match="GSan does not support (CUDA|HIP) graph capture"):
+            with torch.cuda.graph(graph):
+                store_one_i32[(1, )](target, num_warps=1)
+
+
+@requires_gsan_allocator
+def test_graph_capture_is_rejected():
+    result = run_in_process(_run_graph_capture_is_rejected_check)
+    assert result.exc is None
+
+
+@pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+def test_num_slots_rejected_on_cuda():
+    with pytest.raises(ValueError, match="num_slots is only supported on the HIP backend"):
+        configure(num_slots=64)
+
+
+@gluon.jit
+def _slot_disjoint_write_kernel(ptr, WIDTH: gl.constexpr):
+    offsets = gl.program_id(0) * WIDTH + gl.arange(0, WIDTH, layout=gl.BlockedLayout([1], [32], [4], [0]))
+    gl.store(ptr + offsets, offsets + 1)
+
+
+def _run_slot_oversubscription_check():
+    device = torch.cuda.current_device()
+    configure(device_ranks={device: 0}, num_devices=1, num_slots=2, clock_buffer_size=8)
+    pool = create_mem_pool()
+    streams = [torch.cuda.Stream() for _ in range(2)]
+    targets = []
+    for stream in streams:
+        with torch.cuda.stream(stream), torch.cuda.use_mem_pool(pool), triton.knobs.compilation.scope():
+            triton.knobs.compilation.instrumentation_mode = "gsan"
+            target = torch.empty(4096, dtype=torch.int32, device="cuda")
+            targets.append(target)
+            # Far more blocks than slots, across independent concurrent streams.
+            # The disjoint payload must remain clean as identities are recycled.
+            for _ in range(3):
+                _slot_disjoint_write_kernel[(128, )](target, 32, num_warps=4)
+    torch.cuda.synchronize()
+    for target in targets:
+        torch.testing.assert_close(target, torch.arange(1, 4097, dtype=torch.int32, device="cuda"))
+        clocks = [shadow_cell_from_address(target.data_ptr() + 128 * i).write_clock for i in range(128)]
+        assert all(0 <= clock.thread_id < 2 and clock.epoch > 0 for clock in clocks)
+    layout = get_runtime_state_layout(device)
+    slots = uint8_cuda_tensor_from_ptr(layout["slot_table_ptr"], 2 * layout["slot_entry_bytes"], device)
+    # Ownership words must be released even when two streams contend.
+    assert torch.count_nonzero(slots.view(torch.int32).reshape(2, -1)[:, 0]).item() == 0
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="wave32 slot stress requires AMD gfx1250")
+def test_slot_oversubscription_concurrent_streams():
+    result = run_in_process(_run_slot_oversubscription_check)
+    assert result.exc is None, result.driver_stderr_output
+
+
+@gluon.jit
+def _stale_release_history_kernel(flag, scratch, arrived, done, out):
+    if gl.program_id(0) == 0:
+        while gl.atomic_add(arrived, 0, sem="relaxed") != 1:
+            pass
+        gl.atomic_store(flag, 1, sem="release")
+        for _ in range(16):
+            gl.atomic_add(scratch, 1, sem="release")
+        gl.atomic_store(done, 1, sem="relaxed")
+        # Retain the identity until the consumer checks the old snapshot.
+        while gl.atomic_add(arrived, 0, sem="relaxed") != 2:
+            pass
+    else:
+        gl.atomic_add(arrived, 1, sem="relaxed")
+        while gl.atomic_add(done, 0, sem="relaxed") != 1:
+            pass
+        value = gl.atomic_load(flag, sem="acquire")
+        gl.store(out, value)
+        gl.atomic_add(arrived, 1, sem="relaxed")
+
+
+def _run_stale_release_history_check():
+    configure(device_ranks={torch.cuda.current_device(): 0}, num_devices=1, num_slots=2, clock_buffer_size=8)
+    pool = create_mem_pool()
+    with torch.cuda.use_mem_pool(pool), triton.knobs.compilation.scope():
+        triton.knobs.compilation.instrumentation_mode = "gsan"
+        flag, scratch, arrived, done, out = [torch.zeros(1, dtype=torch.int32, device="cuda") for _ in range(5)]
+        _stale_release_history_kernel[(2, )](flag, scratch, arrived, done, out, num_warps=1)
+        torch.cuda.synchronize()
+
+
+@pytest.mark.skipif(not is_hip(), reason="bounded slot identity setup is HIP-only")
+def test_clock_history_overwrite_reports_error():
+    from test_gsan_failures import _run_failure_case
+    _run_failure_case("stale_release_history", runner=_run_stale_release_history_check,
+                      source_function=_stale_release_history_kernel.fn, marker='value = gl.atomic_load(flag',
+                      error="GSan clock buffer token overwritten")

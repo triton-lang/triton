@@ -382,4 +382,82 @@ def TritonAMDGPUFpSanitizer : Pass<"tritonamdgpu-fp-sanitizer", "mlir::ModuleOp"
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
 }
 
+def TritonAMDGPUGSanRejectUnsupported : Pass<"tritonamdgpu-gsan-reject-unsupported", "mlir::ModuleOp"> {
+  let summary = "Reject operations that the global sanitizer (GSan) cannot check on AMD";
+  let description = [{
+    GSan instruments `tt.load`, `tt.store`, the `tt.atomic_*` operations,
+    AMD buffer loads, stores, and atomics, direct async copies, and rectangular,
+    fused-load, gather, and scatter TDM copies.
+    Any other operation that reads or writes global memory (such as
+    `tt.descriptor_load`) would silently escape race checking, so this pass
+    reports an error for it instead.
+    On gfx1250, warp specialization, explicit warp pipelining, local named and
+    completion barriers, conditional barriers, and cluster execution are
+    accepted, with `num_ctas` in {1, 2, 4, 8, 16}.
+    These barriers preserve execution semantics without ordering global-memory
+    accesses between CTAs; each CTA remains one logical sanitizer participant.
+    On other targets, these features and `num_ctas > 1` are rejected.
+    The pass accepts warp sizes of 32 or 64; the compiler selects wave32 for
+    gfx1250 and wave64 for gfx950 and rejects other AMD GSan targets.
+    Operations with unspecified memory effects (non-pure inline assembly or
+    external calls) get a warning, since their accesses are not checked, and
+    their count is recorded in the module attribute `tti.gsan_unchecked_ops`.
+  }];
+}
+
+def TritonAMDGPUGSanInstrumentBufferOps : Pass<"tritonamdgpu-gsan-instrument-buffer-ops", "mlir::ModuleOp"> {
+  let summary = "Instrument AMD buffer ops for the global sanitizer (GSan)";
+  let description = [{
+    Makes GSan check the global memory accessed by `amdg.buffer_load`,
+    `amdg.buffer_store`, and the `amdg.buffer_atomic_*` operations.
+    Each is turned into the tensor of global addresses it accesses: element
+    `i` accesses `base + zext(elemBytes * soffset) + zext(elemBytes *
+    offsets[i])` (each product wraps in i32), but only if its mask is set and
+    it is within the descriptor bound (`num_records`, or 2^31 - 2 bytes for a
+    pointer base), which the hardware enforces by dropping the access.
+    The hardware checks the bound per dword, so loads and stores of elements
+    wider than four bytes are checked per dword when the bound may cut them.
+    Loads and stores keep the buffer op and get a GSan tensor access check
+    before it; atomics are replaced by GSan atomics, which perform the user
+    atomic themselves (as a global atomic).
+    A descriptor must come from an `amdg.make_buffer_desc` in the same
+    function; otherwise its base and bound are unknown and this pass fails.
+  }];
+  let dependentDialects = ["mlir::triton::instrument::TritonInstrumentDialect",
+                           "mlir::arith::ArithDialect"];
+}
+
+def TritonAMDGPUGSanInstrumentDirectAsync : Pass<"tritonamdgpu-gsan-instrument-direct-async", "mlir::ModuleOp"> {
+  let summary = "Check AMD direct async copies at issue time with GSan";
+  let description = [{
+    Adds global read checks for buffer_load_to_local and global write checks
+    for async_copy_local_to_global, retaining the original copies and tokens.
+    Pointer global-to-local copies are checked by the shared GSan pass.
+    Buffer checks reconstruct unsigned independently wrapped byte offsets and
+    descriptor bounds, checking each in-bounds dword of wider elements.
+    Sub-dword elements require provably contiguous uniformly masked blocked
+    dword groups, whose whole-transaction bounds apply to each element.
+    Buffer descriptors must be defined directly by amdg.make_buffer_desc.
+    Like NVIDIA async instrumentation, checks use the issue epoch and do not
+    model the interval through completion or create synchronization at waits.
+  }];
+  let dependentDialects = ["mlir::triton::instrument::TritonInstrumentDialect"];
+}
+
+def TritonAMDGPUGSanInstrumentTDM : Pass<"tritonamdgpu-gsan-instrument-tdm", "mlir::ModuleOp"> {
+  let summary = "Check AMD TDM transfers at issue time for GSan";
+  let description = [{
+    Inserts descriptor checks for rectangular global-to-LDS reads and
+    LDS-to-global writes, each descriptor of a fused load, and indexed gather
+    reads and scatter writes.
+    The runtime recovers the positioned native descriptor address, element
+    strides, bounds, and predicate, and checks the logical tile or indexed
+    footprint.
+    Hardware 16-bit row indices are zero-extended to the runtime's 32-bit ABI.
+    Completion epochs are not modeled, matching NVIDIA TMA checking.
+  }];
+  let dependentDialects = ["mlir::arith::ArithDialect",
+                           "mlir::triton::instrument::TritonInstrumentDialect"];
+}
+
 #endif

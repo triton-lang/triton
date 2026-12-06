@@ -9,14 +9,15 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from triton._internal_testing import is_cuda, is_hopper_or_newer
+from triton._internal_testing import is_blackwell, is_cuda, is_hip_cdna5, is_hopper_or_newer, is_sm12x
 from triton.experimental.gsan import create_mem_pool
 from triton.experimental.gsan._allocator import get_reserve_pointer
 from triton._C.libtriton.gsan_testing import POOL_RESERVE_SIZE_BYTES
 from triton.tools.tensor_descriptor import TensorDescriptor
-from test_gsan_failures import _raw_kernel, _run_failure_case
+from test_gsan import _device_tma_masked_store_kernel, _host_tma_scatter_kernel
+from test_gsan_failures import _cuda_byte_allocator, _raw_kernel, _run_failure_case
 
-pytestmark = pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+pytestmark = pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="requires CUDA or AMD gfx1250 backend")
 
 
 @contextlib.contextmanager
@@ -122,7 +123,9 @@ def test_write_once_rejects_invalid_cell_access(case, marker, error, shadow_gran
 @pytest.mark.parametrize("case,marker,error", [
     ("cross_kernel", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once"),
     ("cache_reuse", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once"),
-    ("alias", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once"),
+    pytest.param(
+        "alias", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once", marks=pytest.mark.skipif(
+            not is_cuda(), reason="HIP write-once handle sharing awaits multi-process/peer-GPU support")),
     ("atomic_load", "value = gl.atomic_load", "Atomic operations on write-once memory are not supported"),
     ("atomic_store", "gl.atomic_store", "Atomic operations on write-once memory are not supported"),
     ("atomic_rmw", "gl.atomic_add", "Atomic operations on write-once memory are not supported"),
@@ -234,3 +237,36 @@ def test_write_once_rejects_partial_16_byte_cell():
     _run_failure_case("partial", runner=_run_write_once_failure, runner_args=("partial", 16),
                       source_function=_write_once_failure_kernel.fn, marker="gl.store(ptr, 1)",
                       error="GSan 16-byte pools require complete aligned 16-byte accesses")
+
+
+def _run_descriptor_write_once_repeat(indexed):
+    with _write_once_pools(4) as pool:
+        with torch.cuda.use_mem_pool(pool):
+            target = torch.empty((16, 16), dtype=torch.int32, device="cuda")
+        if indexed:
+            desc = TensorDescriptor.from_tensor(target, [1, 8])
+            indices = torch.arange(8, dtype=torch.int32, device="cuda")
+            src = torch.ones((8, 8), dtype=torch.int32, device="cuda")
+        else:
+            triton.set_allocator(_cuda_byte_allocator)
+        for _ in range(2):
+            if indexed:
+                _host_tma_scatter_kernel[(1, )](desc, indices, 0, src, 8, 1, BLOCK_X=8)
+            else:
+                _device_tma_masked_store_kernel[(1, )](target, 16, 16, 0, 0, 16, BLOCK=16)
+            torch.cuda.synchronize()
+
+
+@pytest.mark.parametrize("indexed", [
+    pytest.param(
+        False, id="rectangular", marks=pytest.mark.skipif(not (is_hopper_or_newer() or is_hip_cdna5()) or is_sm12x(),
+                                                          reason="Requires TMA or TDM")),
+    pytest.param(
+        True, id="scatter", marks=pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()),
+                                                     reason="Requires Blackwell or gfx1250 gather/scatter")),
+])
+def test_write_once_rejects_repeated_descriptor_store(indexed):
+    kernel = _host_tma_scatter_kernel if indexed else _device_tma_masked_store_kernel
+    marker = "desc.scatter(src, x_offsets, y_offset)" if indexed else "desc.store([row_idx, col_idx], values)"
+    _run_failure_case("descriptor_repeat", runner=_run_descriptor_write_once_repeat, runner_args=(indexed, ),
+                      source_function=kernel.fn, marker=marker, error="Write-once memory written more than once")

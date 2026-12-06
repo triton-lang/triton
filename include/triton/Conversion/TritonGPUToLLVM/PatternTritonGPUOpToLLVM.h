@@ -4,6 +4,7 @@
 #include "TargetInfoBase.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "triton/Analysis/AxisInfo.h"
+#include <memory>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -13,6 +14,8 @@ LogicalResult convertFMADot(triton::DotOp op, triton::DotOp::Adaptor adaptor,
                             ConversionPatternRewriter &rewriter);
 namespace mlir {
 namespace triton {
+
+class GSanTargetHooks;
 
 constexpr int patternBenefitDefault = 1;
 constexpr int patternBenefitPrioritizeOverLLVMConversions = 10;
@@ -111,7 +114,8 @@ void populateFpSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
 void populateGSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                 RewritePatternSet &patterns,
                                 ModuleAxisInfoAnalysis &axisInfoAnalysis,
-                                const TargetInfoBase &targetInfo);
+                                const TargetInfoBase &targetInfo,
+                                std::shared_ptr<const GSanTargetHooks> hooks);
 
 } // namespace triton
 } // namespace mlir
