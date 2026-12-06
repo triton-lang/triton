@@ -272,7 +272,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 #store = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #load = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #smem = #ttg.shared_memory
+!values = tensor<128xi32, #store>
+!result = tensor<128xi32, #load>
+!buffer = !ttg.memdesc<128xi32, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // The CTA barrier before reading b also orders the overwrite of a.
+  // The first read of a only needs a warp barrier.
+  // PREP-LABEL: @independent_barriers
+  // PREP: ttg.barrier warp local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  // PREP-NEXT: ttg.barrier local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  // PREP-NEXT: ttg.local_store
+  // PREP-NEXT: ttg.barrier local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  // PREP-NEXT: ttg.local_store
+  // PREP-NEXT: ttg.barrier local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  tt.func @independent_barriers(%x: !values, %y: !values) -> (!values, !result, !values, !result) {
+    %a = ttg.local_alloc %x : (!values) -> !buffer
+    %b = ttg.local_alloc %y : (!values) -> !buffer
+    %a0 = ttg.local_load %a : !buffer -> !values
+    %b0 = ttg.local_load %b : !buffer -> !result
+    ttg.local_store %y, %a : !values -> !buffer
+    %a1 = ttg.local_load %a : !buffer -> !values
+    ttg.local_store %x, %b : !values -> !buffer
+    %b1 = ttg.local_load %b : !buffer -> !result
+    tt.return %a0, %b0, %a1, %b1 : !values, !result, !values, !result
+  }
+
   // FOLD-LABEL: @map_diagnostics_before_arrival
   // FOLD: tt.map_elementwise.return
   // FOLD-NOT: ttg.barrier
