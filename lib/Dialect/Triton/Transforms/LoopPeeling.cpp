@@ -22,8 +22,7 @@ void peelLoopEpilogue(
   Value step = forOp.getStep();
   auto cond = arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::slt,
                                     lowerBound, upperBound);
-  Value distance =
-      arith::SubIOp::create(rewriter, loc, upperBound, lowerBound);
+  Value distance = arith::SubIOp::create(rewriter, loc, upperBound, lowerBound);
   Value moreThanOne = arith::CmpIOp::create(
       rewriter, loc, arith::CmpIPredicate::ugt, distance, step);
   Value shorten = arith::AndIOp::create(rewriter, loc, cond, moreThanOne);
