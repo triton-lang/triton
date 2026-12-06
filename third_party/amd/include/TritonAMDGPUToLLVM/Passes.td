@@ -12,6 +12,9 @@ def TritonAMDGPUMembar : Pass<"triton-amdgpu-membar", "mlir::ModuleOp"> {
     let options = [
         Option<"gfxArch", "gfx-arch", "std::string", /*default*/"std::string{}",
                "Specify the GFX architecture name, e.g., gfx942, gfx950, etc.">,
+        Option<"ptrArgsDisjoint", "ptr-args-disjoint", "bool", /*default*/"false",
+               "The launcher found the storage of the pointer arguments disjoint: order "
+               "replicated loads only with writes through the same argument">,
     ];
 }
 

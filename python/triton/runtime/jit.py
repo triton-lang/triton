@@ -619,6 +619,40 @@ def _replace_jit_callables(obj):
     return obj
 
 
+def ptr_args_disjoint(specialization, args):
+    """Whether every pointer argument is a torch tensor and no two of their storages overlap.
+    Anything else (raw pointers, descriptors, other objects) may overlap."""
+    spans = []
+    for (ty, _), v in zip(specialization, args):
+        if ty.__class__ is not str:  # a tuple argument
+            if "*" in str(ty) or "tensordesc" in str(ty):
+                return False
+            continue
+        if ty[0] != "*":
+            if ty.startswith("tensordesc"):
+                return False
+            continue
+        if v.__class__ is MockTensor:  # warmup() by dtype stands for a tensor of its own
+            continue
+        if v.__class__ is TensorWrapper:  # triton.reinterpret
+            v = v.base
+        try:
+            storage = v.untyped_storage()
+        except Exception:  # raw pointers, objects with only data_ptr(), tensors without storage
+            return False
+        start = storage.data_ptr()
+        spans.append((start, start + storage.nbytes()))
+    if len(spans) < 2:
+        return True
+    spans.sort()
+    end = spans[0][1]
+    for start, stop in spans[1:]:
+        if start < end:
+            return False
+        end = stop
+    return True
+
+
 def compute_cache_key(kernel_key_cache, specialization, options):
     key = (tuple(specialization), str(options))
     cache_key = kernel_key_cache.get(key, None)
@@ -759,6 +793,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
         # specialization is list[tuple[str, Any]], where first element of tuple is
         # the type and the second parameter is the 'specialization' value.
         bound_args, specialization, options = binder(*args, **kwargs)
+        if getattr(backend, "supports_ptr_args_disjoint", False):
+            disjoint = ptr_args_disjoint(specialization, bound_args.values())
+            options["ptr_args_disjoint"] = kwargs["ptr_args_disjoint"] = disjoint
 
         # add a cache field to the kernel specializations for kernel specific
         # pass pipelines

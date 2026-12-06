@@ -65,8 +65,8 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
                             bool ftz, bool cuMode) {
     pm.addPass(createConvertTritonAMDGPUToLLVMPass(arch, ftz, cuMode));
   });
-  ADD_PASS_OPTION_WRAPPER_1("add_membar", createTritonAMDGPUMembar,
-                            const std::string &);
+  ADD_PASS_OPTION_WRAPPER_2("add_membar", createTritonAMDGPUMembar,
+                            const std::string &, bool);
   m.def("add_builtin_func_to_llvmir",
         [](mlir::PassManager &pm, const std::string &arch, bool ftz) {
           pm.addPass(createConvertBuiltinFuncToLLVMPass(arch, ftz));
