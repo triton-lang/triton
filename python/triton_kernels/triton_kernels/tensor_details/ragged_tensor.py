@@ -187,6 +187,34 @@ def _ragged_tensor_metadata_compute(SliceSizes,  #
         tl.store(BlockSchedule + block_offs, data, mask=block_offs < n_blocks)
 
 
+@triton.jit
+def _ragged_tensor_metadata_small(SliceSizes, n_slices, BlockOffs, stride_offs, Schedule, stride_schedule, max_n_blocks,
+                                  first_block_size_log2, BLOCK: tl.constexpr, SCHEDULE_BLOCK: tl.constexpr,
+                                  MAX_BLOCKS_PER_SLICE: tl.constexpr):
+    pid = tl.program_id(0)
+    slices = tl.arange(0, BLOCK)
+    sizes = tl.load(SliceSizes + slices, slices < n_slices, 0)
+    log2_size = tl.where(pid == 0, 0, pid + first_block_size_log2 - 1)
+    counts = _cdiv_pow2(sizes, log2_size)
+    starts = tl.cumsum(counts) - counts
+    tl.store(BlockOffs + pid * stride_offs + slices, starts, slices <= n_slices)
+    if pid != 0:
+        schedule = Schedule + (pid - 1) * stride_schedule
+        blocks = tl.arange(0, SCHEDULE_BLOCK)
+        total = tl.sum(counts, 0)
+        # The schedule suffix is disjoint from the per-slice stores.
+        tl.store(schedule + blocks, -1, (blocks >= total) & (blocks < max_n_blocks))
+        max_count = tl.max(counts, 0)
+        if max_count <= 4:
+            for block in range(max_count):
+                tl.store(schedule + starts + block, (block << 16) + slices, block < counts)
+        else:
+            # Emit a heavily loaded slice's local blocks in parallel.
+            local = tl.arange(0, MAX_BLOCKS_PER_SLICE)
+            tl.store(schedule + starts[:, None] + local[None, :], (local[None, :] << 16) + slices[:, None],
+                     local[None, :] < counts[:, None])
+
+
 def make_ragged_tensor_metadata(slice_sizes, n_total_rows):
     assert slice_sizes.ndim == 1
     n_slices = slice_sizes.shape[0]
@@ -199,8 +227,18 @@ def make_ragged_tensor_metadata(slice_sizes, n_total_rows):
     slice_offs_combined, _ = empty_aligned((block_size_num + 1, n_slices + 1), dtype, device, MEMSET_BLOCK)
     block_schedule_data, n_memset_elts = empty_aligned((block_size_num, max_n_blocks), dtype, device, MEMSET_BLOCK)
     slice_offs, block_offs_data = slice_offs_combined[0], slice_offs_combined[1:]
-    n_memset_blocks = exact_div(n_memset_elts, MEMSET_BLOCK)
+    # A single CTA per block size can scan and emit a small decode schedule.
+    # The row capacity bounds the per-slice loop even with skewed routing.
+    if 1 < n_slices <= 256 and 0 < n_total_rows <= 256 and not is_hip():
+        _ragged_tensor_metadata_small[(block_size_num + 1, )](
+            slice_sizes, n_slices, slice_offs_combined, slice_offs_combined.stride(0), block_schedule_data,
+            block_schedule_data.stride(0), max_n_blocks, block_sizes_log2[0],
+            BLOCK=triton.next_power_of_2(n_slices + 1), SCHEDULE_BLOCK=triton.next_power_of_2(max_n_blocks),
+            MAX_BLOCKS_PER_SLICE=triton.next_power_of_2(triton.cdiv(n_total_rows,
+                                                                    1 << block_sizes_log2[0])), num_warps=4)
+        return RaggedTensorMetadata(slice_sizes, slice_offs, block_offs_data, block_schedule_data)
 
+    n_memset_blocks = exact_div(n_memset_elts, MEMSET_BLOCK)
     _ragged_tensor_metadata_memset[(slice_offs_combined.shape[0] + n_memset_blocks, )](
         slice_sizes, n_slices,  #
         slice_offs_combined, slice_offs_combined.stride(0),  #
