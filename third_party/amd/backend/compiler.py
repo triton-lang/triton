@@ -408,6 +408,8 @@ class HIPOptions:
     # eligible loop are left untouched. MFMA accumulators pinned with `cd_regclass` keep their
     # pins next to the moved MFMAs.
     schedule_hint: str = ''
+    # Set at launch: the storage of the kernel's pointer arguments does not overlap (runtime/jit.py).
+    ptr_args_disjoint: bool = False
 
     # Experimental: intended for development and debugging; may change or be removed without notice.
     # Comma-separated LLVM function attributes; bare names are emitted as valueless attributes.
@@ -455,6 +457,7 @@ class HIPOptions:
 
 
 class HIPBackend(BaseBackend):
+    supports_ptr_args_disjoint = True
     supports_native_tensor_specialization = False
 
     @staticmethod
@@ -679,7 +682,7 @@ class HIPBackend(BaseBackend):
         amd.passes.ttgpuir.add_allocate_shared_memory(pm, options.arch)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
-        amd.passes.ttgpuir.add_membar(pm, options.arch)
+        amd.passes.ttgpuir.add_membar(pm, options.arch, options.ptr_args_disjoint)
         if is_enabled(options, "consan") and is_consan_supported(options.base_arch):
             passes.ttgpuir.add_concurrency_sanitizer(pm)
             passes.gluon.add_canonicalizer(pm)
