@@ -720,3 +720,39 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     tt.return %6 : tensor<256xf32, #blocked0>
   }
 }
+
+// -----
+
+// Bool loads and stores take their pointer bitcast to i8 after the address
+// add. Once it moves onto the argument, tt.pointer_range=32 still applies.
+#blocked0 = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
+  // COMMON-LABEL: bool_pointer_arg
+  tt.func @bool_pointer_arg(%arg0: !tt.ptr<i1> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}, %arg1: !tt.ptr<i1> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}, %arg2: i32) {
+    %c256_i32 = arith.constant 256 : i32
+    %cst = arith.constant dense<0> : tensor<256xi8, #blocked0>
+    %0 = tt.get_program_id x : i32
+    %1 = arith.muli %0, %c256_i32 : i32
+    %2 = tt.make_range {end = 256 : i32, start = 0 : i32} : tensor<256xi32, #blocked0>
+    %3 = tt.splat %1 : i32 -> tensor<256xi32, #blocked0>
+    // COMMON: %[[offset:.*]] = arith.addi
+    %4 = arith.addi %3, %2 : tensor<256xi32, #blocked0>
+    %5 = tt.splat %arg2 : i32 -> tensor<256xi32, #blocked0>
+    %6 = arith.cmpi slt, %4, %5 : tensor<256xi32, #blocked0>
+    %7 = tt.splat %arg0 : !tt.ptr<i1> -> tensor<256x!tt.ptr<i1>, #blocked0>
+    %8 = tt.addptr %7, %4 : tensor<256x!tt.ptr<i1>, #blocked0>, tensor<256xi32, #blocked0>
+    %9 = tt.bitcast %8 : tensor<256x!tt.ptr<i1>, #blocked0> -> tensor<256x!tt.ptr<i8>, #blocked0>
+    // COMMON: %[[in:.*]] = tt.bitcast %arg0 : !tt.ptr<i1> -> !tt.ptr<i8>
+    // COMMON: %[[data:.*]] = amdg.buffer_load %[[in]][%[[offset]]]
+    // COMMON-NOT: tt.load
+    %10 = tt.load %9, %6, %cst : tensor<256x!tt.ptr<i8>, #blocked0>
+    %11 = tt.splat %arg1 : !tt.ptr<i1> -> tensor<256x!tt.ptr<i1>, #blocked0>
+    %12 = tt.addptr %11, %4 : tensor<256x!tt.ptr<i1>, #blocked0>, tensor<256xi32, #blocked0>
+    %13 = tt.bitcast %12 : tensor<256x!tt.ptr<i1>, #blocked0> -> tensor<256x!tt.ptr<i8>, #blocked0>
+    // COMMON: %[[out:.*]] = tt.bitcast %arg1 : !tt.ptr<i1> -> !tt.ptr<i8>
+    // COMMON: amdg.buffer_store %[[data]], %[[out]][%[[offset]]]
+    // COMMON-NOT: tt.store
+    tt.store %13, %10, %6 : tensor<256x!tt.ptr<i8>, #blocked0>
+    tt.return
+  }
+}
