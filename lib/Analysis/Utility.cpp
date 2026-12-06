@@ -1053,7 +1053,7 @@ unsigned GatherLoweringHelper::getScratchSizeInBytes() {
 
 bool GatherLoweringHelper::isWarpLocal() {
   // The gather is warp-local if for each column along the gather axis in the
-  // source and index tensors, all the elements are owned by the same warp.
+  // source tensor, all the elements are owned by the same warp.
   RankedTensorType srcType = gatherOp.getSrc().getType();
   RankedTensorType idxType = gatherOp.getIndices().getType();
   LinearLayout srcLayout = toLinearLayout(srcType);
@@ -1083,8 +1083,7 @@ bool GatherLoweringHelper::isWarpLocal() {
   //
   // Which implies that changing the warp will not change the gather dimension.
   // And since there is no swizzling, this applies to all warps.
-  if (!srcLayout.sublayoutIsZero({kBlock, kWarp}, kGatherDim) ||
-      !idxLayout.sublayoutIsZero({kBlock, kWarp}, kGatherDim))
+  if (!srcLayout.sublayoutIsZero({kBlock, kWarp}, kGatherDim))
     return false;
 
   SmallVector<StringAttr> otherDims;

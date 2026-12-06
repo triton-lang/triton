@@ -3460,6 +3460,21 @@ tt.func private @gather_thread_local(%idx: tensor<32x1xi32, #gather_thread_local
 
 // -----
 
+#gather_warp_local_1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+
+tt.func private @gather_warp_local_indices_across_warps(%idx: tensor<128xi32, #gather_warp_local_1d>, %src: tensor<32xf32, #gather_warp_local_1d>) -> tensor<128xf32, #gather_warp_local_1d> {
+  // CHECK-LABEL: gather_warp_local_indices_across_warps
+  // CHECK: nvvm.shfl.sync idx
+  %0 = tt.gather %src[%idx] {axis = 0 : i32} : (tensor<32xf32, #gather_warp_local_1d>, tensor<128xi32, #gather_warp_local_1d>) -> tensor<128xf32, #gather_warp_local_1d>
+  tt.return %0 : tensor<128xf32, #gather_warp_local_1d>
+}
+
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 
