@@ -7,7 +7,7 @@ from itertools import product
 
 import triton
 import triton.language as tl
-from triton import CompilationError
+from triton import CompilationError, knobs
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
@@ -9513,8 +9513,11 @@ def wait_for_tma_validcheck_data_update_request(flag_ptr):
 
 
 @pytest.mark.skipif(not is_rubin(), reason="Requires Rubin")
-@pytest.mark.parametrize("report_validity", ["per_16B_fp16", "per_16B_fp8", "per_elem_1B", "per_16B_fp4"])
-def test_tma_validcheck(report_validity):
+@pytest.mark.parametrize("dtype",
+                         [ttgl.float32, ttgl.float16, ttgl.bfloat16, ttgl.float8e4nv, ttgl.float4e2m1x2, ttgl.uint8])
+def test_tma_validcheck(dtype):
+    if dtype == ttgl.float4e2m1x2 and "consan" in knobs.compilation.instrumentation_mode.split(","):
+        pytest.skip("ConSan allocation initialization does not support native packed FP4")
 
     @gluon.jit
     def tma_warp(input_ptr, need_update_ptr, smem, bar, XBLOCK: ttgl.constexpr, REPORT_VALIDITY: ttgl.constexpr):
@@ -9599,34 +9602,30 @@ def test_tma_validcheck(report_validity):
 
         rubin.mbarrier.invalidate(bar)
 
-    if report_validity == "per_16B_fp16":
-        element_bitwidth = 16
+    report_validity = "auto"
+    element_bitwidth = dtype.primitive_bitwidth
+    if dtype in (ttgl.float32, ttgl.float16, ttgl.bfloat16):
         xblock = 16
-        input_tensor = -torch.zeros((xblock, xblock), device="cuda", dtype=torch.float16)
+        torch_dtype = {ttgl.float32: torch.float32, ttgl.float16: torch.float16, ttgl.bfloat16: torch.bfloat16}[dtype]
+        input_tensor = -torch.zeros((xblock, xblock), device="cuda", dtype=torch_dtype)
         valid_input = torch.ones_like(input_tensor)
-        dtype = ttgl.float16
-    elif report_validity == "per_16B_fp8":
-        element_bitwidth = 8
+    elif dtype == ttgl.float8e4nv:
         xblock = 32
         invalid_fp32 = -torch.zeros((xblock, xblock), device="cuda", dtype=torch.float32)
         input_tensor = invalid_fp32.to(torch.float8_e4m3fn)
         valid_input = torch.ones((xblock, xblock), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
-        dtype = ttgl.float8e4nv
-    elif report_validity == "per_16B_fp4":
-        element_bitwidth = 8
+    elif dtype == ttgl.float4e2m1x2:
         xblock = 32
         invalid_fp32 = -torch.zeros((xblock, xblock * 2), dtype=torch.float32)
         input_tensor = MXFP4Tensor(invalid_fp32).to_packed_tensor(1).to("cuda")
         valid_input = MXFP4Tensor(torch.ones((xblock, xblock * 2), dtype=torch.float32)).to_packed_tensor(1).to("cuda")
-        dtype = ttgl.uint8
-    elif report_validity == "per_elem_1B":
-        element_bitwidth = 8
+    elif dtype == ttgl.uint8:
+        report_validity = "full"
         xblock = 32
         input_tensor = torch.full((xblock, xblock), 255, dtype=torch.uint8, device="cuda")
         valid_input = torch.ones((xblock, xblock), dtype=torch.uint8, device="cuda")
-        dtype = ttgl.uint8
     else:
-        raise AssertionError(f"unsupported validity mode: {report_validity}")
+        raise AssertionError(f"unsupported dtype: {dtype}")
 
     output = torch.empty_like(input_tensor)
     smem_layout = ttgl.NVMMASharedLayout(
@@ -9643,10 +9642,10 @@ def test_tma_validcheck(report_validity):
     triton.set_allocator(alloc_fn)
     need_update = torch.zeros((1, ), device="cuda", dtype=torch.int32)
     kernel[(1, )](
-        input_tensor,
-        valid_input,
+        triton.reinterpret(input_tensor, dtype),
+        triton.reinterpret(valid_input, dtype),
         need_update,
-        output,
+        triton.reinterpret(output, dtype),
         xblock,
         smem_layout,
         dtype,
@@ -9861,7 +9860,7 @@ def test_tma_validcheck_multi_stage(num_stages, num_blocks, retry_warps):
             rubin.mbarrier.invalidate(bar_full.index(i))
             rubin.mbarrier.invalidate(bar_empty.index(i))
 
-    report_validity = "per_16B_fp16"
+    report_validity = "auto"
     element_bitwidth = 16
     block_size = 128
     num_elems = num_blocks * block_size
