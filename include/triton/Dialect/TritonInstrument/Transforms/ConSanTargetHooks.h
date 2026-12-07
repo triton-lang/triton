@@ -97,6 +97,7 @@ struct BarrierWaitInfo {
   Value alloc;
   Value phase;
   Value pred;
+  Value done{}; // Null for blocking waits.
 };
 
 struct BarrierInvalidateInfo {
@@ -167,6 +168,10 @@ public:
 
   // Whether shared-memory accesses may target another CTA of the cluster.
   virtual bool supportsCrossCTASharedMemory() const { return true; }
+
+  virtual BarrierStages getClusterBarrierStages(Operation *op) const {
+    return {};
+  }
 
   // A call-frame summary cannot represent target-specific synchronization or
   // compiler scratch that crosses CTA boundaries.

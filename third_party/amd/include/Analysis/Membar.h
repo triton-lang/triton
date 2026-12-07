@@ -1,13 +1,36 @@
-#ifndef TRITON_ANALYSIS_MEMBAR_H
-#define TRITON_ANALYSIS_MEMBAR_H
+#ifndef TRITON_THIRD_PARTY_AMD_INCLUDE_ANALYSIS_MEMBAR_H_
+#define TRITON_THIRD_PARTY_AMD_INCLUDE_ANALYSIS_MEMBAR_H_
 
 #include "triton/Analysis/Function.h"
 #include "triton/Analysis/Membar/SmemModel.h"
+#include <set>
 #include <utility>
 
-namespace mlir {
+namespace mlir::triton::AMD {
 
-class OpBuilder;
+/// Effects accumulated across CFG paths.
+struct BlockInfo {
+  // A set makes joins idempotent across backedges and repeated calls.
+  std::set<membar::SMemAccess> accesses;
+  membar::ThreadEffects threads;
+
+  void join(const BlockInfo &other) {
+    accesses.insert(other.accesses.begin(), other.accesses.end());
+    threads.merge(other.threads);
+  }
+
+  template <typename Effects>
+  bool isIntersected(const Effects &other, const MembarFilterFn &filter,
+                     Allocation &allocation) const {
+    // The forward walk invalidates relative addresses on backedges.
+    for (const auto &a : accesses)
+      for (const auto &b : other.accesses)
+        if (a.conflicts(b, filter, allocation, /*rebound=*/false))
+          return true;
+    return false;
+  }
+  bool operator==(const BlockInfo &) const = default;
+};
 
 /// Legacy forward-flow state at the current program point and at function
 /// boundaries.
@@ -25,32 +48,16 @@ struct MembarInfo {
   /// point has synchronized the whole execution region.
   bool allPathsFromEntrySynced = false;
 
-  /// Every warp has synchronized since the last memory or thread effect.
-  /// This does not discharge dependencies between different warps.
-  bool warpsSynced = false;
-
   MembarInfo &join(const MembarInfo &other) {
     pending.join(other.pending);
     entryBlockInfo.join(other.entryBlockInfo);
     allPathsFromEntrySynced &= other.allPathsFromEntrySynced;
-    warpsSynced &= other.warpsSynced;
     return *this;
   }
 
-  void addBlockInfo(const BlockInfo &blockInfo) {
-    if (!allPathsFromEntrySynced)
-      entryBlockInfo.join(blockInfo);
-    pending.join(blockInfo);
-    if (blockInfo.hasEffects())
-      warpsSynced = false;
-  }
-
-  void syncWarps() { warpsSynced = true; }
-
   void sync() {
-    pending.sync();
+    pending = {};
     allPathsFromEntrySynced = true;
-    syncWarps();
   }
 
   void applyCallSummary(const MembarInfo &callee) {
@@ -59,12 +66,6 @@ struct MembarInfo {
     if (callee.allPathsFromEntrySynced)
       sync();
     pending.join(callee.pending);
-    warpsSynced &= !callee.pending.hasEffects();
-  }
-
-  template <typename Transform> void transformSlices(Transform transform) {
-    pending.transformSlices(transform);
-    entryBlockInfo.transformSlices(transform);
   }
 
   bool operator==(const MembarInfo &) const = default;
@@ -74,8 +75,8 @@ struct MembarInfo {
 // Shared Memory Barrier Analysis
 //===----------------------------------------------------------------------===//
 
-/// TODO: Retire this analysis and MembarInfo after mbarrier arrival folding
-/// and the AMD conditional-barrier fallback migrate.
+/// TODO: Retire this analysis and MembarInfo after the AMD conditional-barrier
+/// fallback migrates.
 class MembarAnalysis : public triton::PostOrderFunctionAnalysis<MembarInfo> {
 public:
   /// Creates a new Membar analysis that generates the shared memory barrier
@@ -89,12 +90,10 @@ public:
   /// Temporary storage of operations such as Reduce contributes an incoming
   /// scratch write and an outgoing scratch read.
   MembarAnalysis(Allocation &allocation, MembarFilterFn filter,
-                 triton::BufferRegionAnalysis &regions,
-                 CompletionScopeFn completionScope = nullptr)
-      : allocation(allocation), filter(std::move(filter)),
+                 triton::BufferRegionAnalysis &regions)
+      : allocation(allocation), regions(regions), filter(std::move(filter)),
         shared(allocation, regions,
-               triton::membar::SMemModel::AccessMode::AllSharedAccesses,
-               completionScope) {}
+               triton::membar::SMemModel::Mode::AllEffects) {}
 
 private:
   void updateSuccessor(Operation *terminator, Block *successor,
@@ -102,17 +101,11 @@ private:
 
   void updateExitState(MembarInfo *membarInfo) override;
 
-protected:
-  /// A null builder analyzes existing synchronization without inserting any.
   void update(Operation *operation, MembarInfo *membarInfo, FuncMapT *funcMap,
               OpBuilder *builder) override;
 
   Allocation &allocation;
-
-private:
-  void syncIfNeeded(Operation *operation, const BlockInfo &effects,
-                    MembarInfo *membarInfo, OpBuilder *builder);
-
+  BufferRegionAnalysis &regions;
   MembarFilterFn filter;
   triton::membar::SMemModel shared;
 };
@@ -120,33 +113,29 @@ private:
 /// Inserts shared-memory and operation rendezvous barriers across a module,
 /// before async-completion analyses consume the synchronization points.
 /// Function summaries retain entry-prefix and pending exit states for calls.
-/// TODO: Redirect the Python analysis.membar binding and the AMD test pass
-/// before removing this driver with MembarAnalysis.
+/// TODO: Retire with MembarAnalysis once the AMD test pass migrates.
 class ModuleMembarAnalysis {
 public:
   ModuleMembarAnalysis(ModuleAllocation &moduleAllocation,
                        MembarFilterFn filter = nullptr)
       : moduleAllocation(moduleAllocation), filter(std::move(filter)) {}
 
-  void run();
-
-  template <typename AnalysisT> void run() {
-    // Geometry and interval slices use the same completed allocation, including
+  void run() {
+    // Derive physical footprints from the completed allocation, including
     // backend scratch sizes and shared-memory partition offsets.
     auto solver = createDataFlowSolver();
     auto *regions = solver->load<triton::BufferRegionAnalysis>(
         triton::BufferRegionAnalysis::Mode::AllMemory, &moduleAllocation);
     if (failed(solver->initializeAndRun(moduleAllocation.getModuleOp())))
       llvm::report_fatal_error("failed to analyze allocated buffer regions");
-    runAnalysis<AnalysisT>(*regions);
+    run(*regions);
   }
 
-  template <typename AnalysisT>
-  void runAnalysis(triton::BufferRegionAnalysis &regions) {
-    AnalysisT::runModule(
+  void run(triton::BufferRegionAnalysis &regions) {
+    MembarAnalysis::runModule(
         moduleAllocation.getModuleOp(), [&](FunctionOpInterface function) {
           auto &allocation = *moduleAllocation.getFuncData(function);
-          return AnalysisT(allocation, filter, regions);
+          return MembarAnalysis(allocation, filter, regions);
         });
   }
 
@@ -155,6 +144,6 @@ private:
   MembarFilterFn filter;
 };
 
-} // namespace mlir
+} // namespace mlir::triton::AMD
 
-#endif // TRITON_ANALYSIS_MEMBAR_H
+#endif // TRITON_THIRD_PARTY_AMD_INCLUDE_ANALYSIS_MEMBAR_H_

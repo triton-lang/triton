@@ -16,6 +16,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SparseBitVector.h"
@@ -32,6 +33,8 @@ enum class SharedKind : uint32_t;
 } // namespace mlir::triton::gpu
 
 namespace mlir::triton {
+
+class LinearLayout;
 
 //===----------------------------------------------------------------------===//
 // Exact physical address sets
@@ -123,6 +126,11 @@ struct BufferRegion {
 
 /// A physical region and the provenance required to compose descriptor views.
 struct BufferRegionView {
+  /// Enumerate a single CTA's access using its mapping to shared memory.
+  llvm::SmallVector<BufferRegion::CTAAddresses, 2>
+  getAccessAddresses(gpu::MemDescType type, const LinearLayout &conversion,
+                     unsigned issuer, bool includeCTAReplicas) const;
+
   const BufferRegion region;
   const uint32_t storageBase;
   const uint32_t affineOffset;
@@ -155,13 +163,22 @@ struct BufferRegionView {
                               uint32_t newAllocationFrame) const;
 
 private:
+  auto origin() const {
+    return std::tie(storageBase, affineOffset, affinePartitionOffset,
+                    affineCTAOffset, partitionBases);
+  }
+
   auto key() const {
-    return std::tie(allocationFrame, region, storageBase, affineOffset,
-                    affinePartitionOffset, affineCTAOffset, partitionBases,
-                    allocation);
+    return std::tuple_cat(std::tie(allocationFrame, region), origin(),
+                          std::tie(allocation));
   }
 
 public:
+  // In a common frame, equal origins apply the same translation to a layout.
+  bool hasSameOrigin(const BufferRegionView &other) const {
+    return origin() == other.origin();
+  }
+
   bool operator==(const BufferRegionView &other) const {
     if (cachedHash && other.cachedHash && cachedHash != other.cachedHash)
       return false;
@@ -192,6 +209,7 @@ private:
 /// indexed by the input region order and all have numLanes bits.
 struct BufferStatePlan {
   unsigned numLanes = 0;
+  llvm::SmallVector<AddressSet> laneAddresses;
   llvm::SmallVector<llvm::SmallBitVector> regionMasks;
   llvm::SmallBitVector unknownMask;
 };
@@ -277,13 +295,21 @@ struct BufferRegionFootprint {
   RegionInfo regionInfo;
 };
 
-enum class AllocationOrigin { Any, Same, Different };
+inline bool sameAllocation(const BufferRegionView &a,
+                           const BufferRegionView &b) {
+  return a.allocation && a.allocation == b.allocation;
+}
+
+using ViewFilter = llvm::function_ref<bool(const BufferRegionView &,
+                                           const BufferRegionView &)>;
 
 /// Prove disjointness only if every candidate pair is disjoint. Missing views
 /// and unnormalized allocation frames may overlap, never denote empty storage.
+/// filter selects pairs within a common frame. lhsAllocation restricts the
+/// source to one allocation's views.
 bool mayOverlap(const BufferRegionFootprint *lhs,
-                const BufferRegionFootprint *rhs,
-                AllocationOrigin origin = AllocationOrigin::Any);
+                const BufferRegionFootprint *rhs, ViewFilter filter = {},
+                Operation *lhsAllocation = nullptr);
 
 enum class RW { Read, Write };
 
@@ -347,10 +373,11 @@ public:
   }
 
   /// Return an immutable footprint covering every possible view, owned by this
-  /// analysis. Call after solver convergence. Return null for unknown geometry
-  /// or views outside allocationFrame, when set.
-  const BufferRegionFootprint *
-  getFootprint(Value value, FunctionOpInterface allocationFrame = {});
+  /// analysis. Call after solver convergence. Return null for unknown geometry.
+  /// Each value has its own stable non-null footprint when known. Pointer
+  /// equality then identifies the same SSA value, even for multi-view sets.
+  /// Views retain their original allocation frames.
+  const BufferRegionFootprint *getFootprint(Value value);
 
   /// Describe an operation's allocated shared scratch, including cross-CTA
   /// accesses.
@@ -420,8 +447,9 @@ private:
 
   Allocation *getAllocation(Operation *op) const;
 
-  BufferRegionView getAllocView(Value allocation, uint32_t storageBase,
-                                llvm::ArrayRef<uint32_t> partitionBases = {});
+  BufferRegionView getBaseView(Operation *allocation, gpu::MemDescType type,
+                               uint32_t storageBase,
+                               llvm::ArrayRef<uint32_t> partitionBases = {});
   // Global registry of all regions
   std::set<BufferRegion> usedBufferRegions[NUM_REGION_TYPES];
   bool usedUnknownBufferRegions[NUM_REGION_TYPES] = {};

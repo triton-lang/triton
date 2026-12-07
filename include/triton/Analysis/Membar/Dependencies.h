@@ -18,78 +18,53 @@ struct Demand {
   Path path = Path::Any;
 };
 
-using EdgeTransfer = llvm::function_ref<unsigned(Edge, unsigned)>;
-using SyncTransfer = llvm::function_ref<unsigned(unsigned, unsigned)>;
+struct MembarDemands {
+  SmallVector<Demand> required;
+  // An uncovered scalar publication requires a per-warp notification.
+  SmallVector<Demand> optional;
+};
 
-// Visit each (point, state) once, observing the consumer before internal sync.
-// A sync transfer returns zero when it covers the producer. Completion walks
-// omit the transfer so zero can represent an uncommitted copy.
-template <typename Facts, typename Visit>
+// Start after the producer and visit each (point, state) once before internal
+// sync. The visitor returns the next state or std::nullopt to stop the path.
+// onEdge sees the fixed synchronization between visits.
+template <typename State, typename Facts, typename Visit>
 void walkEdges(const MembarCFG<Facts> &cfg, const Node<Facts> &producer,
-               unsigned state, Visit visit, SyncTransfer apply = {},
-               EdgeTransfer onEdge = {}) {
-  llvm::SmallSetVector<std::pair<unsigned, unsigned>, 16> arrivals;
-  auto enqueue = [&](ArrayRef<Edge> edges, unsigned state, bool worker) {
+               State state, Visit visit, unsigned stopMask = 0,
+               llvm::function_ref<void(Edge, unsigned, State &)> onEdge = {}) {
+  stopMask = cfg.requiredMask(stopMask);
+  llvm::SmallSetVector<std::pair<unsigned, State>, 16> arrivals;
+  auto enqueue = [&](ArrayRef<Edge> edges, State state, bool worker,
+                     unsigned fixed) {
     for (Edge edge : edges) {
       bool nextWorker = worker;
-      if (!edge.follow(nextWorker))
+      unsigned sync = fixed | cfg.nodes[edge.to].fixed.before;
+      if ((sync & stopMask) || !edge.follow(nextWorker))
         continue;
-      unsigned live =
-          apply ? apply(state, cfg.nodes[edge.to].fixed.before) : state;
-      if (!apply || live)
-        arrivals.insert(
-            {2 * edge.to + nextWorker, onEdge ? onEdge(edge, live) : live});
+      State next = state;
+      if (onEdge)
+        onEdge(edge, sync, next);
+      arrivals.insert({2 * edge.to + nextWorker, next});
     }
   };
-  enqueue(producer.next, apply ? apply(state, producer.fixed.after) : state,
-          producer.inWorker);
+  enqueue(producer.next, state, producer.inWorker, producer.fixed.after);
   for (unsigned i = 0; i != arrivals.size(); ++i) {
     auto [arrival, incoming] = arrivals[i];
     unsigned point = arrival / 2;
     const auto &node = cfg.nodes[point];
     bool canExitWorker = arrival & 1;
     if (auto next = visit(point, incoming, canExitWorker))
-      enqueue(node.next,
-              apply ? apply(apply(*next, node.fixed.inside), node.fixed.after)
-                    : *next,
-              canExitWorker);
+      enqueue(node.next, *next, canExitWorker,
+              node.fixed.inside | node.fixed.after);
   }
-}
-
-// A model returns the ordering required at a reachable consumer. The first
-// SMEM conflict also orders subsequent consumers on that path.
-struct Conflict {
-  SyncKind need{};
-  std::optional<Path> path;
-  bool stopOnMatch = false;
-};
-
-// Start after the producer. Observe each consumer before its internal sync.
-template <typename Facts, typename Rule>
-void discoverDemands(const MembarCFG<Facts> &cfg,
-                     SmallVectorImpl<Demand> &demands, unsigned source,
-                     unsigned state, SyncTransfer apply, Rule rule,
-                     EdgeTransfer onEdge = {}) {
-  walkEdges(
-      cfg, cfg.nodes[source], state,
-      [&](unsigned sink, unsigned live, bool) {
-        auto conflict = rule(cfg.nodes[sink], live);
-        if (conflict.path) {
-          demands.push_back({source, sink, conflict.need, *conflict.path});
-          if (conflict.stopOnMatch)
-            return std::optional<unsigned>{};
-        }
-        return std::optional(live);
-      },
-      apply, onEdge);
 }
 
 void coalesceDemands(SmallVectorImpl<Demand> &demands);
 
-SmallVector<Demand> discoverDemands(const MembarCFG<OpModel> &cfg,
-                                    Allocation &allocation,
-                                    const MembarFilterFn &sharedFilter,
-                                    TMemModel *tmem);
+MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
+                              Allocation &allocation,
+                              const MembarFilterFn &sharedFilter);
+
+SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg);
 
 } // namespace mlir::triton::membar
 

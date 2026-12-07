@@ -369,8 +369,15 @@ struct FpToFpOpConversion
       // NVPTX can select a direct f16 <-> bf16 conversion when supported.
       if (srcWidth == dstWidth)
         value = LLVM::FPExtOp::create(rewriter, loc, f32_ty, value);
-      return {convertFpTrunc(loc, rewriter, elemTy, value,
-                             roundingMode.value_or(RoundingMode::RTNE))};
+      RoundingMode rounding = roundingMode.value_or(RoundingMode::RTNE);
+      // PTX has no f64 -> bf16 conversion before SM90. Truncating toward zero
+      // through f32 gives the same result because every bf16 value is exact
+      // in f32. Rounding to nearest through f32 would round twice; NVPTX
+      // already expands that mode without double rounding.
+      if (computeCapability < 90 && srcElementType.isF64() &&
+          dstElementType.isBF16() && rounding == RoundingMode::RTZ)
+        value = convertFpTrunc(loc, rewriter, f32_ty, value, rounding);
+      return {convertFpTrunc(loc, rewriter, elemTy, value, rounding)};
     }
 
     bool useSoftwareFp8 = computeCapability < 89 &&
@@ -531,6 +538,34 @@ private:
   int computeCapability;
 };
 
+// Preserve native narrow EX2 operations as scalar LLVM intrinsics. Let the
+// target-aware LLVM vectorizer decide whether pairing them is profitable.
+struct Exp2OpConversion
+    : ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversion> {
+  using Base = ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversion>;
+  using Adaptor = typename Base::OpAdaptor;
+
+  Exp2OpConversion(LLVMTypeConverter &typeConverter,
+                   ModuleAxisInfoAnalysis &axisAnalysisPass,
+                   int computeCapability, PatternBenefit benefit)
+      : Base(typeConverter, axisAnalysisPass, benefit),
+        computeCapability(computeCapability) {}
+
+  SmallVector<Value> createDestOps(math::Exp2Op op, Adaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elementType,
+                                   MultipleOperandsRange operands,
+                                   Location loc) const {
+    if ((!elementType.isF16() || computeCapability < 75) &&
+        (!elementType.isBF16() || computeCapability < 90))
+      return {};
+    return {LLVM::Exp2Op::create(rewriter, loc, elementType, operands[0][0])};
+  }
+
+private:
+  int computeCapability;
+};
+
 struct ExpOpConversionApprox
     : ElementwiseOpConversionBase<math::ExpOp, ExpOpConversionApprox> {
   using Base = ElementwiseOpConversionBase<math::ExpOp, ExpOpConversionApprox>;
@@ -682,9 +717,10 @@ struct ClampFOpConversion
       : ElementwiseOpConversionBase(typeConverter, axisAnalysisPass, benefit),
         computeCapability(computeCapability) {}
 
-  bool isClipPattern(ClampFOp op) const {
-    // min.xorsign.abs requires hopper or newer
-    if (computeCapability < 90) {
+  bool isClipPattern(ClampFOp op, Type elemTy) const {
+    // Use min.xorsign.abs for f16, bf16, and f32 on SM90+.
+    if (computeCapability < 90 ||
+        !(elemTy.isF32() || elemTy.isF16() || elemTy.isBF16())) {
       return false;
     }
 
@@ -779,7 +815,7 @@ struct ClampFOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    if (isClipPattern(op)) {
+    if (isClipPattern(op, elemTy)) {
       return emitOptimization(op, rewriter, elemTy, operands, loc);
     }
     return {};
@@ -839,6 +875,10 @@ void mlir::triton::NVIDIA::populateElementwiseOpToLLVMPatterns(
   // masks.
   patterns.add<ElementwiseOpConversion<MulhiUIOp, LLVM::UMulHOp>>(
       typeConverter, axisInfoAnalysis, benefit.getBenefit() + 1);
+
+  patterns.add<Exp2OpConversion>(typeConverter, axisInfoAnalysis,
+                                 computeCapability,
+                                 PatternBenefit(benefit.getBenefit() + 1));
 
 #define POPULATE_OP(SRC_OP, DST_OP, ...)                                       \
   patterns.add<                                                                \

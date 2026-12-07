@@ -9,7 +9,7 @@
 
 namespace mlir::triton::membar {
 
-// Site IDs follow emission order so waits precede barriers at the same gap.
+// At each insertion point, action order places waits before barriers.
 inline constexpr std::array ACTIONS{SyncKind::WaitLoad, SyncKind::WaitStore,
                                     SyncKind::RegionBarrier,
                                     SyncKind::WarpBarrier};
@@ -21,11 +21,18 @@ struct CutSolution {
   uint64_t lowerBound = 0;
 };
 
-// Site gap * actions.size() + i emits actions[i] before the gap operation.
+// To emit actions[i] before node.op, select site
+// node.insertionPointId * actions.size() + i.
 template <typename Facts>
 std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
                                           ArrayRef<Demand> demands,
                                           ArrayRef<SyncKind> actions = ACTIONS);
+
+// Report each sink reachable from a producer under the given placement once.
+SmallVector<unsigned> findUncoveredSinks(const MembarCFG<OpModel> &cfg,
+                                         ArrayRef<Demand> demands,
+                                         ArrayRef<SyncKind> actions,
+                                         const llvm::BitVector &selected);
 
 } // namespace mlir::triton::membar
 
