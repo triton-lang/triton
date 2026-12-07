@@ -26,8 +26,15 @@ public:
   }
 
   bool isCuMode() const { return cuMode; }
+  // Whether a workgroup's waves may run on both CUs of an RDNA WGP, each with
+  // its own L0 cache.
+  bool isWgpMode() const {
+    return mlir::triton::amdgpu::isRDNA(getISAFamily()) && !cuMode;
+  }
 
-  llvm::AMDGPU::GPUKind getGPUKind() const;
+  llvm::AMDGPU::GPUKind getGPUKind() const {
+    return targetFeatures.getGPUKind();
+  }
 
   int getWarpSize() const { return targetFeatures.getWarpSize(); }
 
@@ -35,7 +42,9 @@ public:
     return targetFeatures.getSharedMemorySize();
   }
 
-  int getSharedMemoryBanks() const override;
+  int getSharedMemoryBanks() const override {
+    return targetFeatures.getSharedMemoryBanks();
+  }
 
   size_t getSharedMemoryPartitionSize() const override {
     return targetFeatures.getSharedMemoryPartitionSize();
@@ -71,6 +80,8 @@ public:
                triton::gpu::AddrSpace targets) const override;
   void releaseBeforeAtomicBarrier(Location loc, RewriterBase &rewriter,
                                   MemSyncScope scope) const override;
+  void acquireAfterAtomicBarrier(Location loc,
+                                 RewriterBase &rewriter) const override;
   void clusterBarrier(Location loc, RewriterBase &rewriter,
                       Operation *sourceOp) const override;
 
@@ -220,6 +231,12 @@ public:
   }
   bool supportsCvtPkScalePk8Block16() const {
     return targetFeatures.supportsCvtPkScalePk8Block16();
+  }
+  bool supportsCvtFp8Fnuz() const {
+    return targetFeatures.supportsCvtFp8Fnuz();
+  }
+  bool supportsCvtPkScalePk2() const {
+    return targetFeatures.supportsCvtPkScalePk2();
   }
   bool supportsHwScaledUpcast() const {
     return targetFeatures.supportsHwScaledUpcast();

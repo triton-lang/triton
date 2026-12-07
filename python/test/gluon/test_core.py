@@ -11,6 +11,7 @@ from triton import CompilationError
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
+    count_ptx_loop_instructions,
     is_compile_warmup,
     run_in_process,
     is_cuda,
@@ -27,6 +28,7 @@ from triton._internal_testing import (
     is_hip_cdna,
     is_hip_cdna3,
     is_hip_cdna4,
+    is_hip_cdna5,
     is_hopper_or_newer,
     is_hopper,
     skip_if_unsupported_cluster_size,
@@ -1550,6 +1552,381 @@ def test_mbarrier_dynamic_index_gsan(fresh_knobs, num_ctas, two_ctas, batch, sim
         torch.cuda.synchronize()
 
 
+@gluon.jit
+def _gsan_tma_load(desc, out, offsets):
+    smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+    bar = mbarrier.allocate_mbarrier()
+    mbarrier.init(bar, count=1)
+    mbarrier.expect(bar, desc.nbytes_per_cta)
+    tma.async_load(desc, [0, 0], bar, smem)
+    mbarrier.wait(bar, phase=0, deps=[smem])
+    ttgl.store(out + offsets, smem.load(offsets.type.layout))
+    mbarrier.invalidate(bar)
+
+
+@gluon.jit
+def _gsan_tma_local_kernel(ptr, desc, out, FENCE: ttgl.constexpr, ACCESS: ttgl.constexpr,
+                           GENERIC_ATOMIC: ttgl.constexpr = False):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if FENCE == "before_store":
+        hopper.fence_async_global()
+    if GENERIC_ATOMIC:
+        # Both atomics commute even without cross-proxy ordering.
+        ttgl.atomic_add(ptr + offsets, offsets + 17, sem="release")
+    else:
+        ttgl.store(ptr + offsets, offsets + 17)
+    if FENCE == "global" or FENCE == "new_store":
+        hopper.fence_async_global()
+    elif FENCE == "shared":
+        hopper.fence_async_shared()
+    if FENCE == "new_store":
+        ttgl.store(ptr + offsets, offsets + 19)
+    if ACCESS == "load":
+        _gsan_tma_load(desc, out, offsets)
+    else:
+        smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout, offsets + 23)
+        hopper.fence_async_shared()
+        if ACCESS == "store":
+            tma.async_store(desc, [0, 0], smem)
+        else:
+            tma.async_atomic_add(desc, [0, 0], smem)
+        tma.store_wait(0)
+
+
+@gluon.jit
+def _gsan_tma_acquire_kernel(ptr, desc, out, flags, FENCE: ttgl.constexpr, SCOPE: ttgl.constexpr, unrelated_desc,
+                             WAIT: ttgl.constexpr):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if ttgl.program_id(0) == 0:
+        # Force both CTAs to be resident, on distinct SMs under GSan. This flag
+        # only controls scheduling and does not carry a happens-before edge.
+        while not ttgl.atomic_poll(flags + 1, 1, sem="relaxed", scope=SCOPE):
+            pass
+        ttgl.store(ptr + offsets, offsets + 17)
+        if FENCE == "producer":
+            hopper.fence_async_global()
+        ttgl.atomic_store(flags, 1, sem="release", scope=SCOPE)
+    else:
+        if FENCE == "before_acquire":
+            hopper.fence_async_global()
+        if WAIT == "load":
+            unrelated = ttgl.allocate_shared_memory(unrelated_desc.dtype, unrelated_desc.block_shape,
+                                                    unrelated_desc.layout)
+            bar = mbarrier.allocate_mbarrier()
+            mbarrier.init(bar, count=1)
+            mbarrier.expect(bar, unrelated_desc.nbytes_per_cta)
+            tma.async_load(unrelated_desc, [0, 0], bar, unrelated)
+        elif WAIT == "store":
+            unrelated = ttgl.allocate_shared_memory(unrelated_desc.dtype, unrelated_desc.block_shape,
+                                                    unrelated_desc.layout, offsets + 23)
+            hopper.fence_async_shared()
+            tma.async_store(unrelated_desc, [0, 0], unrelated)
+        ttgl.atomic_store(flags + 1, 1, sem="relaxed", scope=SCOPE)
+        while ttgl.atomic_load(flags, sem="acquire", scope=SCOPE) != 1:
+            pass
+        # The acquire is sufficient for this generic read, even in the cases
+        # where the following TMA read must fail.
+        ttgl.store(out + 256 + offsets, ttgl.load(ptr + offsets))
+        # Completion of this earlier, unrelated operation must not import the
+        # newly acquired generic stores into the consumer's async proxy vector clock.
+        if WAIT == "load":
+            mbarrier.wait(bar, phase=0, deps=[unrelated])
+            ttgl.store(out + 512 + offsets, unrelated.load(layout))
+            mbarrier.invalidate(bar)
+        elif WAIT == "store":
+            tma.store_wait(0, read_only=False)
+        if FENCE == "consumer":
+            hopper.fence_async_global()
+        _gsan_tma_load(desc, out, offsets)
+
+
+@gluon.jit
+def _gsan_tma_completion_kernel(ptr, desc, out, ACCESS: ttgl.constexpr):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if ACCESS == "load":
+        _gsan_tma_load(desc, out, offsets)
+        # The completed TMA read permits overwriting its global source.
+        ttgl.store(ptr + offsets, offsets + 17)
+    else:
+        smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout, offsets + 23)
+        hopper.fence_async_shared()
+        if ACCESS == "store":
+            tma.async_store(desc, [0, 0], smem)
+        else:
+            tma.async_atomic_add(desc, [0, 0], smem)
+        # A source-read-only wait would not make the global writes visible.
+        tma.store_wait(0, read_only=False)
+        ttgl.store(out + offsets, ttgl.load(ptr + offsets))
+
+
+@gluon.jit
+def _gsan_tma_roundtrip_kernel(ptr, desc, out, GENERIC_READ: ttgl.constexpr):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    offsets = rows[:, None] * 16 + cols[None, :]
+    if GENERIC_READ:
+        ttgl.store(out + offsets, ttgl.load(ptr + offsets))
+    smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+    bar = mbarrier.allocate_mbarrier()
+    mbarrier.init(bar, count=1)
+    mbarrier.expect(bar, desc.nbytes_per_cta)
+    tma.async_load(desc, [0, 0], bar, smem)
+    mbarrier.wait(bar, phase=0, deps=[smem])
+    # A TMA read must not replace the generic read's shadow entry. Without a
+    # generic read, this same-proxy round trip needs no global proxy fence.
+    tma.async_store(desc, [0, 0], smem)
+    tma.store_wait(0)
+    mbarrier.invalidate(bar)
+
+
+def _run_gsan_tma_case(kind, fence, access="load", scope="gpu", granularity=4, write_once=False, wait="none"):
+    from triton.experimental.gsan import create_mem_pool
+    from triton.experimental.gsan._testing_utils import shadow_cell_from_address, thread_state_from_smid
+
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+    pool = create_mem_pool(shadow_granularity=granularity, write_once=write_once)
+    auxiliary_pool = create_mem_pool(shadow_granularity=4)
+    with torch.cuda.use_mem_pool(pool):
+        target = torch.full((16, 16), 7, device="cuda", dtype=torch.int32)
+    with torch.cuda.use_mem_pool(auxiliary_pool):
+        out = torch.empty((3, 16, 16), device="cuda", dtype=torch.int32)
+        flags = torch.zeros(2, device="cuda", dtype=torch.int32)
+        if wait != "none":
+            unrelated = torch.full_like(target, 11)
+    layout = ttgl.NVMMASharedLayout.get_default_for([16, 16], ttgl.int32)
+    desc = TensorDescriptor.from_tensor(target, [16, 16], layout)
+    if kind in ("local", "atomic"):
+        compiled = _gsan_tma_local_kernel[(1, )](target, desc, out, fence, access, kind == "atomic")
+    elif kind == "acquire":
+        unrelated_desc = TensorDescriptor.from_tensor(unrelated, [16, 16], layout) if wait != "none" else None
+        compiled = _gsan_tma_acquire_kernel[(2, )](target, desc, out, flags, fence, scope, unrelated_desc, wait)
+    elif kind == "completion":
+        compiled = _gsan_tma_completion_kernel[(1, )](target, desc, out, access)
+    else:
+        compiled = _gsan_tma_roundtrip_kernel[(1, )](target, desc, out, fence == "generic_read")
+    torch.cuda.synchronize()
+    if kind == "roundtrip":
+        torch.testing.assert_close(target, torch.full_like(target, 7))
+        return
+    expected = torch.arange(256, device="cuda", dtype=torch.int32).reshape(16, 16)
+    if kind == "completion":
+        assert "fence.proxy.async.global" not in compiled.asm["ptx"]
+        if access == "load":
+            torch.testing.assert_close(out[0], torch.full_like(target, 7))
+            torch.testing.assert_close(target, expected + 17)
+        else:
+            assert re.search(r"cp\.async\.bulk\.wait_group\s+0;", compiled.asm["ptx"])
+            torch.testing.assert_close(out[0], expected + (23 if access == "store" else 30))
+        return
+    if access == "store":
+        torch.testing.assert_close(target, expected + 23)
+    elif access == "reduce":
+        torch.testing.assert_close(target, 2 * expected + (47 if kind == "atomic" else 40))
+    else:
+        torch.testing.assert_close(out[0], expected + (24 if kind == "atomic" else 17))
+    assert ("fence.proxy.async.global" in compiled.asm["ptx"]) == (fence != "none")
+    if kind == "atomic" and access == "reduce":
+        clock = shadow_cell_from_address(target.data_ptr()).write_clock
+        assert clock.is_tma
+        assert not clock.is_release
+    if kind == "acquire":
+        torch.testing.assert_close(out[1], expected + 17)
+        if wait == "load":
+            torch.testing.assert_close(out[2], torch.full_like(target, 11))
+        elif wait == "store":
+            torch.testing.assert_close(unrelated, expected + 23)
+        cell = shadow_cell_from_address(target.data_ptr())
+        writer = cell.write_clock.thread_id
+        readers = [c for c in cell.read_clocks if c.epoch]
+        assert {c.is_tma for c in readers} == {False, True}
+        assert all(c.thread_id != writer for c in readers)
+        consumer = thread_state_from_smid(readers[0].thread_id)
+        assert consumer.async_proxy_vector_clock[writer] >= cell.write_clock.epoch
+
+
+@gluon.jit
+def _gsan_tma_launch_producer(ptr, ready, SIGNAL: ttgl.constexpr):
+    offsets = ttgl.program_id(0) * 64 + ttgl.arange(0, 64, layout=ttgl.BlockedLayout([1], [32], [4], [0]))
+    ttgl.store(ptr + offsets, offsets + 17)
+    # Force four distinct resident SMs under GSan. No payload ordering is
+    # provided by these relaxed atomics; the launch dependency must provide it.
+    ttgl.atomic_add(ready, 1, sem="relaxed")
+    while not ttgl.atomic_poll(ready, 4, sem="relaxed"):
+        pass
+    if SIGNAL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@gluon.jit
+def _gsan_tma_launch_consumer(desc, out, WAIT: ttgl.constexpr):
+    if WAIT:
+        tl.extra.cuda.gdc_wait()
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+    rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+    cols = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, layout))
+    _gsan_tma_load(desc, out, rows[:, None] * 16 + cols[None, :])
+
+
+def _run_gsan_tma_launch_case(dependency):
+    from triton.experimental.gsan import create_mem_pool, graph
+    from triton.experimental.gsan._testing_utils import ExplicitGraph, shadow_cell_from_address, thread_state_from_smid
+
+    triton.knobs.compilation.instrumentation_mode = "gsan"
+    pool = create_mem_pool(shadow_granularity=4)
+    with torch.cuda.use_mem_pool(pool):
+        target = torch.empty((16, 16), device="cuda", dtype=torch.int32)
+        out = torch.empty_like(target)
+        ready = torch.zeros(1, device="cuda", dtype=torch.int32)
+    layout = ttgl.NVMMASharedLayout.get_default_for([16, 16], ttgl.int32)
+    desc = TensorDescriptor.from_tensor(target, [16, 16], layout)
+    pdl = dependency == "pdl"
+    if dependency == "event":
+        producer_stream, consumer_stream = torch.cuda.Stream(), torch.cuda.Stream()
+        producer_stream.wait_stream(torch.cuda.current_stream())
+        event = torch.cuda.Event()
+        with torch.cuda.stream(producer_stream):
+            _gsan_tma_launch_producer[(4, )](target, ready, False)
+            completion = graph.record_completion(torch.cuda.current_device(), producer_stream.cuda_stream)
+            event.record()
+        with torch.cuda.stream(consumer_stream):
+            consumer_stream.wait_event(event)
+            # External event waits must explicitly import their GSan snapshot;
+            # the snapshot itself does not establish the CUDA dependency.
+            graph.acquire_completions(torch.cuda.current_device(), consumer_stream.cuda_stream, (completion, ))
+            compiled = _gsan_tma_launch_consumer[(1, )](desc, out, False)
+    elif dependency == "graph":
+        producer = _gsan_tma_launch_producer.warmup(target, ready, False, grid=(4, ))
+        plan = graph.GraphPlan(torch.cuda.current_device(), [graph.GraphNode()])
+        with ExplicitGraph(plan) as executable:
+            executable.add_kernel(producer, (target, ready), 4)
+            executable.instantiate()
+            completion = executable.launch()
+            # Import the graph's completion before the following eager TMA
+            # consumer, just as the native same-stream dependency requires.
+            graph.acquire_completions(torch.cuda.current_device(),
+                                      torch.cuda.current_stream().cuda_stream, (completion, ))
+            compiled = _gsan_tma_launch_consumer[(1, )](desc, out, False)
+    else:
+        _gsan_tma_launch_producer[(4, )](target, ready, pdl)
+        compiled = _gsan_tma_launch_consumer[(1, )](desc, out, pdl, launch_pdl=pdl)
+    torch.cuda.synchronize()
+    expected = torch.arange(256, device="cuda", dtype=torch.int32).reshape(16, 16) + 17
+    torch.testing.assert_close(out, expected)
+    assert "fence.proxy.async.global" not in compiled.asm["ptx"]
+    if pdl:
+        assert "griddepcontrol.wait" in compiled.asm["ptx"]
+    cells = [shadow_cell_from_address(target.data_ptr() + offset * 4) for offset in range(0, 256, 64)]
+    assert len({cell.write_clock.thread_id for cell in cells}) == 4
+    reader = next(clock for clock in cells[0].read_clocks if clock.epoch)
+    assert reader.is_tma
+    state = thread_state_from_smid(reader.thread_id)
+    # At least three writers differ from the consumer's SM. This must exercise
+    # importing remote epochs, rather than just the persistent local epoch.
+    for cell in cells:
+        writer = cell.write_clock
+        assert not writer.is_tma
+        assert state.async_proxy_vector_clock[writer.thread_id] >= writer.epoch
+
+
+def _check_gsan_tma_case(*args, error=None, runner=_run_gsan_tma_case, **kwargs):
+    if is_compile_warmup():
+        pytest.skip("GSan assertion tests require isolated GPU processes")
+    # These tests check source locations even when CI disables line information.
+    result = run_in_process(runner, args, kwargs, env={"TRITON_DISABLE_LINE_INFO": "0"})
+    if error is None:
+        assert result.exc is None, (result.exc, result.driver_stderr_output)
+        assert "race detected" not in result.driver_stderr_output
+    else:
+        assert isinstance(result.exc, RuntimeError), (result.exc, result.driver_stderr_output)
+        assert error in result.driver_stderr_output
+        assert "test_core.py:" in result.driver_stderr_output
+        assert "GSanLibrary.cu" not in result.driver_stderr_output
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+def test_tma_global_proxy_fence(fresh_knobs):
+    triton.knobs.compilation.instrumentation_mode = ""
+    target = torch.empty((16, 16), device="cuda", dtype=torch.int32)
+    output = torch.empty_like(target)
+    layout = ttgl.NVMMASharedLayout.get_default_for([16, 16], ttgl.int32)
+    desc = TensorDescriptor.from_tensor(target, [16, 16], layout)
+    compiled = _gsan_tma_local_kernel[(1, )](target, desc, output, "global", "load")
+    torch.testing.assert_close(output, torch.arange(256, device="cuda", dtype=torch.int32).reshape(16, 16) + 17)
+    assert "fence.proxy.async.global" in compiled.asm["ptx"]
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "shared", "before_store", "new_store", "global"])
+@pytest.mark.parametrize("access", ["load", "store", "reduce"])
+def test_tma_gsan_local_proxy_fence(fence, access):
+    error = None if fence == "global" else f"{'Write' if access == 'store' else 'Read'} after write race detected"
+    _check_gsan_tma_case("local", fence, access, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "global"])
+@pytest.mark.parametrize("access", ["load", "store", "reduce"])
+def test_tma_gsan_generic_atomic_proxy_fence(fence, access):
+    error = None
+    if fence == "none" and access != "reduce":
+        error = "Write after read race detected" if access == "store" else "Read after write race detected"
+    _check_gsan_tma_case("atomic", fence, access, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "producer", "before_acquire", "consumer"])
+@pytest.mark.parametrize("scope", ["gpu", "sys"])
+def test_tma_gsan_acquire_proxy_fence(fence, scope):
+    error = None if fence == "consumer" else "Read after write race detected"
+    _check_gsan_tma_case("acquire", fence, scope=scope, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("access", ["load", "store", "reduce"])
+def test_tma_gsan_completion_implicit_proxy_fence(access):
+    _check_gsan_tma_case("completion", "none", access)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("wait", ["load", "store"])
+@pytest.mark.parametrize("fence", ["none", "consumer"])
+@pytest.mark.parametrize("scope", ["gpu", "sys"])
+def test_tma_gsan_unrelated_wait_does_not_fence_acquire(wait, fence, scope):
+    error = None if fence == "consumer" else "Read after write race detected"
+    _check_gsan_tma_case("acquire", fence, scope=scope, wait=wait, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("dependency", ["stream", "event", "graph", "pdl"])
+def test_tma_gsan_launch_dependency_implicit_proxy_fence(dependency):
+    _check_gsan_tma_case(dependency, runner=_run_gsan_tma_launch_case)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("fence", ["none", "global"])
+@pytest.mark.parametrize("granularity,write_once", [(16, False), (4, True)])
+def test_tma_gsan_proxy_fence_pool_layout(fence, granularity, write_once):
+    error = None if fence == "global" else "Read after write race detected"
+    _check_gsan_tma_case("local", fence, granularity=granularity, write_once=write_once, error=error)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.parametrize("generic_read", [False, True])
+def test_tma_gsan_same_proxy_roundtrip(generic_read):
+    error = "Write after read race detected" if generic_read else None
+    _check_gsan_tma_case("roundtrip", "generic_read" if generic_read else "none", error=error)
+
+
 def test_warp_specialize_without_workers(device):
 
     @gluon.jit
@@ -1710,7 +2087,8 @@ def test_mbarrier_multiple_tma_expectations(device, expect_before_copy, synchron
     ptx = compiled.asm["ptx"]
     # Check the physical counts before launch so a mismatch fails without hanging.
     initial_count = "2" if synchronize_expect else "8"
-    assert re.findall(r"mbarrier\.init\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx) == [initial_count]
+    assert re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)",
+                      ptx) == [initial_count]
     expectations = list(re.finditer(r"mbarrier\.arrive\.expect_tx\.shared::cta\.b64\s+_,\s*\[[^\]]+\],\s*(\d+)", ptx))
     byte_counts = [expect.group(1) for expect in expectations]
     # Membar already synchronizes the first expectation when it precedes copies.
@@ -1889,11 +2267,13 @@ def test_mbarrier_automatic_warp_arrivals(producer_warps, num_ctas):
     compiled = kernel.warmup(inp, out, iterations, block, producer_warps, grid=(8, ), num_warps=4, num_ctas=num_ctas)
 
     ptx = compiled.asm["ptx"]
-    init_counts = re.findall(r"mbarrier\.init\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
-    # Each empty slot counts four consumer warps. One producer lane signals ready.
+    init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
+    # Each empty slot counts four consumer warps. Producers can signal per warp
+    # when each warp owns its writes. Replicated writes require a region join.
+    ready_count = producer_warps if block >= num_ctas * producer_warps * 32 else 1
     actual_inits = Counter(map(int, init_counts))
     # Warp-specialization cluster barriers can introduce additional mbarriers.
-    assert Counter([4, 4, 1, 1]) <= actual_inits
+    assert Counter([4, 4, ready_count, ready_count]) <= actual_inits
     arrive_counts = re.findall(r"mbarrier\.arrive\.shared::(?:cta|cluster)\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?;", ptx)
     # The launch rendezvous covers both scalar bootstrap arrivals. Each
     # contributes four credits. The two loop arrivals contribute one per issuer.
@@ -1997,7 +2377,7 @@ def test_mbarrier_automatic_warp_arrivals_cross_cta(num_ctas, from_cta, two_ctas
     out = torch.zeros((1, ), device="cuda", dtype=torch.int32)
     compiled = kernel.warmup(out, from_cta, two_ctas, grid=(1, ), num_warps=4, num_ctas=num_ctas)
     ptx = compiled.asm["ptx"]
-    init_counts = re.findall(r"mbarrier\.init\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
+    init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
     assert sorted(map(int, init_counts)) == ([2, 4] if two_ctas else [1])
     arrive_counts = re.findall(
         r"mbarrier\.arrive\.shared::cluster(?:\.multicast::cluster::32b)?\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?(?:,\s*%r\d+)?;",
@@ -2007,6 +2387,74 @@ def test_mbarrier_automatic_warp_arrivals_cross_cta(num_ctas, from_cta, two_ctas
     assert ("bar.warp.sync" in ptx) == two_ctas
     kernel[(1, )](out, from_cta, two_ctas, num_warps=4, num_ctas=num_ctas)
     assert out.item() == 1
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
+@pytest.mark.parametrize("num_warps", [1, 2, 4, 8])
+@pytest.mark.parametrize("warp_specialized", [False, True])
+def test_mbarrier_test_wait_validity_results(num_warps, warp_specialized, device):
+    # Check uniform results for incomplete, predicated-off, and completed queries.
+    # WS polling also checks partition-local barriers and prevents query hoisting.
+
+    @gluon.jit(noinline=True)
+    def worker(bar, out, pred_ptr, flag_ptr, WS: ttgl.constexpr):
+        width: ttgl.constexpr = 32 * ttgl.num_warps()
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [ttgl.num_warps()], [0])
+        offsets = ttgl.arange(0, width, layout=layout)
+        # Check every lane's copy of both scalar results, including when the
+        # query lives in an outlined helper called by a WS worker partition.
+        done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
+        ttgl.store(out + offsets, done)
+        ttgl.store(out + width + offsets, valid)
+        if WS:
+            ttgl.atomic_store(flag_ptr, 1, sem="release", scope="cta")
+            while not done:
+                done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
+        else:
+            rubin.mbarrier.arrive(bar)
+            rubin.mbarrier.wait(bar, 0)
+        pred = ttgl.load(pred_ptr) != 0
+        done, valid = rubin.mbarrier.test_wait_validity(bar, 0, pred=pred)
+        ttgl.store(out + 2 * width + offsets, done)
+        ttgl.store(out + 3 * width + offsets, valid)
+        done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
+        ttgl.store(out + 4 * width + offsets, done)
+        ttgl.store(out + 5 * width + offsets, valid)
+
+    @gluon.jit
+    def publisher(bar, flag_ptr):
+        # This partition's atomic poll also uses its own named barrier. It
+        # must be independent of the worker's completion reduction barrier.
+        ttgl.atomic_poll(flag_ptr, 1, sem="acquire", scope="cta")
+        rubin.mbarrier.arrive(bar)
+
+    @gluon.jit
+    def kernel(out, pred_ptr, flag_ptr, WS: ttgl.constexpr, WORKER_WARPS: ttgl.constexpr):
+        bar = rubin.mbarrier.allocate_mbarrier()
+        rubin.mbarrier.init(bar, count=1)
+        if WS:
+            ttgl.warp_specialize([(publisher, (bar, flag_ptr)), (worker, (bar, out, pred_ptr, flag_ptr, WS))],
+                                 [WORKER_WARPS])
+        else:
+            worker(bar, out, pred_ptr, flag_ptr, WS)
+        rubin.mbarrier.invalidate(bar)
+
+    width = 32 * num_warps
+    out = torch.full((6, width), -1, dtype=torch.int32, device=device)
+    pred = torch.zeros((), dtype=torch.int32, device=device)
+    flag = torch.zeros((), dtype=torch.int32, device=device)
+    compiled = kernel[(1, )](out, pred, flag, warp_specialized, num_warps,
+                             num_warps=4 if warp_specialized else num_warps)
+    expected = torch.zeros_like(out)
+    expected[4:] = 1
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    ptx = compiled.asm["ptx"]
+    if num_warps == 1:
+        assert "vote.sync.all.pred" in ptx
+        assert "barrier.cta.red.and.pred" not in ptx
+    else:
+        assert re.search(rf"barrier\.cta\.red\.and\.pred\s+%p\d+,\s*%r\d+,\s*{width},", ptx)
+    assert "skipTest" not in ptx
 
 
 # Equivalence-class multicast: multicast_cta selects which CTA-ID bits to multicast
@@ -2281,6 +2729,32 @@ def test_warpgroup_mma(ASYNC):
     ref = torch.matmul(a, b)
 
     torch.testing.assert_close(out, ref, atol=1e-3, rtol=1e-1)
+
+
+@pytest.mark.skipif(not is_hopper(), reason="Requires Hopper")
+def test_warpgroup_mma_partial_accumulation():
+
+    @gluon.jit
+    def kernel(out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        mma: ttgl.constexpr = ttgl.NVMMADistributedLayout([3, 0], [4, 1], [16, 32, 32])
+        a = ttgl.full([64, 128], 1., ttgl.float32, layout).to(ttgl.float8e4nv)
+        b = ttgl.full([128, 32], 1., ttgl.float32, layout).to(ttgl.float8e4nv)
+        sa = ttgl.allocate_shared_memory(a.dtype, a.shape, ttgl.NVMMASharedLayout(128, 8), a)
+        sb = ttgl.allocate_shared_memory(b.dtype, b.shape, ttgl.NVMMASharedLayout(128, 8, transposed=True), b)
+        hopper.fence_async_shared()
+        acc = ttgl.full([64, 32], 7., ttgl.float32, mma)
+        pid = ttgl.program_id(0)
+        result = hopper.warpgroup_mma(sa, sb, acc, use_acc=pid == 1, max_num_imprecise_acc=64)
+        m = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, mma))
+        n = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, mma))
+        ttgl.store(out + pid * 64 * 32 + m[:, None] * 32 + n[None, :], result)
+
+    out = torch.empty((2, 64, 32), device="cuda", dtype=torch.float32)
+    kernel[(2, )](out, num_warps=4)
+    # Both programs sum two partials of 64. Only the second includes the initial 7.
+    torch.testing.assert_close(out[0], torch.full_like(out[0], 128))
+    torch.testing.assert_close(out[1], torch.full_like(out[1], 135))
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -3725,22 +4199,19 @@ def test_tmem_store_before_scalar_atomic(device, fresh_knobs, sem, peer_offset):
     torch.testing.assert_close(out, data + int(peer_offset is not None))
     torch.testing.assert_close(flags, torch.ones_like(flags))
 
-    # The worker can observe columns 0–1. Private stores can wait at the
-    # join after the guarded atomic, just before the TMEM load.
+    # Only stores overlapping the worker's columns 0–1 need to complete
+    # before publication. The following load is pipelined with the store.
     ptx = compiled.asm["ptx"]
-    atomic = ptx.index(f".{sem}.cta.global.add")
+    atomic = ptx.index(f".global.cta.{sem}.add")
     store = ptx.rindex("tcgen05.st.sync", 0, atomic)
     load = ptx.index("tcgen05.ld.sync", atomic)
-    waits = list(re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load))
-    assert len(waits) == 1
-    wait = waits[0].start()
+    waits = [m.start() for m in re.compile(r"\btcgen05\.wait::st\b").finditer(ptx, store, load)]
+    assert len(waits) == int(peer_offset == 0)
     barriers = [m.start() for m in re.compile(r"\bbar(?:rier)?\.sync\b").finditer(ptx, store, load)]
     assert len(barriers) == int(sem == "release")
+    assert all(barrier < atomic for barrier in barriers)
     if peer_offset == 0:
-        assert wait < barriers[0] < atomic
-    else:
-        assert all(barrier < atomic for barrier in barriers)
-        assert atomic < wait < load
+        assert waits[0] < barriers[0]
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -3776,7 +4247,7 @@ def test_tmem_scalar_atomic_peer_handoff(device, fresh_knobs):
     ptx = compiled.asm["ptx"]
     # Complete the store before the peer reads, and the load before the peer overwrites.
     for access, atomic in [("st", "exch"), ("ld", "add")]:
-        release = ptx.index(f".release.cta.global.{atomic}")
+        release = ptx.index(f".global.cta.release.{atomic}")
         issue = ptx.rindex(f"tcgen05.{access}.sync", 0, release)
         wait = ptx.index(f"tcgen05.wait::{access}", issue, release)
         assert re.search(r"\bbar(?:rier)?\.sync\b", ptx[wait:release])
@@ -3854,7 +4325,7 @@ def test_tmem_wait_predicated_store(pred, iterations):
             # Register users and disjoint stores need no load wait.
             b.store(values + 1)
             c.store(values + 2, pred=pred_value)
-            # Complete the load before overwriting its source.
+            # Overwrite the source independently of the loaded values.
             a.store(ttgl.full([128, 16], -7, ttgl.float32, layout=a.get_reg_layout()))
         ttgl.store(out + offsets, parent.load())
 
@@ -4533,6 +5004,39 @@ def test_padded_shared_layout_subslice(interval_pairs, shared_layout, slice_m_of
     assert (output == ref_output).all()
 
 
+@pytest.mark.parametrize("policy", ["tree", "sequential"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.int16])
+@pytest.mark.parametrize("keep_dims", [False, True])
+def test_sum_in_thread_policy(policy, dtype, keep_dims):
+    warp_size = ttgl.constexpr(THREADS_PER_WARP)
+
+    @gluon.jit
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def kernel(X, Y, POLICY: ttgl.constexpr, KEEP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, warp_size // 4], [4, 1], [1, 0])
+        rows = ttgl.arange(0, 16, layout=ttgl.SliceLayout(1, layout))
+        cols = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))
+        x = ttgl.load(X + rows[:, None] * 128 + cols[None, :])
+        x = x.to(Y.dtype.element_ty)
+        result = ttgl.reduce(x, 1, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+        ttgl.static_assert(result.dtype == Y.dtype.element_ty)
+        ttgl.store(Y + (rows[:, None] if KEEP else rows), result)
+
+    values = torch.arange(16 * 128, device="cuda", dtype=torch.int32).reshape(16, 128) % 17
+    if dtype == torch.float16:
+        inp = (values.float() * .125).to(dtype)
+        expected = inp.float().sum(1)
+    else:
+        inp = (values + 1000).to(dtype)
+        expected = inp.to(torch.int32).sum(1, dtype=torch.int32)
+    out = torch.empty_like(expected)
+    kernel[(1, )](inp, out, policy, keep_dims)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("n", [4, 128])
 @pytest.mark.parametrize("order", [[0, 1], [1, 0]])
 @pytest.mark.parametrize("warps_per_cta", [[4, 1], [1, 4]])
@@ -5198,6 +5702,113 @@ def test_buffer_atomic_load_store_bounds_mask(num_records):
     expected = torch.full((69, ), -1, dtype=torch.int32, device="cuda")
     expected[soffset:] = torch.where(active, index + 1, -1).int()
     torch.testing.assert_close(dst, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("op", ["add", "cas"])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("num_elements, soffset", [(0, 0), (32, 0), (20, 5), (32, 5)])
+def test_buffer_descriptor_atomic_bounds_soffset(op, dtype, num_elements, soffset):
+
+    @gluon.jit
+    def kernel(src, out, num_elements, soffset, OP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0])
+        offsets = ttgl.arange(0, 32, layout=layout)
+        elem_bytes: ttgl.constexpr = src.dtype.element_ty.primitive_bitwidth // 8
+        desc = ttgl.amd.cdna5.buffer.make_buffer_descriptor(src + 4, num_elements * elem_bytes)
+        if OP == "add":
+            old = ttgl.amd.cdna5.buffer.atomic_add(desc, offsets, 7, mask=offsets % 3 != 0, soffset=soffset)
+        else:
+            # Even offsets match; odd offsets fail their comparison.
+            cmp = 104 + soffset + offsets + offsets % 2
+            old = ttgl.amd.cdna5.buffer.atomic_cas(desc, offsets, cmp, -7, sem="acq_rel", scope="cta", soffset=soffset)
+        ttgl.store(out + offsets, old)
+
+    # Every attempted address is backed even when outside the descriptor bound.
+    # Prefix/suffix guards catch an incorrect base, byte scale, or OOB update.
+    initial = torch.arange(100, 100 + 4 + soffset + 32 + 8, dtype=dtype, device="cuda")
+    src = initial.clone()
+    out = torch.empty(32, dtype=dtype, device="cuda")
+    kernel[(1, )](src, out, num_elements, soffset, op, num_warps=1)
+    offsets = torch.arange(32, device="cuda")
+    index = 4 + soffset + offsets
+    active = soffset + offsets < num_elements
+    if op == "add":
+        active &= offsets % 3 != 0
+    torch.testing.assert_close(out[active], initial[index[active]], atol=0, rtol=0)
+    expected = initial.clone()
+    if op == "add":
+        expected[index[active]] += 7
+    else:
+        expected[index[active & (offsets % 2 == 0)]] = -7
+    torch.testing.assert_close(src, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("op", ["add", "cas"])
+@pytest.mark.parametrize("block, num_warps", [(32, 1), (16, 4)])
+def test_buffer_descriptor_atomic_contended_redundant(op, block, num_warps):
+
+    @gluon.jit
+    def kernel(counter, out, BLOCK: ttgl.constexpr, OP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [ttgl.num_warps()], [0])
+        offsets = ttgl.arange(0, BLOCK, layout=layout)
+        desc = ttgl.amd.cdna5.buffer.make_buffer_descriptor(counter, 4)
+        index = ttgl.program_id(0) * BLOCK + offsets
+        if OP == "add":
+            old = ttgl.amd.cdna5.buffer.atomic_add(desc, offsets * 0, 1, sem="relaxed", scope="gpu")
+        else:
+            old = ttgl.amd.cdna5.buffer.atomic_cas(desc, offsets * 0, 0, index + 1, sem="relaxed", scope="gpu")
+        ttgl.store(out + index, old)
+
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.empty(8 * block, dtype=torch.int32, device="cuda")
+    kernel[(8, )](counter, out, block, op, num_warps=num_warps)
+    # No assumptions about lane, warp, or CTA issue order.
+    if op == "add":
+        assert counter.item() == out.numel()
+        torch.testing.assert_close(out.sort().values, torch.arange(out.numel(), dtype=out.dtype, device="cuda"), atol=0,
+                                   rtol=0)
+    else:
+        winner = counter.item()
+        assert 1 <= winner <= out.numel()
+        expected = torch.full_like(out, winner)
+        expected[winner - 1] = 0
+        torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("return_old", [False, True])
+def test_buffer_descriptor_atomic_add_packed_bounds(dtype, return_old):
+
+    @gluon.jit
+    def kernel(src, out, soffset, RETURN_OLD: ttgl.constexpr):
+        # Contiguous pairs, pair-uniform masks and redundant warps. The bound
+        # ends on a complete pair; do not infer partial-pair atomic behavior.
+        layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+        offsets = ttgl.arange(0, 64, layout=layout)
+        soffset = ttgl.multiple_of(soffset, 2)
+        desc = ttgl.amd.cdna5.buffer.make_buffer_descriptor(src + 4, 52 * 2)
+        old = ttgl.amd.cdna5.buffer.atomic_add(desc, offsets, 1, mask=(offsets // 2) % 3 != 0, sem="relaxed",
+                                               soffset=soffset)
+        if RETURN_OLD:
+            ttgl.store(out + offsets, old)
+
+    soffset = 4
+    initial = (torch.arange(4 + soffset + 64 + 8, device="cuda") % 16).to(dtype)
+    src = initial.clone()
+    out = torch.empty(64, dtype=dtype, device="cuda")
+    compiled = kernel[(1, )](src, out, soffset, return_old, num_warps=4)
+    assert "llvm.amdgcn.raw.ptr.buffer.atomic.fadd.v2" in compiled.asm["llir"]
+    offsets = torch.arange(64, device="cuda")
+    index = 4 + soffset + offsets
+    active = ((offsets // 2) % 3 != 0) & (soffset + offsets < 52)
+    expected = initial.clone()
+    expected[index[active]] += 1
+    torch.testing.assert_close(src, expected, atol=0, rtol=0)
+    if return_old:
+        torch.testing.assert_close(out[active], initial[index[active]], atol=0, rtol=0)
 
 
 @pytest.mark.skipif(not (is_hip_cdna3() or is_hip_cdna4()), reason="Requires CDNA3 or CDNA4")
@@ -6268,6 +6879,38 @@ def test_shared_gather_cga(num_ctas, broadcast_mask):
     torch.testing.assert_close(out, expected)
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
+def test_shared_reinterpret_resets_cta_offset():
+
+    @gluon.jit
+    def offsets(layout: ttgl.constexpr):
+        row = ttgl.arange(0, 2, layout=ttgl.SliceLayout(1, layout))[:, None]
+        col = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))[None, :]
+        return ttgl.program_id(0) * 256 + row * 128 + col
+
+    @gluon.jit
+    def kernel(x, y, parent: ttgl.constexpr, child: ttgl.constexpr, writer: ttgl.constexpr, reader: ttgl.constexpr):
+        buf = ttgl.allocate_shared_memory(ttgl.int32, [8, 128], parent)
+        # Reinterpret starts a new layout at word 256 in each CTA. Both
+        # views access the same local words, with different warp owners.
+        dst = buf.slice(6, 2)
+        src = buf.slice(4, 4).reinterpret(layout=child).slice(0, 2)
+        dst.store(ttgl.load(x + offsets(writer)))
+        ttgl.store(y + offsets(reader), src.load(reader))
+
+    cols = [[0, 1 << i] for i in range(7)]
+    parent = ttgl.SharedLinearLayout(cols + [[3, 0], [6, 0]], [[2, 0]])
+    child = ttgl.SharedLinearLayout(cols + [[3, 0]], [[2, 0]])
+    writer = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[1, 0]])
+    reader = ttgl.DistributedLinearLayout([], cols[2:], cols[:2], [[1, 0]], [2, 128])
+    x = torch.arange(64 * 256, device="cuda", dtype=torch.int32)
+    y = torch.empty_like(x)
+    compiled = kernel[(64, )](x, y, parent, child, writer, reader, num_ctas=2, num_warps=4)
+    ptx = compiled.asm["ptx"]
+    assert re.search(r"\bbar(?:rier)?\.sync\b", ptx[ptx.index("st.shared"):ptx.index("ld.shared")])
+    torch.testing.assert_close(y, x)
+
+
 @gluon.jit
 def shared_subslice_two_ctas_kernel(
     inp,
@@ -6277,12 +6920,14 @@ def shared_subslice_two_ctas_kernel(
     OP: ttgl.constexpr,
     alloc_layout: ttgl.constexpr,
     tile_layout: ttgl.constexpr,
+    shared_layout: ttgl.constexpr,
 ):
-    shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, order=[1, 0], cga_layout=[[1, 0]])
     alloc_rows = ttgl.arange(0, 4, layout=ttgl.SliceLayout(1, alloc_layout))
     alloc_cols = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, alloc_layout))
     alloc_offsets = alloc_rows[:, None] * 32 + alloc_cols[None, :]
     initial = ttgl.load(inp + alloc_offsets)
+    # The initializer can write a peer's shared memory.
+    ttgl.barrier(cluster=True)
     smem = ttgl.allocate_shared_memory(ttgl.int32, [4, 32], shared_layout, value=initial)
     ttgl.barrier(cluster=True)
 
@@ -6318,15 +6963,26 @@ def shared_subslice_two_ctas_kernel(
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper")
 @pytest.mark.parametrize("op", ["load", "store", "gather", "scatter", "atomic"])
-def test_shared_subslice_two_ctas(op):
+@pytest.mark.parametrize("skewed", [False, True], ids=["sharded", "skewed"])
+def test_shared_subslice_two_ctas(op, skewed):
     inp = torch.arange(4 * 32, dtype=torch.int32, device="cuda").reshape(4, 32)
     values = torch.arange(2 * 32, dtype=torch.int32, device="cuda").reshape(2, 32) + 1000
     if op == "atomic":
         values.fill_(1)
     result = torch.empty((2, 32), dtype=torch.int32, device="cuda")
     final = torch.empty_like(inp)
-    alloc_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[1, 0]])
-    tile_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[0, 0]])
+    num_warps = 1 if skewed else 4
+    alloc_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, num_warps], [1, 0], cga_layout=[[1, 0]])
+    if skewed:
+        # The low row bit selects the issuing CTA. Slicing at row 2 flips it.
+        shared_layout = ttgl.SharedLinearLayout(
+            offset_bases=[[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [3, 0]],
+            block_bases=[[1, 0]],
+        )
+        tile_layout = alloc_layout
+    else:
+        shared_layout = ttgl.SwizzledSharedLayout(1, 1, 1, order=[1, 0], cga_layout=[[1, 0]])
+        tile_layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, num_warps], [1, 0], cga_layout=[[0, 0]])
 
     compiled = shared_subslice_two_ctas_kernel[(1, )](
         inp,
@@ -6336,13 +6992,14 @@ def test_shared_subslice_two_ctas(op):
         OP=op,
         alloc_layout=alloc_layout,
         tile_layout=tile_layout,
-        num_warps=4,
+        shared_layout=shared_layout,
+        num_warps=num_warps,
         num_ctas=2,
     )
 
     ptx = compiled.asm["ptx"]
     if op in ("load", "gather"):
-        assert "ld.shared::cluster" in ptx
+        assert "barrier.cluster.arrive" in ptx[ptx.rindex("ld.shared::cluster"):]
         expected = inp[2:4]
         if op == "gather":
             expected = expected.reshape(2, 16, 2).flip(-1).reshape(2, 32)
@@ -6357,8 +7014,8 @@ def test_shared_subslice_two_ctas(op):
             assert "st.shared::cluster" in ptx
         else:
             expected[2:4] += values + 1
-            assert "atom.shared::cluster.cluster.relaxed.add.u32" in ptx
-            assert "red.shared::cluster.cluster.relaxed.inc.u32" in ptx
+            assert re.search(r"\batom\.[^;]*shared::cluster\.[^;]*add\.u32", ptx)
+            assert re.search(r"\b(?:atom|red)\.[^;]*shared::cluster\.[^;]*inc\.u32", ptx)
             torch.testing.assert_close(result, inp[2:4], atol=0, rtol=0)
         torch.testing.assert_close(final, expected, atol=0, rtol=0)
 
@@ -8722,6 +9379,49 @@ def test_thread_regions_map_elementwise_callees(call_depth, device, fresh_knobs)
     assert compiled.metadata.shared == 0
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="requires warp specialization")
+@pytest.mark.parametrize("worker_warps", [1, 4])
+@pytest.mark.parametrize("use_poll, timeout_ns, target", [
+    pytest.param(False, None, 7, id="while"),
+    pytest.param(True, None, 7, id="atomic-poll"),
+    pytest.param(True, 10_000_000_000, 7, id="matched"),
+    pytest.param(True, 1, 8, id="timed-out"),
+])
+def test_thread_regions_worker_poll(worker_warps, use_poll, timeout_ns, target, device, fresh_knobs):
+    fresh_knobs.compilation.instrumentation_mode = ""
+
+    @gluon.jit
+    def publish(Flag, Data):
+        ttgl.store(Data, 42)
+        ttgl.atomic_store(Flag, 7, sem="release", scope="cta")
+
+    @gluon.jit
+    def consume(Flag, Data, Out, target, USE_POLL: ttgl.constexpr, TIMEOUT: ttgl.constexpr):
+        if USE_POLL:
+            ready = ttgl.atomic_poll(Flag, target, sem="acquire", scope="cta", timeout_ns=TIMEOUT)
+        else:
+            value = 0
+            while value != target:
+                value = ttgl.atomic_load(Flag, sem="acquire", scope="cta")
+            ready = True
+        if ready:
+            ttgl.store(Out, ttgl.load(Data))
+
+    @gluon.jit
+    def kernel(Flag, Data, Out, target, WARPS: ttgl.constexpr, USE_POLL: ttgl.constexpr, TIMEOUT: ttgl.constexpr):
+        ttgl.warp_specialize([(publish, (Flag, Data)), (consume, (Flag, Data, Out, target, USE_POLL, TIMEOUT))],
+                             [WARPS])
+
+    flag, data, out = torch.zeros(3, dtype=torch.int32, device=device).unbind()
+    compiled = kernel[(1, )](flag, data, out, target, worker_warps, use_poll, timeout_ns, num_warps=4)
+    assert out.item() == (42 if target == 7 else 0)
+    # The worker broadcasts the match and, when present, the timeout decision.
+    decisions = 1 + (timeout_ns is not None)
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync") == decisions
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
+
+
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="requires warp specialization and CTA clusters")
 def test_thread_regions_multi_cta_noinline_worker(device, fresh_knobs):
     skip_if_unsupported_cluster_size(2)
@@ -8788,12 +9488,421 @@ def test_thread_regions_multi_cta_loop(num_ctas, tile, replicated, atomic, devic
     compiled = kernel[(1, )](values, out, 3, width, layout, atomic, num_warps=4, num_ctas=num_ctas)
     torch.testing.assert_close(out, torch.full_like(out, 31))
     assert values[0].item() == (10 if atomic else 7)
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"], allow_shuffle=True)
     if tile == 128 and atomic:
         assert compiled.metadata.shared > 0
     if not atomic:
         assert compiled.metadata.shared == 0
         assert "mapa.shared::cluster" not in compiled.asm["ptx"]
+
+
+# In the following tests, the shared buffer is initialized with invalid data.
+# To make the tests interesting, we want to ensure that the TMA warp reads
+# the invalid data at least once, before the buffer is filled with valid data.
+# A simple, atomic-based handshake protocol is used for that purpose. We found
+# that this is more robust than having the kernel wait for valid data written
+# from a separate stream.
+@gluon.jit
+def request_tma_validcheck_data_update(flag_ptr):
+    ttgl.atomic_store(flag_ptr, 1, sem="release", scope="cta")
+
+
+@gluon.jit
+def wait_for_tma_validcheck_data_update_request(flag_ptr):
+    ttgl.atomic_poll(flag_ptr, 1, sem="acquire", scope="cta")
+
+
+@pytest.mark.skipif(not is_rubin(), reason="Requires Rubin")
+@pytest.mark.parametrize("report_validity", ["per_16B_fp16", "per_16B_fp8", "per_elem_1B", "per_16B_fp4"])
+def test_tma_validcheck(report_validity):
+
+    @gluon.jit
+    def tma_warp(input_ptr, need_update_ptr, smem, bar, XBLOCK: ttgl.constexpr, REPORT_VALIDITY: ttgl.constexpr):
+        input_desc = rubin.tma.make_tensor_descriptor(
+            input_ptr,
+            shape=[XBLOCK, XBLOCK],
+            strides=[XBLOCK, 1],
+            block_shape=[XBLOCK, XBLOCK],
+            layout=smem_layout,
+        )
+
+        rubin.mbarrier.expect(bar, input_desc.block_type.nbytes)
+        rubin.tma.async_load(input_desc, [0, 0], bar, smem, report_validity=REPORT_VALIDITY)
+
+        primary_phase = 0
+        done = False
+        valid = False
+
+        # Retry after each completed attempt that reports invalid data.
+        while not done or not valid:
+            done, valid = rubin.mbarrier.test_wait_validity(bar, primary_phase)
+
+            if done and not valid:
+                # After the first request, the input buffer is filled with
+                # valid data. Keep retrying TMA until valid data is loaded.
+                request_tma_validcheck_data_update(need_update_ptr)
+                primary_phase ^= 1
+                rubin.mbarrier.expect(bar, input_desc.block_type.nbytes)
+                rubin.tma.async_load(input_desc, [0, 0], bar, smem, report_validity=REPORT_VALIDITY)
+
+    @gluon.jit
+    def consumer(output_ptr, smem, bar, XBLOCK: ttgl.constexpr):
+        block_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 2], [4, 8], [4, 1], [1, 0])
+        xindex = ttgl.arange(0, XBLOCK, ttgl.SliceLayout(1, block_layout))[:, None]
+        yindex = ttgl.arange(0, XBLOCK, ttgl.SliceLayout(0, block_layout))[None, :]
+
+        # Wait for the conditional phase to flip: TMA has finished and the
+        # data is valid.
+        rubin.mbarrier.wait(bar, 0, phase_type="conditional")
+        val = smem.load(block_layout)
+        ttgl.store(output_ptr + yindex + xindex * XBLOCK, val)
+
+    @gluon.jit
+    def data_init_warp(input_ptr, valid_input_ptr, need_update_ptr, XBLOCK: ttgl.constexpr):
+        # This contrived warp ensures the shared buffer is filled with valid
+        # data only after the TMA warp loads invalid data.
+        copy_layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0])
+        copy_width: ttgl.constexpr = 32
+        numel: ttgl.constexpr = XBLOCK * XBLOCK
+
+        wait_for_tma_validcheck_data_update_request(need_update_ptr)
+
+        for i in ttgl.static_range(numel // copy_width):
+            offsets = i * copy_width + ttgl.arange(0, copy_width, copy_layout)
+            vals = ttgl.load(valid_input_ptr + offsets)
+            ttgl.store(input_ptr + offsets, vals)
+
+    @gluon.jit
+    def kernel(
+        input_ptr,
+        valid_input_ptr,
+        need_update_ptr,
+        output_ptr,
+        XBLOCK: ttgl.constexpr,
+        smem_layout: ttgl.constexpr,
+        dtype: ttgl.constexpr,
+        REPORT_VALIDITY: ttgl.constexpr,
+    ):
+        smem = ttgl.allocate_shared_memory(dtype, [XBLOCK, XBLOCK], smem_layout)
+        bar = ttgl.allocate_shared_memory(ttgl.int64, [1], rubin.mbarrier.MBarrierLayout())
+        rubin.mbarrier.init(bar, count=1)
+
+        ttgl.warp_specialize(
+            [
+                (consumer, (output_ptr, smem, bar, XBLOCK)),
+                (tma_warp, (input_ptr, need_update_ptr, smem, bar, XBLOCK, REPORT_VALIDITY)),
+                (data_init_warp, (input_ptr, valid_input_ptr, need_update_ptr, XBLOCK)),
+            ],
+            (1, 1),
+            (128, 32),
+        )
+
+        rubin.mbarrier.invalidate(bar)
+
+    if report_validity == "per_16B_fp16":
+        element_bitwidth = 16
+        xblock = 16
+        input_tensor = -torch.zeros((xblock, xblock), device="cuda", dtype=torch.float16)
+        valid_input = torch.ones_like(input_tensor)
+        dtype = ttgl.float16
+    elif report_validity == "per_16B_fp8":
+        element_bitwidth = 8
+        xblock = 32
+        invalid_fp32 = -torch.zeros((xblock, xblock), device="cuda", dtype=torch.float32)
+        input_tensor = invalid_fp32.to(torch.float8_e4m3fn)
+        valid_input = torch.ones((xblock, xblock), device="cuda", dtype=torch.float32).to(torch.float8_e4m3fn)
+        dtype = ttgl.float8e4nv
+    elif report_validity == "per_16B_fp4":
+        element_bitwidth = 8
+        xblock = 32
+        invalid_fp32 = -torch.zeros((xblock, xblock * 2), dtype=torch.float32)
+        input_tensor = MXFP4Tensor(invalid_fp32).to_packed_tensor(1).to("cuda")
+        valid_input = MXFP4Tensor(torch.ones((xblock, xblock * 2), dtype=torch.float32)).to_packed_tensor(1).to("cuda")
+        dtype = ttgl.uint8
+    elif report_validity == "per_elem_1B":
+        element_bitwidth = 8
+        xblock = 32
+        input_tensor = torch.full((xblock, xblock), 255, dtype=torch.uint8, device="cuda")
+        valid_input = torch.ones((xblock, xblock), dtype=torch.uint8, device="cuda")
+        dtype = ttgl.uint8
+    else:
+        raise AssertionError(f"unsupported validity mode: {report_validity}")
+
+    output = torch.empty_like(input_tensor)
+    smem_layout = ttgl.NVMMASharedLayout(
+        swizzle_byte_width=32,
+        element_bitwidth=element_bitwidth,
+        rank=2,
+        transposed=False,
+        fp4_padded=False,
+    )
+
+    def alloc_fn(size: int, alignment: int, stream: int):
+        return torch.empty(size, device="cuda", dtype=torch.int8)
+
+    triton.set_allocator(alloc_fn)
+    need_update = torch.zeros((1, ), device="cuda", dtype=torch.int32)
+    kernel[(1, )](
+        input_tensor,
+        valid_input,
+        need_update,
+        output,
+        xblock,
+        smem_layout,
+        dtype,
+        report_validity,
+        num_warps=4,
+    )
+
+    torch.testing.assert_close(output, valid_input, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_rubin(), reason="Requires Rubin")
+@pytest.mark.parametrize("num_stages", [2, 4])
+@pytest.mark.parametrize("num_blocks", [3, 8, 13])
+@pytest.mark.parametrize("retry_warps", [1, 4])
+def test_tma_validcheck_multi_stage(num_stages, num_blocks, retry_warps):
+    # Use a dedicated "retry warp" for checking data validity and re-issuing TMA.
+    # The TMA warp is unchanged from the ordinary form while the retry protocol
+    # remains fully non-blocking.
+
+    @gluon.jit
+    def tuple_replace(values, index: ttgl.constexpr, value, size: ttgl.constexpr):
+        result = ()
+        for i in ttgl.static_range(size):
+            if i == index:
+                result += (value, )
+            else:
+                result += (values[i], )
+        return result
+
+    @gluon.jit
+    def tma_warp(
+        input_desc,
+        num_elems: ttgl.constexpr,
+        block_size: ttgl.constexpr,
+        num_stages: ttgl.constexpr,
+        smem,
+        bar_full,
+        bar_empty,
+        REPORT_VALIDITY: ttgl.constexpr,
+    ):
+        num_blocks: ttgl.constexpr = num_elems // block_size
+        phase = 1
+        for batch in range(ttgl.cdiv(num_blocks, num_stages)):
+            for stage in ttgl.static_range(num_stages):
+                block = batch * num_stages + stage
+                if block < num_blocks:
+                    rubin.mbarrier.wait(bar_empty.index(stage), phase)
+                    rubin.mbarrier.expect(bar_full.index(stage), input_desc.block_type.nbytes)
+                    rubin.tma.async_load(
+                        input_desc,
+                        [0, block * block_size],
+                        bar_full.index(stage),
+                        smem.slice(stage, 1, dim=0),
+                        report_validity=REPORT_VALIDITY,
+                    )
+            phase ^= 1
+
+    @gluon.jit
+    def retry_warp(
+        input_desc,
+        need_update_ptr,
+        num_elems: ttgl.constexpr,
+        block_size: ttgl.constexpr,
+        num_stages: ttgl.constexpr,
+        smem,
+        bar_full,
+        bar_empty,
+        REPORT_VALIDITY: ttgl.constexpr,
+    ):
+        num_blocks: ttgl.constexpr = num_elems // block_size
+        primary_phases = (0, ) * num_stages
+        blocks_copied_by_stage = (0, ) * num_stages
+
+        num_copied = 0
+        while num_copied != num_blocks:
+            # Poll every stage without blocking: an invalid early stage must
+            # not prevent later stages from completing or being retried.
+            for stage in ttgl.static_range(num_stages):
+                blocks_copied = blocks_copied_by_stage[stage]
+                block = blocks_copied * num_stages + stage
+
+                if block < num_blocks:
+                    primary_phase = primary_phases[stage]
+                    attempt_done, data_valid = rubin.mbarrier.test_wait_validity(
+                        bar_full.index(stage),
+                        primary_phase,
+                    )
+
+                    if attempt_done == 1:
+                        primary_phase ^= 1
+                        primary_phases = tuple_replace(primary_phases, stage, primary_phase, num_stages)
+
+                        if data_valid == 1:
+                            blocks_copied += 1
+                            num_copied += 1
+                            blocks_copied_by_stage = tuple_replace(blocks_copied_by_stage, stage, blocks_copied,
+                                                                   num_stages)
+                            rubin.mbarrier.arrive(bar_empty.index(stage), count=1)
+                        else:
+                            request_tma_validcheck_data_update(need_update_ptr)
+                            rubin.mbarrier.expect(bar_full.index(stage), input_desc.block_type.nbytes)
+                            rubin.tma.async_load(
+                                input_desc,
+                                [0, block_size * block],
+                                bar_full.index(stage),
+                                smem.slice(stage, 1, dim=0),
+                                report_validity=REPORT_VALIDITY,
+                            )
+
+    @gluon.jit
+    def data_init_warp(
+        input_ptr,
+        valid_input_ptr,
+        order_ptr,
+        need_update_ptr,
+        num_elems: ttgl.constexpr,
+        block_size: ttgl.constexpr,
+    ):
+        # Publish aligned 16-byte chunks with one vector store per chunk, as
+        # required by per-16B validity checking. Narrow stores could expose a
+        # valid sampled element before the rest of its chunk is written.
+        copy_layout: ttgl.constexpr = ttgl.BlockedLayout([8], [32], [1], [0])
+        num_blocks: ttgl.constexpr = num_elems // block_size
+
+        wait_for_tma_validcheck_data_update_request(need_update_ptr)
+
+        for i in ttgl.static_range(num_blocks):
+            block_idx = ttgl.load(order_ptr + i).item()
+            block_offset = block_idx * block_size
+            offsets = block_offset + ttgl.arange(0, block_size, copy_layout)
+            vals = ttgl.load(valid_input_ptr + offsets)
+            ttgl.store(input_ptr + offsets, vals)
+
+    @gluon.jit
+    def consumer(
+        output_ptr,
+        num_elems: ttgl.constexpr,
+        block_size: ttgl.constexpr,
+        num_stages: ttgl.constexpr,
+        smem,
+        bar_full,
+        bar_empty,
+    ):
+        block_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0])
+        offset = ttgl.arange(0, block_size)
+
+        num_iter = num_elems // block_size
+        phase = 0
+
+        for batch in range(ttgl.cdiv(num_iter, num_stages)):
+            for stage in ttgl.static_range(num_stages):
+                if batch * num_stages + stage < num_iter:
+                    rubin.mbarrier.wait(bar_full.index(stage), phase, phase_type="conditional")
+
+                    value = smem.slice(stage, 1, dim=0).load(block_layout)
+                    value = ttgl.reshape(value, [block_size])
+
+                    rubin.fence_async_shared()
+                    rubin.mbarrier.arrive(bar_empty.index(stage), count=1)
+                    ttgl.store(output_ptr + offset, value)
+                    offset += block_size
+
+            phase ^= 1
+
+    @gluon.jit
+    def kernel(
+        input_ptr,
+        valid_input_ptr,
+        order_ptr,
+        need_update_ptr,
+        output_ptr,
+        num_elems: ttgl.constexpr,
+        block_size: ttgl.constexpr,
+        num_stages: ttgl.constexpr,
+        smem_layout: ttgl.constexpr,
+        dtype: ttgl.constexpr,
+        REPORT_VALIDITY: ttgl.constexpr,
+        RETRY_WARPS: ttgl.constexpr,
+    ):
+        input_desc = rubin.tma.make_tensor_descriptor(
+            input_ptr,
+            shape=[1, num_elems],
+            strides=[num_elems, 1],
+            block_shape=[1, block_size],
+            layout=smem_layout,
+        )
+        smem = ttgl.allocate_shared_memory(dtype, [num_stages, block_size], smem_layout)
+        bar_full = ttgl.allocate_shared_memory(ttgl.int64, [num_stages, 1], rubin.mbarrier.MBarrierLayout())
+        bar_empty = ttgl.allocate_shared_memory(ttgl.int64, [num_stages, 1], rubin.mbarrier.MBarrierLayout())
+
+        for i in range(num_stages):
+            rubin.mbarrier.init(bar_full.index(i), count=1)
+            # Both retry and MMA warps arrive. The retry warp consumes the TMA
+            # completion and validity report. The TMA warp cannot reuse the stage
+            # until the MMA warp finishes reading and the retry warp records a
+            # successful, valid completion.
+            rubin.mbarrier.init(bar_empty.index(i), count=2)
+
+        ttgl.warp_specialize(
+            [
+                (consumer, (output_ptr, num_elems, block_size, num_stages, smem, bar_full, bar_empty)),
+                (tma_warp, (input_desc, num_elems, block_size, num_stages, smem, bar_full, bar_empty, REPORT_VALIDITY)),
+                (retry_warp, (input_desc, need_update_ptr, num_elems, block_size, num_stages, smem, bar_full, bar_empty,
+                              REPORT_VALIDITY)),
+                (data_init_warp, (input_ptr, valid_input_ptr, order_ptr, need_update_ptr, num_elems, block_size)),
+            ],
+            (1, RETRY_WARPS, 1),
+            (128, 128, 32),
+        )
+
+        for i in ttgl.static_range(num_stages):
+            rubin.mbarrier.invalidate(bar_full.index(i))
+            rubin.mbarrier.invalidate(bar_empty.index(i))
+
+    report_validity = "per_16B_fp16"
+    element_bitwidth = 16
+    block_size = 128
+    num_elems = num_blocks * block_size
+
+    input_tensor = -torch.zeros((1, num_elems), device="cuda", dtype=torch.float16)
+    valid_input = torch.empty_like(input_tensor)
+    for block in range(num_blocks):
+        valid_input[0, block * block_size:(block + 1) * block_size] = block
+
+    output = torch.empty_like(input_tensor)
+    smem_layout = ttgl.NVMMASharedLayout(
+        swizzle_byte_width=0,
+        element_bitwidth=element_bitwidth,
+        rank=2,
+        transposed=False,
+        fp4_padded=False,
+    )
+
+    def alloc_fn(size: int, alignment: int, stream: int):
+        return torch.empty(size, device="cuda", dtype=torch.int8)
+
+    triton.set_allocator(alloc_fn)
+    need_update = torch.zeros((1, ), device="cuda", dtype=torch.int32)
+    order = torch.randperm(num_blocks, device="cuda", dtype=torch.int32)
+
+    kernel[(1, )](
+        input_tensor,
+        valid_input,
+        order,
+        need_update,
+        output,
+        num_elems,
+        block_size,
+        num_stages,
+        smem_layout,
+        ttgl.float16,
+        report_validity,
+        retry_warps,
+        num_warps=4,
+    )
+    torch.testing.assert_close(output, valid_input, rtol=0, atol=0)
 
 
 @gluon.jit

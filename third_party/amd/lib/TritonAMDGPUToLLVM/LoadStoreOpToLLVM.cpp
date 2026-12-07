@@ -254,11 +254,6 @@ std::pair<Block *, Block *> emitBranch(RewriterBase &rewriter, Location loc,
   return {body, after};
 }
 
-bool isRedundantThreadPredWarpUniform(
-    const llvm::MapVector<StringAttr, int32_t> &masks, MLIRContext *ctx) {
-  return masks.lookup(StringAttr::get(ctx, "lane")) == 0;
-}
-
 Value selectLdsAddressForPredicate(TritonLLVMOpBuilder &b, Value pred,
                                    Value shmemAddr) {
   Value outOfRangeAddress =
@@ -620,8 +615,7 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, llShared,
                                                          resElemTy, rewriter);
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, sharedTy);
-    auto maskSpanAffineOffset =
-        SharedMemoryObject::getMaskSpanOffsets(sharedTy);
+    auto maskSpanAffineOffset = getSharedSubviewMasks(sharedTy).offset;
 
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 
@@ -805,7 +799,9 @@ struct BufferLoadOpConversion
       return failure();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     // original values
     Value ptr = op.getPtr();
@@ -918,7 +914,9 @@ struct BufferLoadToLocalOpConversion
       return failure();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     // Original values
     Value ptr = op.getPtr();
@@ -1003,8 +1001,8 @@ struct BufferLoadToLocalOpConversion
     auto freeVarMasks = getFreeVariableMasks(ptrType);
     Value threadPred = emitRedundantThreadPredicateNonNull(
         freeVarMasks, rewriter, loc, targetInfo);
-    bool isThreadPredWarpUniform =
-        isRedundantThreadPredWarpUniform(freeVarMasks, rewriter.getContext());
+    bool masksViaLdsAddress =
+        AMD::bufferLoadToLdsMasksViaLdsAddress(ptrType, hasOther);
 
     auto laneId = getLaneId(rewriter, loc);
     auto emitBufferLoadLds = [&](RewriterBase &rewriter, Location loc,
@@ -1032,7 +1030,7 @@ struct BufferLoadToLocalOpConversion
       // HW will drop the load before fetching the data from global memory so we
       // will not overwrite values. This LDS address is scalar for the whole
       // instruction, so it can only mask threads uniformly across the warp.
-      if (isThreadPredWarpUniform && !hasOther) {
+      if (masksViaLdsAddress) {
         Value predicatedAddress =
             selectLdsAddressForPredicate(b, threadPred, shmemAddr);
         auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
@@ -1166,9 +1164,9 @@ struct AsyncCopyGlobalToLocalOpConversion
     freeVarMasks[rewriter.getStringAttr("block")] = 0;
     Value threadPred = emitRedundantThreadPredicateNonNull(
         freeVarMasks, rewriter, loc, targetInfo);
-    bool hasMask = static_cast<bool>(op.getMask());
-    bool threadPredIsWarpUniform =
-        isRedundantThreadPredWarpUniform(freeVarMasks, rewriter.getContext());
+    bool masksViaLdsAddress = AMD::globalLoadToLdsMasksViaLdsAddress(
+        targetInfo.supportsDirectToLdsScatter(), srcTy,
+        /*hasMask=*/static_cast<bool>(op.getMask()));
 
     auto laneId = getLaneId(rewriter, loc);
     auto emitGlobalLoadLds = [&](RewriterBase &rewriter, Location loc,
@@ -1189,8 +1187,7 @@ struct AsyncCopyGlobalToLocalOpConversion
       // Predicate load based on threadPred && swizzledMask
       auto cond = b.and_(threadPred, maybeSwizzledMaskElem);
 
-      if (targetInfo.supportsDirectToLdsScatter() ||
-          (threadPredIsWarpUniform && !hasMask)) {
+      if (masksViaLdsAddress) {
         // For architectures supporting per lane LDS addresses or if the
         // predicate is warp-uniform, mask loads by setting the *shared* address
         // to out of range, the HW will drop the load before fetching the data
@@ -2227,7 +2224,9 @@ struct BufferAtomicLoadOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto sem = op.getSem();
     insertAtomicOrderingBarriers(op, sem, op.getScope(), rewriter, targetInfo);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     Type resultTy = op.getType();
     Type valueElemTy =
@@ -2294,7 +2293,9 @@ struct BufferAtomicStoreOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
                                  targetInfo);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     Type valueTy = op.getValue().getType();
     Type valueElemTy =
@@ -2355,7 +2356,9 @@ struct BufferStoreOpConversion
       return failure();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     // original values
     Value ptr = op.getPtr();
