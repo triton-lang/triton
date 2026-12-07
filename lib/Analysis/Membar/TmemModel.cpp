@@ -5,7 +5,6 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Matchers.h"
 
 using namespace mlir;
@@ -108,57 +107,11 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   return it->second.get();
 }
 
-namespace {
-
 static bool isTensorMemory(Value value) {
   auto memDescType = dyn_cast<gpu::MemDescType>(value.getType());
   return memDescType &&
          isa<TensorMemorySpaceAttr>(memDescType.getMemorySpace());
 }
-
-static TMemData::Boundary getTMemBoundary(Operation *op) {
-  using Boundary = TMemData::Boundary;
-  // Assumptions do not publish pending TMEM accesses.
-  if (isa<LLVM::AssumeOp>(op))
-    return Boundary::None;
-  // Keep transfers pending across warp and CTA barriers, mbarrier waits,
-  // and counter initialization or invalidation.
-  if (isa<gpu::BarrierOp, WaitBarrierOp, InitBarrierOp, InvalBarrierOp>(op))
-    return Boundary::None;
-  // Roles have separate CFGs. Complete transfers before launch and join.
-  if (isa<gpu::WarpSpecializeOp, gpu::WarpYieldOp, gpu::WarpReturnOp>(op))
-    return Boundary::WaitAll;
-  // A following 2CTA MMA needs completion before the cluster rendezvous.
-  if (auto barrier = dyn_cast<ClusterBarrierOp>(op))
-    return barrier.getRelaxed() ? Boundary::None : Boundary::WaitAll;
-  if (auto atomic = dyn_cast<AtomicOpInterface>(op))
-    if (atomic.getMemSemantic() == MemSemantic::RELEASE ||
-        atomic.getMemSemantic() == MemSemantic::ACQUIRE_RELEASE)
-      return Boundary::WaitNonLocal;
-  if (auto barrier = dyn_cast<gpu::MBarrierOpInterface>(op))
-    return barrier.getBarriers().empty() ? Boundary::None
-                                         : Boundary::WaitNonLocal;
-  // Global loads and prefetches do not publish earlier TMEM accesses.
-  if (isa<triton::LoadOp, PrefetchBulkOp>(op))
-    return Boundary::None;
-  // Shared-memory fences and copy-group waits do not publish TMEM accesses.
-  if (isa<FenceAsyncSharedOp, FenceMBarrierInitReleaseClusterOp,
-          gpu::AsyncCommitGroupOp, gpu::AsyncWaitOp, TMAStoreWaitOp>(op))
-    return Boundary::None;
-
-  auto memory = dyn_cast<MemoryEffectOpInterface>(op);
-  if (!memory)
-    return Boundary::WaitNonLocal;
-  SmallVector<MemoryEffects::EffectInstance> effects;
-  memory.getEffects(effects);
-  // Opaque effects can hide synchronization in inline assembly or externs.
-  bool publishes = llvm::any_of(effects, [](const auto &effect) {
-    return isa<SideEffects::DefaultResource>(effect.getResource());
-  });
-  return publishes ? Boundary::WaitNonLocal : Boundary::None;
-}
-
-} // namespace
 
 bool usesTensorMemory(ModuleOp module) {
   if (auto size = module->getAttrOfType<IntegerAttr>("ttg.tensor_memory_size"))
@@ -175,8 +128,9 @@ bool usesTensorMemory(ModuleOp module) {
 
 TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
-  // A verified scalar callback cannot access or publish TMEM.
-  if (isa<MapElementwiseOp>(op))
+  // A wait observes a phase. Its dependencies only keep allocations live.
+  // All other SharedKind::Barrier accesses can signal a peer.
+  if (isa<WaitBarrierOp>(op))
     return {};
   if (auto wait = dyn_cast<TMEMWaitOp>(op)) {
     SyncKind kind = wait.getKind() == TMEMWaitKind::LOAD ? SyncKind::WaitLoad
@@ -184,10 +138,26 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
     fixed.after |= coverage(kind);
     return {};
   }
+  using Boundary = TMemData::Boundary;
   TMemData data;
-  data.boundary = getTMemBoundary(op);
+  // Each warp role has its own CFG. Finish transfers before launch and join.
+  // A paired MMA can read the peer's TMEM after a strong cluster barrier.
+  // Ordinary CTA barriers, shared-memory fences and copy-group waits can
+  // leave TMEM transfers pending until a conflict or publication.
+  auto cluster = dyn_cast<ClusterBarrierOp>(op);
+  auto atomic = dyn_cast<AtomicOpInterface>(op);
+  if (isa<gpu::WarpSpecializeOp, gpu::WarpYieldOp, gpu::WarpReturnOp>(op) ||
+      (cluster && !cluster.getRelaxed()))
+    data.boundary = Boundary::WaitAll;
+  else if (isOpaqueCall(op) ||
+           (atomic &&
+            (atomic.getMemSemantic() == MemSemantic::RELEASE ||
+             atomic.getMemSemantic() == MemSemantic::ACQUIRE_RELEASE)))
+    data.boundary = Boundary::WaitNonLocal;
   for (const MemoryAccess &access : accesses)
-    if (isTensorMemory(access.value))
+    if (access.isShared(gpu::SharedKind::Barrier))
+      data.boundary = Boundary::WaitNonLocal;
+    else if (!access.isShared())
       data.accesses.push_back(
           {regions.getFootprint(access.value), access.isWrite});
   if (data.accesses.empty() || isa<MMAv5OpInterface, TMEMCopyOp>(op))

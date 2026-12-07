@@ -67,23 +67,16 @@ LogicalResult InlineAsmOp::verify() {
   return verifyInlineAsmOperands(*this, getPure());
 }
 
-static LogicalResult verifyThreadDomain(Operation *op,
-                                        ThreadDomainAttr domain) {
-  auto module = op->getParentOfType<ModuleOp>();
-  uint32_t laneMask = TritonGPUDialect::getThreadsPerWarp(module) - 1;
-  uint32_t warpMask = lookupNumWarps(op) - 1;
-  uint32_t blockMask = lookupNumCTAs(op) - 1;
-  if (!domain.hasMasksWithin(laneMask, warpMask, blockMask))
-    return op->emitOpError(
-        "thread domain exceeds the enclosing execution domain");
+LogicalResult ThreadPredicateOp::verify() {
+  auto domain = getDomain();
+  uint32_t warpMask = lookupNumWarps(*this) - 1;
+  uint32_t blockMask = lookupNumCTAs(*this) - 1;
+  if ((domain.getWarp() & ~warpMask) || (domain.getBlock() & ~blockMask))
+    return emitOpError("thread domain exceeds the enclosing execution domain");
   return success();
 }
 
-LogicalResult ThreadPredicateOp::verify() {
-  return verifyThreadDomain(*this, getDomain());
-}
-
-void ThreadScopeOp::getSuccessorRegions(
+void WarpScopeOp::getSuccessorRegions(
     RegionBranchPoint src, SmallVectorImpl<RegionSuccessor> &successors) {
   if (src.isParent())
     successors.emplace_back(&getBody());
@@ -91,34 +84,21 @@ void ThreadScopeOp::getSuccessorRegions(
     successors.emplace_back(getOperation());
 }
 
-ValueRange ThreadScopeOp::getSuccessorInputs(RegionSuccessor successor) {
+ValueRange WarpScopeOp::getSuccessorInputs(RegionSuccessor successor) {
   return successor.isOperation() ? ValueRange(getResults())
                                  : ValueRange(getBody().getArguments());
 }
 
 LogicalResult ThreadHandoffOp::verify() {
   auto source = getSource();
-  auto destination = getDestination();
-  if (failed(verifyThreadDomain(*this, source)) ||
-      failed(verifyThreadDomain(*this, destination)))
-    return failure();
-  if (!destination.hasMasksWithin(source.getLane(), source.getWarp(),
-                                  source.getBlock()))
-    return emitOpError("destination must widen the source thread domain");
-  if (source != destination && source.hasSameWarpAndBlock(destination) &&
-      destination.getLane())
-    return emitOpError("lane handoff requires every destination warp lane");
-  if (source.getWarp() != destination.getWarp() &&
-      (destination.getLane() || destination.getWarp()))
-    return emitOpError(
-        "cross-warp handoff requires the full destination domain");
-  if (source.getBlock() != destination.getBlock()) {
-    if (!destination.isFull())
-      return emitOpError(
-          "cross-CTA handoff requires the full destination domain");
-    if (source.getBlock() != lookupNumCTAs(*this) - 1)
-      return emitOpError("cross-CTA handoff requires CTA zero as its source");
-  }
+  if (source.isFull())
+    return emitOpError("handoff requires a restricted source domain");
+  uint32_t warpMask = lookupNumWarps(*this) - 1;
+  if (source.getWarp() != warpMask)
+    return emitOpError("handoff requires warp zero as its source");
+  uint32_t blockMask = lookupNumCTAs(*this) - 1;
+  if (source.getBlock() && source.getBlock() != blockMask)
+    return emitOpError("cross-CTA handoff requires CTA zero as its source");
   return success();
 }
 
@@ -945,6 +925,16 @@ LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
   return success();
 }
 
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role) {
+  auto memDesc = dyn_cast<MemDescType>(type);
+  if (memDesc && isa<SharedMemorySpaceAttr>(memDesc.getMemorySpace()) &&
+      lookupNumCTAs(op) > 1 && getSharedSubviewMasks(memDesc).block)
+    return op->emitOpError()
+           << role << " subview may have an origin in another CTA";
+  return success();
+}
+
 LogicalResult verifyAllocOp(Operation *op, Value src, MemDescType dstTy) {
   if (dstTy.getShape() != dstTy.getAllocShape())
     return op->emitOpError("result shape and its alloc shape must match");
@@ -1199,6 +1189,8 @@ LogicalResult AsyncCopyGlobalToLocalOp::verify() {
   if (srcTy.getShape() != dstTy.getShape())
     return emitOpError("source and destination shapes must match");
   if (failed(verifySharedMemoryRank(*this, srcTy, dstTy, "source")))
+    return failure();
+  if (failed(verifyLocalSharedSubview(*this, dstTy, "destination")))
     return failure();
   // Gluon may still be inferring the source layout.
   if (lookupNumCTAs(*this) > 1 &&

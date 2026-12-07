@@ -53,16 +53,19 @@ tt.func @warpgroup_wait_followed_by_barrier_expect(%acc: tensor<256xf32, #blocke
   tt.return
 }
 
+// Independent global reads can overlap other warp groups finishing their shared reads.
 // CHECK-LABEL: @warpgroup_wait_before_memory_effect
-tt.func @warpgroup_wait_before_memory_effect(%acc: tensor<256xf32, #blocked>) {
+tt.func @warpgroup_wait_before_memory_effect(%acc: tensor<256xf32, #blocked>, %src: !tt.ptr<i32>) -> i32 {
   %allocation = ttg.local_alloc : () -> !ttg.memdesc<256xf32, #shared, #smem, mutable>
   // CHECK: ttng.warp_group_dot_wait {{.*}} {pendings = 0 : i32}
+  // CHECK-NEXT: {{.*}} = tt.load
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttg.local_store
   %wait = ttng.warp_group_dot_wait %acc {pendings = 0 : i32} : tensor<256xf32, #blocked>
-  ttg.local_store %acc, %allocation : tensor<256xf32, #blocked> -> !ttg.memdesc<256xf32, #shared, #smem, mutable>
+  %value = tt.load %src : !tt.ptr<i32>
+  ttg.local_store %wait, %allocation : tensor<256xf32, #blocked> -> !ttg.memdesc<256xf32, #shared, #smem, mutable>
   ttg.barrier local
-  tt.return
+  tt.return %value : i32
 }
 
 // CHECK-LABEL: @warpgroup_wait_before_barrier_invalidation
@@ -743,7 +746,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.store %ptrs, %value : tensor<32x!tt.ptr<i32>, #blocked>
     cf.br ^exit
   ^split:
-    %warp = ttg.thread_predicate <0, 3>
+    %warp = ttg.thread_predicate <3>
     cf.cond_br %warp, ^store(%a : tensor<32xi32, #blocked>), ^exit
   ^exit:
     tt.return
@@ -792,7 +795,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.return
   }
 
-  // Every thread must finish the wait before the guard's single lane signals.
+  // Every thread must finish the wait before lane zero of the guarded warp signals.
   // CHECK-LABEL: @wait_before_guarded_notification
   // FLOW-LABEL: @wait_before_guarded_notification
   // FLOW: ttng.wait_barrier
@@ -811,11 +814,11 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     // CHECK-NOT: ttg.barrier
     // CHECK: tt.atomic_rmw exch, relaxed
     ttng.wait_barrier %ready, %phase : !barrier
-    %owner = ttg.thread_predicate <31, 3>
+    %owner = ttg.thread_predicate <3>
     scf.if %owner {
-      ttg.thread_scope {
+      ttg.warp_scope {
         %old = tt.atomic_rmw exch, relaxed, cta, %flag, %one : (!tt.ptr<i32>, i32) -> i32
-        ttg.thread_yield
+        ttg.warp_scope_yield
       }
     }
     tt.return

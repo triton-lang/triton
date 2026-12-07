@@ -1130,9 +1130,19 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @thread_handoff_partial_warp(%value: i32) {
-    // expected-error @+1 {{lane handoff requires every destination warp lane}}
-    %result = ttg.thread_handoff %value <31, 3> -> <15, 3> : i32
+  tt.func @thread_handoff_full_domain(%value: i32) {
+    // expected-error @+1 {{handoff requires a restricted source domain}}
+    %result = ttg.thread_handoff %value <0> : i32
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @thread_handoff_partial_warp_mask(%value: i32) {
+    // expected-error @+1 {{handoff requires warp zero as its source}}
+    %result = ttg.thread_handoff %value <1> : i32
     tt.return
   }
 }
@@ -1142,7 +1152,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @thread_predicate_out_of_range_cta() {
     // expected-error @+1 {{thread domain exceeds the enclosing execution domain}}
-    %predicate = ttg.thread_predicate <31, 3, 2>
+    %predicate = ttg.thread_predicate <3, 2>
     tt.return
   }
 }
@@ -1152,7 +1162,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @thread_handoff_partial_cta(%value: i32) {
     // expected-error @+1 {{cross-CTA handoff requires CTA zero as its source}}
-    %result = ttg.thread_handoff %value <31, 3, 1> -> <0, 0> : i32
+    %result = ttg.thread_handoff %value <3, 1> : i32
     tt.return
   }
 }
@@ -1188,6 +1198,27 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
   tt.func @async_copy_cross_cta(%src: tensor<16x16x!tt.ptr<f32>, #rows>, %dst: !ttg.memdesc<16x16xf32, #cols, #ttg.shared_memory, mutable>) {
     // expected-error @+1 {{source and destination layouts must allow a CTA-local copy}}
     %token = ttg.async_copy_global_to_local %src, %dst : tensor<16x16x!tt.ptr<f32>, #rows> -> <16x16xf32, #cols, #ttg.shared_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#reg = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [3, 0]], block = [[1, 0]]}, alignment = 16>
+!parent = !ttg.memdesc<4x32xi32, #shared, #ttg.shared_memory, mutable>
+!tile = !ttg.memdesc<2x32xi32, #shared, #ttg.shared_memory, mutable, 4x32>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
+  tt.func @async_copy_remote_origin(%ptrs: tensor<2x32x!tt.ptr<i32>, #reg>, %dst: !parent) {
+    // Within the tile each row maps to its issuing CTA. Row 2 = 3 XOR 1 flips the CTA.
+    %tile = ttg.memdesc_subslice %dst [2, 0] : !parent -> !tile
+    // expected-error @below {{destination subview may have an origin in another CTA}}
+    %token = ttg.async_copy_global_to_local %ptrs, %tile : tensor<2x32x!tt.ptr<i32>, #reg> -> !tile
+    tt.return
+  }
+  tt.func @async_copy_remote_origin_auto_layout(%ptrs: tensor<2x32x!tt.ptr<i32>, #gluon.auto_encoding>, %tile: !tile) {
+    // expected-error @below {{destination subview may have an origin in another CTA}}
+    %token = ttg.async_copy_global_to_local %ptrs, %tile : tensor<2x32x!tt.ptr<i32>, #gluon.auto_encoding> -> !tile
     tt.return
   }
 }

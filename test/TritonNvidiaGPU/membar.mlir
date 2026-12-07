@@ -272,7 +272,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 #store = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #load = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #smem = #ttg.shared_memory
+!values = tensor<128xi32, #store>
+!result = tensor<128xi32, #load>
+!buffer = !ttg.memdesc<128xi32, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // The CTA barrier before reading b also orders the overwrite of a.
+  // The first read of a only needs a warp barrier.
+  // PREP-LABEL: @independent_barriers
+  // PREP: ttg.barrier warp local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  // PREP-NEXT: ttg.barrier local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  // PREP-NEXT: ttg.local_store
+  // PREP-NEXT: ttg.barrier local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  // PREP-NEXT: ttg.local_store
+  // PREP-NEXT: ttg.barrier local
+  // PREP-NEXT: {{.*}}ttg.local_load
+  tt.func @independent_barriers(%x: !values, %y: !values) -> (!values, !result, !values, !result) {
+    %a = ttg.local_alloc %x : (!values) -> !buffer
+    %b = ttg.local_alloc %y : (!values) -> !buffer
+    %a0 = ttg.local_load %a : !buffer -> !values
+    %b0 = ttg.local_load %b : !buffer -> !result
+    ttg.local_store %y, %a : !values -> !buffer
+    %a1 = ttg.local_load %a : !buffer -> !values
+    ttg.local_store %x, %b : !values -> !buffer
+    %b1 = ttg.local_load %b : !buffer -> !result
+    tt.return %a0, %b0, %a1, %b1 : !values, !result, !values, !result
+  }
+
   // FOLD-LABEL: @map_diagnostics_before_arrival
   // FOLD: tt.map_elementwise.return
   // FOLD-NOT: ttg.barrier
@@ -1130,28 +1158,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 !barrier = !ttg.memdesc<1xi64, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  // These slots are disjoint for the current index. Publishing the wait
-  // still requires each warp to rendezvous before its leader arrives.
-  // FOLD-LABEL: @wait_before_disjoint_slot_arrival
+  // The selected slot can alias the wait. Each warp finishes waiting before
+  // its leader contributes to the selected phase.
+  // FOLD-LABEL: @wait_before_indexed_arrival
   // FOLD: ttng.wait_barrier
   // FOLD-NEXT: ttg.barrier warp local
   // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
-  tt.func @wait_before_disjoint_slot_arrival(%i: i32) {
+  tt.func @wait_before_indexed_arrival(%i: i32) {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
-    %next = arith.addi %i, %c1 : i32
-    %c2 = arith.constant 2 : i32
-    %a = arith.remui %i, %c2 : i32
-    %b = arith.remui %next, %c2 : i32
+    %slot = arith.andi %i, %c1 : i32
+    %phase = arith.xori %slot, %c1 : i32
     %bars = ttg.local_alloc : () -> !ttg.memdesc<2x1xi64, #shared, #smem, mutable>
-    %first = ttg.memdesc_index %bars[%a] : !ttg.memdesc<2x1xi64, #shared, #smem, mutable> -> !barrier
-    %second = ttg.memdesc_index %bars[%b] : !ttg.memdesc<2x1xi64, #shared, #smem, mutable> -> !barrier
+    %first = ttg.memdesc_index %bars[%c0] : !ttg.memdesc<2x1xi64, #shared, #smem, mutable> -> !barrier
+    %second = ttg.memdesc_index %bars[%c1] : !ttg.memdesc<2x1xi64, #shared, #smem, mutable> -> !barrier
+    %selected = ttg.memdesc_index %bars[%slot] : !ttg.memdesc<2x1xi64, #shared, #smem, mutable> -> !barrier
     ttng.init_barrier %first, 1 : !barrier
     ttng.init_barrier %second, 1 : !barrier
+    ttg.barrier local
     ttng.arrive_barrier %first, 1 : !barrier
     ttng.wait_barrier %first, %c0 : !barrier
-    ttng.arrive_barrier %second, 1 : !barrier
-    ttng.wait_barrier %second, %c0 : !barrier
+    ttng.arrive_barrier %selected, 1 : !barrier
+    ttng.wait_barrier %selected, %phase : !barrier
     tt.return
   }
 
@@ -1235,107 +1263,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 #per_cta = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
-#broadcast = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
-#smem = #ttg.shared_memory
+!counter = !ttg.memdesc<2xi64, #per_cta, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:107"} {
-  // CTA 0's arrivals do not establish that CTA 1's warps passed their waits.
-  // FOLD-LABEL: @routed_arrival_after_wait
-  // FOLD: ttng.arrive_barrier
-  // FOLD-NEXT: ttg.barrier local
-  // FOLD-NEXT: ttng.wait_barrier
-  // FOLD-NEXT: ttg.barrier local
-  // FOLD-NEXT: ttng.arrive_barrier {{.*}}fromCTA = 0
-  tt.func @routed_arrival_after_wait() {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %bar = ttg.local_alloc : () -> !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.init_barrier %bar, 1 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttg.barrier local
-    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.arrive_barrier %bar, 1 {fromCTA = 0 : i32} : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.wait_barrier %bar, %c1 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.inval_barrier %bar : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    tt.return
-  }
-
-  // CTA 0's expectations do not establish that CTA 1 passed its waits.
+  // Both CTAs observe phase zero before CTA 0 contributes to phase one.
+  // The local arrivals keep phase one open until every warp repeats the wait.
   // FOLD-LABEL: @routed_expectation_after_wait
   // FOLD: ttng.wait_barrier
-  // FOLD-NEXT: ttg.barrier local
-  // FOLD-NEXT: ttng.barrier_expect {{.*}}fromCTA = 0
+  // FOLD: ttng.wait_barrier
+  // FOLD-NEXT: ttg.barrier warp local
+  // FOLD-NEXT: ttng.barrier_expect {{.*}}, 0 {fromCTA = 0 : i32, per_warp},
   tt.func @routed_expectation_after_wait() {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
     %true = arith.constant true
-    %bar = ttg.local_alloc : () -> !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.init_barrier %bar, 1 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.barrier_expect %bar, 0, %true : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttg.barrier local
-    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.barrier_expect %bar, 0 {fromCTA = 0 : i32}, %true : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.wait_barrier %bar, %c1 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.inval_barrier %bar : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    tt.return
-  }
-
-  // Multicast includes every waiting CTA's own contribution.
-  // FOLD-LABEL: @multicast_arrival_after_wait
-  // FOLD: ttng.wait_barrier
-  // FOLD-NEXT: ttg.barrier warp local
-  // FOLD-NEXT: ttng.arrive_barrier {{.*}}multicastCTA = 1
-  tt.func @multicast_arrival_after_wait() {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %bar = ttg.local_alloc : () -> !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.init_barrier %bar, 2 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.arrive_barrier %bar, 2 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttg.barrier local
-    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.arrive_barrier %bar, 1 {multicastCTA = 1 : i32} : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.wait_barrier %bar, %c1 : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    ttng.inval_barrier %bar : !ttg.memdesc<2xi64, #per_cta, #smem, mutable>
-    tt.return
-  }
-
-  // A broadcast barrier only waits on its leader CTA.
-  // FOLD-LABEL: @broadcast_arrival_after_wait
-  // FOLD: ttng.wait_barrier
-  // FOLD-NEXT: ttg.barrier local
-  // FOLD-NEXT: ttng.arrive_barrier
-  tt.func @broadcast_arrival_after_wait() {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 2 : !counter
+    ttng.barrier_expect %bar, 0, %true : !counter
+    ttng.barrier_expect %bar, 0, %true : !counter
+    ttng.wait_barrier %bar, %c0 : !counter
     ttng.cluster_barrier
-    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.cluster_barrier
-    ttng.wait_barrier %bar, %c1 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    tt.return
-  }
-
-  // A broadcast wait does not cover every CTA contributing expectations.
-  // FOLD-LABEL: @broadcast_expectation_after_wait
-  // FOLD: ttng.wait_barrier
-  // FOLD-NEXT: ttg.barrier local
-  // FOLD-NEXT: ttng.barrier_expect
-  tt.func @broadcast_expectation_after_wait() {
-    %c0 = arith.constant 0 : i32
-    %c1 = arith.constant 1 : i32
-    %true = arith.constant true
-    %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.barrier_expect %bar, 0, %true : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.cluster_barrier
-    ttng.wait_barrier %bar, %c0 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.barrier_expect %bar, 0, %true : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.cluster_barrier
-    ttng.wait_barrier %bar, %c1 : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
-    ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #broadcast, #smem, mutable>
+    ttng.wait_barrier %bar, %c0 : !counter
+    ttng.barrier_expect %bar, 0 {fromCTA = 0 : i32}, %true : !counter
+    ttng.barrier_expect %bar, 0, %true : !counter
+    ttng.wait_barrier %bar, %c1 : !counter
+    ttng.inval_barrier %bar : !counter
     tt.return
   }
 }
@@ -1451,7 +1402,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK: ttg.local_store
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttg.local_store
-  tt.func @shared_shifted_origins(%values: !tile) {
+  // CHECK: ttg.local_store
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  tt.func @shared_shifted_origins(%values: !tile, %choose: i1) -> tensor<128xi64, #lanes> {
     %buf = ttg.local_alloc : () -> !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable>
     %lo = ttg.memdesc_subslice %buf [0, 0] : !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable> -> !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32>
     %hi = ttg.memdesc_subslice %buf [1, 0] : !ttg.memdesc<8x32xi64, #shared, #ttg.shared_memory, mutable> -> !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32>
@@ -1459,7 +1413,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %second = ttg.memdesc_reinterpret %hi : !ttg.memdesc<4x32xi64, #shared, #ttg.shared_memory, mutable, 8x32> -> !mem
     ttg.local_store %values, %first : !tile -> !mem
     ttg.local_store %values, %second : !tile -> !mem
-    tt.return
+    %selected = arith.select %choose, %first, %second : !mem
+    ttg.local_store %values, %selected : !tile -> !mem
+    %v = ttg.local_load %selected : !mem -> tensor<128xi64, #lanes>
+    tt.return %v : tensor<128xi64, #lanes>
   }
 
   // All four warps access the same 32 elements.

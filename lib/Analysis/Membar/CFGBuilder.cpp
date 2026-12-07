@@ -132,10 +132,10 @@ MembarModel::getIndices(FunctionOpInterface function) {
 }
 
 void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
-  // Join pending waits before lanes split. Synchronization inside the
+  // Join pending waits before warps split. Synchronization inside the
   // guarded block cannot order the whole group.
   block.walk([&](Operation *op) {
-    if (isa<ttg::ThreadScopeOp>(op))
+    if (isa<ttg::WarpScopeOp>(op))
       return;
     Node<Facts> nested{.op = op};
     describe(nested);
@@ -167,10 +167,8 @@ void MembarModel::describe(Node<Facts> &node) {
     bool accessesTMem = llvm::any_of(accesses, [](const MemoryAccess &access) {
       return !access.isShared();
     });
-    auto ext = dyn_cast<triton::ExternElementwiseOp>(op);
-    effects.mayObserveTMem = accessesTMem ||
-                             isa<nvidia_gpu::WaitBarrierOp>(op) ||
-                             isImpureInlineAsm(op) || (ext && !ext.getPure());
+    effects.mayObserveTMem =
+        accessesTMem || isa<nvidia_gpu::WaitBarrierOp>(op) || isOpaqueCall(op);
   }
   effects.shared = models.at(function).describe(op, fixed, accesses);
   // Both graphs compare accesses across calls, including callee scratch.

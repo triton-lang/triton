@@ -145,7 +145,6 @@ multiple_of = builtin(tl_core.multiple_of)
 num_programs = builtin(tl_core.num_programs)
 permute = builtin(tl_core.permute)
 program_id = builtin(tl_core.program_id)
-reduce = builtin(tl_core.reduce)
 reshape = builtin(tl_core.reshape)
 split = builtin(tl_core.split)
 static_assert = builtin(tl_core.static_assert)
@@ -154,6 +153,56 @@ sub = builtin(tl_core.sub)
 to_tensor = builtin(tl_core.to_tensor)
 expect_zero = builtin(tl_core.expect_zero)
 where = builtin(tl_core.where)
+
+
+@builtin
+def reduce(input, axis, combine_fn, keep_dims=False, in_thread_reduction="tree", _semantic=None, _generator=None):
+    """Reduce a tensor or tuple of tensors with an associative, commutative combiner.
+
+    :param input: input tensor, or tuple of tensors with the same shape and layout.
+    :param axis: dimension to reduce, or None to reduce all dimensions.
+    :param combine_fn: pure function marked with ``@gluon.jit``. It may use
+        ``assume``, ``device_assert`` and ``device_print``, but no shared-memory scratch.
+    :param keep_dims: retain reduced dimensions with length one.
+    :param in_thread_reduction: how to combine register-resident values for each
+        independent result: ``"tree"`` (default) preserves the target's existing
+        tree-based lowering; ``"sequential"`` uses one accumulator chain.
+    """
+    in_thread_reduction = _unwrap_if_constexpr(in_thread_reduction)
+    if in_thread_reduction not in ("tree", "sequential"):
+        raise ValueError("in_thread_reduction must be 'tree' or 'sequential'")
+
+    if isinstance(input, tensor):
+        return reduce((input, ), axis, combine_fn, keep_dims=keep_dims, in_thread_reduction=in_thread_reduction,
+                      _semantic=_semantic, _generator=_generator)[0]
+
+    def make_combine_region(reduce_op):
+        param_types = [t.type.scalar for t in input] * 2
+        region = reduce_op.get_region(0)
+        builder = _semantic.builder
+        with tl_core._insertion_guard(builder):
+            block = builder.create_block_with_parent(region, [ty.to_ir(builder) for ty in param_types])
+            args = [tensor(block.arg(i), ty) for i, ty in enumerate(param_types)]
+            results = _generator.call_JitFunction(combine_fn, args, kwargs={})
+            handles = [results.handle] if isinstance(results, tensor) else [r.handle for r in results]
+            builder.create_reduce_ret(*handles)
+
+    def expand_ndims(t, ndims):
+        for _ in range(ndims):
+            t = expand_dims(t, 0, _semantic=_semantic)
+        return t
+
+    axis = _unwrap_if_constexpr(axis)
+    keep_dims = _unwrap_if_constexpr(keep_dims)
+    if axis is not None:
+        axis = tl_core._wrap_axis(axis, len(input[0].shape))
+    ret = _semantic.reduction(input, axis, make_combine_region, in_thread_reduction)
+    if keep_dims:
+        if axis is not None:
+            ret = tuple(expand_dims(t, axis, _semantic=_semantic) for t in ret)
+        else:
+            ret = tuple(expand_ndims(t, len(input[0].shape)) for t in ret)
+    return ret
 
 
 @builtin

@@ -1053,7 +1053,7 @@ unsigned GatherLoweringHelper::getScratchSizeInBytes() {
 
 bool GatherLoweringHelper::isWarpLocal() {
   // The gather is warp-local if for each column along the gather axis in the
-  // source and index tensors, all the elements are owned by the same warp.
+  // source tensor, all the elements are owned by the same warp.
   RankedTensorType srcType = gatherOp.getSrc().getType();
   RankedTensorType idxType = gatherOp.getIndices().getType();
   LinearLayout srcLayout = toLinearLayout(srcType);
@@ -1083,8 +1083,7 @@ bool GatherLoweringHelper::isWarpLocal() {
   //
   // Which implies that changing the warp will not change the gather dimension.
   // And since there is no swizzling, this applies to all warps.
-  if (!srcLayout.sublayoutIsZero({kBlock, kWarp}, kGatherDim) ||
-      !idxLayout.sublayoutIsZero({kBlock, kWarp}, kGatherDim))
+  if (!srcLayout.sublayoutIsZero({kBlock, kWarp}, kGatherDim))
     return false;
 
   SmallVector<StringAttr> otherDims;
@@ -1350,33 +1349,28 @@ BarrierStages getAtomicBarrierStages(MemSemantic semantic,
 }
 
 std::optional<int32_t> getAtomicResultShuffleMask(Value result) {
-  if (result.use_empty() ||
-      result.getDefiningOp()->getParentOfType<gpu::ThreadScopeOp>())
+  if (result.use_empty())
     return 0;
-
-  int32_t laneMask, warpMask, blockMask;
   if (auto tensorTy = dyn_cast<RankedTensorType>(result.getType())) {
     auto masks = gpu::toLinearLayout(tensorTy).getFreeVariableMasks();
     auto *ctx = result.getContext();
-    laneMask = masks.lookup(StringAttr::get(ctx, "lane"));
-    warpMask = masks.lookup(StringAttr::get(ctx, "warp"));
-    blockMask = masks.lookup(StringAttr::get(ctx, "block"));
-  } else {
-    auto *op = result.getDefiningOp();
-    laneMask = gpu::TritonGPUDialect::getThreadsPerWarp(
-                   op->getParentOfType<ModuleOp>()) -
-               1;
-    warpMask = gpu::lookupNumWarps(op) - 1;
-    blockMask = gpu::lookupNumCTAs(op) - 1;
+    if (masks.lookup(StringAttr::get(ctx, "warp")) ||
+        masks.lookup(StringAttr::get(ctx, "block")))
+      return std::nullopt;
+    return masks.lookup(StringAttr::get(ctx, "lane"));
   }
-  if (warpMask || blockMask)
+  auto *op = result.getDefiningOp();
+  // A warp scope hands off its scalar results to other warps or CTAs at exit.
+  if (!op->getParentOfType<gpu::WarpScopeOp>() &&
+      (gpu::lookupNumWarps(op) != 1 || gpu::lookupNumCTAs(op) != 1))
     return std::nullopt;
-  return laneMask;
+  auto mod = op->getParentOfType<ModuleOp>();
+  return gpu::TritonGPUDialect::getThreadsPerWarp(mod) - 1;
 }
 
 bool atomicResultHasCTABroadcast(Operation *op) {
   if (op->getNumResults() != 1 || op->getResult(0).use_empty() ||
-      op->getParentOfType<gpu::ThreadScopeOp>())
+      op->getParentOfType<gpu::WarpScopeOp>())
     return false;
   return getResultScratchBroadcastMask(op).value_or(0) != 0;
 }
@@ -1392,7 +1386,7 @@ BarrierStages getClusterBarrierStages(Operation *op) {
   auto atomic = dyn_cast<AtomicOpInterface>(op);
   if (!atomic)
     return {.betweenMemoryEffects = scratch};
-  if (gpu::lookupNumCTAs(op) == 1 || op->getParentOfType<gpu::ThreadScopeOp>())
+  if (gpu::lookupNumCTAs(op) == 1 || op->getParentOfType<gpu::WarpScopeOp>())
     return {};
   // A poll always joins the cluster. A distributed result uses the
   // rendezvous between its scratch write and read.
