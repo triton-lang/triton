@@ -2203,6 +2203,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %d3 = tti.dot_i8 %a, %b, %d2, aSigned = false, bSigned = false : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     tt.return
   }
+
+  // CHECK-LABEL: matmul_signed_i16_k16
+  tt.func @matmul_signed_i16_k16(%a: tensor<16x16xi16, #dot_operand_a>,
+                                 %b: tensor<16x8xi16, #dot_operand_b>,
+                                 %c: tensor<16x8xi32, #mma>) {
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK-NOT: nvvm.mma.sync
+    %d = tti.dot_i16 %a, %b, %c : tensor<16x16xi16, #dot_operand_a> * tensor<16x8xi16, #dot_operand_b> -> tensor<16x8xi32, #mma>
+    tt.return
+  }
+
+  // CHECK-LABEL: matmul_signed_i16_k32
+  tt.func @matmul_signed_i16_k32(%a: tensor<16x32xi16, #dot_operand_a>,
+                                 %b: tensor<32x8xi16, #dot_operand_b>,
+                                 %c: tensor<16x8xi32, #mma>) {
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK-NOT: nvvm.mma.sync
+    %d = tti.dot_i16 %a, %b, %c : tensor<16x32xi16, #dot_operand_a> * tensor<32x8xi16, #dot_operand_b> -> tensor<16x8xi32, #mma>
+    tt.return
+  }
 }
 
 // -----
