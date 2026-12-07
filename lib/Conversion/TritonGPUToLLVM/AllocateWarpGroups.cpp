@@ -136,62 +136,54 @@ struct WarpGroupPartition {
 
 void distributeSurplusToTargets(ArrayRef<WarpGroupInfo *> targets,
                                 int &surplusWarpRegs) {
-  SmallVector<int> initialRegs;
-  SmallVector<int> weights;
-  initialRegs.reserve(targets.size());
-  weights.reserve(targets.size());
-  for (WarpGroupInfo *wg : targets) {
-    initialRegs.push_back(wg->maxRequestedRegs);
-    weights.push_back(wg->maxRequestedRegs * static_cast<int>(wg->numWarps));
-  }
+  // Use the original per-thread requests for both proportional shares and
+  // the order of the remainder pass.
+  SmallVector<std::pair<WarpGroupInfo *, int>> requests;
+  for (WarpGroupInfo *wg : targets)
+    requests.emplace_back(wg, wg->maxRequestedRegs);
+  llvm::stable_sort(requests, [](const auto &lhs, const auto &rhs) {
+    return lhs.second > rhs.second;
+  });
 
   while (surplusWarpRegs > 0) {
     int64_t totalWeight = 0;
-    for (auto [wg, weight] : llvm::zip(targets, weights)) {
+    for (auto [wg, requestedRegs] : requests)
       if (wg->maxRequestedRegs < kMaxRegisters)
-        totalWeight += weight;
-    }
+        totalWeight += static_cast<int64_t>(requestedRegs) * wg->numWarps;
     if (totalWeight == 0)
       break;
 
     int distributed = 0;
-    for (auto [wg, weight] : llvm::zip(targets, weights)) {
+    for (auto [wg, requestedRegs] : requests) {
       int headroom = kMaxRegisters - wg->maxRequestedRegs;
-      if (headroom <= 0)
+      if (headroom == 0)
         continue;
-      int64_t shareWarpRegs =
-          (static_cast<int64_t>(surplusWarpRegs) * weight) / totalWeight;
-      int addRegs = static_cast<int>(shareWarpRegs / wg->numWarps) / 8 * 8;
-      addRegs = std::min(addRegs, headroom);
-      if (addRegs > 0) {
-        wg->maxRequestedRegs += addRegs;
-        distributed += addRegs * static_cast<int>(wg->numWarps);
-      }
+
+      // The warp count in this group's weight cancels when converting its
+      // share back to registers per thread.
+      int share = static_cast<int>(static_cast<int64_t>(surplusWarpRegs) *
+                                   requestedRegs / totalWeight);
+      int addRegs = std::min(share / 8 * 8, headroom);
+      wg->maxRequestedRegs += addRegs;
+      distributed += addRegs * static_cast<int>(wg->numWarps);
     }
     if (distributed == 0)
       break;
     surplusWarpRegs -= distributed;
   }
 
-  // Allocate any leftover 8-register quanta truncated by rounding, cycling
-  // through warpgroups in descending order of initial per-thread demand.
-  SmallVector<size_t> order = llvm::to_vector(llvm::seq(targets.size()));
-  llvm::stable_sort(order, [&](size_t lhs, size_t rhs) {
-    return initialRegs[lhs] > initialRegs[rhs];
-  });
-  bool progress = true;
-  while (progress && surplusWarpRegs > 0) {
-    progress = false;
-    for (size_t idx : order) {
-      WarpGroupInfo *wg = targets[idx];
+  // Hand out any remainder in 8-register quanta, highest request first.
+  while (surplusWarpRegs > 0) {
+    int before = surplusWarpRegs;
+    for (auto [wg, requestedRegs] : requests) {
       int quantum = 8 * static_cast<int>(wg->numWarps);
-      if (wg->maxRequestedRegs + 8 <= kMaxRegisters &&
-          surplusWarpRegs >= quantum) {
+      if (wg->maxRequestedRegs < kMaxRegisters && surplusWarpRegs >= quantum) {
         wg->maxRequestedRegs += 8;
         surplusWarpRegs -= quantum;
-        progress = true;
       }
     }
+    if (surplusWarpRegs == before)
+      break;
   }
 }
 
