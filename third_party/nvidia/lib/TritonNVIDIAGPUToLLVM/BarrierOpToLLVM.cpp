@@ -623,17 +623,17 @@ struct CLCIsCanceledOpConversion
   }
 };
 
-struct CLCGetProgramIdOpConversion
-    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::CLCGetProgramIdOp> {
+struct CLCGetFirstCTAIdOpConversion
+    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::CLCGetFirstCTAIdOp> {
   const NVIDIA::TargetInfo *targetInfo;
-  CLCGetProgramIdOpConversion(LLVMTypeConverter &typeConverter,
-                              PatternBenefit benefit,
-                              NVIDIA::TargetInfo &targetInfo)
+  CLCGetFirstCTAIdOpConversion(LLVMTypeConverter &typeConverter,
+                               PatternBenefit benefit,
+                               NVIDIA::TargetInfo &targetInfo)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
         targetInfo(&targetInfo) {}
 
   LogicalResult
-  matchAndRewrite(triton::nvidia_gpu::CLCGetProgramIdOp op, OpAdaptor adaptor,
+  matchAndRewrite(triton::nvidia_gpu::CLCGetFirstCTAIdOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     if (targetInfo->getComputeCapability() < 100) {
       return op.emitError("CLC operations require SM100+ (Blackwell)");
@@ -660,18 +660,7 @@ struct CLCGetProgramIdOpConversion
     auto resultAttrs = rewriter.getDictionaryAttr(
         rewriter.getNamedAttr(LLVM::LLVMDialect::getRangeAttrName(), range));
     call.setResAttrsAttr(rewriter.getArrayAttr(resultAttrs));
-    Value result = call.getResult(0);
-
-    // Cluster CTAs are distributed along X.
-    if (op.getDim() == ProgramIDDim::X) {
-      auto numCTAs = ttg::lookupNumCTAs(op);
-      if (numCTAs > 1) {
-        TritonLLVMOpBuilder b(loc, rewriter);
-        result = b.sdiv(result, b.i32_val(numCTAs));
-      }
-    }
-
-    rewriter.replaceOp(op, result);
+    rewriter.replaceOp(op, call.getResult(0));
     return success();
   }
 };
@@ -698,5 +687,6 @@ void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
   patterns.add<CLCTryCancelOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<CLCLoadResultOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<CLCIsCanceledOpConversion>(typeConverter, benefit, targetInfo);
-  patterns.add<CLCGetProgramIdOpConversion>(typeConverter, benefit, targetInfo);
+  patterns.add<CLCGetFirstCTAIdOpConversion>(typeConverter, benefit,
+                                             targetInfo);
 }

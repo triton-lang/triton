@@ -216,7 +216,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // CHECK: nvws.aref.get.exit {{%.*}}[[[GET_SLOT]]], [[GET_TOKEN]] [#nvws.async_op<none>] {ttg.partition = array<i32: 0, 1, 2, 3>}
       nvws.aref.get.exit %aref, %get_token [#nvws.async_op<none>] {ttg.partition = array<i32: 0, 1, 2, 3>} : <[!ttg.memdesc<2x2xi64, #shared_clc_stage, #smem_clc_stage, mutable>]>, !ttg.async.token
       %next_work = ttng.clc_is_canceled %raw {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i1
-      %next_pid = ttng.clc_get_program_id %raw, x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
+      %next_pid = ttng.clc_get_first_ctaid %raw, x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
       // CHECK: scf.yield {ttg.partition = array<i32: 0, 1, 2, 3>} {{%.*}}, {{%.*}}, [[PUT_SLOT]], [[PUT_NEXT_PHASE]], [[GET_SLOT]], [[GET_NEXT_PHASE]]
       scf.yield {ttg.partition = array<i32: 0, 1, 2, 3>} %next_work, %next_pid : i1, i32
     // CHECK: attributes {{.*}}ttg.partition.outputs = [array<i32: 0, 1, 2, 3>, array<i32: 0, 1, 2, 3>, array<i32: 3>, array<i32: 3>, array<i32: 0, 1, 2, 3>, array<i32: 0, 1, 2, 3>]

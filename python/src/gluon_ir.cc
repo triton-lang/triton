@@ -1133,9 +1133,9 @@ void init_gluon_ir(py::module_ &m) {
            [](GluonOpBuilder &self, Value clcResult) -> Value {
              return self.create<ttng::CLCIsCanceledOp>(clcResult);
            })
-      .def("create_clc_get_program_id",
+      .def("create_clc_get_first_ctaid",
            [](GluonOpBuilder &self, Value clcResult, int dim) -> Value {
-             return self.create<ttng::CLCGetProgramIdOp>(clcResult, dim);
+             return self.create<ttng::CLCGetFirstCTAIdOp>(clcResult, dim);
            })
       .def(
           "create_tcgen05_mma",

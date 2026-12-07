@@ -45,7 +45,7 @@ def load_result(src, _semantic=None):
         src (shared_memory_descriptor): The int64x2 CLC response buffer
 
     Returns:
-        CLCResult: Object with is_canceled() and get_first_ctaid(dim) methods
+        clc_result: The response in registers.
     """
     handle = _semantic.builder.create_clc_load_result(src.handle)
     return clc_result(handle)
@@ -98,9 +98,18 @@ class clc_result(base_value):
         return tensor(handle, gl.int1)
 
     @builtin
+    def first_ctaid(self, dim, _semantic=None):
+        """Return the first CTA's grid coordinate along dim (0=x, 1=y, 2=z) after a successful cancellation."""
+        dim = gl._unwrap_if_constexpr(dim)
+        if dim not in (0, 1, 2):
+            raise ValueError(f"first_ctaid dimension must be 0, 1, or 2 but got {dim}")
+        handle = _semantic.builder.create_clc_get_first_ctaid(self.handle, dim)
+        return tensor(handle, gl.int32)
+
+    @builtin
     def program_id(self, dim, _semantic=None):
         """
-        Get the Program ID of the canceled cluster.
+        Get the program ID after a successful cancellation.
 
         Args:
             dim (int): Dimension to get (0=x, 1=y, 2=z)
@@ -108,5 +117,8 @@ class clc_result(base_value):
         Returns:
             tensor: The Program ID for the specified dimension
         """
-        handle = _semantic.builder.create_clc_get_program_id(self.handle, dim)
-        return tensor(handle, gl.int32)
+        first = self.first_ctaid(dim, _semantic=_semantic)
+        num_ctas = _semantic.builder.options.num_ctas
+        if dim == 0 and num_ctas > 1:
+            return _semantic.floordiv(first, num_ctas)
+        return first

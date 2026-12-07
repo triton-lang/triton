@@ -486,21 +486,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // CHECK: "epilogue"
       // CHECK: ttng.clc_is_canceled
       // CHECK: scf.if
-      // CHECK: ttng.clc_get_program_id
+      // CHECK: ttng.clc_get_first_ctaid
       "epilogue"(%pid) {ttg.partition = array<i32: 0>} : (i32) -> ()
       // CHECK: partition1 num_warps(4)
       // CHECK-NEXT: {{%.*}} = scf.while
       // CHECK: "mma"
       // CHECK: ttng.clc_is_canceled
       // CHECK: scf.if
-      // CHECK: ttng.clc_get_program_id
+      // CHECK: ttng.clc_get_first_ctaid
       "mma"(%pid) {ttg.partition = array<i32: 1>} : (i32) -> ()
       // CHECK: partition2 num_warps(4)
       // CHECK-NEXT: {{%.*}} = scf.while
       // CHECK: "load"
       // CHECK: ttng.clc_is_canceled
       // CHECK: scf.if
-      // CHECK: ttng.clc_get_program_id
+      // CHECK: ttng.clc_get_first_ctaid
       "load"(%pid) {ttg.partition = array<i32: 2>} : (i32) -> ()
       // CHECK: partition3 num_warps(4)
       // CHECK-NEXT: {{%.*}} = scf.while
@@ -508,12 +508,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // CHECK-NOT: nvws.clc_try_cancel
       // CHECK: ttng.clc_is_canceled
       // CHECK: scf.if
-      // CHECK: ttng.clc_get_program_id
+      // CHECK: ttng.clc_get_first_ctaid
       nvws.clc_try_cancel %response {ttg.partition = array<i32: 3>} : !ttg.memdesc<2xi64, #clc_pl_shared, #clc_pl_smem, mutable>
       %raw = "response"() {ttg.partition = array<i32: 0, 1, 2, 3>} : () -> i128
       %next_work = ttng.clc_is_canceled %raw {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i1
       %next_pid = scf.if %next_work -> i32 {
-        %stolen = ttng.clc_get_program_id %raw, x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
+        %stolen = ttng.clc_get_first_ctaid %raw, x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
         scf.yield {ttg.partition = array<i32: 0, 1, 2, 3>} %stolen : i32
       } else {
         scf.yield {ttg.partition = array<i32: 0, 1, 2, 3>} %pid : i32

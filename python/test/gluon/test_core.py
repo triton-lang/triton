@@ -8114,7 +8114,7 @@ def test_clc_basic(num_ctas):
     # so that we force 1 block per SM
 
     @gluon.jit
-    def clc_kernel(WasLaunched, IsCancelled, ProgramId, smem_size: ttgl.constexpr):
+    def clc_kernel(WasLaunched, IsCancelled, ProgramId, FirstCTAId, smem_size: ttgl.constexpr):
         # Allocate clc_mbar before clc_result to make sure that we are indeed aligning
         # clc_result correctly after a i64 element.
         clc_mbar = mbarrier.allocate_mbarrier()
@@ -8133,8 +8133,11 @@ def test_clc_basic(num_ctas):
         response = clc.load_result(clc_result)
         pid = ttgl.program_id(0)
         ttgl.store(WasLaunched + pid, True)
-        ttgl.store(IsCancelled + pid, response.is_canceled())
-        ttgl.store(ProgramId + pid, response.program_id(0))
+        canceled = response.is_canceled()
+        ttgl.store(IsCancelled + pid, canceled)
+        if canceled:
+            ttgl.store(ProgramId + pid, response.program_id(0))
+            ttgl.store(FirstCTAId + pid, response.first_ctaid(0))
         dummy._keep_alive()
 
     dev_props = torch.cuda.get_device_properties("cuda")
@@ -8146,7 +8149,9 @@ def test_clc_basic(num_ctas):
     was_launched = torch.zeros([grid], dtype=torch.bool, device="cuda")
     is_cancelled = torch.zeros([grid], dtype=torch.bool, device="cuda")
     program_ids = torch.zeros([grid], dtype=torch.int32, device="cuda")
-    clc_kernel[(grid, )](was_launched, is_cancelled, program_ids, smem_size, num_ctas=num_ctas)
+    first_cta_ids = torch.zeros_like(program_ids)
+    clc_kernel[(grid, )](was_launched, is_cancelled, program_ids, first_cta_ids, smem_size, num_ctas=num_ctas)
+    torch.testing.assert_close(first_cta_ids, program_ids * num_ctas)
 
     num_launched = torch.sum(was_launched).item()
     assert num_launched < grid

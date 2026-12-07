@@ -696,8 +696,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       nvws.aref.get.exit %aref[%get_slot], %get_token [#nvws.async_op<none>] {ttg.partition = array<i32: 0, 1, 2, 3>} : <[!ttg.memdesc<2x2xi64, #shared_clc_lower, #smem_clc_lower, mutable>]>, !ttg.async.token
       // CHECK: ttng.clc_is_canceled [[CLC_RAW]] {ttg.partition = array<i32: 0, 1, 2, 3>}
       %next_work = ttng.clc_is_canceled %raw {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i1
-      // CHECK: ttng.clc_get_program_id [[CLC_RAW]], x {ttg.partition = array<i32: 0, 1, 2, 3>}
-      %next_pid = ttng.clc_get_program_id %raw, x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
+      // CHECK: ttng.clc_get_first_ctaid [[CLC_RAW]], x {ttg.partition = array<i32: 0, 1, 2, 3>}
+      %next_pid = ttng.clc_get_first_ctaid %raw, x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
       scf.yield {ttg.partition = array<i32: 0, 1, 2, 3>} %next_work, %next_pid, %put_slot, %put_next_phase, %get_slot, %get_next_phase : i1, i32, i32, i32, i32, i32
     // CHECK: } attributes
     } attributes {tt.warp_specialize, ttg.partition = array<i32: 0, 1, 2, 3>, ttg.partition.outputs = [array<i32: 0, 1, 2, 3>, array<i32: 0, 1, 2, 3>, array<i32: 3>, array<i32: 3>, array<i32: 0, 1, 2, 3>, array<i32: 0, 1, 2, 3>], ttg.partition.stages = [0 : i32, 1 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32}

@@ -163,7 +163,7 @@ def TTNG_CLCLoadResultOp : TTNG_Op<"clc_load_result", []> {
 
   let description = [{
     Loads the 128-bit CLC response from shared memory into an i128 value.
-    This allows subsequent clc_is_canceled and clc_get_program_id operations to
+    This allows subsequent clc_is_canceled and clc_get_first_ctaid operations to
     operate on registers without re-reading shared memory.
   }];
 
@@ -196,12 +196,12 @@ def TTNG_CLCIsCanceledOp : TTNG_Op<"clc_is_canceled", [Pure]> {
   }];
 }
 
-def TTNG_CLCGetProgramIdOp : TTNG_Op<"clc_get_program_id", [Pure]> {
-  let summary = "Get program ID coordinate from CLC response";
+def TTNG_CLCGetFirstCTAIdOp : TTNG_Op<"clc_get_first_ctaid", [Pure]> {
+  let summary = "Get the first CTA coordinate of a canceled cluster";
 
   let description = [{
-    Decodes the CLC response to get the program ID coordinate of the
-    canceled cluster. The dim attribute specifies which dimension (0=x, 1=y, 2=z).
+    After a successful cancellation, returns the grid coordinate of the
+    first CTA of the canceled cluster along the specified dimension.
   }];
 
   let arguments = (ins

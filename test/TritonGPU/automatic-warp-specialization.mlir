@@ -420,21 +420,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // BASE: ttg.warp_specialize
     // BASE: default
     // BASE: ttng.clc_load_result
-    // BASE: ttng.clc_get_program_id
+    // BASE: ttng.clc_get_first_ctaid
     // BASE-NOT: ttng.clc_try_cancel
     // BASE: partition0
     // BASE: ttng.clc_load_result
-    // BASE: ttng.clc_get_program_id
+    // BASE: ttng.clc_get_first_ctaid
     // BASE-NOT: ttng.clc_try_cancel
     // BASE: partition1
     // BASE: ttng.clc_load_result
-    // BASE: ttng.clc_get_program_id
+    // BASE: ttng.clc_get_first_ctaid
     // BASE-NOT: ttng.clc_try_cancel
     // BASE: partition2
     // BASE: ttng.clc_try_cancel
     // BASE-NOT: ttng.clc_try_cancel
     // BASE: ttng.clc_load_result
-    // BASE: ttng.clc_get_program_id
+    // BASE: ttng.clc_get_first_ctaid
     scf.while (%pid = %pid0, %has_work = %true) : (i32, i1) -> (i32, i1) {
       scf.condition(%has_work) %pid, %has_work : i32, i1
     } do {
@@ -457,7 +457,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       %raw = ttng.clc_load_result %response_smem : !ttg.memdesc<2xi64, #clc_aws_response_shared, #clc_aws_smem, mutable> -> i128
       %next_has_work = ttng.clc_is_canceled %raw : i128 -> i1
       %next_pid = scf.if %next_has_work -> i32 {
-        %stolen = ttng.clc_get_program_id %raw, x : i128 -> i32
+        %stolen = ttng.clc_get_first_ctaid %raw, x : i128 -> i32
         scf.yield %stolen : i32
       } else {
         scf.yield %pid : i32

@@ -101,9 +101,9 @@ static void convertToCLC(tt::FuncOp kernel) {
   auto responseType = getResponseTensorType(kernel);
   Value response =
       CLCTryCancelSyncOp::create(builder, loc, responseType).getResponse();
+  unsigned numCTAs = ttg::lookupNumCTAs(kernel);
   Value responseBuffer = ttg::LocalAllocOp::create(
-      builder, loc, getResponseBufferType(ctx, ttg::lookupNumCTAs(kernel)),
-      response, 16);
+      builder, loc, getResponseBufferType(ctx, numCTAs), response, 16);
 
   for (Operation *op : kernelOps)
     op->moveBefore(after, after->end());
@@ -127,8 +127,13 @@ static void convertToCLC(tt::FuncOp kernel) {
     builder.setInsertionPointToStart(nextPID.thenBlock());
     SmallVector<Value> canceledPIDs;
     for (unsigned axis : usedAxes) {
-      canceledPIDs.push_back(
-          CLCGetProgramIdOp::create(builder, loc, result, axis));
+      Value pid = CLCGetFirstCTAIdOp::create(builder, loc, result, axis);
+      // The launcher distributes a program's CTAs along X.
+      if (axis == 0 && numCTAs > 1) {
+        Value width = arith::ConstantIntOp::create(builder, loc, numCTAs, 32);
+        pid = arith::DivSIOp::create(builder, loc, pid, width);
+      }
+      canceledPIDs.push_back(pid);
     }
     scf::YieldOp::create(builder, loc, canceledPIDs);
 

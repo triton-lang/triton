@@ -52,12 +52,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  // CHECK-LABEL: clc_get_program_id_x
-  tt.func private @clc_get_program_id_x(%clcResult: i128) -> i32 {
+  // CHECK-LABEL: clc_get_first_ctaid_x
+  tt.func private @clc_get_first_ctaid_x(%clcResult: i128) -> i32 {
     // CHECK: llvm.call_intrinsic "llvm.nvvm.clusterlaunchcontrol.query_cancel.get_first_ctaid.x"(%arg0)
     // CHECK-SAME: -> (i32 {llvm.range = #llvm.constant_range<i32, 0, 2147483647>})
     // CHECK-NOT: sdiv
-    %ctaid = ttng.clc_get_program_id %clcResult, x : i128 -> i32
+    %ctaid = ttng.clc_get_first_ctaid %clcResult, x : i128 -> i32
     tt.return %ctaid : i32
   }
 }
@@ -65,25 +65,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32} {
-  // CHECK-LABEL: clc_get_program_id_x_multicta
-  // CHECK-DAG: %[[four:.*]] = llvm.mlir.constant(4 : i32)
-  tt.func private @clc_get_program_id_x_multicta(%clcResult: i128) -> i32 {
-    // CHECK: %[[ctaid:[^ ]*]] = llvm.call_intrinsic "llvm.nvvm.clusterlaunchcontrol.query_cancel.get_first_ctaid.x"(%arg0)
+  // CHECK-LABEL: clc_get_first_ctaid_x_multicta
+  tt.func private @clc_get_first_ctaid_x_multicta(%clcResult: i128) -> i32 {
+    // CHECK: %[[FIRST:[^ ]+]] = llvm.call_intrinsic "llvm.nvvm.clusterlaunchcontrol.query_cancel.get_first_ctaid.x"(%arg0)
     // CHECK-SAME: -> (i32 {llvm.range = #llvm.constant_range<i32, 0, 2147483647>})
-    // CHECK-NEXT: llvm.sdiv %[[ctaid]], %[[four]] : i32
-    %ctaid = ttng.clc_get_program_id %clcResult, x : i128 -> i32
-    tt.return %ctaid : i32
+    // CHECK: llvm.return %[[FIRST]] : i32
+    %first = ttng.clc_get_first_ctaid %clcResult, x : i128 -> i32
+    tt.return %first : i32
   }
 }
 
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  // CHECK-LABEL: clc_get_program_id_y
-  tt.func private @clc_get_program_id_y(%clcResult: i128) -> i32 {
+  // CHECK-LABEL: clc_get_first_ctaid_y
+  tt.func private @clc_get_first_ctaid_y(%clcResult: i128) -> i32 {
     // CHECK: llvm.call_intrinsic "llvm.nvvm.clusterlaunchcontrol.query_cancel.get_first_ctaid.y"(%arg0)
     // CHECK-SAME: -> (i32 {llvm.range = #llvm.constant_range<i32, 0, 65535>})
-    %ctaid = ttng.clc_get_program_id %clcResult, y : i128 -> i32
+    %ctaid = ttng.clc_get_first_ctaid %clcResult, y : i128 -> i32
     tt.return %ctaid : i32
   }
 }
@@ -91,11 +90,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  // CHECK-LABEL: clc_get_program_id_z
-  tt.func private @clc_get_program_id_z(%clcResult: i128) -> i32 {
+  // CHECK-LABEL: clc_get_first_ctaid_z
+  tt.func private @clc_get_first_ctaid_z(%clcResult: i128) -> i32 {
     // CHECK: llvm.call_intrinsic "llvm.nvvm.clusterlaunchcontrol.query_cancel.get_first_ctaid.z"(%arg0)
     // CHECK-SAME: -> (i32 {llvm.range = #llvm.constant_range<i32, 0, 65535>})
-    %ctaid = ttng.clc_get_program_id %clcResult, z : i128 -> i32
+    %ctaid = ttng.clc_get_first_ctaid %clcResult, z : i128 -> i32
     tt.return %ctaid : i32
   }
 }

@@ -30,22 +30,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       // CHECK: ttng.clc_is_canceled %[[RAW]]
       %next_work = ttng.clc_is_canceled %raw : i128 -> i1
       %next_x = scf.if %next_work -> i32 {
-        // CHECK: ttng.clc_get_program_id %[[RAW]], x
-        %stolen = ttng.clc_get_program_id %raw, x : i128 -> i32
+        // CHECK: ttng.clc_get_first_ctaid %[[RAW]], x
+        %stolen = ttng.clc_get_first_ctaid %raw, x : i128 -> i32
         scf.yield %stolen : i32
       } else {
         scf.yield %pid_x : i32
       }
       %next_y = scf.if %next_work -> i32 {
-        // CHECK: ttng.clc_get_program_id %[[RAW]], y
-        %stolen = ttng.clc_get_program_id %raw, y : i128 -> i32
+        // CHECK: ttng.clc_get_first_ctaid %[[RAW]], y
+        %stolen = ttng.clc_get_first_ctaid %raw, y : i128 -> i32
         scf.yield %stolen : i32
       } else {
         scf.yield %pid_y : i32
       }
       %next_z = scf.if %next_work -> i32 {
-        // CHECK: ttng.clc_get_program_id %[[RAW]], z
-        %stolen = ttng.clc_get_program_id %raw, z : i128 -> i32
+        // CHECK: ttng.clc_get_first_ctaid %[[RAW]], z
+        %stolen = ttng.clc_get_first_ctaid %raw, z : i128 -> i32
         scf.yield %stolen : i32
       } else {
         scf.yield %pid_z : i32

@@ -20,7 +20,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[RAW:.*]] = ttng.clc_load_result %[[MARKER]] : !ttg.memdesc<2xi64, #[[SHARED_1CTA]], {{.*}}, mutable> -> i128
     // CHECK: ttng.clc_is_canceled %[[RAW]]
     // CHECK: scf.if
-    // CHECK: ttng.clc_get_program_id %[[RAW]], x
+    // CHECK: ttng.clc_get_first_ctaid %[[RAW]], x
     // CHECK-COUNT-1: tt.return
     tt.return
   }
@@ -44,7 +44,10 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %ptr = tt.addptr %out, %pid0 : !tt.ptr<i32>, i32
     tt.store %ptr, %sum : !tt.ptr<i32>
     // CHECK: %[[RAW_2CTA:.*]] = ttng.clc_load_result %[[MARKER_2CTA]] : !ttg.memdesc<2xi64, #[[SHARED_2CTA]], {{.*}}, mutable> -> i128
-    // CHECK-COUNT-1: ttng.clc_get_program_id {{.*}}, x
+    // CHECK: %[[FIRST:.*]] = ttng.clc_get_first_ctaid %[[RAW_2CTA]], x
+    // CHECK: %[[TWO:.*]] = arith.constant 2 : i32
+    // CHECK: %[[NEXT:.*]] = arith.divsi %[[FIRST]], %[[TWO]]
+    // CHECK: scf.yield %[[NEXT]] : i32
     tt.return
   }
 }
@@ -78,9 +81,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       tt.store %ptr_z, %pid_z : !tt.ptr<i32>
     }
     // CHECK: %[[RAW:.*]] = ttng.clc_load_result %[[MARKER]]
-    // CHECK: ttng.clc_get_program_id %[[RAW]], x
-    // CHECK: ttng.clc_get_program_id %[[RAW]], y
-    // CHECK: ttng.clc_get_program_id %[[RAW]], z
+    // CHECK: ttng.clc_get_first_ctaid %[[RAW]], x
+    // CHECK: ttng.clc_get_first_ctaid %[[RAW]], y
+    // CHECK: ttng.clc_get_first_ctaid %[[RAW]], z
     // CHECK: scf.yield {{.*}}, {{.*}}, {{.*}}, {{.*}} : i32, i32, i32, i1
     tt.return
   }

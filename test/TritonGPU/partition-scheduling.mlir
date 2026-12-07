@@ -828,8 +828,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       %next_has_work = ttng.clc_is_canceled %raw : i128 -> i1
       // CHECK: scf.if %[[HAS_WORK]] -> (i32)
       %next_pid = scf.if %next_has_work -> i32 {
-        // CHECK: ttng.clc_get_program_id %[[RAW]], x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
-        %stolen = ttng.clc_get_program_id %raw, x : i128 -> i32
+        // CHECK: ttng.clc_get_first_ctaid %[[RAW]], x {ttg.partition = array<i32: 0, 1, 2, 3>} : i128 -> i32
+        %stolen = ttng.clc_get_first_ctaid %raw, x : i128 -> i32
         scf.yield %stolen : i32
       } else {
         scf.yield %pid : i32

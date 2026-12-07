@@ -726,7 +726,7 @@ public:
             isa<MMAv5OpInterface, TMEMAllocOp, TMEMStoreOp,
                 ::mlir::triton::nvidia_gpu::CLCTryCancelSyncOp,
                 nvidia_gpu::CLCLoadResultOp, nvidia_gpu::CLCIsCanceledOp,
-                nvidia_gpu::CLCGetProgramIdOp>(op)) {
+                nvidia_gpu::CLCGetFirstCTAIdOp>(op)) {
           return WalkResult::advance();
         }
         auto producedValues = getProducedValues(op);
