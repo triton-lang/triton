@@ -127,13 +127,6 @@ struct WarpGroupInfo {
   bool hasWork = false;
 };
 
-struct WarpGroupPartition {
-  int startId;
-  Region *partition;
-  int32_t estRegs;
-  int numWarps;
-};
-
 void distributeSurplusToTargets(ArrayRef<WarpGroupInfo *> targets,
                                 int &surplusWarpRegs) {
   // Use the original per-thread requests for both proportional shares and
@@ -283,6 +276,13 @@ struct AllocateWarpGroups
       maxnreg = maxnreg / 8 * 8;
     }
     maxnreg = std::min(maxnreg, kMaxRegisters);
+
+    struct WarpGroupPartition {
+      int startId;
+      Region *partition;
+      int32_t estRegs;
+      int numWarps;
+    };
 
     // Compute register allocation for each warp specialize op.
     mod.walk([&](WarpSpecializeOp op) {
