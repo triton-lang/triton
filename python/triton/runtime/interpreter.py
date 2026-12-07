@@ -1342,9 +1342,21 @@ def _patch_lang_core(lang, scope: _LangPatchScope):
             return builder.get_double_ty()
         raise ValueError(f'fail to convert {self} to ir type')
 
-    # can't just map lang.static_range to `range`, because `tl.static_range`
-    # can get `step` passed by keyword
-    def _new_range(arg1, arg2=None, step=None, **kwargs):
+    def _iter_range(self):
+        # The compiler normalizes negative constexpr steps before choosing the induction type.
+        step = tl.core._unwrap_if_constexpr(self.step)
+        if isinstance(step, int) and step < 0:
+            step = -step
+        start_ty, end_ty, step_ty = (interpreter_semantic.to_tensor(x).dtype for x in (self.start, self.end, step))
+        if not all(ty.is_int() for ty in (start_ty, end_ty, step_ty)):
+            raise TypeError("For loop bounds and step must all be ints")
+        promote = interpreter_semantic.integer_promote_impl
+        iv_type = promote(promote(start_ty, end_ty), step_ty)
+        for value in range(self.start, self.end, self.step):
+            yield interpreter_semantic.cast(interpreter_semantic.to_tensor(value), iv_type)
+
+    # tl.static_range accepts step by keyword.
+    def _new_static_range(arg1, arg2=None, step=None, **kwargs):
         if step is None:
             step = 1
         if arg2 is None:
@@ -1368,8 +1380,8 @@ def _patch_lang_core(lang, scope: _LangPatchScope):
         input.handle.set_attr(name, values)
         return input
 
-    scope.set_attr(lang, "range", _new_range)
-    scope.set_attr(lang, "static_range", _new_range)
+    scope.set_attr(lang.range, "__iter__", _iter_range)
+    scope.set_attr(lang, "static_range", _new_static_range)
     scope.set_attr(lang.condition, "__bool__", lambda self: bool(self.condition))
     scope.set_attr(lang, "static_assert", _new_static_assert)
     scope.set_attr(lang, "static_print", print)
@@ -1609,7 +1621,18 @@ class _InterpreterComparison:
         return result
 
 
+def _interpreter_loop_iterator(fn):
+    return tl.range if fn is range else fn
+
+
 class ASTTransformer(ast.NodeTransformer):
+
+    def visit_For(self, node):
+        node = self.generic_visit(node)
+        if isinstance(node.iter, ast.Call):
+            node.iter.func = ast.Call(func=ast.Name(id="_interpreter_loop_iterator", ctx=ast.Load()),
+                                      args=[node.iter.func], keywords=[])
+        return node
 
     def visit_Compare(self, node):
         node = self.generic_visit(node)
