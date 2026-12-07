@@ -727,6 +727,12 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
           const TargetInfoBase &targetInfo, std::optional<int> maybeMaxVecElems,
           LowerLdStCallback lowerInst);
 
+// Load a shared memory view into the operation's distributed tensor result.
+Value lowerLocalLoad(Operation *op, triton::gpu::MemDescType srcTy,
+                     const SharedMemoryObject &smemObj,
+                     const LLVMTypeConverter *typeConverter,
+                     RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+
 // Lower local_load/local_store via ld.shared/st.shared
 SmallVector<Value>
 lowerLocalLdSt(Location loc, MLIRContext *ctx,
