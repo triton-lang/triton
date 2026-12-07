@@ -809,7 +809,7 @@ module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.n
 module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
   tt.func @scaled_upcast_fp8_invalid_result_type(%src: tensor<16x64xf8E4M3FN, #blocked>, %scale: tensor<16x64xbf16, #blocked>) {
     // expected-error @+1 {{must be ranked tensor of 16-bit float or bfloat16 type values}}
-    %0 = amdg.scaled_upcast_fp8 %src scale %scale : tensor<16x64xf8E4M3FN, #blocked>, tensor<16x64xbf16, #blocked> -> tensor<16x64xf32, #blocked>
+    %0 = amdg.scaled_upcast_fp8 %src scale %scale {axis = 1 : i32} : tensor<16x64xf8E4M3FN, #blocked>, tensor<16x64xbf16, #blocked> -> tensor<16x64xf32, #blocked>
     tt.return
   }
 }
@@ -822,7 +822,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       %input: tensor<64x16xf8E5M2, #unpacked_scale>,
       %scale: tensor<64x16xbf16, #unpacked_scale>) {
     // expected-error@+1 {{requires groups of 4 register-consecutive values along one tensor axis}}
-    %0 = amdg.scaled_upcast_fp8 %input scale %scale : tensor<64x16xf8E5M2, #unpacked_scale>, tensor<64x16xbf16, #unpacked_scale> -> tensor<64x16xbf16, #unpacked_scale>
+    %0 = amdg.scaled_upcast_fp8 %input scale %scale {axis = 1 : i32} : tensor<64x16xf8E5M2, #unpacked_scale>, tensor<64x16xbf16, #unpacked_scale> -> tensor<64x16xbf16, #unpacked_scale>
     tt.return
   }
 }
@@ -835,7 +835,55 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
       %input: tensor<64x16xf8E5M2, #incomplete_scale_group>,
       %scale: tensor<64x16xbf16, #incomplete_scale_group>) {
     // expected-error@+1 {{requires a multiple of 4 unique values per thread}}
-    %0 = amdg.scaled_upcast_fp8 %input scale %scale : tensor<64x16xf8E5M2, #incomplete_scale_group>, tensor<64x16xbf16, #incomplete_scale_group> -> tensor<64x16xbf16, #incomplete_scale_group>
+    %0 = amdg.scaled_upcast_fp8 %input scale %scale {axis = 1 : i32} : tensor<64x16xf8E5M2, #incomplete_scale_group>, tensor<64x16xbf16, #incomplete_scale_group> -> tensor<64x16xbf16, #incomplete_scale_group>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @scaled_upcast_fp8_shape_mismatch(%src: tensor<16x64xf8E4M3FN, #blocked>, %scale: tensor<16x32xbf16, #blocked>) {
+    // expected-error @+1 {{input and output must have the same shape}}
+    %0 = amdg.scaled_upcast_fp8 %src scale %scale {axis = 1 : i32} : tensor<16x64xf8E4M3FN, #blocked>, tensor<16x32xbf16, #blocked> -> tensor<16x32xbf16, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [0, 1]}>
+module attributes {"ttg.target" = "hip:gfx950", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @scaled_upcast_fp8_encoding_mismatch(%src: tensor<64x64xf8E4M3FN, #blocked1>, %scale: tensor<64x64xbf16, #blocked>) {
+    // expected-error @+1 {{input and output must have the same encoding}}
+    %0 = amdg.scaled_upcast_fp8 %src scale %scale {axis = 1 : i32} : tensor<64x64xf8E4M3FN, #blocked1>, tensor<64x64xbf16, #blocked> -> tensor<64x64xbf16, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+#unpacked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#wrong_scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @scaled_upcast_fp8_compact_scale_wrong_encoding(%x: tensor<8x512xf8E4M3FN, #unpacked>, %s: tensor<8x16xi8, #wrong_scale>) {
+    // expected-error @+1 {{scale encoding is not compatible with the inferred scale layout}}
+    %0 = amdg.scaled_upcast_fp8 %x scale %s {axis = 1 : i32} : tensor<8x512xf8E4M3FN, #unpacked>, tensor<8x16xi8, #wrong_scale> -> tensor<8x512xbf16, #unpacked>
+    tt.return
+  }
+}
+
+// -----
+
+// The 8 register-consecutive values of a pk8 group span two scale blocks.
+#straddling = #ttg.linear<{register = [[0, 1], [0, 32], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [], block = []}>
+#scale = #ttg.linear<{register = [[0, 1]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @scaled_upcast_fp8_pk8_group_straddles_scale_block(%x: tensor<32x64xf8E5M2, #straddling>, %s: tensor<32x2xi8, #scale>) {
+    // expected-error @+1 {{the 8 elements of a scaled conversion group would not share a single scale}}
+    %0 = amdg.scaled_upcast_fp8 %x scale %s {axis = 1 : i32} : tensor<32x64xf8E5M2, #straddling>, tensor<32x2xi8, #scale> -> tensor<32x64xbf16, #straddling>
     tt.return
   }
 }
@@ -849,7 +897,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 #scale = #ttg.linear<{register = [[0, 1]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [], block = []}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @scaled_upcast_fp4_pk8_group_straddles_scale_block(%x: tensor<32x32xi8, #packed>, %s: tensor<32x2xi8, #scale>) {
-    // expected-error @+1 {{the 8 elements of a v_cvt_scale_pk8 group would not share a single scale}}
+    // expected-error @+1 {{the 8 elements of a scaled conversion group would not share a single scale}}
     %u = amdg.scaled_upcast_fp4 %x scale %s {axis = 1 : i32} : tensor<32x32xi8, #packed>, tensor<32x2xi8, #scale> -> tensor<32x64xbf16, #unpacked>
     tt.return
   }

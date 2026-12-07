@@ -108,3 +108,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// Compact fp8 scale: one E8M0 scale per 32 output elements along the given axis.
+#unpacked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: llvm.func @cvt_scalef32_bf16_fp8_compact
+  tt.func public @cvt_scalef32_bf16_fp8_compact(%output: tensor<8x512x!tt.ptr<bf16>, #unpacked>, %x: tensor<8x512xf8E4M3FN, #unpacked>, %scale: tensor<8x16xi8, #scale>) {
+    // A thread holds 64 K-consecutive values. v_cvt_scalef32_pk converts 4 at a
+    // time (two intrinsics each), so the first 8 groups take scale register 0
+    // and the last 8 take scale register 1.
+    // CHECK-DAG: %[[C23:.+]] = llvm.mlir.constant(23 : i32) : i32
+    // CHECK: %[[R0:.+]] = llvm.extractvalue %{{.+}}[0] : !llvm.struct<(i8, i8)>
+    // CHECK: %[[R1:.+]] = llvm.extractvalue %{{.+}}[1] : !llvm.struct<(i8, i8)>
+    // CHECK: %[[Z0:.+]] = llvm.zext %[[R0]] : i8 to i32
+    // CHECK: %[[H0:.+]] = llvm.shl %[[Z0]], %[[C23]] : i32
+    // CHECK: %[[S0:.+]] = llvm.bitcast %[[H0]] : i32 to f32
+    // CHECK-COUNT-16: rocdl.cvt.scalef32.pk.bf16.fp8 %{{.+}}, %[[S0]] : vector<2xbf16>
+    // CHECK: %[[Z1:.+]] = llvm.zext %[[R1]] : i8 to i32
+    // CHECK: %[[H1:.+]] = llvm.shl %[[Z1]], %[[C23]] : i32
+    // CHECK: %[[S1:.+]] = llvm.bitcast %[[H1]] : i32 to f32
+    // CHECK-COUNT-16: rocdl.cvt.scalef32.pk.bf16.fp8 %{{.+}}, %[[S1]] : vector<2xbf16>
+    // CHECK-NOT: rocdl.cvt.scalef32.pk.bf16.fp8
+    %up = amdg.scaled_upcast_fp8 %x scale %scale {axis = 1 : i32} : tensor<8x512xf8E4M3FN, #unpacked>, tensor<8x16xi8, #scale> -> tensor<8x512xbf16, #unpacked>
+    tt.store %output, %up : tensor<8x512x!tt.ptr<bf16>, #unpacked>
+    tt.return
+  }
+}

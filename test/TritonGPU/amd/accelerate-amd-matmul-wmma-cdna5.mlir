@@ -237,7 +237,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: tt.load %arg1 {amdg.decomposed_dot_scaled_source = true} : tensor<32x4x!tt.ptr<i8>, #blocked1>
     // CHECK: %[[SCALE_CVT:.*]] = ttg.convert_layout {{.*}} : tensor<32x4xi8, #blocked1> -> tensor<32x4xi8, #ttg.slice<{dim = 2, parent = #[[RESHAPE_LAYOUT:.+]]}>>
     // CHECK: %[[SCALE:.*]] = tt.reshape {{.*}} : tensor<32x4x32xi8, #[[RESHAPE_LAYOUT]]> -> tensor<32x128xi8, #[[UPCAST_LAYOUT:.+]]>
-    // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp8 {{.*}} scale %[[SCALE]] : tensor<32x128xf8E4M3FN, #[[UPCAST_LAYOUT]]>, tensor<32x128xi8, #[[UPCAST_LAYOUT]]> -> tensor<32x128xbf16, #[[UPCAST_LAYOUT]]>
+    // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp8 {{.*}} scale %[[SCALE]] {axis = 1 : i32} : tensor<32x128xf8E4M3FN, #[[UPCAST_LAYOUT]]>, tensor<32x128xi8, #[[UPCAST_LAYOUT]]> -> tensor<32x128xbf16, #[[UPCAST_LAYOUT]]>
     // CHECK: %[[SEL:.*]] = arith.select {{.*}}, {{.*}}, %[[UPCASTED]]
     // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[SEL]] : tensor<32x128xbf16, #[[UPCAST_LAYOUT]]> -> tensor<32x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>>
     // CHECK: %[[OPND0:.*]] = ttg.convert_layout %[[CVT1]] : tensor<32x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>> -> tensor<32x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>
@@ -268,7 +268,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       ) {
     // CHECK: %[[SCALE_CVT:.*]] = ttg.convert_layout {{.*}} : tensor<4x32xi8, #{{.*}}> -> tensor<4x32xi8, #ttg.slice<{dim = 1, parent = #[[RESHAPE_LAYOUT:.+]]}>>
     // CHECK: %[[SCALE:.*]] = tt.reshape {{.*}} : tensor<4x32x32xi8, #[[RESHAPE_LAYOUT]]> -> tensor<128x32xi8, #[[UPCAST_LAYOUT:.+]]>
-    // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp8 {{.*}} scale %[[SCALE]] : tensor<128x32xf8E5M2, #[[UPCAST_LAYOUT]]>, tensor<128x32xi8, #[[UPCAST_LAYOUT]]> -> tensor<128x32xf16, #[[UPCAST_LAYOUT]]>
+    // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp8 {{.*}} scale %[[SCALE]] {axis = 0 : i32} : tensor<128x32xf8E5M2, #[[UPCAST_LAYOUT]]>, tensor<128x32xi8, #[[UPCAST_LAYOUT]]> -> tensor<128x32xf16, #[[UPCAST_LAYOUT]]>
     // CHECK: %[[SEL:.*]] = arith.select {{.*}}, %cst, %[[UPCASTED]] : tensor<128x32xi1, #[[UPCAST_LAYOUT]]>, tensor<128x32xf16, #[[UPCAST_LAYOUT]]>
     // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[SEL]] : tensor<128x32xf16, #[[UPCAST_LAYOUT]]> -> tensor<128x32xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>>
     // CHECK: %[[OPND1:.*]] = ttg.convert_layout %[[CVT1]] : tensor<128x32xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>> -> tensor<128x32xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>

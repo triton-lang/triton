@@ -780,17 +780,21 @@ def ScaledUpcastFp4Op : TT_AMDGPU_Op<"scaled_upcast_fp4", [Pure, EfficientLayout
 
 def ScaledUpcastFp8Op : TT_AMDGPU_Op<"scaled_upcast_fp8", [
     Pure,
-    Elementwise,
-    SameOperandsAndResultShape,
-    SameOperandsAndResultEncoding,
     EfficientLayoutOpInterface,
     DeclareOpInterfaceMethods<CastFpOpInterface>]> {
   let summary = "Upcast Fp8 and then multiply scale";
 
   let description = [{
     Upcast fp8 (e4m3/e5m2) values and multiply with the given E8M0 scale
-    encoded as BF16. This maps to `v_cvt_scalef32_*` intrinsics
-    on the AMD CDNA4 architecture.
+    encoded as BF16 or as a raw i8 payload. This maps to `v_cvt_scalef32_*`
+    intrinsics on the AMD CDNA4 architecture.
+
+    The input and the result share their shape and encoding. The `axis`
+    attribute identifies the dimension along which scales are shared: the
+    scale is either expanded, holding one scale per output element, or compact,
+    with one scale covering several consecutive output elements along `axis`
+    (the inverse of :func:`scaled_downcast_fp8`, which only accepts the compact
+    form).
 
     The result encoding is always a layout constraint: the conversion consumes
     register-consecutive groups, so layout conversion will not rewrite this op.
@@ -798,11 +802,24 @@ def ScaledUpcastFp8Op : TT_AMDGPU_Op<"scaled_upcast_fp8", [
 
   let arguments = (ins
     RankedTensorOf<[AnyTypeOf<[F8E4M3FN, F8E5M2]>]>:$input,
-    RankedTensorOf<[AnyTypeOf<[BF16, I8, F8E8M0FNU]>]>:$scale);
+    RankedTensorOf<[AnyTypeOf<[BF16, I8, F8E8M0FNU]>]>:$scale,
+    I32Attr:$axis);
   let results = (outs RankedTensorOf<[AnyTypeOf<[F16, BF16]>]>:$output);
+
+  let builders = [
+      OpBuilder<(ins "Value":$input, "Value":$scale, "Type":$elemType,
+                     "int32_t":$axis), [{
+        auto inputTy = cast<RankedTensorType>(input.getType());
+        build($_builder, $_state, inputTy.clone(elemType), input, scale, axis);
+      }]>
+  ];
 
   let extraClassDeclaration = [{
     bool getEfficientLayout() { return true; }
+
+    static std::optional<mlir::triton::LinearLayout>
+    computeScaleLayout(const mlir::triton::LinearLayout &outputLayout,
+                       int64_t axis, int64_t elementsPerScale);
   }];
 
   let assemblyFormat = [{
