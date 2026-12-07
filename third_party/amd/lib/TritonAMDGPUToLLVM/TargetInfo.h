@@ -232,6 +232,12 @@ public:
   bool supportsCvtPkScalePk8Block16() const {
     return targetFeatures.supportsCvtPkScalePk8Block16();
   }
+  bool supportsCvtFp8Fnuz() const {
+    return targetFeatures.supportsCvtFp8Fnuz();
+  }
+  bool supportsCvtPkScalePk2() const {
+    return targetFeatures.supportsCvtPkScalePk2();
+  }
   bool supportsHwScaledUpcast() const {
     return targetFeatures.supportsHwScaledUpcast();
   }
