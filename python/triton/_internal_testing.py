@@ -609,5 +609,5 @@ def assert_no_collectives_in_ptx_loop(ptx, *, allow_shuffle=False):
     collectives = ("bar.sync", "barrier.sync", "barrier.cluster", "bar.warp.sync", "bar.red", "barrier.red",
                    "vote.sync")
     if not allow_shuffle:
-        collectives += ("shfl.sync",)
+        collectives += ("shfl.sync", )
     assert not count_ptx_loop_instructions(ptx, *collectives), "Collective instruction inside a polling loop"

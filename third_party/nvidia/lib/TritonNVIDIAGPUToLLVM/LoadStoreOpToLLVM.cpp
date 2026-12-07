@@ -372,9 +372,9 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
 
     // Scalar loads in a warp scope must agree even when their result controls
     // a branch. Elect one reader per participating warp, including in clusters.
-    auto scope = op->getParentOfType<ttg::ThreadScopeOp>();
     Value reader;
-    if (scope && scope.getWarp() && !isa<RankedTensorType>(op.getType()))
+    if (!isa<RankedTensorType>(op.getType()) &&
+        op->getParentOfType<ttg::WarpScopeOp>())
       reader = b.icmp_eq(getLaneId(rewriter, loc), b.i32_val(0));
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
       // TODO: optimization when ptr is GEP with constant offset
@@ -405,9 +405,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                         ? unpackedTy
                         : IntegerType::get(getContext(), width);
 
-      Value pred = mask ? maskElems[vecStart] : Value{};
-      if (reader)
-        pred = ttg::maybeAnd(rewriter, loc, pred, reader);
+      Value pred = ttg::maybeAnd(rewriter, loc,
+                                 mask ? maskElems[vecStart] : Value{}, reader);
 
       PTXBuilder ptxBuilder;
 
