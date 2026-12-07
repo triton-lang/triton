@@ -172,6 +172,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#tmem64 = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, ttg.tensor_memory_size = 0 : i32, "ttg.total-num-warps" = 1 : i32} {
   // CHECK-LABEL: @tcgen05_mma
   tt.func public @tcgen05_mma() {
@@ -180,8 +181,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NEXT: scf.for
     // CHECK: tti.experimental_local_load_tile
     // CHECK: tti.experimental_local_load_tile
-    // CHECK: tti.dot_i16
-    // CHECK-NOT: tti.dot_i16
+    // One low, two cross, and one high byte product per K iteration.
+    // CHECK-COUNT-4: tti.dot_i8
+    // CHECK-NOT: tti.dot_i8
+    // CHECK: scf.yield {{.*}} : tensor<64x64xi32, {{.*}}>, tensor<64x64xi32, {{.*}}>, tensor<64x64xi32,
+    // CHECK: arith.shli
+    // CHECK: arith.shli
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
     // CHECK: ttng.arrive_barrier
@@ -192,6 +197,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %d = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
     %bar = ttg.local_alloc {allocation.offset = 8192 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     ttng.tc_gen5_mma %a, %b, %d, %true, %true, %bar[%true] {is_async} : !ttg.memdesc<128x128xf16, #shared, #smem, mutable>, !ttg.memdesc<128x128xf16, #shared, #smem, mutable>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return
+  }
+  // With two K groups and no reuse across M tiles, avoid three live
+  // accumulators while encoding raw operands.
+  // CHECK-LABEL: @tcgen05_short_k
+  // CHECK: tti.dot_i16
+  // CHECK-NOT: tti.dot_i8
+  // CHECK: tt.return
+  tt.func public @tcgen05_short_k() {
+    %true = arith.constant true
+    %false = arith.constant false
+    %a = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    %b = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    %d = ttng.tmem_alloc : () -> !ttg.memdesc<64x64xf32, #tmem64, #ttng.tensor_memory, mutable>
+    ttng.tc_gen5_mma %a, %b, %d, %false, %true : !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf32, #tmem64, #ttng.tensor_memory, mutable>
     tt.return
   }
 }
