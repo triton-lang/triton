@@ -485,4 +485,13 @@ struct TritonAMDGPUWarpPipelinePass
   }
 };
 
+bool hasWarpPipelineBorders(ModuleOp module) {
+  return module
+      .walk([](Operation *op) {
+        return isPipelineBorder(op) ? WalkResult::interrupt()
+                                    : WalkResult::advance();
+      })
+      .wasInterrupted();
+}
+
 } // namespace mlir

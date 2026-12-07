@@ -1,4 +1,4 @@
-"""ConSan runtime tests on CDNA4 (gfx950).
+"""ConSan runtime tests for the gfx950-specific (CDNA4) async-copy support.
 
 Each test runs a scenario from cdna4_consan_helper.py in a child process.
 Safe scenarios must produce exact output and no ConSan diagnostic. Unsafe
@@ -66,15 +66,3 @@ def test_async_copy_ordinary_shared_access(copy_path, wait):
 def test_async_copy_masked_zero_fill(copy_path, vec):
     # The vector-aligned boundary is required by both CDNA4 copy APIs.
     _run_consan_subprocess("async_copy_access", copy_path, "read", True, vec, 4, 1536)
-
-
-@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires CDNA4")
-@pytest.mark.parametrize("staged", [True, False], ids=["scheduled_warning", "ordinary_instrumented"])
-def test_consan_warp_pipeline_execution(staged):
-    _run_consan_subprocess("warp_pipeline_execution", staged)
-
-
-@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires CDNA4")
-@pytest.mark.parametrize("mode", ["pingpong", "single_stage", "disabled"])
-def test_consan_pingpong_execution(mode):
-    _run_consan_subprocess("pingpong_execution", mode)

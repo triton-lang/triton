@@ -596,17 +596,21 @@ class HIPBackend(BaseBackend):
 
         use_async_copy = is_async_copy_enabled(options.base_arch)
         use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
-        # Whether the block pingpong pass is added below. The ConSan warning uses the same condition.
+        # Whether the block pingpong pass is added below. The ConSan warning
+        # uses the same condition.
         use_block_pingpong_pass = use_block_pingpong and options.num_stages > 1
-        if is_enabled(options, "consan") and is_consan_supported(options.base_arch):
+        # ConSan cannot model phase-shifted warp execution. Unless the user
+        # explicitly sets TRITON_HIP_USE_BLOCK_PINGPONG, disable pingpong under
+        # ConSan. An explicit setting is kept; make_llir then disables ConSan
+        # for the kernel if pingpong actually phase-shifts the warps.
+        if (is_enabled(options, "consan") and is_consan_supported(options.base_arch)
+                and knobs.amd.use_block_pingpong is None):
             if use_block_pingpong_pass:
-                warnings.warn(
-                    "ConSan disables automatic block pingpong scheduling because phase-shifted warp execution "
-                    "is not supported by ConSan; ConSan checks this kernel without pingpong, "
-                    "so the phase-shifted schedule is not checked.")
-            # Also keep the pipeliner from preparing a pingpong schedule. Apply
-            # this on gfx1250 too when pingpong is explicitly requested: ConSan's
-            # execution model cannot represent phase-shifted warps on either GPU.
+                warnings.warn("ConSan disables automatic block pingpong scheduling because ConSan does not support "
+                              "phase-shifted warp execution; ConSan checks this kernel without pingpong. "
+                              "Set TRITON_HIP_USE_BLOCK_PINGPONG=1 to keep pingpong when it does not phase-shift "
+                              "the warps.")
+            # Also keep the pipeliner from preparing a pingpong schedule.
             use_block_pingpong = False
             use_block_pingpong_pass = False
         amd.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
@@ -663,7 +667,14 @@ class HIPBackend(BaseBackend):
         passes.ttgpuir.add_combine_tensor_select_and_if(pm)
         if is_enabled(options, "fpsan") and is_fpsan_supported(options.base_arch):
             passes.common.add_symbol_dce(pm)
-        amd.passes.ttgpuir.add_warp_pipeline(pm)
+        if is_enabled(options, "consan") and is_consan_supported(options.base_arch):
+            # ConSan cannot model warp-pipeline schedules. Compile the stages
+            # in program order instead, so that ConSan still checks the kernel.
+            if amd.has_warp_pipeline_borders(mod):
+                warnings.warn("This kernel is compiled without warp pipelining because ConSan does not support "
+                              "warp-pipeline schedules; bugs specific to the phase-shifted schedule are not checked.")
+        else:
+            amd.passes.ttgpuir.add_warp_pipeline(pm)
         passes.ttgpuir.add_allocate_warp_groups(pm)
 
         if is_enabled(options, "fpsan") and is_fpsan_supported(options.base_arch):
@@ -677,13 +688,14 @@ class HIPBackend(BaseBackend):
     @staticmethod
     def make_llir(src, metadata, options):
         mod = src
-        # Check before warp-pipeline conversion removes the markers.
-        uses_warp_pipeline = amd.has_warp_pipeline(mod)
-        # ConSan cannot model warp-pipeline schedules. The warp pipeline is preserved.
-        if uses_warp_pipeline and is_enabled(options, "consan") and is_consan_supported(options.base_arch):
-            warnings.warn("ConSan capture preparation and instrumentation are disabled for this kernel because "
-                          "warp_pipeline_stage / warp pipeline scheduling is not supported by ConSan; "
-                          "the warp pipeline is preserved and this kernel has no ConSan race coverage.")
+        # ConSan cannot model phase-shifted warp execution, which an explicitly
+        # requested block pingpong schedule can produce. ConSan is disabled for
+        # such a kernel.
+        phase_shifted = amd.has_cond_barrier(mod)
+        if phase_shifted and is_enabled(options, "consan") and is_consan_supported(options.base_arch):
+            warnings.warn("ConSan is disabled for this kernel because block pingpong scheduling phase-shifted the "
+                          "warps, which ConSan cannot model. Set TRITON_HIP_USE_BLOCK_PINGPONG=0 to check this kernel "
+                          "with ConSan.")
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
@@ -694,13 +706,13 @@ class HIPBackend(BaseBackend):
         passes.convert.add_index_to_llvmir(pm)
 
         # Reserve LDS space for ConSan captures before allocation computes offsets.
-        if is_enabled(options, "consan") and is_consan_supported(options.base_arch) and not uses_warp_pipeline:
+        if is_enabled(options, "consan") and is_consan_supported(options.base_arch) and not phase_shifted:
             passes.ttgpuir.add_prepare_consan_captures(pm, "amd")
         amd.passes.ttgpuir.add_allocate_shared_memory(pm, options.arch)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
         amd.passes.ttgpuir.add_membar(pm, options.arch)
-        if is_enabled(options, "consan") and is_consan_supported(options.base_arch) and not uses_warp_pipeline:
+        if is_enabled(options, "consan") and is_consan_supported(options.base_arch) and not phase_shifted:
             passes.ttgpuir.add_concurrency_sanitizer(pm)
             passes.gluon.add_canonicalizer(pm)
             passes.common.add_cse(pm)
