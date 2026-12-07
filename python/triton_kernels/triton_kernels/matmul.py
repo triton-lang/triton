@@ -800,11 +800,9 @@ def matmul(a, b, bias,
         assert not out_matmul_has_mx
         postprocess_fn1 = ReducePostprocessFn(specs=reduce_fused_activation.specs, fn_args=reduce_fused_activation.fn_args)
         postprocess_fn2 = ReducePostprocessFn(specs=epilogue.specs, fn_args=epilogue.fn_arg_values_finalize)
-        c, y_mx_scale = reduce(
-            x = out_matmul.view(out_matmul.shape[0], -1, out_matmul.shape[-1]),
+        reduce_kwargs = dict(
             dim = 0,
             # output data/metadata
-            y = memory["output"].view(-1, memory["output"].shape[-1]),
             y_dtype = memory["output"].dtype,
             y_flex = precision_config.flex_ctx.out_data,
             y_flex_saturate_inf = precision_config.flexpoint_saturate_inf,
@@ -816,6 +814,23 @@ def matmul(a, b, bias,
             postprocess_fn1 = postprocess_fn1,
             postprocess_fn2 = postprocess_fn2,
         )
+        if precision_config.flex_ctx.out_data.is_per_batch and out_matmul.shape[1] > 1:
+            # Per-batch output scales: keep `(split_k, B, M, N)` intact and pass
+            # the batch dim to `reduce`, which turns it into `program_id(1)`. The
+            # scales then apply per batch in a single launch, and no program tile
+            # straddles two batches (which is what a flattened (split_k, B*M, N)
+            # reduction cannot express).
+            c, y_mx_scale = reduce(
+                x = out_matmul,
+                y = memory["output"][0],
+                **reduce_kwargs,
+            )
+        else:
+            c, y_mx_scale = reduce(
+                x = out_matmul.view(out_matmul.shape[0], -1, out_matmul.shape[-1]),
+                y = memory["output"].view(-1, memory["output"].shape[-1]),
+                **reduce_kwargs,
+            )
         logical_out_n = out_matmul.shape[-1] // reduce_fused_activation.specs.reduction_n
         out_final = c.view(*memory["output"].shape[1:])
         if y_mx_scale is not None:

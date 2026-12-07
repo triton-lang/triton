@@ -24,7 +24,7 @@ from triton_kernels.numerics_details.mxfp import upcast_from_mxfp, quantize_mxfp
 from triton_kernels.testing import assert_close, make_random_tensor
 # target-specific utilities
 from triton_kernels.target_info import cuda_capability_geq, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna5
-from triton_kernels.swiglu import swiglu, swiglu_fn
+from triton_kernels.swiglu import swiglu, swiglu_fn, swiglu_torch
 from triton_kernels.swiglu import PrecisionConfig as SwiGLUPrecisionConfig
 from triton_kernels.tensor_details import layout
 from triton_kernels.tensor import Tensor, convert_layout, make_ragged_tensor_metadata, wrap_torch_tensor
@@ -1453,3 +1453,61 @@ def test_k_ragged_tiled_values(tile_a, tile_b, out_dtype, accumulate, device):
     matmul(a, b, None, c=actual, c_acc_in=actual if accumulate else None,
            precision_config=precision, a_ragged_metadata=metadata, b_ragged_metadata=metadata)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("B", [2, 4])
+@pytest.mark.parametrize("split_k", [1, 2, 5, None])
+def test_matmul_per_batch_out_flex_scale(B, split_k, device, opt_flags_scope):
+    """Per-batch output flexpoint scales must stay per batch under split-K (#12370).
+
+    With `split_k > 1` the output scales are applied by the trailing `reduce`.
+    That reduction used to flatten `(batch, M)` and read `expected_scale[0]` for
+    every batch, so batches 1.. were scaled wrongly and `actual_scale[1:]` was
+    never written.  Forcing `split_k > 1` must keep working, too: the fix keeps
+    split-K enabled instead of turning it off for per-batch scales.
+    """
+    if is_hip() and split_k is not None and split_k > 1:
+        pytest.skip("splitK hasn't been fully tested on AMD GPU.")
+
+    m, n, k = 33, 96, 2048
+    torch.manual_seed(0)
+    a = torch.randint(-2, 3, (B, m, k), device=device).to(torch.bfloat16)
+    b = torch.randint(-1, 2, (B, k, n), device=device).to(torch.bfloat16)
+    ref = torch.bmm(a.float(), b.float())
+    # Distinct power-of-two scales keep every batch inside the finite range.
+    expected_scale = torch.tensor([16.0 * 2**i for i in range(B)], device=device)
+    actual_scale = torch.zeros(B, device=device)
+    config = PrecisionConfig(flex_ctx=FlexCtx(out_data=OutFlexData(torch.float8_e5m2, expected_scale, actual_scale)),
+                             out_dtype=torch.float8_e5m2)
+    if split_k is not None:
+        opt_flags.update_opt_flags_constraints({"split_k": split_k})
+    y = matmul(a, b, None, precision_config=config)
+
+    want = (ref / expected_scale[:, None, None]).to(torch.float8_e5m2).float()
+    torch.testing.assert_close(y.float(), want, rtol=0.25, atol=0)
+    # Each batch needs its own absmax statistic, not just batch 0.
+    torch.testing.assert_close(actual_scale, ref.abs().amax(dim=(1, 2)) / 57344.0, rtol=1e-6, atol=0)
+
+
+def test_matmul_per_batch_out_flex_scale_swiglu(device, opt_flags_scope):
+    """SwiGLU (reduction_n=2) in the split-K reduction keeps per-batch scales."""
+    if is_hip():
+        pytest.skip("splitK hasn't been fully tested on AMD GPU.")
+
+    B, m, n, k = 2, 33, 96, 2048
+    alpha, limit = 1.1, 1.4
+    torch.manual_seed(0)
+    a = torch.randint(-2, 3, (B, m, k), device=device).to(torch.bfloat16)
+    b = torch.randint(-1, 2, (B, k, n), device=device).to(torch.bfloat16)
+    ref = swiglu_torch(torch.bmm(a.float(), b.float()), alpha, SwiGLUPrecisionConfig(limit))
+    expected_scale = torch.tensor([16.0, 64.0], device=device)
+    actual_scale = torch.zeros(B, device=device)
+    config = PrecisionConfig(flex_ctx=FlexCtx(out_data=OutFlexData(torch.float8_e5m2, expected_scale, actual_scale)),
+                             out_dtype=torch.float8_e5m2)
+    fused_activation = FusedActivation(FnSpecs("swiglu", swiglu_fn, ("alpha", "limit"), reduction_n=2), (alpha, limit))
+    opt_flags.update_opt_flags_constraints({"split_k": 2})
+    y = matmul(a, b, None, precision_config=config, fused_activation=fused_activation)
+
+    want = (ref / expected_scale[:, None, None]).to(torch.float8_e5m2).float()
+    torch.testing.assert_close(y.float(), want, rtol=0.25, atol=0)
+    torch.testing.assert_close(actual_scale, ref.abs().amax(dim=(1, 2)) / 57344.0, rtol=1e-5, atol=0)
