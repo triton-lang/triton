@@ -103,8 +103,8 @@ def test_perf_report_creates_save_path(tmp_path):
 @pytest.mark.parametrize("providers", [["a"], ["a", "b"]])
 @pytest.mark.parametrize("x_names", [["size"], ["size", "stride"]])
 def test_perf_report_provider_diff(providers, x_names):
-    config = Benchmark(x_names=x_names, x_vals=[1024], line_arg="provider", line_vals=providers,
-                       line_names=providers, ylabel="value", plot_name="", args={})
+    config = Benchmark(x_names=x_names, x_vals=[1024], line_arg="provider", line_vals=providers, line_names=providers,
+                       ylabel="value", plot_name="", args={})
 
     @perf_report(config)
     def benchmark(provider, **kwargs):
