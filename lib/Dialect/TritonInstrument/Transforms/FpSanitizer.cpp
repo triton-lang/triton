@@ -198,6 +198,7 @@ struct MmaOperandSource {
   int64_t rowStride;
   int64_t stride;
   Type probabilityFormat{};
+  bool preEmbedded = false;
 
   bool isShared() const { return static_cast<bool>(sharedMemdesc); }
 };
@@ -1462,9 +1463,17 @@ Value loadScaleSlice(PatternRewriter &rewriter, Location loc, bool isLhs,
 Value getMmaOperandPayload(PatternRewriter &rw, Location loc, Value raw,
                            const MmaOperandSource &source, bool isLhs,
                            const DotScaleConfig &scale) {
+  if (source.preEmbedded && isFloatLike(raw.getType()))
+    raw = tt::BitcastOp::create(rw, loc, getIntTypeLike(raw.getType()), raw);
   if (source.probabilityFormat)
     return expandProbability(rw, loc, embedToInt(rw, loc, raw),
                              source.probabilityFormat);
+  if (scale.computeElem && source.preEmbedded) {
+    auto elem = IntegerType::get(rw.getContext(),
+                                 scale.computeElem.getIntOrFloatBitWidth());
+    return castFloatPayloadToType(rw, loc, raw,
+                                  getTypeWithElement(raw.getType(), elem));
+  }
   if (scale.computeElem)
     return castDotScaledOperandToComputePayload(
         rw, loc, raw, isLhs ? scale.aElemType : scale.bElemType,
@@ -1853,8 +1862,10 @@ Value emitByteLoop(PatternRewriter &rw, Location loc, const MmaOperandSource &a,
       a.tileType.getElementType().getIntOrFloatBitWidth() == 16 &&
       b.tileType.getElementType().getIntOrFloatBitWidth() == 16;
   // Mixing raw inputs while holding three accumulators increases register
-  // pressure. For just two K groups, use this path when the M loop reuses B.
-  bool shortDot = k == 2 * kI8MmaK && !reuseB;
+  // pressure. For just two K groups, use this path when the M loop reuses B
+  // or both inputs are already encoded.
+  bool shortDot =
+      k == 2 * kI8MmaK && !reuseB && !(a.preEmbedded && b.preEmbedded);
   bool accumulateDiagonals = i16Dot && k >= 64 && registers <= 32 && !shortDot;
   // Larger register tiles combine two K groups in a single dot instead.
   int64_t chunkK =
@@ -3093,12 +3104,138 @@ struct WarpGroupDotPattern : public OpRewritePattern<ttng::WarpGroupDotOp> {
   }
 };
 
+// An immutable single-use shared operand can carry payloads directly. Mix
+// each element once on the producer side, before tiles and warps replicate it.
+void embedSharedOperand(PatternRewriter &rewriter, MmaOperandSource &source) {
+  if (!source.isShared() || !source.sharedMemdesc.hasOneUse())
+    return;
+  auto alloc = source.sharedMemdesc.getDefiningOp<ttg::LocalAllocOp>();
+  if (!alloc || !alloc.getSrc() || !isFloatLike(alloc.getSrc().getType()))
+    return;
+  auto ty = alloc.getType();
+  if (ty.getMutableMemory())
+    return;
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(alloc);
+  Value payload = embedToInt(rewriter, alloc.getLoc(), alloc.getSrc());
+  auto elem = getElementTypeOrSelf(payload.getType());
+  auto payloadTy =
+      ttg::MemDescType::get(ty.getShape(), elem, ty.getEncoding(),
+                            ty.getMemorySpace(), false, ty.getAllocShape());
+  source.sharedMemdesc = ttg::LocalAllocOp::create(
+      rewriter, alloc.getLoc(), payloadTy, payload, alloc.getAlignmentAttr());
+  source.tileType = source.tileType.clone(elem);
+  source.preEmbedded = true;
+}
+
+// A wait on a reused barrier may complete an earlier transfer. Only overwrite
+// the tile for a fresh barrier with one arrival covering this entire copy.
+static bool waitsForWholeTile(ttng::AsyncTMACopyGlobalToLocalOp copy,
+                              ttng::WaitBarrierOp wait) {
+  Value barrier = copy.getBarrier();
+  auto alloc = barrier.getDefiningOp<ttg::LocalAllocOp>();
+  auto expect = dyn_cast_or_null<ttng::BarrierExpectOp>(copy->getPrevNode());
+  if (!alloc || alloc.getSrc() || alloc->getBlock() != copy->getBlock() ||
+      !expect || expect.getAlloc() != barrier || expect.getPerWarp() ||
+      expect.getFromCTA() || !matchPattern(expect.getPred(), m_One()) ||
+      wait.getAlloc() != barrier || wait.getPred() ||
+      !matchPattern(wait.getPhase(), m_Zero()))
+    return false;
+  auto init = dyn_cast_or_null<ttng::InitBarrierOp>(expect->getPrevNode());
+  auto ty = copy.getResult().getType();
+  if (!init || init.getAlloc() != barrier || init.getCount() != 1 ||
+      expect.getSize() * 8LL !=
+          product(ty.getShape()) * ty.getElementTypeBitWidth())
+    return false;
+  return llvm::all_of(barrier.getUsers(), [&](Operation *user) {
+    return user == init || user == expect || user == copy || user == wait ||
+           isa<ttng::InvalBarrierOp, ttg::LocalDeallocOp>(user);
+  });
+}
+
+static bool isPlainFloatingMma(ttng::TCGen5MMAOp mma) {
+  return mma && getFpSanMmaKind(mma) == FpSanMmaKind::Floating &&
+         !mma->hasAttr("tti.fpsan_probability_a") &&
+         !mma->hasAttr("tti.fpsan_probability_b") &&
+         !mma->getParentOfType<ttg::WarpSpecializeOp>();
+}
+
+// A descriptor load followed immediately by its wait has a point at which
+// the entire tile is ready. If only emulated MMAs can observe the data, mix
+// each element there, once, in the original buffer (including a loop-invariant
+// Q tile). Transposing the descriptor commutes with this pointwise transform.
+static void embedTmaOperand(PatternRewriter &rw,
+                            ttng::AsyncTMACopyGlobalToLocalOp copy,
+                            DenseSet<Value> &embedded) {
+  auto alloc = copy.getResult().getDefiningOp<ttg::LocalAllocOp>();
+  auto wait = dyn_cast_or_null<ttng::WaitBarrierOp>(copy->getNextNode());
+  if (!alloc || alloc.getSrc() || alloc->getBlock() != copy->getBlock() ||
+      !wait || !waitsForWholeTile(copy, wait) ||
+      !matchPattern(copy.getPred(), m_One()) || copy.getMulticast() ||
+      ttg::lookupNumCTAs(copy) != 1 ||
+      copy->getParentOfType<ttg::WarpSpecializeOp>())
+    return;
+  auto ty = alloc.getType();
+  auto elem = dyn_cast<FloatType>(ty.getElementType());
+  auto enc = dyn_cast<ttg::NVMMASharedEncodingAttr>(ty.getEncoding());
+  if (ty.getRank() != 2 || !elem || elem.getWidth() != 16 || !enc)
+    return;
+
+  // Reject any other writer, escaping descriptor or user that can read
+  // ordinary floats. In particular a second TMA cannot refill this buffer.
+  SmallVector<Value> pending{alloc.getResult()};
+  SmallVector<Value> readers;
+  while (!pending.empty()) {
+    Value v = pending.pop_back_val();
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (user == copy.getOperation() || isa<ttg::LocalDeallocOp>(user))
+        continue;
+      if (auto trans = dyn_cast<ttg::MemDescTransOp>(user)) {
+        pending.push_back(trans.getResult());
+        continue;
+      }
+      auto mma = dyn_cast<ttng::TCGen5MMAOp>(user);
+      if (!isPlainFloatingMma(mma) || (mma.getA() != v && mma.getB() != v))
+        return;
+      auto *top = wait->getBlock()->findAncestorOpInBlock(*mma);
+      if (!top || !wait->isBeforeInBlock(top))
+        return;
+      readers.push_back(v);
+    }
+  }
+  if (readers.empty())
+    return;
+
+  OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPointAfter(wait);
+  auto loc = copy.getLoc();
+  auto shape = ty.getShape();
+  unsigned fast = enc.getTransposed() ? 0 : 1;
+  SmallVector<unsigned> order{fast, 1 - fast}, vec{1, 1};
+  vec[fast] = std::min<int64_t>(128 / elem.getWidth(), shape[fast]);
+  auto layout = ttg::BlockedEncodingAttr::get(
+      rw.getContext(), shape, vec, order,
+      ttg::lookupNumWarps(wait->getParentRegion()),
+      ttg::lookupThreadsPerWarp(rw), ttg::getCGALayout(enc));
+  auto regTy = RankedTensorType::get(shape, elem, layout);
+  Value raw = ttg::LocalLoadOp::create(rw, loc, regTy, alloc.getResult());
+  Value bits = tt::BitcastOp::create(rw, loc, regTy, embedToInt(rw, loc, raw));
+  ttg::LocalStoreOp::create(rw, loc, bits, alloc.getResult());
+  embedded.insert(readers.begin(), readers.end());
+}
+
 struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
   TCGen5MMAPattern(MLIRContext *ctx, TmemScratchManager *scratch)
       : OpRewritePattern(ctx), scratch(scratch) {}
 
   LogicalResult matchAndRewrite(ttng::TCGen5MMAOp op,
                                 PatternRewriter &rewriter) const override {
+    return rewrite(op, rewriter, false, false);
+  }
+
+  LogicalResult rewrite(ttng::TCGen5MMAOp op, PatternRewriter &rewriter,
+                        bool embeddedA, bool embeddedB) const {
     auto aMemTy = cast<ttg::MemDescType>(op.getA().getType());
     auto bMemTy = cast<ttg::MemDescType>(op.getB().getType());
     auto dMemTy = cast<ttg::MemDescType>(op.getD().getType());
@@ -3174,6 +3311,11 @@ struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
             dMemTy.getElementType(), *aSource, *bSource)))
       return failure();
 
+    embedSharedOperand(rewriter, *aSource);
+    embedSharedOperand(rewriter, *bSource);
+
+    aSource->preEmbedded |= embeddedA;
+    bSource->preEmbedded |= embeddedB;
     // TMEM and D scratch are written cooperatively. In two-CTA mode, the
     // cluster barrier also makes both CTAs' shared operands visible before the
     // first direct load.
@@ -3357,6 +3499,11 @@ struct TCGen5MMAScaledPattern
     scale.bKPackFactor = bKPackFactor;
     scale.aScaleFactor = *aScaleFactor;
     scale.bScaleFactor = *bScaleFactor;
+
+    if (getDotScaledStorageFloatType(rewriter, scale.aElemType))
+      embedSharedOperand(rewriter, *aSource);
+    if (getDotScaledStorageFloatType(rewriter, scale.bElemType))
+      embedSharedOperand(rewriter, *bSource);
 
     // TMEM scales and D scratch are written cooperatively. In two-CTA mode,
     // rendezvous before either CTA directly reads the shared operands.
@@ -3666,9 +3813,29 @@ public:
     getOperation()->setAttr(kHomomorphicCastsAttr,
                             BoolAttr::get(&getContext(), homomorphicCasts));
 
+    PatternRewriter rw(&getContext());
+    DenseSet<Value> embedded;
+    getOperation().walk([&](ttng::AsyncTMACopyGlobalToLocalOp copy) {
+      embedTmaOperand(rw, copy, embedded);
+    });
+
     // MMA emulation can redistribute accumulator elements across all CTAs.
     bool sharedClusterState = ttg::lookupNumCTAs(getOperation()) > 1;
     TmemScratchManager scratch(sharedClusterState);
+    // Consume the private buffers before greedy folding can replace their
+    // descriptors. Only the exact MMA operands checked above carry payloads.
+    if (!embedded.empty()) {
+      TCGen5MMAPattern lower(&getContext(), &scratch);
+      getOperation().walk([&](ttng::TCGen5MMAOp mma) {
+        bool a = embedded.contains(mma.getA());
+        bool b = embedded.contains(mma.getB());
+        if (a || b) {
+          rw.setInsertionPoint(mma);
+          if (failed(lower.rewrite(mma, rw, a, b)))
+            signalPassFailure();
+        }
+      });
+    }
     RewritePatternSet patterns(&getContext());
     patterns.add<
         BinaryFloatToIntPattern<arith::AddFOp, arith::AddIOp>,
@@ -3700,8 +3867,8 @@ public:
     patterns.add<ExternElementwisePattern, ElementwiseInlineAsmPattern>(
         &getContext());
     patterns.add<TMEMLoadPattern, TMEMStorePattern, TMEMCopyPattern,
-                 TCGen5MMAPattern, TCGen5MMAScaledPattern>(&getContext(),
-                                                           &scratch);
+                 TCGen5MMAScaledPattern>(&getContext(), &scratch);
+    patterns.add<TCGen5MMAPattern>(&getContext(), &scratch);
     patterns.add<WarpGroupDotPattern>(&getContext());
     patterns.add<TCGen5CommitPattern>(&getContext(), sharedClusterState);
 
