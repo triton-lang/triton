@@ -2661,6 +2661,45 @@ def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, subview
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("block_k", [16, 64])
+@pytest.mark.parametrize("steps", [0, 1, 3])
+def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(A, B, C, OUT, STEPS, BK: tl.constexpr):
+        i = tl.arange(0, 128)
+        j = tl.arange(0, 128)
+        k = tl.arange(0, BK)
+        idx = i[:, None] * 128 + j[None, :]
+        acc = tl.load(C + idx)
+        for t in range(STEPS):
+            a = tl.load(A + i[:, None] * (3 * BK) + t * BK + k[None, :])
+            b = tl.load(B + j[None, :] * (3 * BK) + t * BK + k[:, None])
+            acc = tl.dot(a, b, acc)
+        tl.store(OUT + idx, acc)
+
+    rs = np.random.RandomState(27)
+    a = _random_float_bits(rs, (128, 3 * block_k), "bf16")
+    b = _random_float_bits(rs, (128, 3 * block_k), "bf16")
+    c = _random_float_bits(rs, (128, 128), "f32")
+    _, aw = _as_float_bits_tensor(a, "bf16")
+    _, bw = _as_float_bits_tensor(b, "bf16")
+    _, cw = _as_float_bits_tensor(c, "f32")
+    out, outw = _as_float_bits_tensor(np.empty_like(c), "f32")
+    compiled = kernel[(1, )](aw, bw, cw, outw, steps, block_k, num_warps=4, num_stages=1)
+    end = steps * block_k
+    expected = _mm_payload_bits(a[:, :end], b[:, :end].T, c, "bf16", "bf16", "f32")
+    _assert_payload_equal(out, expected)
+    if steps == 3:
+        # The dynamic loop carries its accumulator without emulated TMEM.
+        assert compiled.metadata.profile_scratch_size == 0
+    if block_k == 16:
+        assert "mma.sync.aligned.m16n8k16.row.col.s32" in compiled.asm["ptx"]
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("partition_warps", [4, 2, 1])
 def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_knobs):
     _require_cuda_backend(device)
