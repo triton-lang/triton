@@ -422,12 +422,70 @@ LogicalResult verifyTDMBlockFitsSharedMemory(Operation *op,
       gpu::dropPipeliningDim(smemTy.getAllocShape(), enc));
 }
 
+// A subview that is exactly one logical piece of a partitioned buffer
+// (numGroups 1; one piece along partitionDim, full extent elsewhere) behaves as
+// a single-base buffer: the subview lowering rotates the bases so bases[0] is
+// the selected piece, and the TDM load lowering maps the piece's coordinates to
+// partition 0, i.e. bases[0]. Return the view's type with the inner partition
+// layout so it is verified like a plain buffer; return a null type otherwise.
+static gpu::MemDescType getSinglePieceView(gpu::MemDescType smemTy) {
+  auto part =
+      dyn_cast<gpu::PartitionedSharedEncodingAttr>(smemTy.getEncoding());
+  if (!part || part.getNumGroups() != 1)
+    return {};
+  auto shape = smemTy.getShape();
+  auto alloc = smemTy.getAllocShape();
+  if (shape.size() != alloc.size()) // leading pipelining dim: not handled
+    return {};
+  unsigned dim = part.getPartitionDim();
+  // Pieces repeat within each CTA (the subview lowering selects them from the
+  // per-CTA shape). With partitionDim split across CTAs, a view sized like one
+  // piece of the whole allocation is not one piece of any CTA: not handled.
+  if (gpu::getShapePerCTA(part, alloc)[dim] != alloc[dim])
+    return {};
+  for (unsigned i = 0; i < shape.size(); ++i) {
+    int64_t want =
+        i == dim ? alloc[i] / (int64_t)part.getNumLogicalPieces() : alloc[i];
+    if (shape[i] != want)
+      return {};
+  }
+  return gpu::MemDescType::get(
+      shape, smemTy.getElementType(), part.getPartitionLayout(),
+      smemTy.getMemorySpace(), smemTy.getMutableMemory());
+}
+
 // Verify the TDM layout constraints common to all TDM ops
 LogicalResult verifyTDMCommonLayout(Operation *op,
                                     triton::TensorDescType descTy,
                                     gpu::MemDescType smemTy) {
   if (failed(verifyTDMDescriptor(op, descTy)))
     return failure();
+
+  // Only the load lowerings handle one piece of a partitioned buffer.
+  if (isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
+    if (auto single = getSinglePieceView(smemTy)) {
+      // The load lowering applies the layout only at each warp's start and
+      // writes the rest of the warp's tile row-major, so it cannot place
+      // elements that the layout orders otherwise: a padded layout must be
+      // canonical row-major, any other layout must have row-major order over
+      // its non-unit dimensions.
+      auto enc = single.getEncoding();
+      bool rowMajor;
+      if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
+        rowMajor = isCanonicalRowMajor(padded);
+      } else {
+        auto shape = single.getShape();
+        auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
+        llvm::erase_if(order, [&](unsigned dim) { return shape[dim] == 1; });
+        rowMajor = llvm::is_sorted(order, std::greater<unsigned>{});
+      }
+      if (!rowMajor)
+        return op->emitOpError(
+            "TDM load into one piece of a partitioned buffer requires a "
+            "row-major layout");
+      smemTy = single;
+    }
+  }
 
   if (auto partitioned =
           dyn_cast<gpu::PartitionedSharedEncodingAttr>(smemTy.getEncoding())) {
@@ -1838,6 +1896,8 @@ LogicalResult verifyTDMSharedMemoryEncoding(Operation *op,
 LogicalResult verifyPartitionedHintFitsSingleInstruction(
     Operation *op, gpu::MemDescType smemTy, uint32_t hint,
     std::optional<size_t> memberIdx = std::nullopt) {
+  if (getSinglePieceView(smemTy))
+    return success();
   auto partitionedEnc =
       llvm::dyn_cast<gpu::PartitionedSharedEncodingAttr>(smemTy.getEncoding());
   if (!partitionedEnc)
