@@ -11,7 +11,6 @@
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_TRITONNVIDIAGPUMEMBAR
@@ -103,34 +102,23 @@ bool NVIDIA::canSkipBarSync(const membar::SMemAccess &source,
     return hasOnlySourceAliases(source, sink, allocation);
 
   if (source.isMBarrier && sink.isMBarrier) {
-    auto signalsCompletion = [&](Operation *op) {
-      if (auto arrive = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op))
-        return arrive.getNoIncrement();
-      return completesTransactions(op) ||
-             isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp,
-                 ttng::TCGen5CommitOp, ttng::MMAv5OpInterface>(op);
-    };
-    // Contributions commute on a live counter. Check payloads separately.
-    if (signalsCompletion(before) && signalsCompletion(after))
-      return true;
-
     // A wait can observe a live counter concurrently with signals or waits.
     if (isa<ttng::WaitBarrierOp>(after))
       return true;
 
-    auto wait = dyn_cast<ttng::WaitBarrierOp>(before);
-    // Thread ordering covers direct contributions to the same counter. A
-    // scalar issuer needs a CTA rendezvous. With per-warp issuers, each warp
-    // finishes its wait before contributing to the next phase. Broadcast
-    // waits and nonidentity fromCTA routing omit participating CTAs.
-    if (!wait || ttng::hasCGABroadcast(wait.getAlloc().getType()))
-      return false;
-    auto contributesDirectly = [&](auto signal) {
-      return signal && !signal.getFromCTA() &&
-             signal.getAlloc() == wait.getAlloc();
+    // Thread ordering covers every contributing warp. Ordering a wait with an
+    // arrive with `from_cta` requires explicit cross-CTA synchronization.
+    if (isa<ttng::WaitBarrierOp>(before))
+      return isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp>(after);
+
+    // The remaining contributions commute on a live counter. Check payload
+    // hazards separately. An incrementing cp.async arrival must register
+    // before the last contribution can complete the phase.
+    auto doesNotIncrement = [](Operation *op) {
+      auto arrive = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op);
+      return !arrive || arrive.getNoIncrement();
     };
-    return contributesDirectly(dyn_cast<ttng::BarrierExpectOp>(after)) ||
-           contributesDirectly(dyn_cast<ttng::ArriveBarrierOp>(after));
+    return doesNotIncrement(before) && doesNotIncrement(after);
   }
 
   // Identical commutative atomics can be reordered when their results

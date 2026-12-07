@@ -397,13 +397,9 @@ Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x);
 Value emitRedundantThreadPredicate(
     const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, Location loc,
-    const TargetInfoBase &targetInfo);
+    const TargetInfoBase &targetInfo, bool omitUniformHint = true);
 
-Value emitThreadPredicate(ThreadDomainAttr domain,
-                          ConversionPatternRewriter &rewriter, Location loc,
-                          const TargetInfoBase &targetInfo);
-
-// Inside an owner's branch, only redundant CTAs need a predicate.
+// Inside a warp scope, only redundant lanes and CTAs need a predicate.
 // An empty value means all participating threads can execute the operation.
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
@@ -603,7 +599,8 @@ Value getThreadId(OpBuilder &rewriter, Location loc);
 Value getLaneId(OpBuilder &rewriter, Location loc);
 
 // Get the lane ID and warp ID.
-std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc);
+std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc,
+                                         bool omitUniformHint = true);
 
 // -----------------------------------------------------------------------
 // Shared memory utilities
@@ -795,10 +792,11 @@ void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
                                   MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo);
 
-void shuffleFromCanonicalLane(Location loc, MutableArrayRef<Value> values,
-                              uint32_t laneMask,
-                              ConversionPatternRewriter &rewriter,
-                              const TargetInfoBase &targetInfo);
+/// Extend an acquire atomic's ordering to every warp after the barrier that
+/// follows it or hands out its result. No-op for non-atomic or non-acquire ops.
+void acquireAfterAtomicBarrier(Operation *op, MemSemantic memOrdering,
+                               RewriterBase &rewriter,
+                               const TargetInfoBase &targetInfo);
 
 Value broadcastScalarResult(Operation *op, Value resultVal,
                             ConversionPatternRewriter &rewriter,

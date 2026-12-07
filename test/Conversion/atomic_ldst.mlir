@@ -185,7 +185,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-COMMON: %[[LOADED:.*]] = llvm.inline_asm has_side_effects {{.*}}@$2 ld.relaxed.sys.global.b32 $0, [ $1 + 0 ];{{.*}}"=r,l,b" %{{.*}}, %[[ELECTED:.*]] : (!llvm.ptr<1>, i1) -> i32
   // CHECK-COMMON: %[[MATCHED:.*]] = llvm.icmp "eq" %[[LOADED]], %{{.*}} : i32
   // CHECK-COMMON: %[[COMPLETE:.*]] = llvm.select %[[ELECTED]], %[[MATCHED]], %{{.*}} : i1, i1
-  // CHECK-COMMON: llvm.cond_br %[[COMPLETE]], ^[[SUCCESS:bb[0-9]+]], ^[[TIMEOUT:bb[0-9]+]]
+  // CHECK-COMMON: %[[MATCH_WORD:.*]] = llvm.zext %[[COMPLETE]] : i1 to i32
+  // CHECK-COMMON: %[[MATCH_SHUFFLE:.*]] = nvvm.shfl.sync idx %{{.*}}, %[[MATCH_WORD]],
+  // CHECK-COMMON: %[[WARP_MATCHED:.*]] = llvm.trunc %[[MATCH_SHUFFLE]]
+  // CHECK-COMMON: llvm.cond_br %[[WARP_MATCHED]], ^[[SUCCESS:bb[0-9]+]], ^[[TIMEOUT:bb[0-9]+]]
   // CHECK-COMMON: ^[[SUCCESS]]:
   // CHECK-COMMON: llvm.fence acquire
   // CHECK-COMMON: llvm.br ^[[DONE:bb[0-9]+]](%[[ELECTED]] : i1)
@@ -193,7 +196,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-COMMON: %[[NOW:.*]] = nvvm.read.ptx.sreg.globaltimer : i64
   // CHECK-COMMON: %[[ELAPSED:.*]] = llvm.sub %[[NOW]], %[[START]] : i64
   // CHECK-COMMON: %[[TIMED_OUT:.*]] = llvm.icmp "uge" %[[ELAPSED]], %{{.*}} : i64
-  // CHECK-COMMON: llvm.cond_br %[[TIMED_OUT]], ^[[DONE]](%{{.*}} : i1), ^[[LOOP]]
+  // CHECK-COMMON: %[[TIMEOUT_WORD:.*]] = llvm.zext %[[TIMED_OUT]] : i1 to i32
+  // CHECK-COMMON: %[[TIMEOUT_SHUFFLE:.*]] = nvvm.shfl.sync idx %{{.*}}, %[[TIMEOUT_WORD]],
+  // CHECK-COMMON: %[[WARP_TIMED_OUT:.*]] = llvm.trunc %[[TIMEOUT_SHUFFLE]]
+  // CHECK-COMMON: llvm.cond_br %[[WARP_TIMED_OUT]], ^[[DONE]](%{{.*}} : i1), ^[[LOOP]]
   // CHECK-COMMON: ^[[DONE]](%[[RESULT:.*]]: i1):
   // CHECK-COMMON: llvm.insertelement %[[RESULT]],
   // CHECK-COMMON: llvm.inline_asm has_side_effects
@@ -475,9 +481,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // THREAD-REGIONS-LABEL: @thread_regions_scalar_chain(
-  // THREAD-REGIONS: %[[LEADER:.*]] = ttg.thread_predicate <31, 3>
+  // THREAD-REGIONS: %[[LEADER:.*]] = ttg.thread_predicate <3>
   // THREAD-REGIONS-NEXT: scf.if %[[LEADER]]
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS: tt.atomic_load relaxed, gpu,
   // THREAD-REGIONS: arith.subi
   // THREAD-REGIONS: arith.shli
@@ -494,15 +500,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   }
 
   // THREAD-REGIONS-LABEL: @thread_regions_warp_tail(
-  // THREAD-REGIONS: %[[W_LEADER:.*]] = ttg.thread_predicate <31, 3>
-  // THREAD-REGIONS-NEXT: %[[W_RESULT:.*]] = scf.if %[[W_LEADER]] -> (i32)
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: %[[WARP:.*]] = ttg.thread_predicate <3>
+  // THREAD-REGIONS-NEXT: %[[SUM:.*]] = scf.if %[[WARP]]
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS: tt.atomic_load relaxed, gpu,
   // THREAD-REGIONS: arith.addi
-  // THREAD-REGIONS: %[[W_WARP:.*]] = ttg.thread_predicate <0, 3>
-  // THREAD-REGIONS-NEXT: scf.if %[[W_WARP]]
-  // THREAD-REGIONS-NEXT: %[[W_BROADCAST:.*]] = ttg.thread_handoff %[[W_RESULT]] <31, 3> -> <0, 3> : i32
-  // THREAD-REGIONS: tt.splat %[[W_BROADCAST]]
+  // THREAD-REGIONS-NOT: ttg.thread_handoff
+  // THREAD-REGIONS: tt.splat %[[SUM]]
   // THREAD-REGIONS: tt.store
   // THREAD-REGIONS: tt.return
   tt.func @thread_regions_warp_tail(%ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>) {
@@ -518,14 +522,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   }
 
   // THREAD-REGIONS-LABEL: @thread_regions_cta_tail(
-  // THREAD-REGIONS: %[[C_LEADER:.*]] = ttg.thread_predicate <31, 3>
+  // THREAD-REGIONS: %[[C_LEADER:.*]] = ttg.thread_predicate <3>
   // THREAD-REGIONS-NEXT: %[[C_RESULT:.*]] = scf.if %[[C_LEADER]] -> (i32)
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS: tt.atomic_load relaxed, gpu,
   // THREAD-REGIONS: } else {
   // THREAD-REGIONS: scf.yield
   // THREAD-REGIONS-NEXT: }
-  // THREAD-REGIONS-NEXT: %[[C_BROADCAST:.*]] = ttg.thread_handoff %[[C_RESULT]] <31, 3> -> <0, 0> : i32
+  // THREAD-REGIONS-NEXT: %[[C_BROADCAST:.*]] = ttg.thread_handoff %[[C_RESULT]] <3> : i32
   // THREAD-REGIONS: tt.splat %[[C_BROADCAST]]
   // THREAD-REGIONS: tt.store
   // THREAD-REGIONS: tt.return
@@ -539,7 +543,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // THREAD-MEMBAR-NEXT: %[[ZERO:.*]] = arith.constant 0 : i32
   // THREAD-MEMBAR-NEXT: cf.br ^[[JOIN]](%[[ZERO]] : i32)
   // THREAD-MEMBAR: ^[[JOIN]](%[[RESULT:.*]]: i32):
-  // THREAD-MEMBAR: {{.*}}ttg.thread_handoff %[[RESULT]] <31, 3> -> <0, 0>
+  // THREAD-MEMBAR: {{.*}}ttg.thread_handoff %[[RESULT]] <3>
   tt.func @thread_regions_cta_tail(%ptr: !tt.ptr<i32>, %out: tensor<128x!tt.ptr<i32>, #blocked>) {
     ttg.async_wait {num = 0 : i32}
     %value = tt.atomic_load relaxed, gpu, %ptr : (!tt.ptr<i32>) -> i32
@@ -549,11 +553,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   }
 
   // THREAD-REGIONS-LABEL: @thread_regions_acquire_without_value(
-  // THREAD-REGIONS: %[[A_LEADER:.*]] = ttg.thread_predicate <31, 3>
+  // THREAD-REGIONS: %[[A_LEADER:.*]] = ttg.thread_predicate <3>
   // THREAD-REGIONS-NEXT: scf.if %[[A_LEADER]]
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS: tt.atomic_load acquire, gpu,
-  // THREAD-REGIONS-NEXT: ttg.thread_yield
+  // THREAD-REGIONS-NEXT: ttg.warp_scope_yield
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS-NEXT: tt.return
@@ -579,7 +583,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
   // A conditional load inside a tensor loop must not add cross-warp handoffs.
   // THREAD-REGIONS-LABEL: @thread_regions_plain_if_cta_loop(
-  // THREAD-REGIONS-NOT: ttg.thread_
+  // THREAD-REGIONS-NOT: ttg.{{thread_|warp_scope}}
   // THREAD-REGIONS: tt.return
   tt.func @thread_regions_plain_if_cta_loop(%ptr: !tt.ptr<i32>, %out: tensor<128x!tt.ptr<i32>, #blocked>, %condition: i1, %iterations: i32) {
     %zero = arith.constant 0 : i32
@@ -602,23 +606,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 
-  // A one-warp consumer can still use the cheaper warp-local handoff.
+  // The consumer can use the scalar directly under the same warp predicate.
   // THREAD-REGIONS-LABEL: @thread_regions_plain_if_warp_tail(
-  // THREAD-REGIONS: ttg.thread_predicate <31, 3>
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: ttg.thread_predicate <3>
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS: scf.if
   // THREAD-REGIONS: tt.load
-  // THREAD-REGIONS: ttg.thread_predicate <0, 3>
-  // THREAD-REGIONS: ttg.thread_handoff {{.*}} <31, 3> -> <0, 3> : i32
+  // THREAD-REGIONS-NOT: ttg.thread_handoff
+  // THREAD-REGIONS: tt.splat
+  // THREAD-REGIONS: tt.store
   // THREAD-REGIONS: tt.return
-  // The shared-copy completion can overlap the guarded global load.
+  // The scalar load can overlap other warps' waits until the tensor store.
   // THREAD-MEMBAR-LABEL: @thread_regions_plain_if_warp_tail(
   // THREAD-MEMBAR: ttg.async_wait
   // THREAD-MEMBAR-NOT: ttg.barrier
   // THREAD-MEMBAR: tt.load
-  // THREAD-MEMBAR: %[[WARP:.*]] = ttg.thread_predicate <0, 3>
+  // THREAD-MEMBAR: %[[WARP:.*]] = ttg.thread_predicate <3>
   // THREAD-MEMBAR-NEXT: ttg.barrier local
   // THREAD-MEMBAR-NEXT: cf.cond_br %[[WARP]]
+  // THREAD-MEMBAR: tt.store
   tt.func @thread_regions_plain_if_warp_tail(%ptr: !tt.ptr<i32>, %out: tensor<32x!tt.ptr<i32>, #blocked>, %condition: i1) {
     %zero = arith.constant 0 : i32
     ttg.async_wait {num = 0 : i32}
@@ -635,7 +641,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
   // THREAD-MEMBAR-LABEL: @thread_regions_async_atomic_store(
   // THREAD-MEMBAR: ttg.async_wait
-  // THREAD-MEMBAR-NEXT: %[[ATOMIC_LEADER:.*]] = ttg.thread_predicate <31, 3>
+  // THREAD-MEMBAR-NEXT: %[[ATOMIC_LEADER:.*]] = ttg.thread_predicate <3>
   // THREAD-MEMBAR-NEXT: ttg.barrier local
   // THREAD-MEMBAR-NEXT: cf.cond_br %[[ATOMIC_LEADER]]
   // THREAD-MEMBAR-NOT: ttg.barrier
@@ -651,7 +657,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
   // THREAD-MEMBAR-LABEL: @thread_regions_async_store(
   // THREAD-MEMBAR: ttg.async_wait
-  // THREAD-MEMBAR-NEXT: %[[STORE_LEADER:.*]] = ttg.thread_predicate <31, 3>
+  // THREAD-MEMBAR-NEXT: %[[STORE_LEADER:.*]] = ttg.thread_predicate <3>
   // THREAD-MEMBAR-NEXT: ttg.barrier local
   // THREAD-MEMBAR-NEXT: cf.cond_br %[[STORE_LEADER]]
   // THREAD-MEMBAR-NOT: ttg.barrier
@@ -659,7 +665,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // THREAD-MEMBAR-NOT: ttg.barrier
   // THREAD-MEMBAR: tt.return
   // CSE-LABEL: @thread_regions_async_store(
-  // CSE: %[[LEADER:.*]] = ttg.thread_predicate <31, 3>
+  // CSE: %[[LEADER:.*]] = ttg.thread_predicate <3>
   // CSE-NEXT: cf.cond_br %[[LEADER]]
   // CSE: tt.store
   // CSE: ttg.async_wait
@@ -703,13 +709,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #sharded = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[1]]}>
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // THREAD-REGIONS-LABEL: @thread_regions_multi_cta_loop(
-  // THREAD-REGIONS-NOT: ttg.thread_
+  // THREAD-REGIONS-NOT: ttg.{{thread_|warp_scope}}
   // THREAD-REGIONS: scf.for
   // THREAD-REGIONS: tt.load
-  // THREAD-REGIONS-NOT: ttg.thread_
+  // THREAD-REGIONS-NOT: ttg.{{thread_|warp_scope}}
   // THREAD-REGIONS-NOT: ttg.barrier
   // THREAD-REGIONS: tt.store
-  // THREAD-REGIONS-NOT: ttg.thread_
+  // THREAD-REGIONS-NOT: ttg.{{thread_|warp_scope}}
   // THREAD-REGIONS: tt.return
   tt.func @thread_regions_multi_cta_loop(%ptr: !tt.ptr<i32>, %out: tensor<256x!tt.ptr<i32>, #sharded>, %iterations: i32) {
     %zero = arith.constant 0 : i32
@@ -727,18 +733,18 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
   // THREAD-REGIONS-LABEL: @thread_regions_multi_cta_atomic_loop(
   // THREAD-REGIONS: ttng.cluster_barrier
-  // THREAD-REGIONS: %[[LEADER:.*]] = ttg.thread_predicate <31, 3, 1>
+  // THREAD-REGIONS: %[[LEADER:.*]] = ttg.thread_predicate <3, 1>
   // THREAD-REGIONS: %[[VALUE:.*]] = scf.if %[[LEADER]] -> (i32)
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS: scf.for
   // THREAD-REGIONS: tt.atomic_rmw add, acq_rel, gpu
   // THREAD-REGIONS-NOT: ttng.cluster_barrier
-  // THREAD-REGIONS: ttg.thread_yield
+  // THREAD-REGIONS: ttg.warp_scope_yield
   // THREAD-REGIONS: } else {
   // THREAD-REGIONS: scf.yield
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS-NEXT: ttng.cluster_barrier
-  // THREAD-REGIONS-NEXT: ttg.thread_handoff %[[VALUE]] <31, 3, 1> -> <0, 0> : i32
+  // THREAD-REGIONS-NEXT: ttg.thread_handoff %[[VALUE]] <3, 1> : i32
   // THREAD-REGIONS: tt.store
   // THREAD-REGIONS: tt.return
   tt.func @thread_regions_multi_cta_atomic_loop(%ptr: !tt.ptr<i32>, %out: tensor<256x!tt.ptr<i32>, #sharded>, %iterations: i32) {
@@ -756,10 +762,10 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
   // THREAD-REGIONS-LABEL: @thread_regions_multi_cta_unrelated_loads(
   // THREAD-REGIONS: tt.load
-  // THREAD-REGIONS: ttg.thread_predicate <31, 3, 1>
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: ttg.thread_predicate <3, 1>
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS-NEXT: {{.*}}tt.atomic_rmw add, relaxed, gpu
-  // THREAD-REGIONS-NEXT: ttg.thread_yield
+  // THREAD-REGIONS-NEXT: ttg.warp_scope_yield
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS-NOT: ttg.thread_handoff
@@ -779,8 +785,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   }
 
   // THREAD-REGIONS-LABEL: @thread_regions_multi_cta_atomic_capture(
-  // THREAD-REGIONS: ttg.thread_predicate <31, 3, 1>
-  // THREAD-REGIONS: ttg.thread_scope
+  // THREAD-REGIONS: ttg.thread_predicate <3, 1>
+  // THREAD-REGIONS: ttg.warp_scope
   // THREAD-REGIONS: tt.atomic_load relaxed, gpu
   // THREAD-REGIONS: arith.addi
   // THREAD-REGIONS: tt.addptr
@@ -789,7 +795,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // THREAD-REGIONS: tt.store
   // THREAD-REGIONS: scf.yield
   // THREAD-REGIONS: tt.store
-  // THREAD-REGIONS-NEXT: ttg.thread_yield
+  // THREAD-REGIONS-NEXT: ttg.warp_scope_yield
   // THREAD-REGIONS-NOT: ttg.thread_handoff
   // THREAD-REGIONS: tt.return
   tt.func @thread_regions_multi_cta_atomic_capture(%index: !tt.ptr<i32>, %ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %condition: i1) {
@@ -809,33 +815,37 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   }
 
   // THREAD-REGIONS-LABEL: @thread_regions_multi_cta_separated_dependents(
-  // THREAD-REGIONS: ttg.thread_predicate <31, 3, 1>
+  // THREAD-REGIONS: ttg.thread_predicate <3, 1>
   // THREAD-REGIONS: %[[RESULT:.*]] = scf.if
   // THREAD-REGIONS: tt.atomic_load relaxed, gpu
-  // THREAD-REGIONS: ttg.thread_yield
+  // THREAD-REGIONS: ttg.warp_scope_yield
   // THREAD-REGIONS: } else {
   // THREAD-REGIONS: scf.yield
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS-NOT: ttg.thread_predicate
+  // THREAD-REGIONS-NOT: ttg.thread_handoff
   // THREAD-REGIONS: tt.load
   // THREAD-REGIONS-NEXT: tt.store
-  // THREAD-REGIONS: ttg.thread_predicate <31, 3, 1>
-  // THREAD-REGIONS: ttg.thread_handoff %[[RESULT]] <31, 3, 1> -> <31, 3, 1> : i32
-  // THREAD-REGIONS: ttg.thread_scope
-  // THREAD-REGIONS: tt.store
-  // THREAD-REGIONS: ttg.thread_yield
+  // THREAD-REGIONS: ttg.thread_predicate <3, 1>
+  // THREAD-REGIONS-NOT: ttg.thread_handoff
+  // THREAD-REGIONS: ttg.warp_scope
+  // THREAD-REGIONS: tt.store %{{.*}}, %[[RESULT]]
+  // THREAD-REGIONS: ttg.warp_scope_yield
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS-NEXT: }
   // THREAD-REGIONS: tt.splat
   // THREAD-REGIONS-NEXT: tt.store
+  // THREAD-REGIONS: ttg.thread_predicate <3, 1>
+  // THREAD-REGIONS: tt.store %{{.*}}, %[[RESULT]]
   // THREAD-REGIONS: tt.return
-  tt.func @thread_regions_multi_cta_separated_dependents(%index: !tt.ptr<i32>, %ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %out_atomic: !tt.ptr<i32>, %out_tensor: tensor<256x!tt.ptr<i32>, #sharded>) {
+  tt.func @thread_regions_multi_cta_separated_dependents(%index: !tt.ptr<i32>, %ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %out_atomic: !tt.ptr<i32>, %out_tensor: tensor<256x!tt.ptr<i32>, #sharded>, %out_again: !tt.ptr<i32>) {
     %old = tt.atomic_load relaxed, gpu, %index : (!tt.ptr<i32>) -> i32
     %value = tt.load %ptr : !tt.ptr<i32>
     tt.store %out, %value : !tt.ptr<i32>
     tt.store %out_atomic, %old : !tt.ptr<i32>
     %values = tt.splat %value : i32 -> tensor<256xi32, #sharded>
     tt.store %out_tensor, %values : tensor<256x!tt.ptr<i32>, #sharded>
+    tt.store %out_again, %old : !tt.ptr<i32>
     tt.return
   }
 }
@@ -859,6 +869,33 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %value = tt.call @thread_regions_multi_cta_device_func_atomic(%ptr) : (!tt.ptr<i32>) -> i32
     %values = tt.splat %value : i32 -> tensor<256xi32, #sharded>
     tt.store %out, %values : tensor<256x!tt.ptr<i32>, #sharded>
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // THREAD-REGIONS-LABEL: @thread_regions_single_warp_poll(
+  // THREAD-REGIONS-NOT: ttg.thread_predicate
+  // THREAD-REGIONS-NOT: scf.if
+  // THREAD-REGIONS: ttg.warp_scope
+  // THREAD-REGIONS: scf.while
+  // THREAD-REGIONS: tt.atomic_load acquire, gpu
+  // THREAD-REGIONS: ttg.warp_scope_yield
+  // THREAD-REGIONS-NEXT: }
+  // THREAD-REGIONS-NEXT: tt.return
+  tt.func public @thread_regions_single_warp_poll(%ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %target: i32) {
+    %initial = arith.constant 0 : i32
+    %result = scf.while (%value = %initial) : (i32) -> i32 {
+      %retry = arith.cmpi ne, %value, %target : i32
+      scf.condition(%retry) %value : i32
+    } do {
+    ^bb0(%unused: i32):
+      %loaded = tt.atomic_load acquire, gpu, %ptr : (!tt.ptr<i32>) -> i32
+      scf.yield %loaded : i32
+    }
+    tt.store %out, %result : !tt.ptr<i32>
     tt.return
   }
 }

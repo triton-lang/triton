@@ -2187,6 +2187,9 @@ tt.func @must_barrier_nonzero_wrap_arm(%cst: !write, %phase: i32) {
 !loop_result = tensor<128xi32, #reader>
 !loop_dst = tensor<128x!tt.ptr<i32>, #reader>
 !loop_tile = !ttg.memdesc<128xi32, #shared, #smem, mutable>
+!ring = !ttg.memdesc<4x128xi32, #shared, #smem, mutable>
+!pair = !ttg.memdesc<2x128xi32, #shared, #smem, mutable, 4x128>
+!single = !ttg.memdesc<1x128xi32, #shared, #smem, mutable, 4x128>
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.num-ctas" = 1 : i32} {
 
@@ -2342,6 +2345,30 @@ tt.func @shared_argument_buffer_indices(%first: !ttg.memdesc<2x128xi32, #shared,
   tt.return %disjoint, %overlapping : tensor<128xi32, #reader>, tensor<128xi32, #reader>
 }
 
+// Either store can touch slot one, but they use disjoint slices of the
+// same selected pair. Only the loads exchange data across warps.
+// CHECK-LABEL: @indexed_slices_of_selected_pair
+// CHECK: ttg.local_store
+// CHECK-NEXT: ttg.local_store
+// CHECK-NEXT: ttg.barrier local
+// CHECK-NEXT: {{.*}} = ttg.local_load
+tt.func @indexed_slices_of_selected_pair(%choose: i1, %x: !loop_input, %y: !loop_input) -> (!loop_result, !loop_result) {
+  %c0 = arith.constant 0 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %low = ttg.memdesc_subslice %ring [0, 0] : !ring -> !pair
+  %high = ttg.memdesc_subslice %ring [1, 0] : !ring -> !pair
+  %pair = arith.select %choose, %low, %high : !pair
+  %first = ttg.memdesc_subslice %pair [0, 0] : !pair -> !single
+  %second = ttg.memdesc_subslice %pair [1, 0] : !pair -> !single
+  %a = ttg.memdesc_index %first[%c0] : !single -> !loop_tile
+  %b = ttg.memdesc_index %second[%c0] : !single -> !loop_tile
+  ttg.local_store %x, %a : !loop_input -> !loop_tile
+  ttg.local_store %y, %b : !loop_input -> !loop_tile
+  %u = ttg.local_load %a : !loop_tile -> !loop_result
+  %v = ttg.local_load %b : !loop_tile -> !loop_result
+  tt.return %u, %v : !loop_result, !loop_result
+}
+
 // Different constant indices can name the same slot when their indexed
 // sources have different origins: allocation[1] equals prefix[0].
 // CHECK-LABEL: @shared_buffer_index_shifted_source
@@ -2414,13 +2441,13 @@ tt.func @shared_subslice_shifted_source(%input: tensor<64xi32, #writer>) -> tens
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.num-ctas" = 2 : i32} {
 
-// With the same register and descriptor types, the load reads its local
-// replica but the store writes both CTAs' replicas.
+// The load reads its local replica. The store writes both replicas, but
+// the same warp issues every conflicting access within each CTA.
 // CHECK-LABEL: @shared_replica_load_then_store
 // CHECK: ttg.local_alloc
 // CHECK-NEXT: ttg.barrier warp local
 // CHECK-NEXT: {{.*}}ttg.local_load
-// CHECK-NEXT: ttg.barrier local
+// CHECK-NEXT: ttg.barrier warp local
 // CHECK-NEXT: ttg.local_store
 tt.func @shared_replica_load_then_store(%initial: tensor<256xi32, #writer>, %update: tensor<256xi32, #sharded>) -> tensor<256xi32, #sharded> {
   %slot = ttg.local_alloc %initial : (tensor<256xi32, #writer>) -> !replicas

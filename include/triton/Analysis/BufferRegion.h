@@ -16,6 +16,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SparseBitVector.h"
@@ -294,14 +295,20 @@ struct BufferRegionFootprint {
   RegionInfo regionInfo;
 };
 
-enum class AllocationOrigin { Any, Same, Different };
+inline bool sameAllocation(const BufferRegionView &a,
+                           const BufferRegionView &b) {
+  return a.allocation && a.allocation == b.allocation;
+}
+
+using ViewFilter = llvm::function_ref<bool(const BufferRegionView &,
+                                           const BufferRegionView &)>;
 
 /// Prove disjointness only if every candidate pair is disjoint. Missing views
 /// and unnormalized allocation frames may overlap, never denote empty storage.
-/// lhsAllocation restricts the source to one allocation's views.
+/// filter selects pairs within a common frame. lhsAllocation restricts the
+/// source to one allocation's views.
 bool mayOverlap(const BufferRegionFootprint *lhs,
-                const BufferRegionFootprint *rhs,
-                AllocationOrigin origin = AllocationOrigin::Any,
+                const BufferRegionFootprint *rhs, ViewFilter filter = {},
                 Operation *lhsAllocation = nullptr);
 
 enum class RW { Read, Write };
@@ -440,8 +447,9 @@ private:
 
   Allocation *getAllocation(Operation *op) const;
 
-  BufferRegionView getAllocView(Value allocation, uint32_t storageBase,
-                                llvm::ArrayRef<uint32_t> partitionBases = {});
+  BufferRegionView getBaseView(Operation *allocation, gpu::MemDescType type,
+                               uint32_t storageBase,
+                               llvm::ArrayRef<uint32_t> partitionBases = {});
   // Global registry of all regions
   std::set<BufferRegion> usedBufferRegions[NUM_REGION_TYPES];
   bool usedUnknownBufferRegions[NUM_REGION_TYPES] = {};

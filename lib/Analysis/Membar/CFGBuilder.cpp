@@ -117,7 +117,9 @@ static Block *getThreadGuardThenBlock(Operation *op) {
 MembarModel::MembarModel(ModuleAllocation &allocation,
                          BufferRegionAnalysis &regions, SMemModel::Mode mode,
                          TMemModel *tmem)
-    : regions(regions), tmem(tmem) {
+    : regions(regions), tmem(tmem),
+      trackPairedTMem(mode == SMemModel::Mode::Cluster &&
+                      nvidia_gpu::getModuleTwoCTAs(allocation.getModuleOp())) {
   // Graph accesses borrow index expressions from the issuing function.
   for (auto function : allocation.getModuleOp().getOps<FunctionOpInterface>())
     models.try_emplace(function, *allocation.getFuncData(function), regions,
@@ -130,10 +132,10 @@ MembarModel::getIndices(FunctionOpInterface function) {
 }
 
 void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
-  // Join pending waits before lanes split. Synchronization inside the
+  // Join pending waits before warps split. Synchronization inside the
   // guarded block cannot order the whole group.
   block.walk([&](Operation *op) {
-    if (isa<ttg::ThreadScopeOp>(op))
+    if (isa<ttg::WarpScopeOp>(op))
       return;
     Node<Facts> nested{.op = op};
     describe(nested);
@@ -159,6 +161,15 @@ void MembarModel::describe(Node<Facts> &node) {
   }
 
   auto accesses = getMemoryAccesses(op);
+  // MMA and TMEM copies complete through mbarriers. Assembly and externs
+  // can hide both the access and the wait.
+  if (trackPairedTMem) {
+    bool accessesTMem = llvm::any_of(accesses, [](const MemoryAccess &access) {
+      return !access.isShared();
+    });
+    effects.mayObserveTMem =
+        accessesTMem || isa<nvidia_gpu::WaitBarrierOp>(op) || isOpaqueCall(op);
+  }
   effects.shared = models.at(function).describe(op, fixed, accesses);
   // Both graphs compare accesses across calls, including callee scratch.
   // Express every possible allocation origin in kernel coordinates.
@@ -265,7 +276,7 @@ void MembarCFGBuilder<Model>::appendWithCallees(MembarCFG<Facts> &cfg,
     next = {callee.entry, true};
   }
   for (auto &node : MutableArrayRef(cfg.nodes).drop_front(entry)) {
-    node.inWorker = roleExit && roleExit->warp == WarpEdge::ExitWorker;
+    node.inWorker = roleExit && roleExit->exitsWorker;
     if (isa<triton::ReturnOp>(node.op))
       node.next = callees.at(node.op->getParentRegion()).continuations;
     else if (roleExit && isa<ttg::WarpYieldOp, ttg::WarpReturnOp>(node.op))
@@ -291,11 +302,9 @@ auto MembarCFGBuilder<Model>::build(Region &root, bool expandWarpRoles)
       // The launch is a non-terminator with one fallthrough edge.
       Edge continuation = cfg.nodes[id].next.pop_back_val();
       for (Region *region : roles) {
-        bool worker = region != roles.front();
         unsigned entry = cfg.nodes.size();
-        cfg.nodes[id].next.push_back(
-            {entry, false, worker ? WarpEdge::EnterWorker : WarpEdge::None});
-        continuation.warp = worker ? WarpEdge::ExitWorker : WarpEdge::None;
+        cfg.nodes[id].next.push_back({entry});
+        continuation.exitsWorker = region != roles.front();
         appendWithCallees(cfg, *region, continuation);
       }
     }

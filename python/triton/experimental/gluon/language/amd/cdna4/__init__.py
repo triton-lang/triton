@@ -199,47 +199,69 @@ The cdna4 version additionally supports `fadd` with `bf16`.
 
 @builtin
 def buffer_atomic_max(ptr, offsets, value, mask=None, sem=None, scope=None, _semantic=None):
+    """
+    Deprecated. Use :func:`buffer.atomic_max <triton.experimental.gluon.language.amd.cdna4.buffer.atomic_max>` with a descriptor from
+    :func:`buffer.make_buffer_descriptor <triton.experimental.gluon.language.amd.cdna4.buffer.make_buffer_descriptor>` instead.
+    """
     return _buffer_atomic_rmw_impl('max', ptr, offsets, value, "cdna4", mask=mask, sem=sem, scope=scope,
                                    _semantic=_semantic)
 
 
 @builtin
 def buffer_atomic_min(ptr, offsets, value, mask=None, sem=None, scope=None, _semantic=None):
-
+    """
+    Deprecated. Use :func:`buffer.atomic_min <triton.experimental.gluon.language.amd.cdna4.buffer.atomic_min>` with a descriptor from
+    :func:`buffer.make_buffer_descriptor <triton.experimental.gluon.language.amd.cdna4.buffer.make_buffer_descriptor>` instead.
+    """
     return _buffer_atomic_rmw_impl('min', ptr, offsets, value, "cdna4", mask=mask, sem=sem, scope=scope,
                                    _semantic=_semantic)
 
 
 @builtin
 def buffer_atomic_add(ptr, offsets, value, mask=None, sem=None, scope=None, _semantic=None):
-
+    """
+    Deprecated. Use :func:`buffer.atomic_add <triton.experimental.gluon.language.amd.cdna4.buffer.atomic_add>` with a descriptor from
+    :func:`buffer.make_buffer_descriptor <triton.experimental.gluon.language.amd.cdna4.buffer.make_buffer_descriptor>` instead.
+    """
     return _buffer_atomic_rmw_impl('add', ptr, offsets, value, "cdna4", mask=mask, sem=sem, scope=scope,
                                    _semantic=_semantic)
 
 
 @builtin
 def buffer_atomic_and(ptr, offsets, value, mask=None, sem=None, scope=None, _semantic=None):
-
+    """
+    Deprecated. Use :func:`buffer.atomic_and <triton.experimental.gluon.language.amd.cdna4.buffer.atomic_and>` with a descriptor from
+    :func:`buffer.make_buffer_descriptor <triton.experimental.gluon.language.amd.cdna4.buffer.make_buffer_descriptor>` instead.
+    """
     return _buffer_atomic_rmw_impl('and', ptr, offsets, value, "cdna4", mask=mask, sem=sem, scope=scope,
                                    _semantic=_semantic)
 
 
 @builtin
 def buffer_atomic_or(ptr, offsets, value, mask=None, sem=None, scope=None, _semantic=None):
-
+    """
+    Deprecated. Use :func:`buffer.atomic_or <triton.experimental.gluon.language.amd.cdna4.buffer.atomic_or>` with a descriptor from
+    :func:`buffer.make_buffer_descriptor <triton.experimental.gluon.language.amd.cdna4.buffer.make_buffer_descriptor>` instead.
+    """
     return _buffer_atomic_rmw_impl('or', ptr, offsets, value, "cdna4", mask=mask, sem=sem, scope=scope,
                                    _semantic=_semantic)
 
 
 @builtin
 def buffer_atomic_xor(ptr, offsets, value, mask=None, sem=None, scope=None, _semantic=None):
-
+    """
+    Deprecated. Use :func:`buffer.atomic_xor <triton.experimental.gluon.language.amd.cdna4.buffer.atomic_xor>` with a descriptor from
+    :func:`buffer.make_buffer_descriptor <triton.experimental.gluon.language.amd.cdna4.buffer.make_buffer_descriptor>` instead.
+    """
     return _buffer_atomic_rmw_impl('xor', ptr, offsets, value, "cdna4", mask=mask, sem=sem, scope=scope,
                                    _semantic=_semantic)
 
 
 @builtin
 def buffer_atomic_xchg(ptr, offsets, value, mask=None, sem=None, scope=None, _semantic=None):
-
+    """
+    Deprecated. Use :func:`buffer.atomic_xchg <triton.experimental.gluon.language.amd.cdna4.buffer.atomic_xchg>` with a descriptor from
+    :func:`buffer.make_buffer_descriptor <triton.experimental.gluon.language.amd.cdna4.buffer.make_buffer_descriptor>` instead.
+    """
     return _buffer_atomic_rmw_impl('xchg', ptr, offsets, value, "cdna4", mask=mask, sem=sem, scope=scope,
                                    _semantic=_semantic)
