@@ -42,9 +42,12 @@ Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, Value i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
                      mlir::triton::amdgpu::ISAFamily::Unknown);
 
-// Selects bytes of (a, b) with v_perm_b32. `selector` is a prmt-style nibble
-// selector, as for NVIDIA's prmt; permuteBytes takes v_perm_b32's own byte
-// selector.
+// Selects 4 of the 8 bytes of {a, b} with v_perm_b32: byte indices 0-3 select
+// the bytes of `b`, 4-7 those of `a`. The two functions only differ in where
+// `selector` holds the index for result byte i:
+//  - permute: in nibble i, i.e. bits [4i+3:4i] (e.g. 0x7632).
+//  - permuteBytes: in byte i, i.e. bits [8i+7:8i], as v_perm_b32 takes it
+//    (e.g. 0x07060302, the same selection).
 Value permute(Location loc, RewriterBase &rewriter, Value a, Value b,
               Value selector);
 Value permuteBytes(Location loc, RewriterBase &rewriter, Value a, Value b,
