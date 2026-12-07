@@ -525,6 +525,17 @@ LogicalResult convertMMAWithType(DotOpInterface op, Value llvmA, Value llvmB,
                                   ? NumRegisters{1, 1, 1}
                                   : NumRegisters{2, 1, 2};
 
+  // A K=16 FPSan byte dot fits the shorter IMMA instruction exactly.
+  // The dot layout still contains both groups (the second is a broadcast).
+  // Unpack the standard layout, but pass only the first group to the
+  // instruction.
+  auto instRegisters = numRegisters;
+  if (isa<triton::instrument::DotI8Op>(op.getOperation()) &&
+      cast<RankedTensorType>(op.getA().getType()).getShape().back() == 16) {
+    shape[2] = 16;
+    instRegisters.k = 1;
+  }
+
   EmitMmaCallback emit = [&](int b, int m, int n, int k, unsigned numMmaRets,
                              unsigned colsPerThread, unsigned batchOffset,
                              ValueTableV2 &ha, ValueTableV2 &hb,
@@ -538,9 +549,9 @@ LogicalResult convertMMAWithType(DotOpInterface op, Value llvmA, Value llvmB,
     else if (mmaType == TensorCoreType::FP32_FP16_FP16_FP32 ||
              mmaType == TensorCoreType::FP16_FP16_FP16_FP16)
       operandTy = vec_ty(rewriter.getF16Type(), 2);
-    auto [aOperands, bOperands, cOperands] =
-        getMmaOperands(op.getLoc(), rewriter, b, base, numRegisters, numMmaRets,
-                       colsPerThread, batchOffset, operandTy, ha, hb, fc);
+    auto [aOperands, bOperands, cOperands] = getMmaOperands(
+        op.getLoc(), rewriter, b, base, instRegisters, numMmaRets,
+        colsPerThread, batchOffset, operandTy, ha, hb, fc);
     auto mma = NVVM::MmaOp::create(rewriter, op.getLoc(), resultTy, aOperands,
                                    bOperands, cOperands, shape, std::nullopt,
                                    intOverflow, ptxTypes, std::nullopt);
