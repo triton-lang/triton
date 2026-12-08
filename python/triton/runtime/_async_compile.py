@@ -1,5 +1,4 @@
 from __future__ import annotations
-
 from typing import Callable, Optional
 from concurrent.futures import Executor, as_completed, Future
 from contextvars import ContextVar
@@ -23,6 +22,7 @@ class FutureKernel:
             if ignore_errors:
                 return None
             raise self._error
+
         try:
             kernel = self.future.result()
         except Exception:
@@ -69,6 +69,7 @@ class AsyncCompileMode:
         future = self.future_kernels.get(key)
         if future is not None:
             return future
+
         future = self.executor.submit(compile_fn)
         future._key = key
         self.raw_futures.append(future)
