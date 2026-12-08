@@ -1487,6 +1487,7 @@ def test_async_compile_finalize_failure_ignore_errors():
     assert fk.result(ignore_errors=True) is None
     assert calls == {"finalize": 1, "cleanup": 1}
 
+
 def test_higher_order_kernel(device, fresh_triton_cache, capsys):
 
     @triton.jit
