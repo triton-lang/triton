@@ -2651,8 +2651,9 @@ def test_runtime_tensor_descriptor_prefetch_nd(dtype_str, ndim, INNER_BLOCK, SPE
 
 
 @gluon.jit
-def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides, out_strides, block_shape,
-                                           prefetch_block_shape: ttgl.constexpr, rank: ttgl.constexpr):
+def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides, out_strides, block_shape, pred,
+                                           speculative: ttgl.constexpr, prefetch_block_shape: ttgl.constexpr,
+                                           rank: ttgl.constexpr):
     pid = (ttgl.program_id(0), ttgl.program_id(1), ttgl.program_id(2))
 
     if rank == 1:
@@ -2674,7 +2675,7 @@ def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides,
 
     desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(inp_ptr, shape=shape, strides=inp_strides, block_shape=block_shape,
                                                      layout=layout)
-    prefetch_offsets = ttgl.amd.cdna5.tdm._test_prefetch_with_offsets(desc, indices, pred=True, speculative=False)
+    prefetch_offsets = ttgl.amd.cdna5.tdm._test_prefetch_with_offsets(desc, indices, pred=pred, speculative=speculative)
 
     out_layout: ttgl.constexpr = prefetch_offsets.type.layout
 
@@ -2716,12 +2717,16 @@ def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides,
     ((2, 4, 64), (1, 1, 32)),
     ((2, 4, 64), (4, 8, 128)),
 ])
-def test_tdm_prefetch_offsets(shape, block_shape):
+@pytest.mark.parametrize("row_padding", [0, 64])
+@pytest.mark.parametrize("pred", [True, False])
+@pytest.mark.parametrize("speculative", [False, True])
+def test_tdm_prefetch_offsets(shape, block_shape, row_padding, pred, speculative):
     rank = len(shape)
     grid = tuple(triton.cdiv(shape[i], block_shape[i]) for i in range(rank))
 
-    inp = torch.empty(shape, dtype=torch.int32)
-    inp_handle = inp.cuda()
+    # Padded rows put the end of the last row past the last element.
+    padded_shape = shape[:-1] + (shape[-1] + row_padding, )
+    inp = torch.empty(padded_shape, dtype=torch.int32, device="cuda")[..., :shape[-1]]
 
     # Each prefetch loads 256B along the fastest dim; scale that axis accordingly.
     prefetch_byte_width = 256
@@ -2737,15 +2742,17 @@ def test_tdm_prefetch_offsets(shape, block_shape):
     constexpr_block_shape = tuple(ttgl.constexpr(v) for v in block_shape)
     constexpr_prefetch_block_shape = tuple(ttgl.constexpr(v) for v in prefetch_block_shape)
 
-    tdm_prefetch_store_back_offsets_kernel[grid](inp_handle, out_handle, inp.shape, inp.stride(), out_handle.stride(),
-                                                 constexpr_block_shape, constexpr_prefetch_block_shape,
-                                                 ttgl.constexpr(rank), num_warps=1, num_ctas=1)
+    tdm_prefetch_store_back_offsets_kernel[grid](inp, out_handle, inp.shape, inp.stride(), out_handle.stride(),
+                                                 constexpr_block_shape, pred, speculative,
+                                                 constexpr_prefetch_block_shape, ttgl.constexpr(rank), num_warps=1,
+                                                 num_ctas=1)
 
     # Compute reference values for prefetch offsets
     out_ref = torch.zeros(out_shape, dtype=torch.int64)
 
-    # Last dimension steps by prefetch chunk size
-    prefetch_strides = inp.stride()[:-1] + (elems_per_prefetch, )
+    strides = inp.stride()
+    # A false pred sends every lane to the last element.
+    last_offset = sum((shape[d] - 1) * strides[d] for d in range(rank))
 
     cta_idx = 0
     # Pad grid and block size to 3D to generalize the loop for 1D - 3D
@@ -2755,8 +2762,6 @@ def test_tdm_prefetch_offsets(shape, block_shape):
     # Compute for each CTA it's expected prefetch offsets, see TDMPrefetchOp for more details.
     for pid_x, pid_y, pid_z in product(range(grid_3d[0]), range(grid_3d[1]), range(grid_3d[2])):
         pid = [pid_x, pid_y, pid_z]
-        # Compute base offset for the CTA
-        base = sum(pid[d] * block_shape[d] * inp.stride()[d] for d in range(rank))
 
         # Create a flattened view into the nD reference to unify the indexing logic over all dimensions
         cta_ref = out_ref[cta_idx].reshape(-1)
@@ -2765,9 +2770,14 @@ def test_tdm_prefetch_offsets(shape, block_shape):
         for x, y, z in product(range(prefetch_block_shape_3d[0]), range(prefetch_block_shape_3d[1]),
                                range(prefetch_block_shape_3d[2])):
             indices = [x, y, z]
-            offset = base + sum(indices[d] * prefetch_strides[d] for d in range(rank))
-            # We only mask at the end of the tensor. Rows are allowed to wrap into the next one
-            cta_ref[flat_offset_idx] = 0 if offset >= inp.numel() else offset
+            coords = [
+                pid[d] * block_shape[d] + indices[d] * (elems_per_prefetch if d == rank - 1 else 1) for d in range(rank)
+            ]
+            # Non-speculative prefetches clamp each coordinate to its own dimension, as TDM loads do.
+            if not speculative:
+                coords = [min(coords[d], shape[d] - 1) for d in range(rank)]
+            offset = sum(coords[d] * strides[d] for d in range(rank))
+            cta_ref[flat_offset_idx] = offset if pred else last_offset
             flat_offset_idx += 1
         cta_idx += 1
 
