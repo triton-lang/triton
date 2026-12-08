@@ -110,7 +110,7 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
   const auto &out = init.effects.shared;
   auto *slot = out.accesses.front().footprint;
   if (llvm::none_of(peers, [&](const auto *peer) {
-        return mayOverlap(slot, peer, sameAllocation);
+        return mayOverlap(slot, peer, BufferRegionView::sameAllocation);
       }))
     return;
   walkEdges(
@@ -119,7 +119,8 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
         const auto &in = cfg.nodes[sink].effects.shared;
         unsigned join = out.threads.pending & in.threads.joins;
         bool shadow = (join & ThreadEffects::ShadowInit) &&
-                      mayOverlap(slot, in.shadowCounter, sameAllocation);
+                      mayOverlap(slot, in.shadowCounter,
+                                 BufferRegionView::sameAllocation);
         if (shadow || (join & ThreadEffects::PeerInit))
           demands.push_back({source, sink,
                              shadow || init.body
@@ -170,7 +171,8 @@ void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
             return std::nullopt;
           }
           auto reuse = [&](const auto &a, const auto &b) {
-            return (flags & reallocated) || !sameAllocation(a, b);
+            return (flags & reallocated) ||
+                   !BufferRegionView::sameAllocation(a, b);
           };
           for (const auto &other : node.effects.shared.accesses) {
             if (!(access.exitCrossCTA || other.entryCrossCTA) ||

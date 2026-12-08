@@ -78,11 +78,6 @@ SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
           .relative = relative};
 }
 
-bool completesTransactions(Operation *op) {
-  using namespace nvidia_gpu;
-  return isa<AsyncLoadOpInterface, CLCTryCancelOp, AsyncSharedStoreOp>(op);
-}
-
 bool SMemAccess::hasStorageHazard(const SMemAccess &sink, ViewFilter filter,
                                   Operation *sourceAllocation) const {
   return exit != None && (exit == Write || sink.entry == Write) &&
