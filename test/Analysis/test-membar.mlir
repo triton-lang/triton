@@ -1847,11 +1847,10 @@ tt.func @disjoint_remsi(%cst: !write, %phase: i32) {
 }
 
 // CHECK-LABEL: must_barrier_irreducible_cfg
-// The first cycle is a natural loop: natural_header dominates natural_latch,
-// so its retreating edge is accepted. The later cycle bb1 -> bb2 -> bb1 has two
-// entries from dispatch. Because bb1 does not dominate bb2, that cycle is
-// irreducible. Buffer-index reasoning is disabled for the whole function, so
-// the otherwise-disjoint accesses require a barrier.
+// natural_header dominates natural_latch. The later cycle bb1 -> bb2 -> bb1
+// has two entries from dispatch, so neither block dominates the other.
+// The DFS backedge still invalidates the slot proof and orders the next
+// store after the load. The forward path keeps the proof.
 tt.func @must_barrier_irreducible_cfg(%cst: !write, %phase: i32,
                                       %repeat_natural: i1, %enter_bb1: i1,
                                       %continue: i1) {
@@ -1873,8 +1872,9 @@ tt.func @must_barrier_irreducible_cfg(%cst: !write, %phase: i32,
   %w_off = arith.addi %phase, %c2_i32 : i32
   %w_idx = arith.remsi %w_off, %c3_i32 : i32
   %w_view = ttg.memdesc_index %alloc[%w_idx] : !ttg.memdesc<3x128x128xf16, #shared, #smem, mutable> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+  // CHECK: ttg.barrier local
   // CHECK: ttg.local_store
-  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NOT: ttg.barrier
   ttg.local_store %cst, %w_view : !write -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
   cf.br ^bb2
 
@@ -2192,6 +2192,48 @@ tt.func @must_barrier_nonzero_wrap_arm(%cst: !write, %phase: i32) {
 !single = !ttg.memdesc<1x128xi32, #shared, #smem, mutable, 4x128>
 
 module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.num-ctas" = 1 : i32} {
+
+// The worker carries two counters one step apart and reduces them modulo
+// three only at the accesses. They stay distinct across the forward branch.
+// The next iteration reads the slot written by this one.
+// CHECK-LABEL: @worker_buffer_indices
+// CHECK: partition0(
+// CHECK: ttg.barrier local
+// CHECK: ttg.local_store
+// CHECK-NOT: ttg.barrier
+// CHECK: ttg.local_load
+tt.func @worker_buffer_indices(%count: i32, %out: !tt.ptr<i32>) {
+  ttg.warp_specialize(%count, %out)
+  default {
+    ttg.warp_yield
+  }
+  partition0(%n: i32, %dst: !tt.ptr<i32>) num_warps(4) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c3 = arith.constant 3 : i32
+    %ring = ttg.local_alloc : () -> !ttg.memdesc<3x128xi32, #shared, #smem, mutable>
+    %offsets = tt.make_range {start = 0 : i32, end = 128 : i32} : !loop_result
+    %base = tt.splat %dst : !tt.ptr<i32> -> !loop_dst
+    %ptrs = tt.addptr %base, %offsets : !loop_dst, !loop_result
+    scf.for %i = %c1 to %n step %c1 iter_args(%prev = %c0) -> i32 : i32 {
+      %value = tt.splat %i : i32 -> !loop_input
+      %write = arith.remsi %i, %c3 : i32
+      %slot = ttg.memdesc_index %ring[%write] : !ttg.memdesc<3x128xi32, #shared, #smem, mutable> -> !loop_tile
+      ttg.local_store %value, %slot : !loop_input -> !loop_tile
+      %ready = arith.cmpi ne, %i, %c1 : i32
+      scf.if %ready {
+        %read = arith.remsi %prev, %c3 : i32
+        %src = ttg.memdesc_index %ring[%read] : !ttg.memdesc<3x128xi32, #shared, #smem, mutable> -> !loop_tile
+        %v = ttg.local_load %src : !loop_tile -> !loop_result
+        tt.store %ptrs, %v : !loop_dst
+      }
+      %next = arith.addi %prev, %c1 : i32
+      scf.yield %next : i32
+    }
+    ttg.warp_return
+  } : (i32, !tt.ptr<i32>) -> ()
+  tt.return
+}
 
 // The read and refill advance together, two slots apart. The other store
 // advances by two and meets the read at slot two on the third iteration.

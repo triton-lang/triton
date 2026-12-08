@@ -239,10 +239,13 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
     }
   }
 
+  // A folded thread guard takes its successors from the guarded arm.
+  // Test for a backedge from the branch that remains in the graph.
   for (auto [id, term] : exits)
     for (Block *succ : term->getSuccessors())
       cfg.nodes[id].next.push_back(
-          {entries.at(succ), indices.isBackedgeSuccessor(term, succ)});
+          {entries.at(succ),
+           indices.isBackedgeSuccessor(cfg.nodes[id].op, succ)});
 }
 
 template <typename Model>

@@ -51,21 +51,14 @@ struct RelativeAddress {
 ///        select(cmpi slt(base + 1, N), base + 1, 0)
 ///      only when -1 <= base < N is proven.
 ///
-/// This is a per-function analysis. It owns dominance information used to
-/// detect cf-form loop backedges and caches slot expressions by the SSA
-/// result of `ttg.memdesc_index`. The select/cmpi recurrence base
-/// must be provably in `[-1, N)`, which is checked from the loop-header block
-/// argument's incoming operands.
-///
-/// Buffer-index reasoning is disabled for functions with irreducible control
-/// flow because not every cyclic edge is a dominance backedge in such CFGs.
-///
+/// For a loop-carried select/cmpi recurrence, check the range of the
+/// incoming seeds and prove that each update preserves it.
 /// Unknown arithmetic and dynamic, non-positive or nested moduli become
 /// opaque SSA bases. Unrelated bases or a change of binding leave Membar
 /// to check physical overlap.
 ///
-/// `RelativeAddress` borrows slot expressions and subslice coordinates.
-/// Both are valid for the lifetime of this analysis.
+/// This per-function analysis caches slot expressions and subslice coordinates
+/// by SSA result. `RelativeAddress` borrows both for the analysis lifetime.
 class BufferIndexAnalysis {
 public:
   explicit BufferIndexAnalysis(FunctionOpInterface funcOp);
@@ -75,9 +68,8 @@ public:
   RelativeAddress getRelativeAddress(Value value);
 
   /// Returns true if `successor` may revisit definitions from `terminator`'s
-  /// dynamic iteration. Uses dominance for reducible cf-form loops and
-  /// conservatively invalidates region-to-region, nested and irreducible CFG
-  /// edges, whose reducibility is not established by this analysis.
+  /// dynamic iteration. This includes DFS backedges within a region and
+  /// transitions between regions of the same operation.
   bool isBackedgeSuccessor(Operation *terminator, Block *successor) const;
 
   /// Whether a branch enters a natural loop from outside its header's
@@ -91,7 +83,7 @@ public:
 private:
   DominanceInfo dominanceInfo;
   mutable DenseMap<Region *, std::unique_ptr<CFGLoopInfo>> loops;
-  bool hasReducibleCFG;
+  mutable DenseMap<Block *, unsigned> postOrder;
   DenseMap<Value, std::unique_ptr<BufferIndexExpr>> expressions;
   DenseMap<Value, std::unique_ptr<Subslice>> subslices;
 };
