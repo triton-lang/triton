@@ -144,3 +144,21 @@ We may want to consider adding more memory primitives:
 3. Atomic reduce operations e.g. `tl.reduce_add(ptr, 1, sem=”release”, scope=”sys”)`
 
 These would allow more efficient communication patterns by minimizing the synchronization effects of operations. For example, fence \+ relaxed atomic store allows more memory ops to be placed in-between without causing over-synchronization.
+
+# **5\. AMD support**
+
+GSan also runs on AMD gfx1250 (wave32) with a single GPU and HIP runtime 7.16 or newer.
+Enable it the same way as on NVIDIA: set `triton.knobs.compilation.instrumentation_mode = "gsan"` and allocate tensors from `create_mem_pool()`.
+Kernels using operations GSan cannot check fail to compile; the AMD GSan passes in `third_party/amd/include/TritonAMDGPUTransforms/Passes.td` list the supported operations and their restrictions.
+
+Differences from NVIDIA:
+
+* Workgroups can be preempted and resumed on another CU, so CU ids cannot identify participants.
+  Each block instead acquires a slot from a fixed table at kernel entry (see `num_slots` in `configure()`).
+  A block that reuses a slot inherits its predecessor's epoch, so a race between two blocks that never run concurrently can be missed.
+* Instrumented kernels reserve the maximum LDS, which limits occupancy.
+
+Limitations:
+
+* Event waits and host synchronization between streams are not tracked; same-stream order is. Graphs are not supported.
+* Buffer ops, async copies, TDM copies, warp specialization, local barriers, and multi-CTA launches are not supported yet.

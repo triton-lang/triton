@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-import functools
-import inspect
-from pathlib import Path
-
 import pytest
 import torch
 import triton
@@ -18,12 +14,13 @@ from triton.experimental.gluon.language.nvidia.blackwell import (
     tcgen05_mma,
 )
 
-from triton._internal_testing import is_blackwell, is_cuda, is_hopper_or_newer, run_in_process
+from triton._internal_testing import is_blackwell, is_cuda, is_hip, is_hip_cdna5, is_hopper_or_newer, run_in_process
 from triton.experimental.gsan import configure, create_mem_pool
 from triton.experimental.gsan._testing_utils import atomic_poll, shadow_cell_from_address
 from triton.tools.tensor_descriptor import TensorDescriptor
+from gsan_helpers import (THREADS_PER_WARP, _run_failure_case, run_clean, run_with_gsan)
 
-pytestmark = pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+pytestmark = pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="requires CUDA or AMD gfx1250 backend")
 
 RELEASE_ACQUIRE_SYNC_CASES = (
     pytest.param("release", "acquire", id="release-acquire"),
@@ -45,7 +42,7 @@ TRANSITIVE_RELAY_MISMATCH_CASES = (
 
 @gluon.jit
 def _raw_kernel(ptr, scratch_ptr, counter_ptr, WIDTH: gl.constexpr):
-    offsets = gl.arange(0, WIDTH, layout=gl.BlockedLayout([16], [32], [1], [0]))
+    offsets = gl.arange(0, WIDTH, layout=gl.BlockedLayout([16], [THREADS_PER_WARP], [1], [0]))
     pid = gl.program_id(0)
     if pid == 0:
         gl.store(ptr + offsets, 1)
@@ -59,7 +56,7 @@ def _raw_kernel(ptr, scratch_ptr, counter_ptr, WIDTH: gl.constexpr):
 
 @gluon.jit
 def _war_kernel(ptr, scratch_ptr, counter_ptr, WIDTH: gl.constexpr):
-    offsets = gl.arange(0, WIDTH, layout=gl.BlockedLayout([16], [32], [1], [0]))
+    offsets = gl.arange(0, WIDTH, layout=gl.BlockedLayout([16], [THREADS_PER_WARP], [1], [0]))
     pid = gl.program_id(0)
     if pid == 0:
         value = gl.load(ptr + offsets)
@@ -73,7 +70,7 @@ def _war_kernel(ptr, scratch_ptr, counter_ptr, WIDTH: gl.constexpr):
 
 @gluon.jit
 def _waw_kernel(ptr, scratch_ptr, counter_ptr, WIDTH: gl.constexpr):
-    offsets = gl.arange(0, WIDTH, layout=gl.BlockedLayout([16], [32], [1], [0]))
+    offsets = gl.arange(0, WIDTH, layout=gl.BlockedLayout([16], [THREADS_PER_WARP], [1], [0]))
     pid = gl.program_id(0)
     if pid == 0:
         gl.store(ptr + offsets, 1)
@@ -371,18 +368,6 @@ def _gluon_mbarrier_multicast_partial_wait_kernel(input_desc, payload_ptr, out_p
 
 def _cuda_byte_allocator(size: int, _align: int, _stream):
     return torch.empty(size, dtype=torch.int8, device="cuda")
-
-
-def run_with_gsan(fn):
-
-    @functools.wraps(fn)
-    def wrapped(*args, **kwargs) -> None:
-        triton.knobs.compilation.instrumentation_mode = "gsan"
-        pool = create_mem_pool(shadow_granularity=kwargs.pop("shadow_granularity", 4))
-        with torch.cuda.use_mem_pool(pool):
-            fn(*args, **kwargs)
-
-    return wrapped
 
 
 def _run_race_case(kernel, dtype, shadow_granularity):
@@ -706,33 +691,6 @@ def _run_transitive_atomic_sync_case(release_sem: str, relay_sem: str, scope: st
     )
 
 
-def _expected_file_line(source_function, marker: str) -> str:
-    source_lines, starting_line = inspect.getsourcelines(source_function)
-    for line_offset, line in enumerate(source_lines):
-        if marker in line:
-            return f"{Path(inspect.getsourcefile(source_function)).name}:{starting_line + line_offset}"
-    raise AssertionError(f"Could not find marker {marker!r} for function {source_function!r}")
-
-
-def _run_failure_case(case: str, shadow_granularity: int | None = None, *, runner, source_function, marker: str,
-                      error: str, runner_args=(), runner_kwargs=None) -> None:
-    if torch.cuda.device_count() < 1:
-        pytest.skip("requires at least 1 CUDA device")
-
-    if shadow_granularity is not None:
-        runner_kwargs = {**(runner_kwargs or {}), "shadow_granularity": shadow_granularity}
-    result = run_in_process(runner, runner_args, runner_kwargs)
-    print(result.driver_stderr_output)
-    assert isinstance(result.exc, RuntimeError), (f"case={case} completed without the expected GSan failure\n"
-                                                  f"exc={result.exc!r}\n"
-                                                  f"driver stderr:\n{result.driver_stderr_output}")
-    assert "GSanLibrary.cu" not in result.driver_stderr_output
-    if not triton.knobs.compilation.disable_line_info:
-        assert Path(inspect.getsourcefile(source_function)).name in result.driver_stderr_output
-        assert _expected_file_line(source_function, marker) in result.driver_stderr_output
-    assert error in result.driver_stderr_output
-
-
 # Test races at every cell size with byte accesses, plus the default-pool word
 # case. Multi-cell word accesses are checked by the shadow-update tests.
 RACE_ACCESS_CASES = [(granularity, torch.int8) for granularity in (1, 2, 4, 8, 16)] + [(4, torch.int32)]
@@ -778,7 +736,7 @@ def _coarse_pool_tma_tail_kernel(ptr):
 
 @gluon.jit
 def _atomic_granularity_kernel(ptr, out, KIND: gl.constexpr):
-    offsets = gl.arange(0, 256, layout=gl.BlockedLayout([8], [32], [1], [0]))
+    offsets = gl.arange(0, 256, layout=gl.BlockedLayout([8], [THREADS_PER_WARP], [1], [0]))
     if KIND == "load":
         value = gl.atomic_load(ptr + offsets, sem="relaxed")
         gl.store(out + offsets, value)
@@ -858,9 +816,7 @@ def _run_coarse_pool_access_case(kind):
 @pytest.mark.parametrize("shadow_granularity", [4, 16], indirect=True)
 def test_pool_partial_and_atomic_access_restrictions(shadow_granularity, kind, marker):
     if shadow_granularity != 16:
-        result = run_in_process(_run_coarse_pool_access_case, args=(kind, ),
-                                kwargs={"shadow_granularity": shadow_granularity})
-        assert result.exc is None, result.driver_stderr_output
+        run_clean(_run_coarse_pool_access_case, kind, shadow_granularity=shadow_granularity)
         return
     error = ("GSan shadow granularity exceeds atomic access size"
              if kind == "atomic" else "GSan 16-byte pools require complete aligned 16-byte accesses")
@@ -872,15 +828,14 @@ def test_pool_partial_and_atomic_access_restrictions(shadow_granularity, kind, m
 @pytest.mark.parametrize("shadow_granularity", [4, 16], indirect=True)
 def test_pool_partial_tma_tail_restrictions(shadow_granularity):
     if shadow_granularity != 16:
-        result = run_in_process(_run_coarse_pool_access_case, args=("tma_tail", ),
-                                kwargs={"shadow_granularity": shadow_granularity})
-        assert result.exc is None, result.driver_stderr_output
+        run_clean(_run_coarse_pool_access_case, "tma_tail", shadow_granularity=shadow_granularity)
         return
     _run_failure_case("coarse_pool_tma", shadow_granularity, runner=_run_coarse_pool_access_case,
                       source_function=_coarse_pool_tma_tail_kernel.fn, marker="desc.store",
                       error="GSan 16-byte pools require complete aligned 16-byte accesses", runner_args=("tma_tail", ))
 
 
+@pytest.mark.skipif(is_hip(), reason="GSan graph plans are not supported on HIP yet")
 def test_explicit_graph_unordered_nodes_report_race():
     _run_failure_case("graph_unordered", runner=_run_explicit_graph_failure_case, runner_args=("unordered", ),
                       source_function=_graph_unordered_write_kernel.fn, marker="tl.store(payload + pid, 1)",
@@ -1003,6 +958,7 @@ def test_mbarrier_multicast_partial_wait_only_acquires_on_leader_ctas(shadow_gra
     )
 
 
+@pytest.mark.skipif(is_hip(), reason="AMD GSan does not support TDM yet")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_tma_read_after_write(shadow_granularity):
     _run_failure_case("tma_raw", shadow_granularity, runner=_run_tma_raw_case, source_function=_tma_raw_kernel.fn,
@@ -1010,6 +966,7 @@ def test_tma_read_after_write(shadow_granularity):
                       error="Read after write race detected")
 
 
+@pytest.mark.skipif(is_hip(), reason="AMD GSan does not support TDM yet")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_host_tma_write_after_read(shadow_granularity):
     _run_failure_case("host_tma_war", shadow_granularity, runner=_run_host_tma_war_case,
@@ -1233,8 +1190,7 @@ def test_bulk_async_load_read_after_write():
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
 def test_bulk_async_load_acquire_orders_source():
-    result = run_in_process(_run_bulk_case, (False, True))
-    assert result.exc is None
+    result = run_clean(_run_bulk_case, False, True)
     assert result.driver_stderr_output == ""
 
 
@@ -1289,6 +1245,5 @@ def test_bulk_async_store_write_after_read():
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires Hopper or newer")
 def test_bulk_async_store_acquire_orders_destination():
-    result = run_in_process(_run_bulk_store_after_read, (True, ))
-    assert result.exc is None
+    result = run_clean(_run_bulk_store_after_read, True)
     assert result.driver_stderr_output == ""

@@ -191,7 +191,7 @@ std::pair<Value, unsigned>
 prepareTensorStackArg(ConversionPatternRewriter &rewriter, Location loc,
                       ArrayRef<Value> ptrElems, ArrayRef<Value> maskElems,
                       uint32_t regMask, Value threadPred,
-                      unsigned elemIndexStride) {
+                      unsigned elemIndexStride, const GSanTargetHooks &hooks) {
   auto *ctx = rewriter.getContext();
   TritonLLVMOpBuilder b(loc, rewriter);
   Value one = b.i32_val(1);
@@ -206,8 +206,7 @@ prepareTensorStackArg(ConversionPatternRewriter &rewriter, Location loc,
   auto maskArrayTy = array_ty(i8Ty, numElems);
   SmallVector<Type> argsFieldTys = {ptrArrayTy, maskArrayTy};
   auto argsTy = LLVM::LLVMStructType::getLiteral(ctx, argsFieldTys);
-  auto argsBuffer = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), argsTy,
-                                           one, /*alignment=*/0);
+  auto argsBuffer = hooks.createArgBuffer(rewriter, loc, argsTy);
 
   unsigned packedIndex = 0;
   for (unsigned i = 0; i < ptrElems.size(); ++i) {
@@ -235,13 +234,15 @@ void emitTensorAccessRuntimeCall(ConversionPatternRewriter &rewriter,
                                  ArrayRef<Value> ptrElems,
                                  ArrayRef<Value> maskElems, uint32_t regMask,
                                  Value threadPred, int32_t bytesPerElem,
-                                 bool isStore, unsigned elemIndexStride = 1) {
+                                 bool isStore, const GSanTargetHooks &hooks,
+                                 unsigned elemIndexStride = 1) {
   if (ptrElems.empty())
     return;
 
   TritonLLVMOpBuilder b(loc, rewriter);
-  auto [stackPtr, numElems] = prepareTensorStackArg(
-      rewriter, loc, ptrElems, maskElems, regMask, threadPred, elemIndexStride);
+  auto [stackPtr, numElems] =
+      prepareTensorStackArg(rewriter, loc, ptrElems, maskElems, regMask,
+                            threadPred, elemIndexStride, hooks);
   StringRef funcName =
       isStore ? kGSanStoreTensorRuntimeFn : kGSanLoadTensorRuntimeFn;
   auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, funcName);
@@ -454,7 +455,7 @@ struct GSanTensorAccessOpConversion
     emitTensorAccessRuntimeCall(rewriter, loc, *gsanGlobalStatePtr, ptrElems,
                                 maskElems, freeVarMasks.lookup(kReg),
                                 threadPred, bytesPerElem, op.getIsStore(),
-                                mergeVec);
+                                hooks, mergeVec);
     rewriter.eraseOp(op);
     return success();
   }
@@ -549,11 +550,9 @@ struct GSanTensorDescAccessOpConversion : public GSanOpConversion<AccessOp> {
     auto *ctx = rewriter.getContext();
     TritonLLVMOpBuilder b(loc, rewriter);
     auto coordsTy = array_ty(i32_ty, rank);
-    Value coords = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), coordsTy,
-                                          b.i32_val(1), /*alignment=*/0);
+    Value coords = this->hooks.createArgBuffer(rewriter, loc, coordsTy);
     auto shapeTy = array_ty(i16_ty, blockShape.size());
-    Value shape = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), shapeTy,
-                                         b.i32_val(1), /*alignment=*/0);
+    Value shape = this->hooks.createArgBuffer(rewriter, loc, shapeTy);
     for (auto [dim, coord] : llvm::enumerate(
              adaptor.getCoords().take_front(isIm2Col ? rank - 2 : rank))) {
       Value coordSlot = b.gep(ptr_ty(ctx), coordsTy, coords,
@@ -596,9 +595,7 @@ struct GSanTensorDescAccessOpConversion : public GSanOpConversion<AccessOp> {
                                  tti::ExperimentalGSanTensorDescAccessOp>) {
       if (isIm2Col) {
         auto offsetsTy = array_ty(i16_ty, rank - 2);
-        Value offsets =
-            LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx), offsetsTy,
-                                   b.i32_val(1), /*alignment=*/0);
+        Value offsets = this->hooks.createArgBuffer(rewriter, loc, offsetsTy);
         for (auto [dim, offset] : llvm::enumerate(adaptor.getOffsets())) {
           Value slot = b.gep(ptr_ty(ctx), offsetsTy, offsets,
                              ValueRange{b.i32_val(0), b.i32_val(dim)});
@@ -674,8 +671,7 @@ struct GSanIndexedTensorDescAccessOpConversion
     SmallVector<Value> indexElems =
         unpackUniqueTensorElements(loc, adaptor.getIndices(), rewriter);
     auto indicesTy = array_ty(i32_ty, indexElems.size());
-    Value indices = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                           indicesTy, b.i32_val(1), 0);
+    Value indices = hooks.createArgBuffer(rewriter, loc, indicesTy);
     for (auto [index, elem] : llvm::enumerate(indexElems)) {
       Value slot = b.gep(ptr_ty(ctx), indicesTy, indices,
                          ValueRange{b.i32_val(0), b.i32_val(index)});
@@ -739,8 +735,7 @@ struct GSanAtomicLoadOpConversion
                                                          loc, targetInfo);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1), 0);
+    Value eventState = hooks.createArgBuffer(rewriter, loc, eventStateTy);
     SmallVector<Value> resultVals;
     resultVals.reserve(ptrElements.size());
 
@@ -755,17 +750,24 @@ struct GSanAtomicLoadOpConversion
           maskElements.empty()
               ? threadPred
               : ttg::maybeAnd(rewriter, loc, threadPred, maskElements[i]);
-      emitGSanAtomicBeginCall(
-          rewriter, loc, *gsanGlobalStatePtr, eventState, pred, ptrElements[i],
-          bytesPerElem * vec, bytesPerElem, /*doesRead=*/true,
-          static_cast<int32_t>(sem), static_cast<int32_t>(scope), sourceLoc);
-      Value loaded = targetInfo.loadRelaxed(rewriter, loc, ptrElements[i],
-                                            loadTy, pred, op.getScope());
+      auto results = hooks.emitLockedLaneRegion(
+          rewriter, loc, pred, TypeRange{loadTy}, [&] {
+            emitGSanAtomicBeginCall(
+                rewriter, loc, *gsanGlobalStatePtr, eventState, pred,
+                ptrElements[i], bytesPerElem * vec, bytesPerElem,
+                /*doesRead=*/true, static_cast<int32_t>(sem),
+                static_cast<int32_t>(scope), sourceLoc);
+            Value loaded = targetInfo.loadRelaxed(rewriter, loc, ptrElements[i],
+                                                  loadTy, pred, op.getScope());
+            emitGSanAtomicEndCall(rewriter, loc, eventState, pred,
+                                  b.false_val(), /*isRmw=*/false,
+                                  static_cast<int32_t>(sem),
+                                  static_cast<int32_t>(scope), sourceLoc);
+            return SmallVector<Value>{loaded};
+          });
+      Value loaded = results.front();
       auto values = unpackLLVector(loc, loaded, rewriter);
       resultVals.append(values.begin(), values.end());
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, b.false_val(),
-                            /*isRmw=*/false, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
     }
 
     if (sem == MemSemantic::ACQUIRE)
@@ -814,8 +816,7 @@ struct GSanAtomicStoreOpConversion
                             syncScope);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1), 0);
+    Value eventState = hooks.createArgBuffer(rewriter, loc, eventStateTy);
 
     unsigned vec = getAtomicLoadStoreVectorSize(op.getPtr(), op.getMask(),
                                                 axisInfoAnalysis, targetInfo);
@@ -826,19 +827,23 @@ struct GSanAtomicStoreOpConversion
           maskElements.empty()
               ? threadPred
               : ttg::maybeAnd(rewriter, loc, threadPred, maskElements[i]);
-      emitGSanAtomicBeginCall(
-          rewriter, loc, *gsanGlobalStatePtr, eventState, pred, ptrElements[i],
-          bytesPerElem * vec, bytesPerElem, /*doesRead=*/false,
-          static_cast<int32_t>(sem), static_cast<int32_t>(scope), sourceLoc);
-      Value value =
-          vec == 1 ? valueElements[i]
-                   : packLLVector(loc, ArrayRef(valueElements).slice(i, vec),
-                                  rewriter);
-      targetInfo.storeRelaxed(rewriter, loc, ptrElements[i], value, pred,
-                              op.getScope());
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
-                            /*isRmw=*/false, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
+      hooks.emitLockedLaneRegion(rewriter, loc, pred, TypeRange{}, [&] {
+        emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
+                                pred, ptrElements[i], bytesPerElem * vec,
+                                bytesPerElem,
+                                /*doesRead=*/false, static_cast<int32_t>(sem),
+                                static_cast<int32_t>(scope), sourceLoc);
+        Value value =
+            vec == 1 ? valueElements[i]
+                     : packLLVector(loc, ArrayRef(valueElements).slice(i, vec),
+                                    rewriter);
+        targetInfo.storeRelaxed(rewriter, loc, ptrElements[i], value, pred,
+                                op.getScope());
+        emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
+                              /*isRmw=*/false, static_cast<int32_t>(sem),
+                              static_cast<int32_t>(scope), sourceLoc);
+        return SmallVector<Value>{};
+      });
     }
     rewriter.eraseOp(op);
     return success();
@@ -869,19 +874,21 @@ struct GSanAtomicPollOpConversion
 
     TritonLLVMOpBuilder b(loc, rewriter);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1),
-                                              /*alignment=*/0);
+    Value eventState = hooks.createArgBuffer(rewriter, loc, eventStateTy);
     for (auto [ptr, success] : llvm::zip_equal(ptrs, matched)) {
       Value pred = ttg::maybeAnd(rewriter, loc, threadPred, success);
-      emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
-                              pred, ptr, bytesPerElem, bytesPerElem,
-                              /*doesRead=*/true,
+      hooks.emitLockedLaneRegion(rewriter, loc, pred, TypeRange{}, [&] {
+        emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
+                                pred, ptr, bytesPerElem, bytesPerElem,
+                                /*doesRead=*/true,
+                                static_cast<int32_t>(op.getSem()),
+                                static_cast<int32_t>(op.getScope()), sourceLoc);
+        emitGSanAtomicEndCall(rewriter, loc, eventState, pred, b.false_val(),
+                              /*isRmw=*/false,
                               static_cast<int32_t>(op.getSem()),
                               static_cast<int32_t>(op.getScope()), sourceLoc);
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, b.false_val(),
-                            /*isRmw=*/false, static_cast<int32_t>(op.getSem()),
-                            static_cast<int32_t>(op.getScope()), sourceLoc);
+        return SmallVector<Value>{};
+      });
     }
 
     rewriter.eraseOp(op);
@@ -898,6 +905,9 @@ struct GSanAtomicRMWOpConversion
                   ConversionPatternRewriter &rewriter) const override {
     auto *ctx = rewriter.getContext();
     Location loc = op.getLoc();
+    // Reject unsupported atomics before creating any IR.
+    if (!hooks.supportsUserAtomicRMW(op.getAtomicRmwOp(), op.getSem()))
+      return rewriter.notifyMatchFailure(op, "unsupported GSan atomic RMW");
     auto gsanGlobalStatePtr = getGSanGlobalStateArg(op, rewriter, loc);
     if (failed(gsanGlobalStatePtr))
       return failure();
@@ -927,9 +937,7 @@ struct GSanAtomicRMWOpConversion
                                                          loc, targetInfo);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1),
-                                              /*alignment=*/0);
+    Value eventState = hooks.createArgBuffer(rewriter, loc, eventStateTy);
 
     SmallVector<Value> resultVals(elemsPerThread);
 
@@ -940,18 +948,24 @@ struct GSanAtomicRMWOpConversion
       Value rmwPtr = ptrElements[i];
       Value rmwVal = valElements[i];
 
-      emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
-                              pred, rmwPtr, bytesPerElem, bytesPerElem,
-                              /*doesRead=*/true, static_cast<int32_t>(sem),
-                              static_cast<int32_t>(scope), sourceLoc);
+      auto results =
+          hooks.emitLockedLaneRegion(rewriter, loc, pred, valueElemTy, [&] {
+            emitGSanAtomicBeginCall(
+                rewriter, loc, *gsanGlobalStatePtr, eventState, pred, rmwPtr,
+                bytesPerElem, bytesPerElem,
+                /*doesRead=*/true, static_cast<int32_t>(sem),
+                static_cast<int32_t>(scope), sourceLoc);
 
-      Value old = hooks.emitUserAtomicRMW(rewriter, loc, valueElemTy, rmwPtr,
-                                          rmwVal, rmwOp, sem, scope, pred);
+            Value old =
+                hooks.emitUserAtomicRMW(rewriter, loc, valueElemTy, rmwPtr,
+                                        rmwVal, rmwOp, sem, scope, pred);
 
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
-                            /*isRmw=*/true, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
-      resultVals[i] = old;
+            emitGSanAtomicEndCall(rewriter, loc, eventState, pred, pred,
+                                  /*isRmw=*/true, static_cast<int32_t>(sem),
+                                  static_cast<int32_t>(scope), sourceLoc);
+            return SmallVector<Value>{old};
+          });
+      resultVals[i] = results.front();
     }
 
     finalizeAtomicResults(op, rewriter, resultVals, threadPred, targetInfo,
@@ -995,9 +1009,7 @@ struct GSanAtomicCASOpConversion
                                                          loc, targetInfo);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
     auto eventStateTy = getGSanAtomicEventStateType(rewriter);
-    Value eventState = LLVM::AllocaOp::create(rewriter, loc, ptr_ty(ctx),
-                                              eventStateTy, b.i32_val(1),
-                                              /*alignment=*/0);
+    Value eventState = hooks.createArgBuffer(rewriter, loc, eventStateTy);
 
     SmallVector<Value> resultVals(elemsPerThread);
 
@@ -1007,23 +1019,29 @@ struct GSanAtomicCASOpConversion
       Value casCmp = cmpElements[i];
       Value casVal = valElements[i];
 
-      emitGSanAtomicBeginCall(rewriter, loc, *gsanGlobalStatePtr, eventState,
-                              pred, casPtr, bytesPerElem, bytesPerElem,
-                              /*doesRead=*/true, static_cast<int32_t>(sem),
-                              static_cast<int32_t>(scope), sourceLoc);
+      auto results =
+          hooks.emitLockedLaneRegion(rewriter, loc, pred, valueElemTy, [&] {
+            emitGSanAtomicBeginCall(
+                rewriter, loc, *gsanGlobalStatePtr, eventState, pred, casPtr,
+                bytesPerElem, bytesPerElem,
+                /*doesRead=*/true, static_cast<int32_t>(sem),
+                static_cast<int32_t>(scope), sourceLoc);
 
-      Value old = hooks.emitUserAtomicCAS(rewriter, loc, valueElemTy, casPtr,
-                                          casCmp, casVal, sem, scope, pred);
+            Value old =
+                hooks.emitUserAtomicCAS(rewriter, loc, valueElemTy, casPtr,
+                                        casCmp, casVal, sem, scope, pred);
 
-      auto oldInt = bitcastToScalarInt(rewriter, loc, old);
-      auto cmpInt = bitcastToScalarInt(rewriter, loc, casCmp);
-      Value didWrite = LLVM::ICmpOp::create(
-          rewriter, loc, i1_ty, LLVM::ICmpPredicate::eq, oldInt, cmpInt);
-      didWrite = ttg::maybeAnd(rewriter, loc, pred, didWrite);
-      emitGSanAtomicEndCall(rewriter, loc, eventState, pred, didWrite,
-                            /*isRmw=*/true, static_cast<int32_t>(sem),
-                            static_cast<int32_t>(scope), sourceLoc);
-      resultVals[i] = old;
+            auto oldInt = bitcastToScalarInt(rewriter, loc, old);
+            auto cmpInt = bitcastToScalarInt(rewriter, loc, casCmp);
+            Value didWrite = LLVM::ICmpOp::create(
+                rewriter, loc, i1_ty, LLVM::ICmpPredicate::eq, oldInt, cmpInt);
+            didWrite = ttg::maybeAnd(rewriter, loc, pred, didWrite);
+            emitGSanAtomicEndCall(rewriter, loc, eventState, pred, didWrite,
+                                  /*isRmw=*/true, static_cast<int32_t>(sem),
+                                  static_cast<int32_t>(scope), sourceLoc);
+            return SmallVector<Value>{old};
+          });
+      resultVals[i] = results.front();
     }
 
     finalizeAtomicResults(op, rewriter, resultVals, threadPred, targetInfo,

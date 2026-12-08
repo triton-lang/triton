@@ -382,4 +382,23 @@ def TritonAMDGPUFpSanitizer : Pass<"tritonamdgpu-fp-sanitizer", "mlir::ModuleOp"
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
 }
 
+def TritonAMDGPUGSanInstrument : Pass<"tritonamdgpu-gsan-instrument", "mlir::ModuleOp"> {
+  let summary = "Reject AMD operations that the global sanitizer (GSan) cannot check";
+  let description = [{
+    GSan instruments `tt.load`, `tt.store`, and the `tt.atomic_*` operations
+    (in the shared GSan pass).
+    Any other operation that reads or writes global memory (such as AMD
+    buffer ops, async copies, TDM copies, or `tt.descriptor_load`) would
+    silently escape race checking, so it is an error.
+    Warp specialization, explicit warp pipelining, and local named,
+    completion, conditional, and cluster barriers are not supported yet, so
+    they are errors too.
+    The HIP backend options reject unsupported targets and `num_ctas` values
+    before this pass runs.
+    Operations with unspecified memory effects (non-pure inline assembly or
+    external calls) get a warning, since their accesses are not checked.
+  }];
+  let dependentDialects = ["mlir::triton::instrument::TritonInstrumentDialect"];
+}
+
 #endif
