@@ -641,18 +641,16 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
     return rewriter.create(loweredOp)->getResult(0);
   }
 
-  // A lane's FP6 operand is 32 bytes (kWidth = 32): two 16-byte groups, each
-  // with 16 codes in 12 bytes (dwords 0-2 and 4-6) followed by 4 padding bytes
-  // (dwords 3 and 7). The instruction takes the 32 codes as six dwords.
+  // A lane's FP6 operand is 32 bytes (kWidth = 32): 32 codes packed in dwords
+  // 0-5 followed by 8 padding bytes. The instruction takes the six dwords.
   Value dropFp6Padding(Value bytes) const {
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto vecTy = vec_ty(i32_ty, 6);
     Value result = b.undef(vecTy);
-    constexpr int dataDwords[] = {0, 1, 2, 4, 5, 6};
-    for (auto [i, src] : llvm::enumerate(dataDwords))
-      result = b.insert_element(
-          vecTy, result, b.extract_element(i32_ty, bytes, b.i32_val(src)),
-          b.i32_val(i));
+    for (int i = 0; i < 6; ++i)
+      result = b.insert_element(vecTy, result,
+                                b.extract_element(i32_ty, bytes, b.i32_val(i)),
+                                b.i32_val(i));
     return result;
   }
 
@@ -701,8 +699,8 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
       return elemType == ScaleDotElemType::E2M3 ||
              elemType == ScaleDotElemType::E3M2;
     };
-    // A lane's 32 FP6 values are two 16-byte groups of 12 code bytes and 4
-    // padding bytes, i.e. 32 consecutive i8 along K.
+    // A lane's 32 FP6 values are a 32-byte group, i.e. 32 consecutive i8 along
+    // K.
     for (auto [elemType, tensorTy] :
          {std::pair{aElemType, aTensorTy}, std::pair{bElemType, bTensorTy}}) {
       auto dotEnc = dyn_cast<DotOperandEncodingAttr>(tensorTy.getEncoding());

@@ -2991,7 +2991,7 @@ def test_amd_mfma_scaled(M, N, K, a_type, b_type, cd_regclass, has_scale, device
         DIV_FACTOR_B: tl.constexpr = 2 if b_type == "e2m1" else 1
         K_A: tl.constexpr = K // DIV_FACTOR_A
         K_B: tl.constexpr = K // DIV_FACTOR_B
-        # FP6 operands feed 32 consecutive values (two 16-byte groups) per lane.
+        # FP6 operands feed 32 consecutive values (one 32-byte group) per lane.
         K_WIDTH_A: tl.constexpr = 32 if a_type == "e2m3" or a_type == "e3m2" else 16
         K_WIDTH_B: tl.constexpr = 32 if b_type == "e2m3" or b_type == "e3m2" else 16
 
@@ -3049,11 +3049,11 @@ def test_amd_mfma_scaled(M, N, K, a_type, b_type, cd_regclass, has_scale, device
             v = torch.randint(20, 40, size, dtype=torch.uint8)
             v_ref = v.view(torch.float8_e5m2).to(torch.float32)
         elif dtype in ('e2m3', 'e3m2'):
-            # Packed along K: each 16-byte group holds 16 codes in 12 bytes followed by 4 padding bytes.
+            # Packed along K: each 32-byte group holds 32 codes in 24 bytes followed by 8 padding bytes.
             k_dim = 1 if operand == 0 else 0
             codes = torch.randint(8, 24, size, dtype=torch.int32).movedim(k_dim, -1)
-            groups = pack_fp6(codes).reshape(*codes.shape[:-1], -1, 12)
-            v = torch.cat([groups, torch.zeros_like(groups[..., :4])], -1).reshape(codes.shape)
+            groups = pack_fp6(codes).reshape(*codes.shape[:-1], -1, 24)
+            v = torch.cat([groups, torch.zeros_like(groups[..., :8])], -1).reshape(codes.shape)
             v = v.movedim(-1, k_dim).contiguous()
             v_ref = fp6_values(dtype, codes.movedim(-1, k_dim)).float()
         else:
@@ -3154,11 +3154,11 @@ def test_amd_mfma_scaled_small_k(M, N, K, instr_shape, a_type, b_type, block_k_d
             v = MXFP4Tensor(size=(m, n)).random()
             return v.to_packed_tensor(1 if operand == 0 else 0), v.to(torch.float32)
         if dtype in ("e2m3", "e3m2"):
-            # Packed along K: each 16-byte group holds 16 codes in 12 bytes followed by 4 padding bytes.
+            # Packed along K: each 32-byte group holds 32 codes in 24 bytes followed by 8 padding bytes.
             k_dim = 1 if operand == 0 else 0
             codes = torch.randint(8, 24, (m, n), dtype=torch.int32).movedim(k_dim, -1)
-            groups = pack_fp6(codes).reshape(*codes.shape[:-1], -1, 12)
-            v = torch.cat([groups, torch.zeros_like(groups[..., :4])], -1).reshape(codes.shape)
+            groups = pack_fp6(codes).reshape(*codes.shape[:-1], -1, 24)
+            v = torch.cat([groups, torch.zeros_like(groups[..., :8])], -1).reshape(codes.shape)
             return v.movedim(-1, k_dim).contiguous(), fp6_values(dtype, codes.movedim(-1, k_dim)).float()
         v = torch.randint(20, 40, (m, n), dtype=torch.uint8)
         torch_dtype = torch.float8_e4m3fn if dtype == "e4m3" else torch.float8_e5m2
@@ -4787,15 +4787,12 @@ def test_buffer_descriptor_full_range_mask(dtype, lane_bytes, num_records, soffs
 
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires CDNA4")
 @pytest.mark.parametrize("a_type, b_type", [("e2m3", "e2m3"), ("e3m2", "e3m2"), ("e2m3", "e3m2")])
-@pytest.mark.parametrize("src, dest", [("buffer", "registers")] + [(src, dest)
-                                                                   for src in ["buffer", "global"]
-                                                                   for dest in ["swizzled", "padded"]])
-def test_amd_mfma_scaled_fp6_packed_load(a_type, b_type, src, dest):
+@pytest.mark.parametrize("dest", ["registers", "swizzled", "padded"])
+def test_amd_mfma_scaled_fp6_packed_load(a_type, b_type, dest):
 
     @gluon.jit
     def kernel(out_ptr, a_ptr, b_ptr, a_scale_ptr, b_scale_ptr, K, a_type: ttgl.constexpr, b_type: ttgl.constexpr,
-               SMEM: ttgl.constexpr, GLOBAL: ttgl.constexpr, BLOCK_M: ttgl.constexpr, BLOCK_N: ttgl.constexpr,
-               BLOCK_K: ttgl.constexpr):
+               SMEM: ttgl.constexpr, BLOCK_M: ttgl.constexpr, BLOCK_N: ttgl.constexpr, BLOCK_K: ttgl.constexpr):
         mfma_layout: ttgl.constexpr = ttgl.amd.AMDMFMALayout(version=4, instr_shape=[16, 16, 128], transposed=True,
                                                              warps_per_cta=[2, 2])
         a_layout: ttgl.constexpr = ttgl.DotOperandLayout(operand_index=0, parent=mfma_layout, k_width=32)
@@ -4818,11 +4815,14 @@ def test_amd_mfma_scaled_fp6_packed_load(a_type, b_type, src, dest):
                                                                                 [0, 4], [0, 32]], warp_bases=[[0, 2],
                                                                                                               [0, 16]],
                 block_bases=[], shape=[BLOCK_K, BLOCK_N])
-        else:
+        elif SMEM == "swizzled":
             a_shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(16, 2, 8, [1, 0])
             b_shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(16, 2, 8, [0, 1])
             a_load_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 16], [8, 8], [4, 1], [1, 0])
             b_load_layout: ttgl.constexpr = ttgl.BlockedLayout([16, 1], [8, 8], [1, 4], [0, 1])
+        else:
+            a_load_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 32], [16, 4], [4, 1], [1, 0])
+            b_load_layout: ttgl.constexpr = ttgl.BlockedLayout([32, 1], [4, 16], [1, 4], [0, 1])
         if SMEM != "registers":
             a_smem = ttgl.allocate_shared_memory(ttgl.uint8, [BLOCK_M, BLOCK_K], a_shared)
             b_smem = ttgl.allocate_shared_memory(ttgl.uint8, [BLOCK_K, BLOCK_N], b_shared)
@@ -4843,18 +4843,14 @@ def test_amd_mfma_scaled_fp6_packed_load(a_type, b_type, src, dest):
         for k in range(0, K, BLOCK_K):
             a_k = k + a_offs_k
             b_k = k + b_offs_k
-            a_offs = a_offs_m * row_bytes + a_k // 16 * 12 + a_k % 16
-            b_offs = b_offs_n * row_bytes + b_k // 16 * 12 + b_k % 16
+            a_offs = a_offs_m * row_bytes + a_k // 32 * 24 + a_k % 32
+            b_offs = b_offs_n * row_bytes + b_k // 32 * 24 + b_k % 32
             if SMEM == "registers":
                 a = ttgl.convert_layout(ttgl.amd.cdna4.buffer.load(a_desc, a_offs, fp6_packed=True), a_layout)
                 b = ttgl.convert_layout(ttgl.amd.cdna4.buffer.load(b_desc, b_offs, fp6_packed=True), b_layout)
             else:
-                if GLOBAL:
-                    cdna4_async_copy.global_load_to_shared(a_smem, a_ptr + a_offs, fp6_packed=True)
-                    cdna4_async_copy.global_load_to_shared(b_smem, b_ptr + b_offs, fp6_packed=True)
-                else:
-                    ttgl.amd.cdna4.buffer.load_to_shared(a_smem, a_desc, a_offs, fp6_packed=True)
-                    ttgl.amd.cdna4.buffer.load_to_shared(b_smem, b_desc, b_offs, fp6_packed=True)
+                ttgl.amd.cdna4.buffer.load_to_shared(a_smem, a_desc, a_offs, fp6_packed=True)
+                ttgl.amd.cdna4.buffer.load_to_shared(b_smem, b_desc, b_offs, fp6_packed=True)
                 cdna4_async_copy.commit_group()
                 cdna4_async_copy.wait_group(0)
                 a = a_smem.load(a_layout)
@@ -4873,15 +4869,14 @@ def test_amd_mfma_scaled_fp6_packed_load(a_type, b_type, src, dest):
     a_scale = torch.randint(124, 131, (M, K // 32), dtype=torch.uint8, device="cuda")
     b_scale = torch.randint(124, 131, (N, K // 32), dtype=torch.uint8, device="cuda")
     out = torch.empty((M, N), dtype=torch.float32, device="cuda")
-    compiled = kernel[(1, )](out, pack_fp6(a_codes), pack_fp6(b_codes), a_scale, b_scale, K, a_type, b_type, dest,
-                             src == "global", M, N, 128, num_warps=4)
+    compiled = kernel[(1, )](out, pack_fp6(a_codes), pack_fp6(b_codes), a_scale, b_scale, K, a_type, b_type, dest, M, N,
+                             128, num_warps=4)
     amdgcn = compiled.asm["amdgcn"]
-    if src == "global":
-        assert "global_load_lds_dwordx3" in amdgcn
-        assert not re.search(r"global_load_lds_dword\b", amdgcn)
+    if dest == "registers":
+        assert "buffer_load_dwordx4" in amdgcn and "buffer_load_dwordx2" in amdgcn
     else:
-        assert re.search(r"buffer_load_dwordx3" + (" .* lds" if dest != "registers" else ""), amdgcn)
-        assert "buffer_load_dword " not in amdgcn
+        assert re.search(r"buffer_load_dwordx4 .* lds", amdgcn)
+    assert "buffer_load_dword " not in amdgcn
 
     a_ref = fp6_values(a_type, a_codes).double() * torch.exp2(a_scale.double() - 127).repeat_interleave(32, dim=1)
     b_ref = fp6_values(b_type, b_codes).double() * torch.exp2(b_scale.double() - 127).repeat_interleave(32, dim=1)

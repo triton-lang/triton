@@ -444,7 +444,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 0 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   // GFX950-LABEL: buffer_load_to_local_fp6_packed
   tt.func public @buffer_load_to_local_fp6_packed(%arg0: !tt.ptr<i8> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}, %arg1: tensor<32x128xi32, #blocked>, %arg2: tensor<32x128xi1, #blocked>, %arg3: !ttg.memdesc<32x128xi8, #shared, #smem, mutable>) {
-    // GFX950: %[[WIDTH:.*]] = llvm.mlir.constant(12 : i32) : i32
+    // GFX950: %[[WIDTH:.*]] = llvm.mlir.constant(16 : i32) : i32
     // GFX950: rocdl.raw.ptr.buffer.load.async.lds %{{[^,]*}}, %{{[^,]*}}, %[[WIDTH]],
     // GFX950-NOT: rocdl.raw.ptr.buffer.load.async.lds
     // expected-error@+2 {{cannot lower 'amdg.buffer_load_to_local' to a direct-to-LDS copy}}

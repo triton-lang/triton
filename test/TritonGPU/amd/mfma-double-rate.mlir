@@ -154,8 +154,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
-// Packed FP6 operands hold two 16-byte groups per lane (kWidth = 32), each with
-// 12 bytes of codes and 4 padding bytes; the lowering keeps dwords 0-2 and 4-6.
+// Packed FP6 operands hold 24 bytes of codes and 8 padding bytes per lane
+// (kWidth = 32); the lowering keeps dwords 0-5.
 // CHECK-LABEL: mfma_scaled_fp6_16x16x128
 // CHECK: %[[B:.*]] = llvm.bitcast %{{.*}} : vector<32xi8> to vector<8xi32>
 // CHECK-NOT: llvm.lshr

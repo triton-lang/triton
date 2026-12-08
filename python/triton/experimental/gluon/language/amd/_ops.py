@@ -351,8 +351,9 @@ def scaled_downcast(input, scale, format, axis=-1, _semantic=None):
       high nibble), so the result extent along ``axis`` is halved (the inverse
       of ``scaled_upcast``).
     * ``"e2m3"`` / ``"e3m2"`` (packed fp6): the output keeps the shape and
-      layout of ``input``; each 16 bytes along ``axis`` hold 16 values in 12
-      bytes followed by 4 zero bytes.
+      layout of ``input``; each 32 bytes along ``axis`` hold 32 values in the
+      first 24 bytes, value ``i`` in bits ``[6i, 6i+6)`` of the little-endian
+      192-bit integer, followed by 8 zero bytes.
 
     ``axis`` (default: last dim) selects the dimension along which scales are
     shared. ``scale`` must be compact along ``axis`` with one E8M0 byte per

@@ -405,15 +405,12 @@ struct ScaledDowncastFp6OpPattern
                             : ROCDL::CvtScaleF322xPk16Bf6F32Op::create(
                                   rewriter, loc, v6i32, lo, hi, scaleF32)
                                   .getResult();
-      // Two 16-byte groups: 12 bytes of codes followed by 4 zero bytes.
-      for (int group = 0; group < 2; ++group) {
-        for (int w = 0; w < 3; ++w)
-          appendBytesFromWord(
-              b, b.extract_element(packed, b.i32_val(3 * group + w)), 4,
-              results);
-        for (int pad = 0; pad < 4; ++pad)
-          results.push_back(b.int_val(8, 0));
-      }
+      // 24 bytes of codes followed by 8 zero bytes.
+      for (int w = 0; w < 6; ++w)
+        appendBytesFromWord(b, b.extract_element(packed, b.i32_val(w)), 4,
+                            results);
+      for (int pad = 0; pad < 8; ++pad)
+        results.push_back(b.int_val(8, 0));
     }
 
     Value result = packUniqueTensorElements(loc, getTypeConverter(), results,

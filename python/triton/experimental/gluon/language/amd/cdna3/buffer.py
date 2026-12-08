@@ -85,7 +85,10 @@ def load(desc, offsets, mask=None, other=None, *, soffset=None, scope=None, cach
             never hoists. Defaults to None (no coherence beyond the wave).
         {soffset_arg}
         cache_policy (CachePolicy, optional): Cache hints. Defaults to None.
-        fp6_packed (bool): Expand each 12-byte packed FP6 group into 16 register bytes, zero-padded. Defaults to False.
+        fp6_packed (bool): Load FP6 stored densely in global memory (32 values in 24 bytes, in the bit order of
+            :func:`~triton.experimental.gluon.language.amd.cdna4.mfma_scaled` operands) into its operand form: each
+            32 register-consecutive values get the 24 bytes starting at the first one's offset and 8 zero bytes.
+            Defaults to False.
 
     Returns:
         tensor: The loaded values, with the shape and layout of ``offsets``.

@@ -1685,7 +1685,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 64 : i32} {
   tt.func @buffer_load_fp6_packed_partial_group(%arg0: !tt.ptr<i8>, %offsets: tensor<8x64xi32, #blocked>) {
-    // expected-error @+1 {{requires a multiple of 16 unique values per thread}}
+    // expected-error @+1 {{requires a multiple of 32 unique values per thread}}
     %0 = amdg.buffer_load %arg0[%offsets] {fp6Packed} : !tt.ptr<i8> -> tensor<8x64xi8, #blocked>
     tt.return
   }

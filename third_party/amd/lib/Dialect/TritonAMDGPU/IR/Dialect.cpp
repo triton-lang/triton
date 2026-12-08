@@ -1575,7 +1575,7 @@ LogicalResult BufferLoadOp::verify() {
       return emitOpError("fp6Packed requires an i8 result, no other value and "
                          "a scalar soffset");
     if (failed(verifyRegisterConsecutiveGroups(getOperation(), resultTy,
-                                               /*groupSize=*/16)))
+                                               /*groupSize=*/32)))
       return failure();
   }
   return verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
@@ -1592,8 +1592,8 @@ LogicalResult BufferLoadToLocalOp::verify() {
     auto dstTy = getDest().getType();
     if (!dstTy.getElementType().isInteger(8) || getOther())
       return emitOpError("fp6Packed requires i8 storage and no other value");
-    if (dstTy.getDimSize(triton::gpu::getOrder(dstTy).front()) % 16 != 0)
-      return emitOpError("fp6Packed requires whole 16-byte groups along the "
+    if (dstTy.getDimSize(triton::gpu::getOrder(dstTy).front()) % 32 != 0)
+      return emitOpError("fp6Packed requires whole 32-byte groups along the "
                          "contiguous dimension");
   }
 

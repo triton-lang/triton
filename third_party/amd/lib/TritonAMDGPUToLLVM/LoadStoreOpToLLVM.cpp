@@ -855,11 +855,12 @@ struct BufferLoadOpConversion
 
     // Get the mask
     SmallVector<Value> maskElems;
-    // A packed FP6 group is 16 register bytes filled by a 12-byte load, so the
-    // vector is the whole group regardless of offsets and mask.
+    // A packed FP6 group is 32 register bytes: 24 code bytes, loaded with a
+    // 16-byte and an 8-byte load (six registers need an even-aligned start),
+    // and 8 zero bytes. The vector is the whole group regardless of offsets.
     bool fp6Packed = op.getFp6Packed();
     if (fp6Packed) {
-      vec = 16;
+      vec = 32;
       if (llMask)
         maskElems = unpackTensorElements(loc, llMask, rewriter, mask.getType());
     } else {
@@ -875,31 +876,38 @@ struct BufferLoadOpConversion
     // Create the resource descriptor and then emit the buffer_load intrinsic(s)
     Value rsrcDesc = getResourceDescriptor(bufferEmitter, ptr, llPtr);
     SmallVector<Value> loadedVals;
-    unsigned loadElems = fp6Packed ? 12 : vec;
-    Type vecTy = LLVM::getVectorType(valueElemTy, loadElems);
+    // Each load is (first element, number of elements) within the vector.
+    SmallVector<std::pair<unsigned, unsigned>> loads = {{0, vec}};
+    if (fp6Packed)
+      loads = {{0, 16}, {16, 8}};
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
       Value pred = mask ? maskElems[vecStart] : b.int_val(1, 1);
-      Value falseVal = createZeroVector(rewriter, loc, cast<VectorType>(vecTy));
-      if (otherElems.size() != 0)
-        falseVal = packElementRangeIntoVector(
-            rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
-            otherElems, vecStart);
-      Value vecSoffsetBytes =
-          tensorSoffset
-              ? getTensorScalarOffsetBytes(rewriter, loc, bufferEmitter,
-                                           valueElemTy, soffsetElems[vecStart])
-              : soffsetBytes;
-      Value loadVal =
-          bufferEmitter.emitLoad(vecTy, rsrcDesc, offsetElems[vecStart],
-                                 vecSoffsetBytes, pred, falseVal, *aux);
-      for (size_t ii = 0; ii < loadElems; ++ii) {
-        Value vecIdx = createIndexAttrConstant(
-            rewriter, loc, getTypeConverter()->getIndexType(), ii);
-        Value loaded = b.extract_element(valueElemTy, loadVal, vecIdx);
-        loadedVals.push_back(loaded);
+      for (auto [first, count] : loads) {
+        size_t start = vecStart + first;
+        Type vecTy = LLVM::getVectorType(valueElemTy, count);
+        Value falseVal =
+            createZeroVector(rewriter, loc, cast<VectorType>(vecTy));
+        if (otherElems.size() != 0)
+          falseVal = packElementRangeIntoVector(
+              rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
+              otherElems, start);
+        Value vecSoffsetBytes =
+            tensorSoffset
+                ? getTensorScalarOffsetBytes(rewriter, loc, bufferEmitter,
+                                             valueElemTy, soffsetElems[start])
+                : soffsetBytes;
+        Value loadVal =
+            bufferEmitter.emitLoad(vecTy, rsrcDesc, offsetElems[start],
+                                   vecSoffsetBytes, pred, falseVal, *aux);
+        for (size_t ii = 0; ii < count; ++ii) {
+          Value vecIdx = createIndexAttrConstant(
+              rewriter, loc, getTypeConverter()->getIndexType(), ii);
+          Value loaded = b.extract_element(valueElemTy, loadVal, vecIdx);
+          loadedVals.push_back(loaded);
+        }
       }
-      // The 4 padding bytes of a packed FP6 group are zero.
-      for (size_t ii = loadElems; ii < vec; ++ii)
+      // The 8 padding bytes of a packed FP6 group are zero.
+      while (loadedVals.size() < vecStart + vec)
         loadedVals.push_back(b.int_val(8, 0));
     } // end vec
 
@@ -957,10 +965,10 @@ struct BufferLoadToLocalOpConversion
     unsigned vec = getVectorSize(ptr, offset, axisAnalysisPass);
     LLVM::AMD::DirectToLdsVecInfo vecInfo;
     SmallVector<Value> maskElems;
-    // A packed FP6 group is one 16-byte LDS slot filled by a 12-byte transfer,
-    // so the vector is the whole group regardless of offsets and mask.
-    bool fp6Packed = op.getFp6Packed();
-    if (fp6Packed) {
+    // A packed FP6 group is a 32-byte LDS slot filled by two 16-byte transfers
+    // of its 24 code bytes; the second one also reads 8 bytes into the padding.
+    // The offsets are only 8-byte aligned, so force the vector size.
+    if (op.getFp6Packed()) {
       vec = vecInfo.fromPtr = vecInfo.fromMask = 16;
       if (llMask)
         maskElems = unpackTensorElements(loc, llMask, rewriter, mask.getType());
@@ -1039,8 +1047,7 @@ struct BufferLoadToLocalOpConversion
                                otherTy, hasOther, vecTy.getNumElements());
       int vecBits = vecTy.getNumElements() * vecTy.getElementTypeBitWidth();
       assert(targetInfo.supportsDirectToLdsLoadBitWidth(vecBits));
-      // 96-bit transfers still advance LDS by 16 bytes per lane.
-      Value vecBytesVal = b.i32_val(fp6Packed ? 12 : vecBits / 8);
+      Value vecBytesVal = b.i32_val(vecBits / 8);
 
       Value maybeSwizzledMaskElem = maskElem;
       if (requiresSrcPtrSwizzling)
@@ -1113,8 +1120,6 @@ struct AsyncCopyGlobalToLocalOpConversion
       : ConvertOpToLLVMPattern(converter, benefit),
         DirectToLdsLoadConversionBase(targetInfo, axisAnalysisPass) {}
 
-  static constexpr llvm::StringLiteral kFp6PackedAttrName = "amdg.fp6_packed";
-
   LogicalResult
   matchAndRewrite(triton::gpu::AsyncCopyGlobalToLocalOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
@@ -1142,24 +1147,8 @@ struct AsyncCopyGlobalToLocalOpConversion
     //     [x, x, y, y, ...].
     unsigned vec = getVectorSize(op.getSrc(), axisAnalysisPass);
     LLVM::AMD::DirectToLdsVecInfo vecInfo;
-    SmallVector<Value> maskElements;
-    // A packed FP6 group is one 16-byte LDS slot filled by a 12-byte transfer,
-    // so the vector is the whole group regardless of pointers and mask.
-    bool fp6Packed = op->hasAttr(kFp6PackedAttrName);
-    if (fp6Packed) {
-      if (targetInfo.getISAFamily() != ISAFamily::CDNA4)
-        return op.emitError() << kFp6PackedAttrName << " requires CDNA4";
-      if (!dstTy.getElementType().isInteger(8) || op.getOther())
-        return op.emitError() << kFp6PackedAttrName
-                              << " requires i8 storage and no other value";
-      vec = vecInfo.fromPtr = vecInfo.fromMask = 16;
-      if (op.getMask())
-        maskElements = unpackTensorElements(loc, adaptor.getMask(), rewriter,
-                                            op.getMask().getType());
-    } else {
-      maskElements = getMaskElemsAndDirectToLdsVec(
-          rewriter, loc, adaptor.getMask(), op.getMask(), vec, vecInfo);
-    }
+    auto maskElements = getMaskElemsAndDirectToLdsVec(
+        rewriter, loc, adaptor.getMask(), op.getMask(), vec, vecInfo);
 
     auto srcElems = unpackTensorElements(loc, adaptor.getSrc(), rewriter,
                                          op.getSrc().getType());
@@ -1222,8 +1211,6 @@ struct AsyncCopyGlobalToLocalOpConversion
                                otherTy, hasOther, vecTy.getNumElements());
       int vecBits = vecTy.getNumElements() * vecTy.getElementTypeBitWidth();
       assert(targetInfo.supportsDirectToLdsLoadBitWidth(vecBits));
-      // 96-bit transfers still advance LDS by 16 bytes per lane.
-      int loadBits = fp6Packed ? 96 : vecBits;
       Value maybeSwizzledMaskElem = maskElem;
 
       if (requiresSrcPtrSwizzling)
@@ -1242,14 +1229,14 @@ struct AsyncCopyGlobalToLocalOpConversion
         Value predicatedAddress =
             selectLdsAddressForPredicate(b, cond, shmemAddr);
 
-        emitAsyncLoad(rewriter, loc, targetInfo, loadBits, srcElem,
+        emitAsyncLoad(rewriter, loc, targetInfo, vecBits, srcElem,
                       predicatedAddress, *aux, multicastMask);
       } else {
         // For architectures not supporting per lane LDS addresses we need to
         // emit a branch.
         auto [loadBlock, afterLoadBlock] = emitBranch(rewriter, loc, cond);
 
-        emitAsyncLoad(rewriter, loc, targetInfo, loadBits, srcElem, shmemAddr,
+        emitAsyncLoad(rewriter, loc, targetInfo, vecBits, srcElem, shmemAddr,
                       *aux, multicastMask);
 
         rewriter.setInsertionPointToStart(afterLoadBlock);

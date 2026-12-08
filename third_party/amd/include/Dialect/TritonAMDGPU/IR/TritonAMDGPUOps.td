@@ -345,11 +345,12 @@ def BufferLoadOp : TT_AMDGPU_Op<"buffer_load", [
       `scope` makes the loaded data visible at that scope (it is not atomic
       and orders nothing).
 
-      With `fp6Packed`, the i8 result holds packed FP6: each group of 16
-      register-consecutive bytes holds 16 codes in 12 bytes followed by 4 zero
-      bytes. Each group is one 96-bit load of the 12 bytes starting at the
-      group's first offset. The mask of a group is the mask of its first
-      element.
+      With `fp6Packed`, the i8 result holds packed FP6: each group of 32
+      register-consecutive bytes holds 32 codes in its first 24 bytes, code i
+      in bits [6i, 6i+6) of the little-endian 192-bit value, followed by 8 zero
+      bytes. The 24 bytes are read from global memory starting at the group's
+      first offset with a 128-bit and a 64-bit load. The mask of a group is the
+      mask of its first element.
     }];
     let arguments = (ins
       Arg<TTAMDG_BufferBase, "Global memory scalar base pointer or buffer descriptor to load from", [MemRead<GlobalMemory>]>:$ptr,
@@ -403,11 +404,12 @@ def BufferLoadToLocalOp : TT_AMDGPU_Op<"buffer_load_to_local", [
       out-of-bounds element writes zero to `dest`. `scope` makes the loaded
       data visible at that scope.
 
-      With `fp6Packed`, `dest` holds packed FP6: each group of 16 bytes along
-      the contiguous dimension holds 16 codes in 12 bytes followed by 4
-      padding bytes. Each group is one 96-bit transfer of the 12 bytes starting
-      at the group's first offset; the padding bytes of `dest` are not
-      written. The mask of a group is the mask of its first element.
+      With `fp6Packed`, `dest` holds packed FP6: each group of 32 bytes along
+      the contiguous dimension holds 32 codes in its first 24 bytes, code i in
+      bits [6i, 6i+6) of the little-endian 192-bit value, followed by 8
+      padding bytes. Each group is two 128-bit transfers from its offsets 0
+      and 16, so the padding receives the 8 bytes that follow the codes in
+      global memory. Each transfer uses the mask of its first element.
     }];
     let arguments = (ins
       Arg<TTG_MemDescType, "Shared memory slice to write to", GenericSharedWrite>:$dest,
@@ -947,9 +949,10 @@ def ScaledDowncastFp6Op : TT_AMDGPU_Op<"scaled_downcast_fp6", [
     Divide FP16, BF16, or FP32 values by an E8M0 scale and convert them to FP6
     (`format` is e2m3 or e3m2), rounding to nearest even and saturating to the
     largest finite magnitude. The i8 result has the shape and encoding of the
-    input and holds packed FP6 along `axis`: each group of 16 bytes holds 16
-    codes in 12 bytes, least significant bits first, followed by 4 zero
-    bytes. This is the form of FP6 `tt.dot_scaled` operands.
+    input and holds packed FP6 along `axis`: each group of 32 bytes holds 32
+    codes in its first 24 bytes, code i in bits [6i, 6i+6) of the
+    little-endian 192-bit value, followed by 8 zero bytes. This is the form of
+    FP6 `tt.dot_scaled` operands.
 
     The scale must be compact along `axis`, and each scale block must cover a
     multiple of 32 values. Each thread must hold runs of 32 consecutive values

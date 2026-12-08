@@ -807,17 +807,13 @@ void init_gluon_ir(py::module_ &m) {
       .def(
           "create_async_copy_global_to_local",
           [](GluonOpBuilder &self, Value smem, Value pointer, Value mask,
-             Value other, Attribute cachePolicy, bool isVolatile,
-             bool fp6Packed) {
-            auto op = self.create<ttg::AsyncCopyGlobalToLocalOp>(
+             Value other, Attribute cachePolicy, bool isVolatile) {
+            self.create<ttg::AsyncCopyGlobalToLocalOp>(
                 pointer, smem, mask, other, cachePolicy, isVolatile,
                 /*contiguity=*/1);
-            if (fp6Packed)
-              op->setAttr("amdg.fp6_packed", UnitAttr::get(self.getContext()));
           },
           py::arg("smem"), py::arg("pointer"), py::arg("mask"),
-          py::arg("other"), py::arg("cachePolicy"), py::arg("isVolatile"),
-          py::arg("fp6_packed") = false)
+          py::arg("other"), py::arg("cachePolicy"), py::arg("isVolatile"))
       .def(
           "create_async_copy_local_to_global",
           [](GluonOpBuilder &self, Value smem, Value pointer, Value mask,

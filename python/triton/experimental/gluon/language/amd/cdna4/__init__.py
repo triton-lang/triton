@@ -41,6 +41,9 @@ def mfma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, cd_regclass=Non
     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf.
     Currently supported only on CDNA4 hardware.
 
+    FP6 (``e2m3``, ``e3m2``) operands are ``uint8`` with ``k_width=32``: each 32 bytes along K hold 32 values in the
+    first 24 bytes, value ``i`` in bits ``[6i, 6i+6)`` of the little-endian 192-bit integer, followed by 8 padding bytes.
+
     Args:
         a (tensor): The operand A to be multiplied.
         a_scale (Optional[tensor]): Scale factor for operand A.

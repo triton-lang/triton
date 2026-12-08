@@ -123,6 +123,6 @@ def test_runtime_scaled_downcast_fp6(fmt, dtype):
     even = nearest & (torch.arange(32, device="cuda") % 2 == 0)
     code = torch.where(even.any(-1), even.int().argmax(-1), nearest.int().argmax(-1))
     code = torch.where(a >= fp6_max, 31, code) | (torch.signbit(x.float()).int() << 5)
-    groups = pack_fp6(code).reshape(M, -1, 12)
-    expected = torch.cat([groups, torch.zeros_like(groups[..., :4])], -1).reshape(M, K)
+    groups = pack_fp6(code).reshape(M, -1, 24)
+    expected = torch.cat([groups, torch.zeros_like(groups[..., :8])], -1).reshape(M, K)
     torch.testing.assert_close(out, expected, atol=0, rtol=0)
