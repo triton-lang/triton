@@ -47,9 +47,13 @@ static uint32_t getWarp(const LinearLayout &wordToWarp, uint32_t address) {
       .second;
 }
 
-bool TMemAccess::sameWarp(const TMemAccess &other) const {
+bool TMemAccess::sameWarp(const TMemAccess &other, bool sameBinding) const {
   if (!wordToWarp || !other.wordToWarp)
     return false;
+  // One SSA binding selects the same origin for both transfers.
+  bool sameMap = *wordToWarp == *other.wordToWarp;
+  if (sameBinding && sameMap)
+    return true;
   // Both transfers in the placement graph execute in the same warp role.
   for (const auto &a : footprint->regionInfo.views)
     for (const auto &b : other.footprint->regionInfo.views) {
@@ -57,8 +61,7 @@ bool TMemAccess::sameWarp(const TMemAccess &other) const {
              "TMEM allocations share a module frame");
       assert(!a.affineCTAOffset && !b.affineCTAOffset &&
              "TMEM views do not shift CTA coordinates");
-      if (a.region.baseOffset == b.region.baseOffset &&
-          *wordToWarp == *other.wordToWarp)
+      if (sameMap && a.region.baseOffset == b.region.baseOffset)
         continue;
       for (const auto &[cta, addresses] : a.region.ctaAddresses)
         for (const auto &[otherCTA, otherAddresses] : b.region.ctaAddresses) {
@@ -74,12 +77,6 @@ bool TMemAccess::sameWarp(const TMemAccess &other) const {
         }
     }
   return true;
-}
-
-bool TMemAccess::pipelinesWith(const TMemAccess &next) const {
-  // PTX 9.7.18.6.2 orders st -> ld, ld -> st and st -> st in one warp.
-  return pipeline != Pipeline::None && next.pipeline != Pipeline::None &&
-         (isWrite || next.isWrite);
 }
 
 const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
@@ -203,40 +200,33 @@ std::optional<SyncKind> TMemData::firstAction() const {
                                                   : SyncKind::WaitLoad;
 }
 
-TMemData::Scope TMemData::observe(const TMemData &sink, State &state) const {
-  Scope required = Scope::None;
-  if (state != State::Covered) {
-    if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
-      return Scope::Region;
-    if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
-      required = Scope::Warp;
-  }
-  // A later issue with the same publication obligations can cover this
-  // one if it orders every access. Direct hazards still need checking.
-  bool coversAll = state == State::Pending && issue == sink.issue;
-  for (const auto &a : accesses) {
-    bool covered = false;
+TMemData::Dependency TMemData::observe(const TMemData &sink,
+                                       bool rebound) const {
+  if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
+    return Dependency::Region;
+  if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
+    return Dependency::Warp;
+  using Pipeline = TMemAccess::Pipeline;
+  for (const auto &a : accesses)
     for (const auto &b : sink.accesses) {
-      bool conflict = a.isWrite || b.isWrite;
-      bool pipeline = a.pipelinesWith(b);
-      if ((!conflict && !pipeline) || !mayOverlap(a.footprint, b.footprint))
+      if ((!a.isWrite && !b.isWrite) || !mayOverlap(a.footprint, b.footprint))
         continue;
-      if (!a.sameWarp(b)) {
-        if (conflict)
-          return Scope::Region;
-      } else if (pipeline) {
-        // getFootprint gives each SSA descriptor a distinct identity.
-        covered |= b.pipeline == TMemAccess::Pipeline::Unconditional &&
-                   a.footprint == b.footprint;
-      } else {
-        required = Scope::Warp;
-      }
+      // getFootprint gives each SSA descriptor a distinct identity when its
+      // geometry is known. A backedge or call can rebind it to another view.
+      bool sameBinding = !rebound && a.footprint == b.footprint;
+      if (!a.sameWarp(b, sameBinding))
+        return Dependency::Region;
+      // Only native, single-descriptor transfers have a warp map.
+      // PTX 9.7.18.6.2 orders st -> ld, ld -> st and st -> st in one warp.
+      if (a.pipeline == Pipeline::None || b.pipeline == Pipeline::None)
+        return Dependency::Warp;
+      // An unconditional store to the same binding overwrites every word in
+      // its issuing warp. Ordering that store covers both publication and
+      // later conflicts, even if the descriptor is rebound afterwards.
+      if (sameBinding && b.pipeline == Pipeline::Unconditional)
+        return Dependency::Covered;
     }
-    coversAll &= covered;
-  }
-  if (coversAll)
-    state = State::Covered;
-  return required;
+  return Dependency::None;
 }
 
 } // namespace mlir::triton::membar
