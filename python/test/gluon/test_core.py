@@ -6095,7 +6095,9 @@ def _fp6_mma_tile(a_desc, b_desc, sa, sb, out, A_FMT: ttgl.constexpr, B_FMT: ttg
 @pytest.mark.parametrize("a_fmt,b_fmt", [("e4m3", "e2m3"), ("e4m3", "e3m2"), ("e2m3", "e3m2")])
 @pytest.mark.parametrize("mx", [False, True], ids=["fp6", "mxfp6"])
 @pytest.mark.parametrize("transpose_b", [True, False], ids=["transposed_b", "b"])
-def test_fp6_tma_mma_operand(a_fmt, b_fmt, mx, transpose_b):
+@pytest.mark.parametrize("instrumentation", ["", "consan"])
+def test_fp6_tma_mma_operand(a_fmt, b_fmt, mx, transpose_b, instrumentation, fresh_knobs):
+    fresh_knobs.compilation.instrumentation_mode = instrumentation
     a = torch.randint(-2, 3, (128, 128), device="cuda").to(torch.float8_e4m3fn)
     codes = torch.randint(0, 64, (128, 128), device="cuda", dtype=torch.int32)
     packed = ttgl.NVMMASharedLayout(128, 8, padding="b6x16_p32")

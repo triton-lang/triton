@@ -225,10 +225,13 @@ public:
     }
     if (auto loadOp = dyn_cast<ttng::TMALoadLikeOpInterface>(op)) {
       info->pred = loadOp.getPred();
+      auto resultTy = cast<ttg::MemDescType>(loadOp.getResult().getType());
       int txCount = tti::getMemDescLength(loadOp.getResult());
+      // Packed FP6 completes 12 payload bytes per 16-byte shared memory group.
+      if (ttg::NVMMASharedEncodingAttr::isPackedFp6(resultTy.getEncoding()))
+        txCount = txCount * 3 / 4;
       if (loadOp.getMulticast()) {
-        uint32_t resultMask =
-            getBlockBroadcastMask(loadOp.getResult().getType());
+        uint32_t resultMask = getBlockBroadcastMask(resultTy);
         uint32_t barrierMask =
             getBlockBroadcastMask(loadOp.getBarrier().getType());
         uint32_t collapsedMask = resultMask & barrierMask;
