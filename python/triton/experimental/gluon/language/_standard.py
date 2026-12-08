@@ -1,7 +1,8 @@
 from typing import TypeVar
 from triton.runtime.jit import JITFunction
 import triton.language.standard as tl_standard
-from triton.language.extra.cuda.utils import _cuda_capability, _word_intrinsic, f32_to_e2m1x2_satfinite, f32_to_e4m3x2_satfinite
+from triton.language import target_info
+from triton.language.extra.cuda.utils import _word_intrinsic, f32_to_e2m1x2_satfinite, f32_to_e4m3x2_satfinite
 from .._runtime import GluonJITFunction, jit
 from triton import knobs
 from . import _core as ttgl
@@ -93,7 +94,7 @@ def dp4a_s32(a, b, acc):
     The int32 or uint32 operands broadcast together. The int32 result wraps
     modulo ``2**32``. Requires NVIDIA compute capability 6.1 or higher.
     """
-    ttgl.static_assert(_cuda_capability() >= 61, "dp4a_s32 requires NVIDIA SM61 or newer")
+    ttgl.static_assert(target_info.cuda_capability_geq(6, 1), "dp4a_s32 requires NVIDIA SM61 or newer")
     return _word_intrinsic("llvm.nvvm.idp4a.s.s", [a, b, acc], ttgl.int32)
 
 
@@ -107,7 +108,7 @@ def pack_e4m3x4(a, b, c, d):
     the largest finite magnitude. Bytes run from ``a`` (least significant)
     through ``d`` (most significant).
     """
-    ttgl.static_assert(_cuda_capability() >= 89, "pack_e4m3x4 requires NVIDIA SM89 or newer")
+    ttgl.static_assert(target_info.cuda_capability_geq(8, 9), "pack_e4m3x4 requires NVIDIA SM89 or newer")
     a, b = ttgl.to_tensor(a), ttgl.to_tensor(b)
     c, d = ttgl.to_tensor(c), ttgl.to_tensor(d)
     ttgl.static_assert(
@@ -127,7 +128,7 @@ def pack_e2m1x2(a, b):
     Requires NVIDIA compute capability 10.0 or higher.
     Round to nearest with ties to even and saturate to finite values.
     """
-    ttgl.static_assert(_cuda_capability() >= 100, "pack_e2m1x2 requires NVIDIA SM100 or newer")
+    ttgl.static_assert(target_info.cuda_capability_geq(10, 0), "pack_e2m1x2 requires NVIDIA SM100 or newer")
     a, b = ttgl.to_tensor(a), ttgl.to_tensor(b)
     ttgl.static_assert(a.dtype == ttgl.float32 and b.dtype == ttgl.float32, "pack_e2m1x2 requires float32 operands")
     return f32_to_e2m1x2_satfinite(b, a).to(ttgl.uint8)

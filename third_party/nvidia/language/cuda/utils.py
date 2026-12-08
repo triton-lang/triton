@@ -65,13 +65,6 @@ def max_xorsign_abs_f32(a, b, propagate_nan: core.constexpr = core.PropagateNan.
     }, is_pure=True, _semantic=_semantic)
 
 
-@core.builtin
-def _cuda_capability(_semantic=None):
-    # Use the compilation target even when cross-compiling on another device.
-    options = _semantic.builder.options
-    return core.constexpr(int(options.arch[2:]) if options.backend_name == "cuda" else 0)
-
-
 @core.extern
 def _word_intrinsic(symbol, args, result_dtype, _semantic=None):
     symbol = core._unwrap_if_constexpr(symbol)

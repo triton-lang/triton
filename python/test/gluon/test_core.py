@@ -5119,7 +5119,8 @@ def test_pack_e4m3x4_broadcast_pairs():
 
 
 @pytest.mark.parametrize("op", ["pack_e4m3x4", "pack_e2m1x2"])
-def test_nvidia_packed_ops_invalid_dtype(op):
+def test_nvidia_packed_ops_invalid_dtype(op, monkeypatch):
+    monkeypatch.setattr(tl.target_info, "current_target", lambda: BLACKWELL_TARGET)
 
     @gluon.jit
     def kernel(x, OP: ttgl.constexpr):
@@ -5140,7 +5141,8 @@ def test_nvidia_packed_ops_invalid_dtype(op):
     ("pack_e2m1x2", GPUTarget("hip", "gfx950", 64), 100),
     ("pack_e2m1x2", HOPPER_TARGET, 100),
 ])
-def test_packed_ops_unsupported_target(op, target, min_sm):
+def test_packed_ops_unsupported_target(op, target, min_sm, monkeypatch):
+    monkeypatch.setattr(tl.target_info, "current_target", lambda: target)
     fn = getattr(ttgl, op)
     dtype = "i32" if op == "dp4a_s32" else "fp32"
     src = gluon.GluonASTSource(fn, {name: dtype for name in fn.arg_names}, {})
@@ -5149,7 +5151,8 @@ def test_packed_ops_unsupported_target(op, target, min_sm):
 
 
 @pytest.mark.parametrize("target", [GPUTarget("cuda", 80, 32), HOPPER_TARGET])
-def test_nvidia_packed_ops_integer_codegen(target):
+def test_nvidia_packed_ops_integer_codegen(target, monkeypatch):
+    monkeypatch.setattr(tl.target_info, "current_target", lambda: target)
     signature = {"A": "*u32", "B": "*u32", "S": "*u32", "Out": "*u32"}
     for selector in (None, 0xbb99):
         src = gluon.GluonASTSource(_prmt_kernel, signature, {"SELECTOR": selector})
@@ -5160,7 +5163,8 @@ def test_nvidia_packed_ops_integer_codegen(target):
     assert "dp4a.s32.s32" in triton.compile(src, target=target).asm["ptx"]
 
 
-def test_pack_e4m3x4_sm90_codegen():
+def test_pack_e4m3x4_sm90_codegen(monkeypatch):
+    monkeypatch.setattr(tl.target_info, "current_target", lambda: HOPPER_TARGET)
     src = gluon.GluonASTSource(_pack_e4m3x4_kernel, {"X": "*fp32", "Out": "*u32"}, {})
     asm = triton.compile(src, target=HOPPER_TARGET).asm
     assert asm["ptx"].count("cvt.rn.satfinite.e4m3x2.f32") == 2
