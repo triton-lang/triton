@@ -177,19 +177,16 @@ completion barrier. Validity reporting does not support two-CTA
 TMA mode. Supported values are:</p>
 <ul>
 <li><p><code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code>: disable payload inspection.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">&quot;per_16B_fp32&quot;</span></code>: sample one FP32 element in each aligned
-16-byte chunk and match the <code class="docutils literal notranslate"><span class="pre">-0</span></code> bit pattern <code class="docutils literal notranslate"><span class="pre">0x80000000</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">&quot;per_16B_fp16&quot;</span></code>: sample one FP16 element in each aligned
-16-byte chunk and match the <code class="docutils literal notranslate"><span class="pre">-0</span></code> bit pattern <code class="docutils literal notranslate"><span class="pre">0x8000</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">&quot;per_16B_fp8&quot;</span></code>: sample one FP8 element in each aligned
-16-byte chunk and match <code class="docutils literal notranslate"><span class="pre">0x80</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">&quot;per_16B_fp4&quot;</span></code>: sample one FP4 element in each aligned
-16-byte chunk and match <code class="docutils literal notranslate"><span class="pre">0x8</span></code>.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">&quot;per_elem_1B&quot;</span></code>: match each byte against <code class="docutils literal notranslate"><span class="pre">0xff</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code>: sample one element in each aligned 16-byte chunk.
+The descriptor dtype selects the sentinel: <code class="docutils literal notranslate"><span class="pre">0x8</span></code> for native
+packed <code class="docutils literal notranslate"><span class="pre">float4e2m1x2</span></code>, <code class="docutils literal notranslate"><span class="pre">0x80</span></code> for signed FP8 formats,
+<code class="docutils literal notranslate"><span class="pre">0x8000</span></code> for FP16/BF16, and <code class="docutils literal notranslate"><span class="pre">0x80000000</span></code> for FP32.
+These patterns encode negative zero, except in FP8 formats
+without signed zero, where <code class="docutils literal notranslate"><span class="pre">0x80</span></code> encodes NaN. Integer types
+and unsigned <code class="docutils literal notranslate"><span class="pre">float8e8m0fnu</span></code> are unsupported.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">&quot;full&quot;</span></code>: match each byte against <code class="docutils literal notranslate"><span class="pre">0xff</span></code>, regardless of
+the descriptor dtype.</p></li>
 </ul>
-<p>Given the lack of a dedicated fp4 type in Triton, we cannot infer
-the right sentinal value for a given buffer data type. So for now,
-the report_validity kind needs to be passed explicitly as a string.</p>
 <p>A sentinel match prevents the mbarrier conditional phase from
 completing. Use
 <code class="docutils literal notranslate"><span class="pre">rubin.mbarrier.wait(...,</span> <span class="pre">phase_type=&quot;conditional&quot;)</span></code> to
