@@ -1547,7 +1547,7 @@ Value FunctionBuilder::awaitReports(ImplicitLocOpBuilder &b, Operation *op,
   for (Value bar : barrier.getBarriers()) {
     Value desc = createBufferDescriptor(
         b, tti::ExperimentalMemDescToI32Op::create(b, bar),
-        arith::ConstantIntOp::create(b, getMemDescLength(bar), 32));
+        arith::ConstantIntOp::create(b, getSharedBytesPerCTA(bar), 32));
     Value match =
         createCmpIntTensorScalar(b, auxData.barriers.at(op).value, desc);
     slots = slots ? arith::OrIOp::create(b, slots, match).getResult() : match;
