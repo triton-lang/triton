@@ -851,6 +851,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     ttng.wait_barrier %bar, %c0 deps %tile : !copy_barrier, !copy_tile
     ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %tile : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
+    ttng.inval_barrier %bar : !copy_barrier
+
+    // The new counter reuses the old slot. Its wait observes only the TMA load.
+    // CHECK: ttng.wait_barrier
+    // CHECK-NOT: ttng.fence_async_shared
+    // CHECK: ttng.async_tma_copy_local_to_global
+    %c64 = arith.constant 64 : i32
+    %c128 = arith.constant 128 : i32
+    %true = arith.constant true
+    %next = ttg.local_alloc {allocation.offset = 2048 : i32} : () -> !copy_barrier
+    ttng.init_barrier %next, 1 : !copy_barrier
+    ttng.barrier_expect %next, 2048, %true : !copy_barrier
+    ttng.async_tma_copy_global_to_local %desc[%c64, %c0] %tile, %next, %true : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_barrier -> !copy_tile
+    ttng.wait_barrier %next, %c0 deps %tile : !copy_barrier, !copy_tile
+    ttng.inval_barrier %next : !copy_barrier
+    ttng.async_tma_copy_local_to_global %desc[%c128, %c0] %tile : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_tile
+    ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
 
