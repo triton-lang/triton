@@ -4,6 +4,8 @@ import random
 import subprocess
 import sys
 
+import pytest
+
 import triton
 import triton.language as tl
 
@@ -83,6 +85,26 @@ def _subprocess_key(mode, seed, order="forward"):
         timeout=30,
     )
     return result.stdout.strip()
+
+
+def test_cache_key_retries_after_nested_dependency_failure():
+    def helper():
+        return 11
+
+    @triton.jit
+    def inner():
+        return helper()
+
+    @triton.jit
+    def outer():
+        return inner()
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="Unsupported function referenced"):
+            _ = outer.cache_key
+    helper = triton.jit(helper)
+    assert outer.cache_key == triton.jit(outer.fn).cache_key
+    assert inner.cache_key == triton.jit(inner.fn).cache_key
 
 
 def test_cache_key_deterministic_across_process_global_identities():
