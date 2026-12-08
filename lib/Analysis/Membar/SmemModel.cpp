@@ -32,11 +32,6 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
   return mayHaveCrossCTAAccess(op);
 }
 
-void SMemData::merge(const SMemData &other) {
-  llvm::append_range(accesses, other.accesses);
-  threads.merge(other.threads);
-}
-
 bool SMemAccess::sameWarp(const SMemAccess &sink, bool rebound) const {
   if (!warpLayout || !sink.warpLayout ||
       warpLayout->descriptor != sink.warpLayout->descriptor ||
@@ -102,6 +97,10 @@ template <typename Op> uint8_t getNotificationIssuer(Op op) {
 }
 
 uint8_t payloadIssuer(Operation *op) {
+  // Thread zero can publish its own scalar work. A guarded tensor store
+  // outside warp_scope can still involve several lanes.
+  if (op->getParentOfType<gpu::WarpScopeOp>())
+    return ThreadEffects::Thread0;
   // Each issuing CTA elects a lane in its partition's warp zero.
   // Init and inval use thread zero before SM90.
   if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp, ttng::TMEMCopyOp,
