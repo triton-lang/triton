@@ -21,10 +21,15 @@
 //
 // For a native TMEM store followed by a load
 //
-// store.observe(load, state)         TMemData::Scope
-// ├── None    Disjoint words or pipelined accesses within one warp.
-// ├── Warp    Same-warp reducing load. WaitStore suffices.
-// └── Region  Warps may differ. WaitStore must precede a region barrier.
+// store.observe(load, rebound)        TMemData::Dependency
+// ├── None     Disjoint words or pipelined accesses within one warp.
+// ├── Warp     Same-warp reducing load. WaitStore suffices.
+// └── Region   Warps may differ. WaitStore must precede a region barrier.
+//
+// For a pipelined load(tile) followed by an unconditional store(tile),
+// observe returns Covered if tile keeps the same binding and each word
+// stays in the same warp. The load's walk stops at the store because
+// the store's WaitStore also orders the load.
 //
 // For a MayCrossRegions store followed by an mbarrier arrival:
 // - Scalar arrival: Each warp executes WaitStore, then the warps synchronize
@@ -64,8 +69,7 @@ struct TMemAccess {
   // Null means that a unique warp per word could not be proven.
   const LinearLayout *wordToWarp = nullptr;
 
-  bool sameWarp(const TMemAccess &other) const;
-  bool pipelinesWith(const TMemAccess &next) const;
+  bool sameWarp(const TMemAccess &other, bool sameBinding) const;
   bool operator==(const TMemAccess &) const = default;
 };
 
@@ -84,10 +88,7 @@ struct TMemData {
     // Order accesses that may cross regions before signaling peers.
     WaitNonLocal,
   };
-  enum class Scope { None, Warp, Region };
-  // A later transfer can cover publication until a backedge or call
-  // rebinds the descriptor. Once established, coverage survives a rebind.
-  enum class State { Pending, Rebound, Covered };
+  enum class Dependency { None, Warp, Region, Covered };
 
   // MMA and copies can still conflict with an earlier transfer.
   SmallVector<TMemAccess, 0> accesses;
@@ -98,7 +99,7 @@ struct TMemData {
 
   std::optional<SyncKind> firstAction() const;
   // Called only for a producer with a first action.
-  Scope observe(const TMemData &sink, State &state) const;
+  Dependency observe(const TMemData &sink, bool rebound) const;
   bool operator==(const TMemData &) const = default;
 };
 

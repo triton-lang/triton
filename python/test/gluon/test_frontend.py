@@ -1911,40 +1911,80 @@ def async_tma_kernel(input_desc, XBLOCK: ttgl.constexpr):
 
 
 @gluon.jit
-def rubin_tma_validity_kernel(input_desc, XBLOCK: ttgl.constexpr, cache_policy: ttgl.constexpr):
-    smem = ttgl.allocate_shared_memory(ttgl.float16, [XBLOCK, XBLOCK], input_desc.layout)
+def rubin_tma_validity_kernel(input_desc, XBLOCK: ttgl.constexpr, cache_policy: ttgl.constexpr,
+                              report_validity: ttgl.constexpr):
+    smem = ttgl.allocate_shared_memory(input_desc.dtype, [XBLOCK, XBLOCK], input_desc.layout)
     bar = ttgl.allocate_shared_memory(ttgl.int64, [1], rubin.mbarrier.MBarrierLayout())
     rubin.mbarrier.init(bar, count=1)
 
     rubin.mbarrier.expect(bar, input_desc.block_type.nbytes)
-    rubin.tma.async_load(input_desc, [0, 0], bar, smem, report_validity="per_16B_fp16", cache_policy=cache_policy)
-    done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
-    _ = done & valid
-    rubin.mbarrier.wait(bar, 0, phase_type="conditional")
+    rubin.tma.async_load(input_desc, [0, 0], bar, smem, report_validity=report_validity, cache_policy=cache_policy)
+    if report_validity == "none":
+        rubin.mbarrier.wait(bar, 0)
+    else:
+        done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
+        _ = done & valid
+        rubin.mbarrier.wait(bar, 0, phase_type="conditional")
 
     rubin.mbarrier.invalidate(bar)
 
 
 @pytest.mark.parametrize("cache_policy",
                          [None, rubin.CachePolicy(l2=rubin.FractionalEvictionPolicy("evict_first", 1.0))])
-def test_rubin_tma_validity_ir(cache_policy):
-    input = MockTensor(ttgl.float16, (1024, 1024))
+@pytest.mark.parametrize("dtype, report_validity, expected", [
+    (ttgl.float4e2m1x2, "auto", "per_16B_fp4"),
+    (ttgl.float8e4nv, "auto", "per_16B_fp8"),
+    (ttgl.float8e5, "auto", "per_16B_fp8"),
+    (ttgl.float8e4b15, "auto", "per_16B_fp8"),
+    (ttgl.float16, "auto", "per_16B_fp16"),
+    (ttgl.bfloat16, "auto", "per_16B_fp16"),
+    (ttgl.float32, "auto", "per_16B_fp32"),
+    (ttgl.uint8, "full", "per_elem_1B"),
+    (ttgl.float4e2m1x2, "full", "per_elem_1B"),
+    (ttgl.float32, "full", "per_elem_1B"),
+    (ttgl.uint8, "none", None),
+])
+def test_rubin_tma_validity_ir(cache_policy, dtype, report_validity, expected):
+    input = MockTensor(dtype, (1024, 1024))
     xblock = 128
-    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16, rank=2)
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=dtype.primitive_bitwidth, rank=2)
     input_desc = TensorDescriptor.from_tensor(input, [xblock, xblock], shared_layout)
 
     mod = run_parser(
         rubin_tma_validity_kernel,
-        *make_args(input_desc, xblock, cache_policy, num_warps=4),
+        *make_args(input_desc, xblock, cache_policy, report_validity, num_warps=4),
         target=RUBIN_TARGET,
     )
     ir = anonymize_ir(mod.str_nodebug())
-    assert "reportValidity = per_16B_fp16" in ir
+    if expected is None:
+        assert "reportValidity" not in ir
+    else:
+        assert f"reportValidity = {expected}" in ir
     if cache_policy is not None:
         assert "cachePolicy = #ttng.cache_policy<l2_primary = evict_first" in ir
-    assert ir.count("ttng.barrier_test_wait_report") == 1
-    assert "arith.xori" in ir and "arith.andi" in ir
-    assert "ttng.wait_barrier" in ir and ", conditional :" in ir
+    if expected is not None:
+        assert ir.count("ttng.barrier_test_wait_report") == 1
+        assert "arith.xori" in ir and "arith.andi" in ir
+        assert "ttng.wait_barrier" in ir and ", conditional :" in ir
+
+
+@pytest.mark.parametrize(
+    "dtype, report_validity, error",
+    [(dtype, "auto", 'report_validity="auto" does not support descriptor dtype')
+     for dtype in (ttgl.int8, ttgl.uint8, ttgl.int16, ttgl.int32, ttgl.float8e8m0fnu)] +
+    [(ttgl.float16, mode, "Unsupported report_validity")
+     for mode in ("per_16B_fp4", "per_16B_fp8", "per_16B_fp16", "per_16B_fp32", "per_elem_1B", "invalid")])
+def test_rubin_tma_validity_rejects_unsupported(dtype, report_validity, error):
+    input = MockTensor(dtype, (1024, 1024))
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=dtype.primitive_bitwidth, rank=2)
+    input_desc = TensorDescriptor.from_tensor(input, [128, 128], shared_layout)
+    with pytest.raises(CompilationError) as exc:
+        run_parser(
+            rubin_tma_validity_kernel,
+            *make_args(input_desc, 128, None, report_validity, num_warps=4),
+            target=RUBIN_TARGET,
+        )
+    assert error in str(exc.value.__cause__)
 
 
 @gluon.jit

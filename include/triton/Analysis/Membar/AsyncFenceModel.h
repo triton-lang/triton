@@ -51,7 +51,6 @@ public:
   }
 
   void describe(Node<AsyncFenceFacts> &node);
-  void describeThreadPredicate(Node<AsyncFenceFacts> &node, Block &block);
   static SmallVector<Demand> discoverDemands(MembarCFG<Facts> &cfg);
 
 private:

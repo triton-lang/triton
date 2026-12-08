@@ -72,27 +72,25 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
     }
 
     if (auto need = out.tensor.firstAction())
-      walkEdges<TMemData::State>(
-          cfg, producer, TMemData::State::Pending,
-          [&](unsigned sink, TMemData::State state, bool) {
+      walkEdges<unsigned>(
+          cfg, producer, 0,
+          [&](unsigned sink, unsigned rebound,
+              bool) -> std::optional<unsigned> {
             const auto &in = cfg.nodes[sink].effects;
-            auto scope = out.tensor.observe(in.tensor, state);
-            if (scope != TMemData::Scope::None) {
-              Demand demand{source, sink, *need};
-              if (scope == TMemData::Scope::Region &&
-                  *need != SyncKind::RegionBarrier)
-                demand.path = Path::WaitThenOrder;
-              addDemand(demands, in.arrivalMode, demand);
-            }
-            return std::optional(state);
+            auto dep = out.tensor.observe(in.tensor, rebound);
+            if (dep == TMemData::Dependency::Covered)
+              return std::nullopt;
+            if (dep == TMemData::Dependency::None)
+              return rebound;
+            Demand demand{source, sink, *need};
+            if (dep == TMemData::Dependency::Region &&
+                *need != SyncKind::RegionBarrier)
+              demand.path = Path::WaitThenOrder;
+            addDemand(demands, in.arrivalMode, demand);
+            return rebound;
           },
           // A TMEM wait can still need a later cross-warp rendezvous.
-          bit(*need) & fullBarrier,
-          [&](Edge edge, unsigned, TMemData::State &state) {
-            if (state == TMemData::State::Pending &&
-                cfg.invalidatesIteration(edge, source))
-              state = TMemData::State::Rebound;
-          });
+          bit(*need) & fullBarrier, trackRebind);
   }
   coalesceDemands(demands.required);
   coalesceDemands(demands.optional);

@@ -1370,10 +1370,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %loaded : !publish_data
   }
 
-  // A one-column shift changes the warp owning each overlapping word.
-  // The wait before the existing CTA barrier publishes to both later readers.
+  // All accesses to %b select the same slice, so its overwrite covers the
+  // load. A one-column shift changes the warp owning each word shared with
+  // %a. Wait and synchronize before storing to %a.
+  // The wait before the existing CTA barrier publishes %a to both readers.
   // WAIT-LABEL: @st_shifted_warp_ownership
   // WAIT: ttng.tmem_store
+  // WAIT-NEXT: ttng.tmem_load
+  // WAIT-NEXT: arith.addf
+  // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait store
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.tmem_store
@@ -1384,13 +1389,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: tt.return
-  tt.func @st_shifted_warp_ownership(%data: tensor<128x2xf32, #blocked_broadcast_warps>, %ack: !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>) -> (tensor<128x2xf32, #blocked_broadcast_warps>, tensor<128x2xf32, #blocked_broadcast_warps>) attributes {"ttg.num-warps" = 8 : i32} {
+  tt.func @st_shifted_warp_ownership(%shift: i1, %data: tensor<128x2xf32, #blocked_broadcast_warps>, %ack: !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>) -> (tensor<128x2xf32, #blocked_broadcast_warps>, tensor<128x2xf32, #blocked_broadcast_warps>) attributes {"ttg.num-warps" = 8 : i32} {
     %true = arith.constant true
     %phase = arith.constant 0 : i32
     %parent = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x4xf32, #tmem128, #ttng.tensor_memory, mutable>
     %a = ttng.tmem_subslice %parent {offset = 0 : i32, dim = 1 : i32} : !ttg.memdesc<128x4xf32, #tmem128, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4>
-    %b = ttng.tmem_subslice %parent {offset = 1 : i32, dim = 1 : i32} : !ttg.memdesc<128x4xf32, #tmem128, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4>
+    %shifted = ttng.tmem_subslice %parent {offset = 1 : i32, dim = 1 : i32} : !ttg.memdesc<128x4xf32, #tmem128, #ttng.tensor_memory, mutable> -> !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4>
+    %b = arith.select %shift, %shifted, %a : !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4>
     ttng.tmem_store %data, %b, %true : tensor<128x2xf32, #blocked_broadcast_warps> -> !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4>
+    %old = ttng.tmem_load %b : !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4> -> tensor<128x2xf32, #blocked_broadcast_warps>
+    %next = arith.addf %old, %data : tensor<128x2xf32, #blocked_broadcast_warps>
+    ttng.tmem_store %next, %b, %true : tensor<128x2xf32, #blocked_broadcast_warps> -> !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4>
     ttng.tmem_store %data, %a, %true : tensor<128x2xf32, #blocked_broadcast_warps> -> !ttg.memdesc<128x2xf32, #tmem128, #ttng.tensor_memory, mutable, 128x4>
     ttg.barrier local
     ttng.wait_barrier %ack, %phase : !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>

@@ -131,24 +131,24 @@ MembarModel::getIndices(FunctionOpInterface function) {
   return models.at(function).getBufferIndexAnalysis();
 }
 
-void MembarModel::describeThreadPredicate(Node<Facts> &node, Block &block) {
-  // Join pending waits before warps split. Synchronization inside the
-  // guarded block cannot order the whole group.
-  block.walk([&](Operation *op) {
-    if (isa<ttg::WarpScopeOp>(op))
-      return;
-    Node<Facts> nested{.op = op};
-    describe(nested);
-    node.effects.shared.merge(nested.effects.shared);
-    if (nested.effects.tensor.boundary == TMemData::Boundary::WaitNonLocal)
-      node.effects.tensor.boundary = TMemData::Boundary::WaitNonLocal;
-  });
-}
-
 void MembarModel::describe(Node<Facts> &node) {
   Operation *op = node.op;
   auto &effects = node.effects;
   auto &fixed = node.fixed;
+  if (Block *guard = getThreadGuardThenBlock(op)) {
+    // OptimizeThreadRegions guards global accesses and warp-local handoffs.
+    // Record their completion and publication requirements on the branch,
+    // before warps split. Synchronization inside the guard orders only the
+    // participating warps.
+    guard->walk([&](Operation *nested) {
+      Node<Facts> child{.op = nested};
+      describe(child);
+      effects.shared.threads.merge(child.effects.shared.threads);
+      if (child.effects.tensor.boundary == TMemData::Boundary::WaitNonLocal)
+        effects.tensor.boundary = TMemData::Boundary::WaitNonLocal;
+    });
+    return;
+  }
   auto function = op->getParentOfType<FunctionOpInterface>();
   if (isa<triton::ReturnOp>(op)) {
     if (isKernel(function)) {
@@ -221,9 +221,7 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
           wait && wait.getPred() && matchPattern(wait.getPred(), m_Zero()))
         continue;
       Node<Facts> node{.op = &op, .loopDepth = depth, .body = body};
-      if (&op == term && thenBlock) {
-        model.describeThreadPredicate(node, *thenBlock);
-      } else if (!isa<CallOpInterface>(&op)) {
+      if (!isa<CallOpInterface>(&op)) {
         // Calls link to the callee's effects, including its scratch.
         model.describe(node);
         if (&op != term && !isa<ttg::WarpSpecializeOp>(&op) &&
@@ -239,10 +237,13 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
     }
   }
 
+  // A folded thread guard takes its successors from the guarded arm.
+  // Test for a backedge from the branch that remains in the graph.
   for (auto [id, term] : exits)
     for (Block *succ : term->getSuccessors())
       cfg.nodes[id].next.push_back(
-          {entries.at(succ), indices.isBackedgeSuccessor(term, succ)});
+          {entries.at(succ),
+           indices.isBackedgeSuccessor(cfg.nodes[id].op, succ)});
 }
 
 template <typename Model>

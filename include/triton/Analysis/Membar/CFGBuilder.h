@@ -161,10 +161,6 @@ public:
   /// Record the operation's effects and fixed synchronization on the node.
   void describe(Node<Facts> &node);
 
-  /// For a cf.cond_br on ttg.thread_predicate, record the true block's
-  /// effects on the branch node.
-  void describeThreadPredicate(Node<Facts> &node, Block &block);
-
 private:
   std::map<Operation *, SMemModel> models;
   BufferRegionAnalysis &regions;

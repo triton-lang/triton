@@ -11,28 +11,18 @@ namespace {
 using FenceCFG = MembarCFG<AsyncFenceFacts>;
 using Event = AsyncFenceFacts::Event;
 
+// A new counter can reuse an old counter's bytes. Waiting on the new counter
+// cannot observe a copy that signaled the old one.
 bool mayObserveBarrier(const AsyncFenceFacts &facts,
                        ArrayRef<const BufferRegionFootprint *> barriers) {
   return facts.event == Event::WaitBarrier &&
          llvm::any_of(barriers, [&](const auto *barrier) {
-           return mayOverlap(barrier, facts.completionBarrier);
+           return mayOverlap(barrier, facts.completionBarrier,
+                             BufferRegionView::sameAllocation);
          });
 }
 
 } // namespace
-
-void AsyncFenceModel::describeThreadPredicate(Node<AsyncFenceFacts> &node,
-                                              Block &block) {
-  // The guarded accesses may execute. Fences inside the block cover only
-  // the participating threads.
-  block.walk([&](Operation *op) {
-    Node<Facts> nested{.op = op};
-    describe(nested);
-    assert(nested.effects.async.empty() &&
-           "unexpected async payload in compiler-generated thread guard");
-    llvm::append_range(node.effects.generic, nested.effects.generic);
-  });
-}
 
 void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
   Operation *op = node.op;

@@ -62,19 +62,15 @@ def async_load(tensor_desc, coord, barrier, result, pred=True, multicast=False, 
             TMA mode. Supported values are:
 
             - ``"none"``: disable payload inspection.
-            - ``"per_16B_fp32"``: sample one FP32 element in each aligned
-              16-byte chunk and match the ``-0`` bit pattern ``0x80000000``.
-            - ``"per_16B_fp16"``: sample one FP16 element in each aligned
-              16-byte chunk and match the ``-0`` bit pattern ``0x8000``.
-            - ``"per_16B_fp8"``: sample one FP8 element in each aligned
-              16-byte chunk and match ``0x80``.
-            - ``"per_16B_fp4"``: sample one FP4 element in each aligned
-              16-byte chunk and match ``0x8``.
-            - ``"per_elem_1B"``: match each byte against ``0xff``.
-
-            Given the lack of a dedicated fp4 type in Triton, we cannot infer
-            the right sentinal value for a given buffer data type. So for now,
-            the report_validity kind needs to be passed explicitly as a string.
+            - ``"auto"``: sample one element in each aligned 16-byte chunk.
+              The descriptor dtype selects the sentinel: ``0x8`` for native
+              packed ``float4e2m1x2``, ``0x80`` for signed FP8 formats,
+              ``0x8000`` for FP16/BF16, and ``0x80000000`` for FP32.
+              These patterns encode negative zero, except in FP8 formats
+              without signed zero, where ``0x80`` encodes NaN. Integer types
+              and unsigned ``float8e8m0fnu`` are unsupported.
+            - ``"full"``: match each byte against ``0xff``, regardless of
+              the descriptor dtype.
 
             A sentinel match prevents the mbarrier conditional phase from
             completing. Use
@@ -88,7 +84,7 @@ def async_load(tensor_desc, coord, barrier, result, pred=True, multicast=False, 
     coord = _semantic._convert_to_ir_values(coord, require_i64=False)
     pred = _semantic.to_tensor(pred)
     multicast = _unwrap_if_constexpr(multicast)
-    report_validity = _semantic._str_to_report_validity(report_validity)
+    report_validity = _semantic._str_to_report_validity(_unwrap_if_constexpr(report_validity), tensor_desc.dtype)
     cache_policy = _tma_cache_policy(cache_policy, _semantic.builder)
 
     _semantic.builder.create_async_tma_copy_global_to_local(
