@@ -555,7 +555,7 @@ class JITCallable:
                 constexpr_globals.sort(key=lambda item: (item[0], repr(item[1])))
                 self.hash += str(constexpr_globals)
                 self.hash = hashlib.sha256(self.hash.encode("utf-8")).hexdigest()
-            except BaseException:
+            except Exception:
                 self.hash = None
                 self.used_global_vals = previous_globals
                 raise
