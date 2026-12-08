@@ -71,13 +71,13 @@ Note that currently this tutorial will fail on devices with a small shared memor
     Benchmarking torch: ...    Benchmarking torch: done
     Benchmarking naive: ...    Benchmarking naive: done
     Benchmarking persistent: ...    Benchmarking persistent: done
-    nan 15668.859 ROOT
-    ├─ 176.551 3892.339 cuBLAS [M=8192, N=8192, K=512]
-    │  └─ nan 3892.339 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
-    ├─ 178.187 3856.603 matmul_kernel [M=8192, N=8192, K=512]
-    ├─ 170.964 4019.521 matmul_kernel_persistent [M=8192, N=8192, K=512]
-    └─ 176.186 3900.396 torch [M=8192, N=8192, K=512]
-       └─ nan 3900.396 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
+    nan 15604.965 ROOT
+    ├─ 177.298 3875.936 cuBLAS [M=8192, N=8192, K=512]
+    │  └─ nan 3875.936 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
+    ├─ 178.885 3841.534 matmul_kernel [M=8192, N=8192, K=512]
+    ├─ 171.509 4006.767 matmul_kernel_persistent [M=8192, N=8192, K=512]
+    └─ 177.079 3880.728 torch [M=8192, N=8192, K=512]
+       └─ nan 3880.728 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
 
 
 
@@ -939,7 +939,7 @@ Note that currently this tutorial will fail on devices with a small shared memor
 
 .. rst-class:: sphx-glr-timing
 
-   **Total running time of the script:** (1 minutes 20.957 seconds)
+   **Total running time of the script:** (1 minutes 20.399 seconds)
 
 
 .. _sphx_glr_download_getting-started_tutorials_09-persistent-matmul.py:
