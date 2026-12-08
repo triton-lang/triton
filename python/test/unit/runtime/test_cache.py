@@ -11,6 +11,7 @@ import pathlib
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -1398,6 +1399,93 @@ def test_async_compile_error(fresh_triton_cache):
     # compiler objects reachable through it.
     assert len(fn.device_caches[0][0]) == 0
 
+
+def test_async_compile_exit_drains_all_futures():
+    # Regression test for #12996: exiting the mode must drain every
+    # outstanding future even when an earlier one raises, so no FutureKernel
+    # is left stranded in a caller's cache. Runs on CPU: no kernel is
+    # compiled, the futures stand in for real compilations.
+    kernel_cache, cleaned, finalized = {}, [], []
+
+    def compile_k1():
+        raise RuntimeError("compile failure in K1")
+
+    def compile_k2():
+        # Still in flight when K1 fails, so __exit__ has to wait for it.
+        time.sleep(1.0)
+        raise RuntimeError("compile failure in K2")
+
+    with (
+            ThreadPoolExecutor(max_workers=2) as pool,
+            pytest.raises(RuntimeError, match="compile failure in K1"),
+            triton.AsyncCompileMode(pool, ignore_errors=False) as mode,
+    ):
+        kernel_cache["k1"] = mode.submit(
+            "k1",
+            compile_k1,
+            lambda k: finalized.append("k1"),
+            lambda fk: (cleaned.append("k1"), kernel_cache.pop("k1", None)),
+        )
+        kernel_cache["k2"] = mode.submit(
+            "k2",
+            compile_k2,
+            lambda k: finalized.append("k2"),
+            lambda fk: (cleaned.append("k2"), kernel_cache.pop("k2", None)),
+        )
+
+    assert sorted(cleaned) == ["k1", "k2"]
+    assert finalized == []
+    assert kernel_cache == {}
+
+
+def test_async_compile_finalize_failure_cleanup():
+    # Regression test for #12996: a failure in finalize_compile must run
+    # cleanup_compile exactly once and must not be re-entered by __exit__.
+    # A repeated read re-raises the original error.
+    calls = {"finalize": 0, "cleanup": 0}
+
+    def bad_finalize(_kernel):
+        calls["finalize"] += 1
+        raise ValueError("post_compile_hook failed")
+
+    def count_cleanup(_fk):
+        calls["cleanup"] += 1
+
+    with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            triton.AsyncCompileMode(pool, ignore_errors=False) as mode,
+    ):
+        fk = mode.submit("k", lambda: "compiled_obj", bad_finalize, count_cleanup)
+        with pytest.raises(ValueError, match="post_compile_hook failed"):
+            fk.result()
+    # Exiting the mode must not invoke finalize a second time.
+    assert calls == {"finalize": 1, "cleanup": 1}
+    with pytest.raises(ValueError, match="post_compile_hook failed"):
+        fk.result()
+    assert calls == {"finalize": 1, "cleanup": 1}
+
+
+def test_async_compile_finalize_failure_ignore_errors():
+    # Same as above with ignore_errors=True: the failure is swallowed, but
+    # cleanup still runs exactly once.
+    calls = {"finalize": 0, "cleanup": 0}
+
+    def bad_finalize(_kernel):
+        calls["finalize"] += 1
+        raise ValueError("post_compile_hook failed")
+
+    def count_cleanup(_fk):
+        calls["cleanup"] += 1
+
+    with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            triton.AsyncCompileMode(pool, ignore_errors=True) as mode,
+    ):
+        fk = mode.submit("k", lambda: "compiled_obj", bad_finalize, count_cleanup)
+        assert fk.result(ignore_errors=True) is None
+    assert calls == {"finalize": 1, "cleanup": 1}
+    assert fk.result(ignore_errors=True) is None
+    assert calls == {"finalize": 1, "cleanup": 1}
 
 def test_higher_order_kernel(device, fresh_triton_cache, capsys):
 
