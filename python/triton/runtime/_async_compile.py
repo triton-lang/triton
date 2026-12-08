@@ -1,4 +1,6 @@
 from __future__ import annotations
+
+import threading
 from typing import Callable, Optional
 from concurrent.futures import Executor, as_completed, Future
 from contextvars import ContextVar
@@ -14,42 +16,49 @@ class FutureKernel:
         self.kernel = None
         self.future = future
         self._error: BaseException | None = None
+        self._lock = threading.RLock()
 
     def result(self, ignore_errors: bool = False):
-        if self.kernel is not None:
-            return self.kernel
-        if self._error is not None:
-            if ignore_errors:
-                return None
-            raise self._error
+        # Resolving the same FutureKernel from two threads must finalize
+        # it exactly once: serialize the whole read, including the wait
+        # on the future and the finalize call. An RLock (not a Lock) so
+        # a post-compile hook that re-resolves this kernel cannot
+        # deadlock on its own lock.
+        with self._lock:
+            if self.kernel is not None:
+                return self.kernel
+            if self._error is not None:
+                if ignore_errors:
+                    return None
+                raise self._error
 
-        try:
-            kernel = self.future.result()
-        except Exception:
-            self.cleanup_compile(self)
+            try:
+                kernel = self.future.result()
+            except Exception:
+                self.cleanup_compile(self)
+                self.future = None
+                if ignore_errors:
+                    return
+                else:
+                    raise
+            try:
+                self.finalize_compile(kernel)
+            except Exception as e:
+                # A failure in a post-compile hook must not leave the kernel
+                # half-finalized: run cleanup once and drop the future so the
+                # kernel is never finalized a second time (e.g. by __exit__).
+                # Keep the error so a repeated read re-raises it instead of
+                # failing with an unrelated AttributeError on the cleared future.
+                self._error = e
+                self.cleanup_compile(self)
+                self.future = None
+                if ignore_errors:
+                    return
+                else:
+                    raise
             self.future = None
-            if ignore_errors:
-                return
-            else:
-                raise
-        try:
-            self.finalize_compile(kernel)
-        except Exception as e:
-            # A failure in a post-compile hook must not leave the kernel
-            # half-finalized: run cleanup once and drop the future so the
-            # kernel is never finalized a second time (e.g. by __exit__).
-            # Keep the error so a repeated read re-raises it instead of
-            # failing with an unrelated AttributeError on the cleared future.
-            self._error = e
-            self.cleanup_compile(self)
-            self.future = None
-            if ignore_errors:
-                return
-            else:
-                raise
-        self.future = None
-        self.kernel = kernel
-        return kernel
+            self.kernel = kernel
+            return kernel
 
     def __getattr__(self, name):
         # Defer to the compiled kernel so users can interact with this object
