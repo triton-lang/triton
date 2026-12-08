@@ -1,7 +1,7 @@
 from typing import TypeVar
 from triton.runtime.jit import JITFunction
 import triton.language.standard as tl_standard
-from triton.language.extra.cuda.utils import _cuda_capability, _dp4a_s32, f32_to_e2m1x2_satfinite, f32_to_e4m3x2_satfinite
+from triton.language.extra.cuda.utils import _cuda_capability, _word_intrinsic, f32_to_e2m1x2_satfinite, f32_to_e4m3x2_satfinite
 from .._runtime import GluonJITFunction, jit
 from triton import knobs
 from . import _core as ttgl
@@ -94,7 +94,7 @@ def dp4a_s32(a, b, acc):
     modulo ``2**32``. Requires NVIDIA compute capability 6.1 or higher.
     """
     ttgl.static_assert(_cuda_capability() >= 61, "dp4a_s32 requires NVIDIA SM61 or newer")
-    return _dp4a_s32(a, b, acc)
+    return _word_intrinsic("llvm.nvvm.idp4a.s.s", [a, b, acc], ttgl.int32)
 
 
 @jit

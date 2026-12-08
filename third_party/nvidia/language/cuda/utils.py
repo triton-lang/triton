@@ -72,12 +72,14 @@ def _cuda_capability(_semantic=None):
     return core.constexpr(int(options.arch[2:]) if options.backend_name == "cuda" else 0)
 
 
-def _word_intrinsic(symbol, args, result_dtype, semantic):
-    args = [semantic.to_tensor(arg) for arg in args]
+@core.extern
+def _word_intrinsic(symbol, args, result_dtype, _semantic=None):
+    symbol = core._unwrap_if_constexpr(symbol)
+    args = [_semantic.to_tensor(arg) for arg in args]
     types = tuple(arg.dtype for arg in args)
     if any(dtype not in (core.int32, core.uint32) for dtype in types):
         raise TypeError("expected int32 or uint32 operands")
-    return core.extern_elementwise("", "", args, {types: (symbol, result_dtype)}, is_pure=True, _semantic=semantic)
+    return core.extern_elementwise("", "", args, {types: (symbol, result_dtype)}, is_pure=True, _semantic=_semantic)
 
 
 @core.extern
@@ -89,12 +91,7 @@ def prmt(a, b, selector, _semantic=None):
     corresponding output byte. Bits 0–2 select a byte. Bit 3 replaces it
     with its sign bit replicated eight times.
     """
-    return _word_intrinsic("llvm.nvvm.prmt", [a, b, selector], core.uint32, _semantic)
-
-
-@core.extern
-def _dp4a_s32(a, b, acc, _semantic=None):
-    return _word_intrinsic("llvm.nvvm.idp4a.s.s", [a, b, acc], core.int32, _semantic)
+    return _word_intrinsic("llvm.nvvm.prmt", [a, b, selector], core.uint32, _semantic=_semantic)
 
 
 @core.extern
