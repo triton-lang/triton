@@ -534,31 +534,28 @@ class JITCallable:
         with self._hash_lock:
             if self.hash is not None:
                 return self.hash
-            self.hash, self.used_global_vals = self._compute_cache_key()
-            return self.hash
-
-    def _compute_cache_key(self):
-        try:
-            # Set a placeholder hash to break recursion in case the function
-            # transitively calls itself. The full hash is set after.
-            self.hash = f"recursion:{self._fn_name}"
             nonlocals = inspect.getclosurevars(self.fn).nonlocals
             dependencies_finder = DependenciesFinder(
                 name=self._fn_name, globals=self.__globals__, nonlocals=nonlocals, src=self.src,
                 source_location=(self.file_name, self.starting_line_number, self.def_file_line_number,
                                  self.def_file_col_number))
-            dependencies_finder.visit(self.parse())
-            used_global_vals = dict(sorted(dependencies_finder.used_global_vals.items()))
+            # Break recursion without caching the placeholder if hashing fails.
+            self.hash = f"recursion:{self._fn_name}"
+            try:
+                dependencies_finder.visit(self.parse())
+                used_global_vals = dict(sorted(dependencies_finder.used_global_vals.items()))
 
-            from triton.language.core import constexpr
-            constexpr_globals = [(name, val)
-                                 for (name, _), (val, _) in used_global_vals.items()
-                                 if isinstance(val, constexpr)]
-            constexpr_globals.sort(key=lambda item: (item[0], repr(item[1])))
-            key = dependencies_finder.ret + str(constexpr_globals)
-            return hashlib.sha256(key.encode("utf-8")).hexdigest(), used_global_vals
-        finally:
-            self.hash = None
+                from triton.language.core import constexpr
+                constexpr_globals = [(name, val) for (name, _), (val, _) in used_global_vals.items()
+                                     if isinstance(val, constexpr)]
+                constexpr_globals.sort(key=lambda item: (item[0], repr(item[1])))
+                key = dependencies_finder.ret + str(constexpr_globals)
+                digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+            finally:
+                self.hash = None
+            self.used_global_vals = used_global_vals
+            self.hash = digest
+        return self.hash
 
     def __hash__(self):
         return hash(self.cache_key)
