@@ -1058,12 +1058,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %result : !values
   }
 
-  // TMA completion makes the kernel's tile visible to the callee's load.
+  // Each call waits for its own tile before the nested helper reads it.
   // CHECK-LABEL: @tma_load_read_in_callee
   // CHECK: ttng.async_tma_copy_global_to_local
   // CHECK-NEXT: ttng.wait_barrier
   // CHECK-NEXT: {{.*}}tt.call @read_tma_tile
-  tt.func @tma_load_read_in_callee(%desc: !desc) {
+  tt.func private @tma_load_read_in_callee(%desc: !desc) attributes {noinline = true} {
     %c0 = arith.constant 0 : i32
     %true = arith.constant true
     %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #barrier, #smem, mutable>
@@ -1075,6 +1075,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %result = tt.call @read_tma_tile(%tile) : (!tile) -> !values
     ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
     tt.print "tile" {hex = false, isSigned = array<i32: 0>} : %result : !values
+    tt.return
+  }
+
+  tt.func @tma_load_twice(%a: !desc, %b: !desc) {
+    tt.call @tma_load_read_in_callee(%a) : (!desc) -> ()
+    tt.call @tma_load_read_in_callee(%b) : (!desc) -> ()
     tt.return
   }
 
