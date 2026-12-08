@@ -1634,7 +1634,9 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
         b_scale = None
         b_scale_ref = 1.0
 
-    ref_out = torch.matmul(a_ref * a_scale_ref, b_ref * b_scale_ref)
+    a_scaled = a_ref * a_scale_ref
+    b_scaled = b_ref * b_scale_ref
+    ref_out = torch.matmul(a_scaled, b_scaled)
 
     output = a.new_empty((M, N), dtype=torch.float32)
     grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
@@ -1653,7 +1655,21 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
         ttgir = out.asm["ttgir"]
         assert "fp4Padded = true" in ttgir
 
-    torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
+    if not torch.isclose(output, ref_out, atol=1e-3, rtol=1e-3).all():
+        # Account for internal rounding in scaled matrix-multiply instructions
+        # under catastrophic cancellation, where |A @ B| << |A| @ |B| and a few
+        # ULPs of the intermediate sum can exceed 1e-3.
+        assert torch.isfinite(output).all(), "Expected finite results from Triton output"
+        assert torch.isfinite(ref_out).all(), "Expected finite results from FP32 reference"
+        abs_sum = torch.matmul(a_scaled.abs(), b_scaled.abs())
+        tol = 1e-3 + 1e-3 * ref_out.abs() + 1e-5 * abs_sum
+        failed = (output - ref_out).abs() > tol
+        if failed.any():
+            indices = failed.nonzero()
+            i, j = indices[0].tolist()
+            pytest.fail(f"{len(indices)}/{output.numel()} elements exceed tolerance. "
+                        f"First at ({i}, {j}): ref={ref_out[i, j].item()}, output={output[i, j].item()}, "
+                        f"abs_sum={abs_sum[i, j].item()}, tol={tol[i, j].item()}")
 
 
 @triton.jit
