@@ -87,24 +87,19 @@ def _subprocess_key(mode, seed, order="forward"):
     return result.stdout.strip()
 
 
-def test_cache_key_retries_after_nested_dependency_failure():
-    def helper():
-        return 11
-
-    @triton.jit
-    def inner():
-        return helper()
+def test_cache_key_retries_after_nested_dependency_failure(monkeypatch):
+    parent = triton.jit(identity_parent.fn)
 
     @triton.jit
     def outer():
-        return inner()
+        parent()
 
-    for _ in range(2):
+    with monkeypatch.context() as patch:
+        patch.setitem(globals(), "identity_child_a", identity_child_a.fn)
         with pytest.raises(RuntimeError, match="Unsupported function referenced"):
             _ = outer.cache_key
-    helper = triton.jit(helper)
     assert outer.cache_key == triton.jit(outer.fn).cache_key
-    assert inner.cache_key == triton.jit(inner.fn).cache_key
+    assert parent.cache_key == identity_parent.cache_key
 
 
 def test_cache_key_deterministic_across_process_global_identities():
