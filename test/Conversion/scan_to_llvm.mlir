@@ -362,15 +362,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 //--- interwarp-packed.mlir
 
 #columns = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [0, 1]}>
-!values = tensor<64x64xf32, #columns>
-!keys = tensor<64x64xi64, #columns>
-!counts = tensor<64x64xi32, #columns>
+#pairs = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+!values = tensor<64x64xf32, #pairs>
+!keys = tensor<64x64xi64, #pairs>
+!counts = tensor<64x64xi32, #pairs>
 !single = tensor<64x32xi64, #columns>
-// Each lane scans two columns of 64 totals. All three fields share a 128-bit vector.
+// Each lane owns two adjacent columns. Map the low lane bits to consecutive
+// 128-bit records in each phase (8 lanes on NVIDIA, 16 on gfx1250).
 // INTERWARP-PACKED: ttg.shared = 65536 : i32
 // INTERWARP-PACKED-LABEL: llvm.func {{.*}}@test_scan_interwarp_packed(
+// INTERWARP-PACKED: [[MASK:%.*]] = llvm.mlir.constant({{7|15}} : i32)
+// INTERWARP-PACKED: llvm.and {{.*}}, [[MASK]] : i32
 // INTERWARP-PACKED: {{st.shared::cta.v4.b32|llvm.store .*vector<4xi32>}}
 // INTERWARP-PACKED: {{nvvm.barrier|rocdl.s.barrier}}
+// INTERWARP-PACKED: llvm.and {{.*}}, [[MASK]] : i32
 // INTERWARP-PACKED-COUNT-128: llvm.load {{.*}} !llvm.ptr<3> -> vector<4xi32>
 // INTERWARP-PACKED: llvm.return
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {

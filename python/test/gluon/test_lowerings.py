@@ -118,6 +118,11 @@ def _scan_layouts():
     # Two values per segment require an exclusive carry. Warp bits interleave the segments.
     grouped_carries = linear([[1, 0], [4, 0], [8, 0], [16, 0], [64, 0]], [[0, 1 << bit] for bit in range(lane_bits)],
                              [[2, 0], [32, 0]], [], [128, THREADS_PER_WARP])
+    # Interleave a segment bit with column bits in the lanes. On 32-lane warps
+    # the low column bit stays in registers, giving each thread adjacent scans.
+    bases = [[0, 1], [0, 2], [8, 0], [0, 4], [0, 8], [0, 16]]
+    grouped_interleaved = linear([[1, 0], [4, 0], [16, 0], [64, 0], [128, 0]] + bases[:-lane_bits], bases[-lane_bits:],
+                                 [[2, 0], [32, 0]], [], [256, 32])
 
     sliced = ttgl.SliceLayout(1, ttgl.BlockedLayout([1, 2, 2], [4, 1, THREADS_PER_WARP // 4], [2, 1, 2], [2, 0, 1]))
     mma_v2 = ttgl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[2, 2], instr_shape=[16, 8])
@@ -181,6 +186,8 @@ def _scan_layouts():
         # and two independent scans per thread with a noncommutative combine.
         pytest.param(grouped_carries, *grouped_carries.shape, 0, torch.int64, id="grouped_one_scan"),
         pytest.param(grouped, *grouped.shape, 0, torch.int64, id="grouped_two_scans"),
+        # i16 and i64 require separate packs for the same segment.
+        pytest.param(grouped_interleaved, *grouped_interleaved.shape, 0, torch.int16, id="grouped_interleaved"),
         pytest.param(scattered_registers, 64, 32, 0, torch.bool, id="boolean_interwarp_carries"),
     ]
 

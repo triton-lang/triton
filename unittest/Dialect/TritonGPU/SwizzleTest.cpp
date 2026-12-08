@@ -354,6 +354,40 @@ TEST_F(SwizzleTest, AdditiveStridesKeepsIndependentRegisterBases) {
   EXPECT_EQ(result.first, 32);
 }
 
+TEST_F(SwizzleTest, GroupedScanRecords) {
+  // Lane bit 2 selects a segment on store and broadcasts on load. Putting
+  // lane bits first would make lanes 0 and 20 conflict on ds_read_b128.
+  auto check = [&](int lanes, int banks, int bits, LocalMemOpTile loadTile) {
+    std::vector<std::vector<int32_t>> lane = {
+        {1, 0}, {2, 0}, {0, 4}, {4, 0}, {8, 0}};
+    if (lanes == 64)
+      lane.push_back({16, 0});
+    auto access = [&] {
+      return LinearLayout({{S("register"), {}},
+                           {S("lane"), lane},
+                           {S("warp"), {}},
+                           {S("block"), {}}},
+                          {{S("column"), lanes / 2}, {S("segment"), 128}},
+                          /*requireSurjective=*/false);
+    };
+    auto src = access();
+    lane[2] = {0, 0};
+    auto dst = access();
+    auto shared = optimalSwizzlingLdSt(src, dst, bits, banks, {}, loadTile);
+    EXPECT_EQ(shared.getInDimSize(S("vector")), 1);
+    EXPECT_EQ(shared.getInDimSize(S("reps")), 1);
+    EXPECT_EQ(shared.getTotalInDimSize(), src.getTotalOutDimSize());
+    auto [r, w] =
+        bankConflictsLdSt(src, dst, shared, bits, banks, {}, loadTile);
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(w, 0);
+  };
+  for (int bits : {8, 16, 32, 64, 128})
+    check(32, 32, bits, {});
+  check(64, 32, 128, {{}, {}, {1, 2, 20}});
+  check(64, 64, 128, {{}, {}, {1, 2, 12, 20}});
+}
+
 TEST_F(SwizzleTest, Test128x128Float8Transpose) {
   // 128x128 float8 matrix transpose
   LinearLayout matrix(
