@@ -403,6 +403,17 @@ void initializeAllocation(ImplicitLocOpBuilder &b, Value alloc,
                           const ConSanTargetHooks &hooks,
                           bool hasAsyncProxyFenceTracking) {
   auto allocType = cast<ttg::MemDescType>(alloc.getType());
+  // Packed FP6 has no per-element byte addresses. Poison its raw storage.
+  if (ttg::NVMMASharedEncodingAttr::isPackedFp6(allocType.getEncoding())) {
+    auto mma = cast<ttg::NVMMASharedEncodingAttr>(allocType.getEncoding());
+    auto raw = ttg::NVMMASharedEncodingAttr::get(
+        b.getContext(), mma.getSwizzlingByteWidth(), mma.getTransposed(),
+        mma.getElementBitWidth(), ttg::NVMmaPadding::None, mma.getCGALayout());
+    allocType = ttg::MemDescType::get(
+        allocType.getShape(), allocType.getElementType(), raw,
+        allocType.getMemorySpace(), allocType.getMutableMemory());
+    alloc = ttg::MemDescReinterpretOp::create(b, allocType, alloc);
+  }
   SmallVector<Value> leaves;
   unsigned storeRank = allocType.getRank();
   if (isa<ttng::TensorMemorySpaceAttr>(allocType.getMemorySpace())) {
