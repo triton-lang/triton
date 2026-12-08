@@ -110,7 +110,7 @@ def test_write_once_async_copy_reads_preserve_shadow(with_write_once_gsan, shado
     assert torch.equal(shadow_tensor_for(target).cpu(), before)
 
 
-@pytest.mark.skipif(not is_hopper_or_newer() or is_sm12x(), reason="Requires TMA")
+@pytest.mark.skipif(not (is_hopper_or_newer() or is_hip_cdna5()) or is_sm12x(), reason="Requires TMA or TDM")
 @pytest.mark.parametrize("num_ctas", [1, 2])
 def test_write_once_tma_partial_store_and_load(with_write_once_gsan, with_allocator, num_ctas, shadow_granularity):
     pool = with_write_once_gsan
@@ -132,7 +132,7 @@ def test_write_once_tma_partial_store_and_load(with_write_once_gsan, with_alloca
     assert torch.equal(shadow_tensor_for(storage).cpu(), shadow)
 
 
-@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell gather/scatter")
+@pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()), reason="Requires Blackwell or gfx1250 gather/scatter")
 def test_write_once_indexed_descriptor_accesses(with_write_once_gsan, shadow_granularity):
     pool = with_write_once_gsan
     with torch.cuda.use_mem_pool(pool):

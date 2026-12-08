@@ -824,7 +824,7 @@ def test_pool_partial_and_atomic_access_restrictions(shadow_granularity, kind, m
                       source_function=_coarse_pool_access_kernel.fn, marker=marker, error=error, runner_args=(kind, ))
 
 
-@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.skipif(not (is_hopper_or_newer() or is_hip_cdna5()), reason="Requires TMA or TDM")
 @pytest.mark.parametrize("shadow_granularity", [4, 16], indirect=True)
 def test_pool_partial_tma_tail_restrictions(shadow_granularity):
     if shadow_granularity != 16:
@@ -958,7 +958,6 @@ def test_mbarrier_multicast_partial_wait_only_acquires_on_leader_ctas(shadow_gra
     )
 
 
-@pytest.mark.skipif(is_hip(), reason="AMD GSan does not support TDM yet")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_tma_read_after_write(shadow_granularity):
     _run_failure_case("tma_raw", shadow_granularity, runner=_run_tma_raw_case, source_function=_tma_raw_kernel.fn,
@@ -966,7 +965,6 @@ def test_tma_read_after_write(shadow_granularity):
                       error="Read after write race detected")
 
 
-@pytest.mark.skipif(is_hip(), reason="AMD GSan does not support TDM yet")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_host_tma_write_after_read(shadow_granularity):
     _run_failure_case("host_tma_war", shadow_granularity, runner=_run_host_tma_war_case,
@@ -975,7 +973,7 @@ def test_host_tma_write_after_read(shadow_granularity):
                       error="Write after read race detected")
 
 
-@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()), reason="Requires Blackwell or gfx1250 gather/scatter")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_host_tma_gather_write_after_read(shadow_granularity):
     _run_failure_case("host_tma_gather_war", shadow_granularity, runner=_run_host_tma_gather_war_case,
@@ -984,7 +982,7 @@ def test_host_tma_gather_write_after_read(shadow_granularity):
                       error="Write after read race detected")
 
 
-@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()), reason="Requires Blackwell or gfx1250 gather/scatter")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_host_tma_scatter_write_after_read(shadow_granularity):
     _run_failure_case("host_tma_scatter_war", shadow_granularity, runner=_run_host_tma_scatter_war_case,
@@ -1247,3 +1245,66 @@ def test_bulk_async_store_write_after_read():
 def test_bulk_async_store_acquire_orders_destination():
     result = run_clean(_run_bulk_store_after_read, True)
     assert result.driver_stderr_output == ""
+
+
+@gluon.jit
+def _ws_handoff_default(payload, flag, ack, output, ORDERED: gl.constexpr, ITERATIONS: gl.constexpr,
+                        WORKER_WARPS: gl.constexpr):
+    pass
+
+
+@gluon.jit(noinline=True)
+def _ws_handoff_worker(payload, flag, ack, output, ORDERED: gl.constexpr, ITERATIONS: gl.constexpr,
+                       WORKER_WARPS: gl.constexpr):
+    offsets = gl.arange(0, 128, layout=gl.BlockedLayout([1], [32], [WORKER_WARPS], [0]))
+    for iteration in range(ITERATIONS):
+        if gl.program_id(0) == 0:
+            if iteration > 0:
+                while gl.atomic_add(ack, 0, sem="acquire") != iteration:
+                    pass
+            gl.store(payload + offsets, offsets + 100 * iteration, offsets < 123)
+            gl.atomic_xchg(flag, iteration + 1, sem="release" if ORDERED else "relaxed")
+        else:
+            while gl.atomic_add(flag, 0, sem="acquire") != iteration + 1:
+                pass
+            values = gl.load(payload + offsets, offsets < 123, other=0)
+            gl.store(output + iteration * 128 + offsets, values, offsets < 123)
+            gl.atomic_xchg(ack, iteration + 1, sem="release")
+
+
+@gluon.jit
+def _ws_handoff_kernel(payload, flag, ack, output, ORDERED: gl.constexpr, ITERATIONS: gl.constexpr,
+                       WORKER_WARPS: gl.constexpr):
+    gl.warp_specialize([
+        (_ws_handoff_default, (payload, flag, ack, output, ORDERED, ITERATIONS, WORKER_WARPS)),
+        (_ws_handoff_worker, (payload, flag, ack, output, ORDERED, ITERATIONS, WORKER_WARPS)),
+    ], [WORKER_WARPS], [24])
+
+
+@run_with_gsan
+def _run_ws_handoff(ordered, iterations, worker_warps=4):
+    payload = torch.zeros(128, dtype=torch.int32, device="cuda")
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    ack = torch.zeros_like(flag)
+    output = torch.zeros(iterations * 128, dtype=torch.int32, device="cuda")
+    _ws_handoff_kernel[(2, )](payload, flag, ack, output, ordered, iterations, worker_warps, num_warps=4)
+    torch.cuda.synchronize()
+    expected = torch.cat([
+        torch.cat((torch.arange(123, dtype=torch.int32, device="cuda") + 100 * i,
+                   torch.zeros(5, dtype=torch.int32, device="cuda"))) for i in range(iterations)
+    ])
+    torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="requires CUDA or gfx1250 warp specialization")
+@pytest.mark.parametrize("worker_warps", [1, 2, 4])
+def test_gsan_warp_specialize_noinline_scalar_handoff(worker_warps):
+    run_clean(_run_ws_handoff, True, 4, worker_warps)
+
+
+@pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="requires CUDA or gfx1250 warp specialization")
+def test_gsan_warp_specialize_noinline_missing_release(monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
+    _run_failure_case("nondefault noinline region missing release", runner=_run_ws_handoff,
+                      source_function=_ws_handoff_worker.fn, marker="values = gl.load",
+                      error="Read after write race detected", runner_args=(False, 1))

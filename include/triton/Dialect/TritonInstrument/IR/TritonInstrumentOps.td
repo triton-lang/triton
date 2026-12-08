@@ -264,11 +264,13 @@ def TTI_ExperimentalGSanMBarrierWaitOp
 def TTI_ExperimentalGSanTensorDescAccessOp
     : TTI_Op<"experimental_gsan_tensordesc_access",
              [AttrSizedOperandSegments, FoldTruePredicate]> {
-  let summary = "Instrument a TMA tensor descriptor access for GSan";
+  let summary = "Instrument a rectangular tensor descriptor access for GSan";
   let description = [{
-    Passes the native tensor descriptor and its coordinates directly to the
-    GSan runtime, which decodes the descriptor and iterates over the tile.
-    Im2col loads also carry the spatial offsets and destination memdesc.
+    Passes the native tensor descriptor and its coordinates to the GSan
+    runtime, which decodes the descriptor and iterates over the logical tile.
+    NVIDIA TMA descriptors use coordinates; positioned AMD TDM descriptors
+    use zero coordinates and carry their address, bounds, and predicate.
+    NVIDIA im2col loads also carry the spatial offsets and destination memdesc.
   }];
   let arguments = (ins TT_AnyTensorDescType:$desc, Variadic<I32>:$coords,
                    Variadic<I16>:$offsets, Optional<TTG_MemDescType>:$result,
@@ -283,10 +285,12 @@ def TTI_ExperimentalGSanTensorDescAccessOp
 
 def TTI_ExperimentalGSanIndexedTensorDescAccessOp
     : TTI_Op<"experimental_gsan_indexed_tensordesc_access", [FoldTruePredicate]> {
-  let summary = "Instrument an indexed TMA gather or scatter for GSan";
+  let summary = "Instrument an indexed tensor descriptor gather or scatter for GSan";
   let description = [{
     Passes a native tensor descriptor and its row indices directly to the GSan
     runtime, which checks row and column bounds before updating shadow memory.
+    Positioned AMD TDM descriptors also carry their address and predicate;
+    16-bit hardware row indices are zero-extended to the runtime's 32-bit ABI.
   }];
   let arguments = (ins TT_AnyTensorDescType:$desc,
                    RankedTensorOf<[I32]>:$indices, I32:$offset,

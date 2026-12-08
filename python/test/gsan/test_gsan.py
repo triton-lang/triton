@@ -467,13 +467,14 @@ def _gluon_ws_completion_kernel(out_ptr):
     ], [4], [24])
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="requires CUDA or gfx1250 warp specialization")
 def test_gluon_warp_specialize_completes(with_gsan):
     expected = torch.arange(256, dtype=torch.int32, device="cuda")
 
     out = torch.full((256, ), -1, dtype=torch.int32, device="cuda")
     compiled = _gluon_ws_completion_kernel[(1, )](out, num_warps=4)
-    assert 'asm sideeffect "barrier.sync $0, $1;"' in compiled.asm["llir"]
+    if is_cuda():
+        assert 'asm sideeffect "barrier.sync $0, $1;"' in compiled.asm["llir"]
     torch.cuda.synchronize()
     torch.testing.assert_close(out, expected)
 
@@ -1815,16 +1816,16 @@ TMA_MASK_CASES = [(g, 5, 8)
                   for g in (1, 2, 4, 8, 16)] + [(g, row, col) for g in (4, 16) for row, col in ((30, 8), (5, 32))]
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("num_ctas", [
     1,
     pytest.param(
-        2, marks=pytest.mark.skipif(not is_hopper_or_newer() or is_sm12x(),
-                                    reason="Multi-CTA TMA requires Hopper or Blackwell")),
+        2, marks=pytest.mark.skipif(not (is_hopper_or_newer() or is_hip_cdna5()) or is_sm12x(),
+                                    reason="Multi-CTA descriptors require Hopper, Blackwell, or gfx1250")),
 ])
 @pytest.mark.parametrize("shadow_granularity,row_idx,col_idx", TMA_MASK_CASES, indirect=["shadow_granularity"])
 def test_tma_masked_load_updates_shadow(with_gsan, with_allocator, row_idx, col_idx, num_ctas):
-    if with_gsan == 16 and not is_hopper_or_newer():
+    if with_gsan == 16 and not (is_hopper_or_newer() or is_hip_cdna5()):
         pytest.skip("Pre-Hopper descriptor emulation does not guarantee complete 16-byte accesses")
     block = 32
     m_size = 35
@@ -1853,16 +1854,16 @@ def test_tma_masked_load_updates_shadow(with_gsan, with_allocator, row_idx, col_
     _assert_shadow_mask(shadow0, shadow1, changed_mask, access_kind="read")
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("num_ctas", [
     1,
     pytest.param(
-        2, marks=pytest.mark.skipif(not is_hopper_or_newer() or is_sm12x(),
-                                    reason="Multi-CTA TMA requires Hopper or Blackwell")),
+        2, marks=pytest.mark.skipif(not (is_hopper_or_newer() or is_hip_cdna5()) or is_sm12x(),
+                                    reason="Multi-CTA descriptors require Hopper, Blackwell, or gfx1250")),
 ])
 @pytest.mark.parametrize("shadow_granularity,row_idx,col_idx", TMA_MASK_CASES, indirect=["shadow_granularity"])
 def test_tma_masked_store_updates_shadow(with_gsan, with_allocator, row_idx, col_idx, num_ctas):
-    if with_gsan == 16 and not is_hopper_or_newer():
+    if with_gsan == 16 and not (is_hopper_or_newer() or is_hip_cdna5()):
         pytest.skip("Pre-Hopper descriptor emulation does not guarantee complete 16-byte accesses")
     block = 32
     m_size = 35
@@ -1895,7 +1896,7 @@ def test_tma_masked_store_updates_shadow(with_gsan, with_allocator, row_idx, col
     assert valid_cols < block
 
 
-@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.skipif(not (is_hopper_or_newer() or is_hip_cdna5()), reason="Requires TMA or TDM")
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_tma_load_store_uses_pool_granularity(fresh_knobs, with_allocator, shadow_granularity):
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -2016,7 +2017,7 @@ def test_tma_im2col_gsan_fp4_padded_load(with_gsan, with_allocator):
     assert shadow_cell_from_address(storage.data_ptr() + 64).num_reads != 0
 
 
-@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()), reason="Requires Blackwell or gfx1250 gather/scatter")
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_host_tma_gather_updates_shadow(fresh_knobs, shadow_granularity):
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -2042,7 +2043,7 @@ def test_host_tma_gather_updates_shadow(fresh_knobs, shadow_granularity):
 
     compiled = _host_tma_gather_kernel[(1, )](out, out.stride(0), out.stride(1), target_desc, x_offsets, y_offset,
                                               BLOCK_X=block_x)
-    assert "ttng.async_tma_gather" in compiled.asm["ttgir"]
+    assert ("amdg.async_tdm_gather" if is_hip() else "ttng.async_tma_gather") in compiled.asm["ttgir"]
     torch.cuda.synchronize()
 
     torch.testing.assert_close(out, _gather_reference(target, x_offsets, y_offset, block_y))
@@ -2051,7 +2052,7 @@ def test_host_tma_gather_updates_shadow(fresh_knobs, shadow_granularity):
     _assert_shadow_mask(shadow0, shadow1, changed_mask, access_kind="read")
 
 
-@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()), reason="Requires Blackwell or gfx1250 gather/scatter")
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_host_tma_scatter_updates_shadow(fresh_knobs, shadow_granularity):
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -2076,7 +2077,7 @@ def test_host_tma_scatter_updates_shadow(fresh_knobs, shadow_granularity):
 
     compiled = _host_tma_scatter_kernel[(1, )](target_desc, x_offsets, y_offset, src, src.stride(0), src.stride(1),
                                                BLOCK_X=block_x)
-    assert "ttng.async_tma_scatter" in compiled.asm["ttgir"]
+    assert ("amdg.async_tdm_scatter" if is_hip() else "ttng.async_tma_scatter") in compiled.asm["ttgir"]
     torch.cuda.synchronize()
 
     torch.testing.assert_close(target, _scatter_reference(target, src, x_offsets, y_offset))

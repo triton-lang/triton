@@ -353,7 +353,7 @@ def is_consan_supported(base_arch):
 
 
 # Per-workgroup LDS limit (bytes) of the architectures GSan supports.
-# Reserve this budget per block to limit resident participants.
+# Reserve this budget per cluster to limit resident participants.
 _GSAN_LDS_LIMIT = {"gfx1250": 320 * 1024}
 # Upper bound on the static LDS of the GSan device library (its block slot
 # index) plus LLVM's alignment padding next to Triton's 16-byte aligned LDS.
@@ -425,7 +425,7 @@ class HIPOptions:
     fpsan_homomorphic_casts: bool = False
     # WGP/CU execution mode for gfx11 and gfx120x; ignored on other targets.
     wgp_cu_mode: str = "wgp"
-    # GSan's per-block LDS reservation; 0 without GSan.
+    # GSan's LDS budget is per cluster; each CTA gets an equal share.
     min_shared_mem: int = 0
 
     # Experimental hint for how the AMD backend schedules a kernel's instructions. The only
@@ -475,11 +475,11 @@ class HIPOptions:
                 raise ValueError(f"GSan is not supported on {self.arch}; only gfx1250 is supported")
             if knobs.compilation.enable_asan:
                 raise ValueError("GSan cannot be combined with AddressSanitizer (TRITON_ENABLE_ASAN)")
-            if self.num_ctas != 1:
-                raise ValueError("GSan on AMD does not support multi-CTA launches yet")
+            if self.num_ctas not in (1, 2, 4, 8, 16):
+                raise ValueError("GSan requires num_ctas in {1, 2, 4, 8, 16}")
             # Derived from the target (not the current device) so AOT and
             # arch-override compiles reserve the right amount.
-            object.__setattr__(self, 'min_shared_mem', _GSAN_LDS_LIMIT[self.base_arch])
+            object.__setattr__(self, 'min_shared_mem', _GSAN_LDS_LIMIT[self.base_arch] // self.num_ctas)
             # Built by Triton itself, so it is not affected by the bitcode path knob.
             gsan_lib = Path(__file__).parent / "lib" / "gsan-gfx1250.bc"
             if not gsan_lib.exists():
@@ -719,12 +719,14 @@ class HIPBackend(BaseBackend):
 
         if is_enabled(options, "gsan"):
             # Reject global-memory ops GSan cannot check, then rewrite buffer
-            # ops and direct async copies into GSan ops. Runs before
-            # shared-memory allocation, since GSan adds layout conversions and
-            # LDS-scratch atomics. Kernels supplied as LLIR/AMDGCN, and
-            # accesses added by later hooks, are unchecked.
+            # ops, direct async copies, and TDM copies into GSan ops. Runs
+            # before shared-memory allocation, since GSan adds layout
+            # conversions and LDS-scratch atomics. Kernels supplied as
+            # LLIR/AMDGCN, and accesses added by later hooks, are unchecked.
             amd.passes.ttgpuir.add_gsan_instrument(pm)
-            passes.ttgpuir.add_global_sanitizer(pm)
+            # AMD cluster arrive/wait are execution-only rendezvous, without
+            # cluster memory fences or clock acquisition.
+            passes.ttgpuir.add_global_sanitizer(pm, False)
 
         amd.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         amd.passes.ttgpuir.add_warp_pipeline_conversion(pm, options.arch)
@@ -934,6 +936,8 @@ class HIPBackend(BaseBackend):
         # Get some metadata
         metadata["num_warps"] = total_warps_num
         metadata["shared"] = src.get_int_attr("ttg.shared")
+        if is_enabled(options, "gsan"):
+            metadata["gsan_reserved_lds"] = options.min_shared_mem
         metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size")
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment")
         metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0

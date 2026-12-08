@@ -386,17 +386,17 @@ def TritonAMDGPUGSanInstrument : Pass<"tritonamdgpu-gsan-instrument", "mlir::Mod
   let summary = "Instrument AMD memory operations for the global sanitizer (GSan)";
   let description = [{
     First rejects operations that GSan cannot check, then instruments AMD
-    buffer ops and direct async copies.
+    buffer ops, direct async copies, and TDM copies.
     If any operation is rejected, nothing is instrumented.
 
     Rejection: GSan instruments `tt.load`, `tt.store`, the `tt.atomic_*`
     operations (in the shared GSan pass), and the AMD operations below.
-    Any other operation that reads or writes global memory (such as TDM
-    copies or `tt.descriptor_load`) would silently escape race checking, so
-    it is an error.
+    Any other operation that reads or writes global memory (such as
+    `tt.descriptor_load`) would silently escape race checking, so it is an
+    error.
     Warp specialization, explicit warp pipelining, and local named,
-    completion, conditional, and cluster barriers are not supported yet, so
-    they are errors too.
+    completion, conditional, and cluster barriers are accepted.
+    They order no global memory between CTAs; each CTA is one participant.
     Operations with unspecified memory effects (non-pure inline assembly or
     external calls) get a warning, since their accesses are not checked.
 
@@ -409,6 +409,8 @@ def TritonAMDGPUGSanInstrument : Pass<"tritonamdgpu-gsan-instrument", "mlir::Mod
     function; otherwise its base and bound are unknown and this pass fails.
 
     Other copies: `amdg.async_copy_local_to_global` gets a global write check.
+    TDM copies, including each descriptor of a fused load and indexed
+    gathers and scatters, get descriptor checks of their logical footprint.
     Pointer global-to-local copies are checked by the shared GSan pass.
 
     The ops created here get the GSan function arguments when lowered, so

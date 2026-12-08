@@ -8,8 +8,8 @@
 // - AMD: built as freestanding amdgcn C++ (identity = slot table entry, see
 //   SlotEntry in GSan.h). Lanes of a wave cannot spin on each other's locks,
 //   so load/store checks lock wave-cooperatively (tensorAccessCooperative)
-//   and other per-lane locking paths run lane by lane (compiler-emitted
-//   atomics).
+//   and other per-lane locking paths run lane by lane (forEachLaneSerially,
+//   and compiler-emitted atomics).
 #if defined(__AMDGCN__)
 #define GSAN_AMDGPU 1
 #else
@@ -238,6 +238,23 @@ GSAN_DEVICE void atomicMaxRelaxedGpu(uint32_t *ptr, uint32_t value) {
                             __MEMORY_SCOPE_DEVICE);
 }
 
+// Run f() for every active lane, one lane at a time (a "waterfall"), for entry
+// points that take blocking per-lane locks (see the file header). The running
+// lane is chosen from a ballot, so it is wave-uniform.
+template <typename F> GSAN_DEVICE void forEachLaneSerially(F &&f) {
+  uint32_t laneId = getLaneId();
+  bool pending = true;
+  while (true) {
+    uint64_t mask = ballot(pending);
+    if (mask == 0)
+      break;
+    if (laneId == static_cast<uint32_t>(__builtin_ctzll(mask))) {
+      f();
+      pending = false;
+    }
+  }
+}
+
 // Workgroup-uniform hash of a key that is unique among live blocks (AQL
 // packet address, dispatch ID, workgroup ID). It only spreads blocks over the
 // slot table; ownership comes from the CAS in acquireSlot.
@@ -329,6 +346,10 @@ GSAN_DEVICE void atomicMaxRelaxedGpu(uint32_t *ptr, uint32_t value) {
                : "l"(ptr), "r"(value)
                : "memory");
 }
+
+// Lanes of a warp make independent forward progress, so per-lane locking is
+// safe as is.
+template <typename F> GSAN_DEVICE void forEachLaneSerially(F &&f) { f(); }
 
 #endif
 
@@ -621,7 +642,7 @@ GSAN_DEVICE bool tryAcquireShadow(ShadowCell *cell) {
 
 // Blocking lock. On AMD, callers must not spin here while another lane of the
 // same wave holds a shadow lock (no independent lane progress); see
-// tensorAccessCooperative.
+// forEachLaneSerially and tensorAccessCooperative.
 GSAN_DEVICE ShadowCell *acquireShadow(uintptr_t shadowAddr) {
   auto cell = reinterpret_cast<ShadowCell *>(shadowAddr);
   while (!tryAcquireShadow(cell)) {
@@ -1379,11 +1400,13 @@ GSAN_DEVICE void tensorAccessRow(uintptr_t rowPtr, int rowBytes,
 
 template <typename ElementHandler>
 GSAN_DEVICE void tensorAccessDesc(const void *descriptor, const int *coords,
-                                  int rank, const int16_t *blockShape,
+                                  int rank, const uint16_t *blockShape,
                                   int bytesPerElem, int elementGranularity,
                                   int warpId, int numWarps,
                                   ElementHandler &handleElement) {
-  TensorDescInfo desc = decodeTensorDesc(descriptor, rank, bytesPerElem);
+  auto desc = decodeTensorDesc(descriptor, rank, bytesPerElem);
+  if (!desc.enabled())
+    return;
   int lastDim = rank - 1;
   int lastExtent = blockShape[lastDim];
   int64_t lastShape = desc.shape(lastDim);
@@ -1447,7 +1470,9 @@ GSAN_DEVICE void tensorAccessIndexedDesc(const void *descriptor,
   if (!pred)
     return;
 
-  TensorDescInfo desc = decodeTensorDesc(descriptor, 2, bytesPerElem);
+  auto desc = decodeTensorDesc(descriptor, 2, bytesPerElem);
+  if (!desc.enabled())
+    return;
   int64_t rowShape = desc.shape(0);
   int64_t colShape = desc.shape(1);
   int64_t firstCol = yOffset > 0 ? yOffset : 0;
@@ -1460,8 +1485,8 @@ GSAN_DEVICE void tensorAccessIndexedDesc(const void *descriptor,
   uintptr_t rowStride = desc.byteStride(0);
   uintptr_t colOffset = firstCol * desc.byteStride(1);
   for (int i = 0; i < numIndices; ++i) {
-    int index = indices[i];
-    if (index < 0 || static_cast<int64_t>(index) >= rowShape)
+    int64_t index = desc.rowIndex(indices[i]);
+    if (index < 0 || index >= rowShape)
       continue;
 
     uintptr_t rowPtr =
@@ -1470,11 +1495,20 @@ GSAN_DEVICE void tensorAccessIndexedDesc(const void *descriptor,
   }
 }
 
+// NVIDIA TMA accesses run in the async proxy and need a proxy fence to observe
+// earlier generic accesses of the same CTA. AMD has no separate async proxy,
+// so TDM descriptor accesses are checked against the generic clock.
+#if GSAN_AMDGPU
+constexpr bool kDescAccessIsAsyncProxy = false;
+#else
+constexpr bool kDescAccessIsAsyncProxy = true;
+#endif
+
 struct ReadShadowCellHandler {
   template <typename Cell>
   GSAN_DEVICE void operator()(ThreadState *state, Cell *cell,
                               Location loc) const {
-    doRead(state, cell, loc, /*isTma=*/true);
+    doRead(state, cell, loc, /*isTma=*/kDescAccessIsAsyncProxy);
   }
 };
 
@@ -1482,7 +1516,7 @@ struct WriteShadowCellHandler {
   template <typename Cell>
   GSAN_DEVICE void operator()(ThreadState *state, Cell *cell,
                               Location loc) const {
-    doWrite(state, cell, loc, /*isTma=*/true);
+    doWrite(state, cell, loc, /*isTma=*/kDescAccessIsAsyncProxy);
   }
 };
 
@@ -1510,14 +1544,16 @@ template <typename ShadowCellHandler> struct NonAtomicElementHandler {
   }
 };
 
+// reserveBase comes from the global state (see tensorAccessCooperative).
 template <typename ShadowCellHandler>
 GSAN_DEVICE void
-tensorNonAtomicDesc(ThreadState *state, const void *descriptor,
-                    const int *coords, int rank, const int16_t *blockShape,
+tensorNonAtomicDesc(GlobalState *globals, const void *descriptor,
+                    const int *coords, int rank, const uint16_t *blockShape,
                     int bytesPerElem, int warpId, int numWarps, Location loc,
                     ShadowCellHandler handleShadowCell) {
+  auto *state = getThreadState(globals);
   NonAtomicElementHandler<ShadowCellHandler> handleElement{
-      state, state->reserveBase, loc, handleShadowCell};
+      state, globals->reserveBase, loc, handleShadowCell};
   tensorAccessDesc(descriptor, coords, rank, blockShape, bytesPerElem,
                    /*elementGranularity=*/0, warpId, numWarps, handleElement);
   if (handleElement.acquired)
@@ -1526,12 +1562,13 @@ tensorNonAtomicDesc(ThreadState *state, const void *descriptor,
 
 template <typename ShadowCellHandler>
 GSAN_DEVICE void
-tensorNonAtomicIndexedDesc(ThreadState *state, const void *descriptor,
+tensorNonAtomicIndexedDesc(GlobalState *globals, const void *descriptor,
                            const int *indices, int numIndices, int yOffset,
                            int numCols, int bytesPerElem, int pred,
                            Location loc, ShadowCellHandler handleShadowCell) {
+  auto *state = getThreadState(globals);
   NonAtomicElementHandler<ShadowCellHandler> handleElement{
-      state, state->reserveBase, loc, handleShadowCell};
+      state, globals->reserveBase, loc, handleShadowCell};
   tensorAccessIndexedDesc(descriptor, indices, numIndices, yOffset, numCols,
                           bytesPerElem, pred, handleElement);
   if (handleElement.acquired)
@@ -1720,15 +1757,16 @@ struct AtomicElementHandler {
     AtomicEventState event;
     beginAtomicAccess(globals, &event, /*pred=*/true, address, bytesPerElem,
                       bytesPerElem, /*doesRead=*/true, sem, scope, loc,
-                      /*isTma=*/true);
+                      /*isTma=*/kDescAccessIsAsyncProxy);
     endAtomicAccess(&event, /*pred=*/true, /*didWrite=*/true,
-                    /*isRmw=*/true, sem, scope, loc, /*isTma=*/true);
+                    /*isRmw=*/true, sem, scope, loc,
+                    /*isTma=*/kDescAccessIsAsyncProxy);
   }
 };
 
 GSAN_DEVICE void tensorAtomicDesc(GlobalState *globals, const void *descriptor,
                                   const int *coords, int rank,
-                                  const int16_t *blockShape, int bytesPerElem,
+                                  const uint16_t *blockShape, int bytesPerElem,
                                   int sem, int scope, int warpId, int numWarps,
                                   Location loc) {
   AtomicElementHandler handleElement{
@@ -1789,18 +1827,21 @@ __triton_gsan_store_range(void *globalState, const void *ptr, int numBytes,
 
 extern "C" GSAN_DEVICE void __triton_gsan_load_tensor_desc(
     void *globalState, const void *descriptor, const int *coords, int rank,
-    const gsan::int16_t *blockShape, int bytesPerElem, int pred, int warpId,
+    const gsan::uint16_t *blockShape, int bytesPerElem, int pred, int warpId,
     int numWarps, const char *file, unsigned line) {
   if (!pred)
     return;
   auto loc = gsan::Location{file, line};
-  auto *threadState =
-      gsan::getThreadState(reinterpret_cast<gsan::GlobalState *>(globalState));
-  gsan::tensorNonAtomicDesc(threadState, descriptor, coords, rank, blockShape,
-                            bytesPerElem, warpId, numWarps, loc,
-                            gsan::ReadShadowCellHandler{});
+  auto *globals = reinterpret_cast<gsan::GlobalState *>(globalState);
+  gsan::forEachLaneSerially([&] {
+    gsan::tensorNonAtomicDesc(globals, descriptor, coords, rank, blockShape,
+                              bytesPerElem, warpId, numWarps, loc,
+                              gsan::ReadShadowCellHandler{});
+  });
 }
 
+#if !GSAN_AMDGPU
+// Im2col descriptors are NVIDIA TMA only.
 extern "C" GSAN_DEVICE void __triton_gsan_load_im2col_tensor_desc(
     void *globalState, const void *descriptor, const int *coords, int rank,
     const gsan::int16_t *blockShape, const gsan::int16_t *offsets,
@@ -1822,17 +1863,19 @@ extern "C" GSAN_DEVICE void __triton_gsan_load_im2col_tensor_desc(
   if (handleElement.acquired)
     gsan::rwLockReleaseRead(state->lock);
 }
+#endif
 
 extern "C" GSAN_DEVICE void __triton_gsan_load_indexed_tensor_desc(
     void *globalState, const void *descriptor, const int *indices,
     int numIndices, int yOffset, int numCols, int bytesPerElem, int pred,
     const char *file, unsigned line) {
   auto loc = gsan::Location{file, line};
-  auto *threadState =
-      gsan::getThreadState(reinterpret_cast<gsan::GlobalState *>(globalState));
-  gsan::tensorNonAtomicIndexedDesc(threadState, descriptor, indices, numIndices,
-                                   yOffset, numCols, bytesPerElem, pred, loc,
-                                   gsan::ReadShadowCellHandler{});
+  auto *globals = reinterpret_cast<gsan::GlobalState *>(globalState);
+  gsan::forEachLaneSerially([&] {
+    gsan::tensorNonAtomicIndexedDesc(globals, descriptor, indices, numIndices,
+                                     yOffset, numCols, bytesPerElem, pred, loc,
+                                     gsan::ReadShadowCellHandler{});
+  });
 }
 
 extern "C" GSAN_DEVICE void
@@ -1958,16 +2001,17 @@ __triton_gsan_store_tensor(void *globalState, const char *stackPtr,
 
 extern "C" GSAN_DEVICE void __triton_gsan_store_tensor_desc(
     void *globalState, const void *descriptor, const int *coords, int rank,
-    const gsan::int16_t *blockShape, int bytesPerElem, int pred, int warpId,
+    const gsan::uint16_t *blockShape, int bytesPerElem, int pred, int warpId,
     int numWarps, const char *file, unsigned line) {
   if (!pred)
     return;
   auto loc = gsan::Location{file, line};
-  auto *threadState =
-      gsan::getThreadState(reinterpret_cast<gsan::GlobalState *>(globalState));
-  gsan::tensorNonAtomicDesc(threadState, descriptor, coords, rank, blockShape,
-                            bytesPerElem, warpId, numWarps, loc,
-                            gsan::WriteShadowCellHandler{});
+  auto *globals = reinterpret_cast<gsan::GlobalState *>(globalState);
+  gsan::forEachLaneSerially([&] {
+    gsan::tensorNonAtomicDesc(globals, descriptor, coords, rank, blockShape,
+                              bytesPerElem, warpId, numWarps, loc,
+                              gsan::WriteShadowCellHandler{});
+  });
 }
 
 extern "C" GSAN_DEVICE void __triton_gsan_store_indexed_tensor_desc(
@@ -1975,21 +2019,24 @@ extern "C" GSAN_DEVICE void __triton_gsan_store_indexed_tensor_desc(
     int numIndices, int yOffset, int numCols, int bytesPerElem, int pred,
     const char *file, unsigned line) {
   auto loc = gsan::Location{file, line};
-  auto *threadState =
-      gsan::getThreadState(reinterpret_cast<gsan::GlobalState *>(globalState));
-  gsan::tensorNonAtomicIndexedDesc(threadState, descriptor, indices, numIndices,
-                                   yOffset, numCols, bytesPerElem, pred, loc,
-                                   gsan::WriteShadowCellHandler{});
+  auto *globals = reinterpret_cast<gsan::GlobalState *>(globalState);
+  gsan::forEachLaneSerially([&] {
+    gsan::tensorNonAtomicIndexedDesc(globals, descriptor, indices, numIndices,
+                                     yOffset, numCols, bytesPerElem, pred, loc,
+                                     gsan::WriteShadowCellHandler{});
+  });
 }
 
 extern "C" GSAN_DEVICE void __triton_gsan_atomic_tensor_desc(
     void *globalState, const void *descriptor, const int *coords, int rank,
-    const gsan::int16_t *blockShape, int bytesPerElem, int sem, int scope,
+    const gsan::uint16_t *blockShape, int bytesPerElem, int sem, int scope,
     int warpId, int numWarps, const char *file, unsigned line) {
   auto loc = gsan::Location{file, line};
   auto *globals = reinterpret_cast<gsan::GlobalState *>(globalState);
-  gsan::tensorAtomicDesc(globals, descriptor, coords, rank, blockShape,
-                         bytesPerElem, sem, scope, warpId, numWarps, loc);
+  gsan::forEachLaneSerially([&] {
+    gsan::tensorAtomicDesc(globals, descriptor, coords, rank, blockShape,
+                           bytesPerElem, sem, scope, warpId, numWarps, loc);
+  });
 }
 
 extern "C" GSAN_DEVICE void

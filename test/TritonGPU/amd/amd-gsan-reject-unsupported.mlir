@@ -71,42 +71,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-// TDM copies are not checked yet.
+// Warp specialization, warp pipelining, and local barriers are accepted. Each
+// CTA remains one participant, and global accesses stay checked at issue time.
 
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @unchecked_amd_access(%buffer: !ttg.memdesc<4x64xf32, #shared, #smem, mutable>, %tdesc: !tt.tensordesc<4x64xf32, #shared>) {
-    // expected-error@+1 {{GSan on AMD cannot check global-memory operation 'amdg.async_tdm_copy_global_to_local'}}
-    %0 = amdg.async_tdm_copy_global_to_local %tdesc into %buffer : !tt.tensordesc<4x64xf32, #shared> -> !ttg.memdesc<4x64xf32, #shared, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-// Warp specialization, warp pipelining, and local barriers are not supported
-// yet.
-
 #bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#parent = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#idx = #ttg.slice<{dim = 1, parent = #parent}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
-  tt.func @local_sync(%bar: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %phase: i32, %ptr: !tt.ptr<f32>, %pred: i1) {
-    // expected-error@+1 {{GSan on AMD does not support warp specialization, warp pipelining, or local barriers yet}}
+  // CHECK-LABEL: @gfx1250_local_sync
+  // CHECK: tti.experimental_gsan_tensordesc_access
+  // CHECK: amdg.async_tdm_copy_global_to_local {{.*}}, barrier =
+  tt.func @gfx1250_local_sync(%desc: !tt.tensordesc<16x64xi32, #shared>, %buf: !ttg.memdesc<16x64xi32, #shared, #smem, mutable>, %indices: tensor<16xi32, #idx>, %bar: !ttg.memdesc<1xi64, #bar, #smem, mutable>, %phase: i32, %ptr: !tt.ptr<f32>, %pred: i1) {
+    %loaded = amdg.async_tdm_copy_global_to_local %desc into %buf, barrier = %bar : !tt.tensordesc<16x64xi32, #shared>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !ttg.memdesc<16x64xi32, #shared, #smem, mutable>
+    %stored = amdg.async_tdm_copy_local_to_global %desc from %buf, barrier = %bar : !ttg.memdesc<16x64xi32, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !tt.tensordesc<16x64xi32, #shared>
+    %gather = amdg.async_tdm_gather %desc[%indices] to %buf, barrier = %bar : tensor<16xi32, #idx>, !ttg.memdesc<16x64xi32, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !tt.tensordesc<16x64xi32, #shared>
+    %scatter = amdg.async_tdm_scatter %desc[%indices] from %buf, barrier = %bar : tensor<16xi32, #idx>, !ttg.memdesc<16x64xi32, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !tt.tensordesc<16x64xi32, #shared>
     amdg.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #bar, #smem, mutable>
-    // expected-error@+1 {{GSan on AMD does not support warp specialization, warp pipelining, or local barriers yet}}
     amdg.wait_barrier %bar, %phase : !ttg.memdesc<1xi64, #bar, #smem, mutable>
-    // expected-error@+1 {{GSan on AMD does not support warp specialization, warp pipelining, or local barriers yet}}
     %prior = amdg.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #bar, #smem, mutable> -> i32
-    // expected-error@+1 {{GSan on AMD does not support warp specialization, warp pipelining, or local barriers yet}}
     amdg.cond_barrier %pred
     %v = arith.constant 0.0 : f32
-    // expected-error@+1 {{GSan on AMD does not support warp specialization, warp pipelining, or local barriers yet}}
     scf.execute_region {
       tt.store %ptr, %v : !tt.ptr<f32>
       scf.yield
     } {triton.warp_pipeline.stage = "stage0"}
-    // expected-error@+1 {{GSan on AMD does not support warp specialization, warp pipelining, or local barriers yet}}
     ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
     default {
       ttg.warp_yield
@@ -114,6 +104,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     partition0() num_warps(4) {
       ttg.warp_return
     } : () -> ()
+    tt.return
+  }
+}
+
+// -----
+
+// gfx1250 execution-only cluster rendezvous passes through without importing
+// NVIDIA cluster memory ordering or dropping global access checks.
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @gfx1250_cluster_execution
+  // CHECK: amdg.cluster_barrier_arrive
+  // CHECK: amdg.cluster_barrier_wait
+  tt.func @gfx1250_cluster_execution() {
+    amdg.cluster_barrier_arrive
+    amdg.cluster_barrier_wait
     tt.return
   }
 }

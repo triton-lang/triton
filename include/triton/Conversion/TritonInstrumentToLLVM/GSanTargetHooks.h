@@ -9,8 +9,17 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/ErrorHandling.h"
 #include <optional>
+#include <utility>
 
 namespace mlir::triton {
+
+// The part of a tensor descriptor access that one CTA checks.
+struct GSanDescriptorCTASlice {
+  // Added to the access coordinates. Empty when the CTA checks the block at
+  // the access coordinates.
+  SmallVector<Value> coordOffsets;
+  SmallVector<int64_t> blockShape;
+};
 
 // Target-specific pieces of the shared GSan lowering to LLVM. Each backend
 // passes its implementation to populateGSanToLLVMPatterns, whose patterns
@@ -71,6 +80,32 @@ public:
                                   Location loc, Type valueElemTy, Value ptr,
                                   Value cmp, Value val, MemSemantic sem,
                                   MemSyncScope scope, Value pred) const = 0;
+
+  // Return a generic pointer to the runtime's view of the lowered tensor
+  // descriptor `desc` at the access site.
+  virtual Value materializeDescriptorArg(ConversionPatternRewriter &rewriter,
+                                         Location loc, Value desc) const = 0;
+
+  // Whether gathers and scatters through a descriptor with this block shape
+  // can be checked. Each index selects one row of the 2-D block.
+  virtual bool
+  isSupportedIndexedDescriptorBlock(ArrayRef<int64_t> blockShape) const = 0;
+
+  // The slice of a descriptor block access that the current CTA checks.
+  virtual GSanDescriptorCTASlice
+  getDescriptorCTASlice(ConversionPatternRewriter &rewriter, Location loc,
+                        TensorDescType descTy, int numCTAs) const = 0;
+
+  // The calling warp's index and the number of warps that split the runtime
+  // checks of one descriptor access.
+  virtual std::pair<Value, int>
+  getDescriptorCheckWarp(ConversionPatternRewriter &rewriter, Location loc,
+                         int numWarps, int numCTAs) const = 0;
+
+  // Whether loads whose layout replicates them across the CTAs of a multi-CTA
+  // kernel are checked in every reading CTA, rather than only in the
+  // representative CTA that the layout's redundancy suppression selects.
+  virtual bool checksReplicatedLoadsPerCTA() const = 0;
 
   // Helpers for cluster-barrier and mbarrier instrumentation, which
   // GlobalSanitizer only emits for targets that model cluster

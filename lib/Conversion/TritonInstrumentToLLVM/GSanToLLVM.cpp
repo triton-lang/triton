@@ -4,6 +4,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Conversion/TritonInstrumentToLLVM/GSanTargetHooks.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TMAUtils.h"
 #include "llvm/ADT/SmallString.h"
@@ -447,6 +448,9 @@ struct GSanTensorAccessOpConversion
     auto ctx = op.getContext();
     auto kReg = str_attr("register");
     auto freeVarMasks = getFreeVariableMasks(ptrTy);
+    // Stores keep the backend's redundant-CTA suppression.
+    if (hooks.checksReplicatedLoadsPerCTA() && !op.getIsStore())
+      freeVarMasks[str_attr("block")] = 0;
     auto threadPred = ttg::emitRedundantThreadPredicate(freeVarMasks, rewriter,
                                                         loc, targetInfo);
     auto gsanGlobalStatePtr = getGSanGlobalStateArg(op, rewriter, loc);
@@ -510,11 +514,15 @@ struct GSanTensorDescAccessOpConversion : public GSanOpConversion<AccessOp> {
       return failure();
 
     auto descTy = op.getDesc().getType();
-    SmallVector<int64_t> blockShape(descTy.getShape());
+    int numCTAs = ttg::lookupNumCTAs(op);
+    SmallVector<Value> ctaOffsets;
+    SmallVector<int64_t> blockShape;
     ttg::MemDescType resultType;
     unsigned rank = op.getCoords().size();
     bool isIm2Col = isa<ttng::TensorDescIm2ColType>(descTy);
     if (isIm2Col) {
+      // Im2col loads are NVIDIA-only. Each CTA checks its own per-CTA block;
+      // the message offsets below place it in the tensor.
       if constexpr (std::is_same_v<AccessOp,
                                    tti::ExperimentalGSanTensorDescAccessOp>) {
         auto dst = op.getResult();
@@ -530,16 +538,24 @@ struct GSanTensorDescAccessOpConversion : public GSanOpConversion<AccessOp> {
         return rewriter.notifyMatchFailure(op,
                                            "im2col atomics are unsupported");
       }
-    } else if (blockShape.empty() || blockShape.size() > 5 ||
-               blockShape.size() != rank) {
-      return rewriter.notifyMatchFailure(
-          op, "expected one to five descriptor coordinates");
+    } else {
+      auto slice = this->hooks.getDescriptorCTASlice(
+          rewriter, loc, cast<tt::TensorDescType>(descTy), numCTAs);
+      ctaOffsets = std::move(slice.coordOffsets);
+      blockShape = std::move(slice.blockShape);
+      if (blockShape.empty() || blockShape.size() > 5 ||
+          blockShape.size() != rank)
+        return rewriter.notifyMatchFailure(
+            op, "expected one to five descriptor coordinates");
     }
 
+    // The runtimes read block extents as unsigned 16-bit values.
+    int64_t maxExtent = std::numeric_limits<uint16_t>::max();
     for (int64_t extent : blockShape)
-      if (extent < 1 || extent > std::numeric_limits<int16_t>::max())
+      if (extent < 1 || extent > maxExtent)
         return rewriter.notifyMatchFailure(
-            op, "descriptor block extent does not fit in int16_t");
+            op,
+            "descriptor block extent does not fit in runtime shape storage");
 
     auto elemTy = descTy.getSignlessBlockType().getElementType();
     if (!elemTy.isIntOrFloat() || elemTy.getIntOrFloatBitWidth() % 8 != 0) {
@@ -557,6 +573,8 @@ struct GSanTensorDescAccessOpConversion : public GSanOpConversion<AccessOp> {
              adaptor.getCoords().take_front(isIm2Col ? rank - 2 : rank))) {
       Value coordSlot = b.gep(ptr_ty(ctx), coordsTy, coords,
                               ValueRange{b.i32_val(0), b.i32_val(dim)});
+      if (!ctaOffsets.empty())
+        coord = b.add(coord, ctaOffsets[dim]);
       b.store(coord, coordSlot);
     }
     for (auto [dim, extent] : llvm::enumerate(blockShape)) {
@@ -565,14 +583,10 @@ struct GSanTensorDescAccessOpConversion : public GSanOpConversion<AccessOp> {
       b.store(b.i16_val(extent), shapeSlot);
     }
 
-    Value warpId = getLaneAndWarpId(rewriter, loc).second;
-    int numWarps = ttg::lookupNumWarps(op);
-    int numCTAs = ttg::lookupNumCTAs(op);
-    if (numCTAs > 1 && !isIm2Col) {
-      Value ctaRank = this->targetInfo.getClusterCTAId(rewriter, loc);
-      warpId = b.add(b.mul(warpId, b.i32_val(numCTAs)), ctaRank);
-      numWarps *= numCTAs;
-    }
+    // Im2col CTAs check disjoint per-CTA blocks, so only their own warps split
+    // the checks.
+    auto [warpId, numWarps] = this->hooks.getDescriptorCheckWarp(
+        rewriter, loc, ttg::lookupNumWarps(op), isIm2Col ? 1 : numCTAs);
 
     StringRef funcName;
     if constexpr (std::is_same_v<
@@ -587,10 +601,10 @@ struct GSanTensorDescAccessOpConversion : public GSanOpConversion<AccessOp> {
     }
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, funcName);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
-    SmallVector<Value> args{
-        *gsanGlobalStatePtr,
-        castToGenericPointer(rewriter, loc, adaptor.getDesc()), coords,
-        b.i32_val(rank), shape};
+    Value descriptor =
+        this->hooks.materializeDescriptorArg(rewriter, loc, adaptor.getDesc());
+    SmallVector<Value> args{*gsanGlobalStatePtr, descriptor, coords,
+                            b.i32_val(rank), shape};
     if constexpr (std::is_same_v<AccessOp,
                                  tti::ExperimentalGSanTensorDescAccessOp>) {
       if (isIm2Col) {
@@ -656,9 +670,11 @@ struct GSanIndexedTensorDescAccessOpConversion
       return failure();
 
     auto descTy = cast<tt::TensorDescType>(op.getDesc().getType());
-    ArrayRef<int64_t> blockShape = descTy.getShape();
-    if (blockShape.size() != 2 || blockShape.front() != 1)
-      return rewriter.notifyMatchFailure(op, "expected a 1xN descriptor");
+    auto [ctaOffsets, blockShape] = hooks.getDescriptorCTASlice(
+        rewriter, loc, descTy, ttg::lookupNumCTAs(op));
+    if (!hooks.isSupportedIndexedDescriptorBlock(blockShape))
+      return rewriter.notifyMatchFailure(
+          op, "unsupported indexed descriptor block shape");
 
     auto elemTy = descTy.getSignlessBlockType().getElementType();
     if (!elemTy.isIntOrFloat() || elemTy.getIntOrFloatBitWidth() % 8 != 0) {
@@ -680,6 +696,10 @@ struct GSanIndexedTensorDescAccessOpConversion
 
     auto freeVarMasks = getFreeVariableMasks(op.getIndices().getType());
     freeVarMasks[StringAttr::get(ctx, "lane")] = 0;
+    // CTAs with their own descriptor slice each check it, even when the
+    // indices are replicated across CTAs.
+    if (!ctaOffsets.empty())
+      freeVarMasks[StringAttr::get(ctx, "block")] = 0;
     Value pred = ttg::emitRedundantThreadPredicate(freeVarMasks, rewriter, loc,
                                                    targetInfo);
     pred = ttg::maybeAnd(rewriter, loc, pred, adaptor.getPred());
@@ -688,11 +708,15 @@ struct GSanIndexedTensorDescAccessOpConversion
                                          : kGSanLoadIndexedTensorDescRuntimeFn;
     auto runtimeFunc = getOrCreateGSanRuntimeFunction(rewriter, funcName);
     auto sourceLoc = materializeSourceLocation(rewriter, loc);
+    Value descriptor =
+        hooks.materializeDescriptorArg(rewriter, loc, adaptor.getDesc());
     b.call(runtimeFunc,
-           ValueRange{*gsanGlobalStatePtr,
-                      castToGenericPointer(rewriter, loc, adaptor.getDesc()),
-                      indices, b.i32_val(indexElems.size()),
-                      adaptor.getOffset(), b.i32_val(blockShape.back()),
+           ValueRange{*gsanGlobalStatePtr, descriptor, indices,
+                      b.i32_val(indexElems.size()),
+                      ctaOffsets.empty()
+                          ? adaptor.getOffset()
+                          : b.add(adaptor.getOffset(), ctaOffsets.back()),
+                      b.i32_val(blockShape.back()),
                       b.i32_val(elemTy.getIntOrFloatBitWidth() / 8),
                       materializeI32Bool(rewriter, b, pred), sourceLoc.file,
                       sourceLoc.line});
