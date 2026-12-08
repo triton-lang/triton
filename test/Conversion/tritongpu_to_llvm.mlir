@@ -1617,6 +1617,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 
 // -----
 
+#src = #ttg.linear<{register=[[1], [2], [4], [32]], lane=[[0], [8], [16], [64], [128]], warp=[[256]], block=[]}>
+#dst = #ttg.linear<{register=[[1], [128], [256], [32]], lane=[[2], [4], [0], [8], [16]], warp=[[64]], block=[]}>
+// Common register basis 32 lets both rounds reuse the same 512 bytes.
+// CHECK: ttg.shared = 512 : i32
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
+  // CHECK-LABEL: convert_ldmatrix_broadcast_lane
+  tt.func @convert_ldmatrix_broadcast_lane(%arg: tensor<512xf16, #src>) {
+    // The store offset uses consecutive thread bits 1 through 5.
+    // CHECK: %[[MASK:.*]] = llvm.mlir.constant(62 : i32)
+    // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]] : i32
+    // CHECK: llvm.shl %[[BITS]],
+    // CHECK: llvm.store {{.*}}vector<4xi32>, !llvm.ptr<3>
+    // CHECK-COUNT-2: nvvm.ldmatrix {{.*}}num = 4
+    %0 = ttg.convert_layout %arg : tensor<512xf16, #src> -> tensor<512xf16, #dst>
+    tt.return
+  }
+}
+
+// -----
+
 #blocked0 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 4], warpsPerCTA = [1, 1], order = [1, 0]}>
 #shared0 = #ttg.swizzled_shared<{vec = 8, perPhase=1, maxPhase=8, order = [1, 0]}>
 #mma0 = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [1, 1], instrShape = [16, 8]}>

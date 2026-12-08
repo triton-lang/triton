@@ -377,8 +377,6 @@ private:
     auto loadLanes = lanes(dst);
     auto kOffset = StringAttr::get(ctx, "offset");
     int size = src.getTotalOutDimSize();
-    auto plain = LinearLayout::identity1D(size, kOffset, dims.front())
-                     .reshapeOuts(src.getOutDims());
     int numBanks = targetInfo.getSharedMemoryBanks();
     SmallVector<LinearLayout> layouts;
     SmallVector<unsigned> packLayouts;
@@ -386,14 +384,9 @@ private:
       int bits =
           pack.type.getNumElements() * pack.type.getElementTypeBitWidth();
       auto [loadTile, storeTile] = targetInfo.getSharedLdStTiles(bits);
-      // Keep independent scans contiguous if neither access has conflicts.
-      auto layout = plain;
-      if (gpu::bankConflictsMemDesc(storeLanes, plain, bits, numBanks,
-                                    storeTile) ||
-          gpu::bankConflictsMemDesc(loadLanes, plain, bits, numBanks, loadTile))
-        layout = gpu::optimalSwizzlingLdSt(storeLanes, loadLanes, bits,
-                                           numBanks, storeTile, loadTile)
-                     .reshapeIns({{kOffset, size}});
+      auto layout = gpu::optimalSwizzlingLdSt(storeLanes, loadLanes, bits,
+                                              numBanks, storeTile, loadTile)
+                        .reshapeIns({{kOffset, size}});
       auto it = llvm::find(layouts, layout);
       packLayouts.push_back(it - layouts.begin());
       if (it == layouts.end())

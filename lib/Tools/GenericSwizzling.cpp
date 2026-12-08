@@ -205,10 +205,9 @@ SmallVector<int32_t> computeSegment(ArrayRef<int32_t> bankSrc,
   SmallVector<int32_t> joint(srcPhase.begin(), srcPhase.end());
   joint.append(dstPhase.begin(), dstPhase.end());
   auto segment = complementBasis(joint, dim);
-  if (segment.size() >= lenSegment) {
-    segment.resize(lenSegment);
+  // Leave the choice of spare bank bits to the caller.
+  if (segment.size() >= lenSegment)
     return segment;
-  }
 
   auto intersection = intersectionBasis(srcPhase, dstPhase, dim);
   auto complement = complementBasis(intersection, dim);
@@ -476,6 +475,34 @@ LinearLayout optimalSwizzling(const LinearLayout &src, const LinearLayout &dst,
   auto sbasis =
       computeSegment(bankSrc, bankDst, nonZeroBlockBases, dim, lenSbasis);
 
+  if (sbasis.size() > lenSbasis) {
+    // Prefer high bits for segments so low bits remain available for banks.
+    auto out = *src.getOutDimNames().begin();
+    auto srcRegs = getOutputBasisMask(src, {kReg}, out);
+    auto dstRegs = getOutputBasisMask(dst, {kReg}, out);
+    unsigned vectorBits = bitwidth << vbasis.size();
+    assert(vectorBits <= 128);
+
+    unsigned fixedBits;
+    if (vectorBits == 128) {
+      // Preserve common register bits for scratch reuse through reps.
+      fixedBits = srcRegs & dstRegs;
+    } else {
+      // Also preserve one-sided register bits for asymmetric vectorisation.
+      fixedBits = srcRegs | dstRegs;
+    }
+
+    // Reverse only the interchangeable bases before truncating.
+    auto movable = llvm::make_filter_range(
+        sbasis, [fixedBits](int32_t b) { return (b & fixedBits) == 0; });
+    std::reverse(movable.begin(), movable.end());
+    sbasis.resize(lenSbasis);
+  }
+
+  // XORs of phase bases can yield individual bits out of order.
+  if (llvm::all_of(sbasis, llvm::isPowerOf2_32))
+    llvm::sort(sbasis);
+
   // The bank is the complement of the union of the vector and the start of the
   // segments and the block bases
   SmallVector<int32_t> unionBasis;
@@ -633,7 +660,7 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
   auto tileDst = getLaneTile(dstTile, laneDst, vecSize, bitwidth, numBanks);
   auto smem =
       optimalSwizzling(srcFlat, dstFlat, bitwidth, vbasis, tileSrc, tileDst,
-                       blockSrc, src.getOutDims(), 0, numBanks);
+                       blockSrc, srcFlat.getOutDims(), 0, numBanks);
 
   // We might be able to vectorise a bit more the load or the store
   // This may happen when there is broadcasting
@@ -641,13 +668,12 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
   // src = {reg = [], lane = [1, 2, 4, 8, 16], warp = [32]}
   // dst = {reg = [8, 32], lane = [0, 0, 1, 2, 4], warp = [16]}
   if (log2Vec < 2) {
-    auto smemFlat = smem.flattenOuts();
     // For every bank line, find if it is in regSrc or regDst
     // and if so, store the index in the vector
     SmallVector<size_t> idxBanksInRegSrc;
     SmallVector<size_t> idxBanksInRegDst;
     auto kBank = StringAttr::get(ctx, "bank");
-    const auto &banks = flatten(smemFlat, kBank);
+    const auto &banks = flatten(smem, kBank);
     for (auto [i, r] : llvm::enumerate(banks)) {
       if (llvm::is_contained(regSrc, r)) {
         idxBanksInRegSrc.push_back(i);
@@ -678,7 +704,7 @@ LinearLayout optimalSwizzlingLdSt(const LinearLayout &src,
                .apply(smem);
   }
 
-  return smem;
+  return smem.reshapeOuts(src.getOutDims());
 }
 
 std::pair<LinearLayout, std::pair<int32_t, int32_t>>

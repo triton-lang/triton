@@ -388,6 +388,35 @@ TEST_F(SwizzleTest, GroupedScanRecords) {
   check(64, 64, 128, {{}, {}, {1, 2, 12, 20}});
 }
 
+TEST_F(SwizzleTest, SubwordAccessPreservesLogicalOrder) {
+  // A warp of 16-bit accesses fills only half the banks. Use the next
+  // logical bit to select the other half so the warp stride stays 32.
+  LinearLayout lanes({{S("register"), {}},
+                      {S("lane"), {{1}, {2}, {4}, {8}, {16}}},
+                      {S("warp"), {}},
+                      {S("block"), {}}},
+                     {{S("dim0"), 4096}}, /*requireSurjective=*/false);
+  auto smem = optimalSwizzlingLdSt(lanes, lanes, 16);
+  EXPECT_EQ(smem.flattenIns(),
+            LinearLayout::identity1D(4096, S("vector"), S("dim0")));
+}
+
+TEST_F(SwizzleTest, AsymmetricVectorizationTakesPriorityOverLogicalOrder) {
+  LinearLayout src({{S("register"), {}},
+                    {S("lane"), {{0}, {1}, {2}, {4}, {8}}},
+                    {S("warp"), {{16}, {32}}},
+                    {S("block"), {}}},
+                   {S("dim0")});
+  LinearLayout dst({{S("register"), {{32}}},
+                    {S("lane"), {{0}, {1}, {2}, {4}, {8}}},
+                    {S("warp"), {{16}, {0}}},
+                    {S("block"), {}}},
+                   {S("dim0")});
+  // Either 16 or 32 can fill the spare bank bit. Only 32 allows a 64-bit load.
+  auto smem = optimalSwizzlingLdSt(src, dst, 32);
+  EXPECT_EQ(smem.getBasis(S("bank"), 0, S("dim0")), 32);
+}
+
 TEST_F(SwizzleTest, Test128x128Float8Transpose) {
   // 128x128 float8 matrix transpose
   LinearLayout matrix(
@@ -587,11 +616,21 @@ TEST_F(SwizzleTest, Test1024F32WarpSwapped32Bank) {
   auto smem = optimalSwizzlingLdSt(src, dst, /*bitwidth=*/32,
                                    /*numBanks*/ 32, /*srcTile*/ {},
                                    /*dstTile*/ {{}, {}, {1, 2, 20}});
+  EXPECT_EQ(smem.flattenIns(),
+            LinearLayout::identity1D(1024, S("vector"), S("dim0")));
   auto [r, w] = bankConflictsLdSt(src, dst, smem, /*bitwidth=*/32,
                                   /*numBanks*/ 32, /*srcTile*/ {},
                                   /*dstTile*/ {{}, {}, {1, 2, 20}});
   EXPECT_EQ(r, 0);
   EXPECT_EQ(w, 0);
+
+  // An extra CTA bit and shared register bit must stay out of the offset.
+  auto ctas = LinearLayout::identity1D(2, S("block"), S("dim0"));
+  auto regs = LinearLayout::identity1D(2, S("register"), S("dim0"));
+  auto reps = LinearLayout::identity1D(2, S("reps"), S("dim0"));
+  auto repeated = optimalSwizzlingLdSt(src * ctas * regs, dst * ctas * regs, 32,
+                                       32, {}, {{}, {}, {1, 2, 20}});
+  EXPECT_EQ(repeated, smem * ctas * reps);
 }
 
 TEST_F(SwizzleTest, Test1024F32WarpSwapped64Bank) {
@@ -610,6 +649,8 @@ TEST_F(SwizzleTest, Test1024F32WarpSwapped64Bank) {
   auto smem = optimalSwizzlingLdSt(src, dst, /*bitwidth=*/32,
                                    /*numBanks*/ 64, /*srcTile*/ {},
                                    /*dstTile*/ {{}, {}, {1, 2, 12, 20}});
+  EXPECT_EQ(smem.flattenIns(),
+            LinearLayout::identity1D(1024, S("vector"), S("dim0")));
   auto [r, w] = bankConflictsLdSt(src, dst, smem, /*bitwidth=*/32,
                                   /*numBanks*/ 64, /*srcTile*/ {},
                                   /*dstTile*/ {{}, {}, {1, 2, 12, 20}});
