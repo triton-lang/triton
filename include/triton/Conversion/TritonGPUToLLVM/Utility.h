@@ -818,6 +818,8 @@ void makeAllWarpGroupsIsolatedFromAbove(Operation *op);
 void fixUpLoopAnnotation(ModuleOp mod);
 
 struct SharedMemoryPack {
+  static constexpr unsigned maxBits = 128;
+
   struct Field {
     unsigned index;
     Type type;
@@ -833,11 +835,10 @@ struct SharedMemoryPack {
                ArrayRef<Value> words) const;
 };
 
-SmallVector<SharedMemoryPack> getSharedMemoryPacks(TritonLLVMOpBuilder &b,
-                                                   Value smem,
-                                                   ArrayRef<Type> elemTypes,
-                                                   ArrayRef<unsigned> offsets,
-                                                   unsigned maxPackBits);
+SmallVector<SharedMemoryPack>
+getSharedMemoryPacks(TritonLLVMOpBuilder &b, Value smem,
+                     ArrayRef<Type> elemTypes, ArrayRef<unsigned> offsets,
+                     unsigned maxPackBits = SharedMemoryPack::maxBits);
 
 SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
     Location loc, ConversionPatternRewriter &rewriter,

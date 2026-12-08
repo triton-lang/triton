@@ -448,7 +448,10 @@ SharedTransfer prepareTransfer(Location loc, RewriterBase &rewriter,
                                ArrayRef<SmallVector<Value>> inVals,
                                const TargetInfoBase &targetInfo) {
   auto *ctx = rewriter.getContext();
-  int bitwidth = pack.type.getElementTypeBitWidth();
+  // Each layout element occupies a whole pack in shared memory. Use that
+  // width to choose the swizzle and the target's load/store tiles.
+  unsigned count = pack.type.getNumElements();
+  int bitwidth = count * pack.type.getElementTypeBitWidth();
   int numBanks = targetInfo.getSharedMemoryBanks();
   int32_t vecBitwidth =
       triton::gpu::getVecBitwidthLdSt(srcLayout, dstLayout, bitwidth);
@@ -461,6 +464,8 @@ SharedTransfer prepareTransfer(Location loc, RewriterBase &rewriter,
   auto kBlock = str_attr("block");
   auto kReps = str_attr("reps");
   auto nReps = smem.getInDimSize(kReps);
+  assert((pack.fields.size() == 1 || nReps == 1) &&
+         "packed fields must transfer in a single round");
   auto reps = LinearLayout::identity1D(nReps, kReg, kReps);
 
   auto totalStoreCvt = srcLayout.invertAndCompose(smem);
@@ -485,7 +490,6 @@ SharedTransfer prepareTransfer(Location loc, RewriterBase &rewriter,
       {{kOffset, loadCvt.getTotalOutDimSize() / nBlock}, {kBlock, nBlock}});
 
   // Apply one swizzle and register order to all fields, then interleave words.
-  unsigned count = pack.type.getNumElements();
   if (count > 1) {
     auto fields = LinearLayout::identity1D(count, kReg, kOffset);
     storeCvt = fields * storeCvt;
@@ -519,26 +523,6 @@ SmallVector<SharedMemoryPack> getSharedMemoryPacks(TritonLLVMOpBuilder &b,
     return std::max(8, getIntOrFloatOrPtrBitWidth(ty));
   });
   auto *ctx = smem.getContext();
-  auto makePack = [&](ArrayRef<unsigned> fields) {
-    unsigned wordBits = widths[fields.back()];
-    auto wordTy = IntegerType::get(ctx, wordBits);
-    SharedMemoryPack pack;
-    unsigned numWords = 0;
-    for (unsigned i : fields) {
-      unsigned words = widths[i] / wordBits;
-      pack.fields.push_back({i, elemTypes[i], numWords, words});
-      numWords += words;
-    }
-    pack.type = vec_ty(wordTy, numWords);
-    pack.base = smem;
-    if (unsigned offset = offsets[fields.front()])
-      pack.base = b.gep(smem.getType(), IntegerType::get(ctx, 8), smem,
-                        LLVM::GEPArg(offset));
-    return pack;
-  };
-  if (elemTypes.size() == 1)
-    return {makePack({0})};
-
   // The allocator lays out fields widest first. Each pack reuses consecutive
   // scratch slices starting at its first field's offset.
   auto indices = llvm::to_vector(llvm::seq<unsigned>(elemTypes.size()));
@@ -555,7 +539,21 @@ SmallVector<SharedMemoryPack> getSharedMemoryPacks(TritonLLVMOpBuilder &b,
       if (llvm::isPowerOf2_32(bits))
         count = i + 1;
     }
-    packs.push_back(makePack(remaining.take_front(count)));
+    auto fields = remaining.take_front(count);
+    unsigned wordBits = widths[fields.back()];
+    auto wordTy = IntegerType::get(ctx, wordBits);
+    auto &pack = packs.emplace_back();
+    unsigned numWords = 0;
+    for (unsigned i : fields) {
+      unsigned words = widths[i] / wordBits;
+      pack.fields.push_back({i, elemTypes[i], numWords, words});
+      numWords += words;
+    }
+    pack.type = vec_ty(wordTy, numWords);
+    pack.base = smem;
+    if (unsigned offset = offsets[fields.front()])
+      pack.base = b.gep(smem.getType(), IntegerType::get(ctx, 8), smem,
+                        LLVM::GEPArg(offset));
     remaining = remaining.drop_front(count);
   }
   return packs;
@@ -609,13 +607,15 @@ SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
     storePred = b.true_val();
 
   Value smem = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, sourceOp);
-  // Only common register bits left out of the vector can become repetitions.
-  // Reserving room for all of them makes every multi-field pack single-round.
-  unsigned maxPackBits = 0;
+  // With k common register bits, vectorize over 2^k elements first and
+  // use the remaining width of a 128-bit access for tuple fields. Otherwise
+  // some of those bits can become repetitions, and the fields can have
+  // different numbers of elements in their allocated scratch slices.
+  unsigned maxPackBits = SharedMemoryPack::maxBits;
   if (elemTypes.size() > 1) {
     auto common =
         getCommonRegBases(srcLayout.flattenOuts(), dstLayout.flattenOuts());
-    maxPackBits = 128u >> common.size();
+    maxPackBits >>= common.size();
   }
   auto packs = getSharedMemoryPacks(b, smem, elemTypes, offsets, maxPackBits);
   SmallVector<SharedTransfer, 1> transfers;

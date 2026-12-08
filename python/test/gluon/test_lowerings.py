@@ -177,6 +177,10 @@ def _scan_layouts():
                      1, torch.int32, id="shuffle_bounds_independent_scans"),
         pytest.param(ordinary, 32, 32, 1, torch.int32, id="permuted_owners_axis1"),
         pytest.param(transpose, 32, 32, 0, torch.int8, id="mixed_width"),
+        # Two i64 fields fit in one shared-memory access. Exercise both one
+        # and two independent scans per thread with a noncommutative combine.
+        pytest.param(grouped_carries, *grouped_carries.shape, 0, torch.int64, id="grouped_one_scan"),
+        pytest.param(grouped, *grouped.shape, 0, torch.int64, id="grouped_two_scans"),
         pytest.param(scattered_registers, 64, 32, 0, torch.bool, id="boolean_interwarp_carries"),
     ]
 

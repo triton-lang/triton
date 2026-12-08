@@ -130,11 +130,11 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
   // reduce_threads / reduce_lanes / convert_layout
   // and let AllocationAnalysis handle the shared memory allocation
   // and Membar the barriers.
-  // Forced warp-local conversions never need an allocation, even when the
-  // default conversion heuristic would choose shared memory.
-  LayoutConversionScratchConfig scratch;
-  if (!forceWarpShuffle)
-    scratch = getLayoutConversionScratchConfig(
+  // Batch tuple transfers and handle predicated stores directly. A single
+  // unpredicated operand starts at the allocation base and can use the
+  // backend's preferred convert_layout instructions.
+  if (!forceWarpShuffle && (storePred || elemTypes.size() > 1)) {
+    auto scratch = getLayoutConversionScratchConfig(
         srcLayout, dstLayout, elemTypes,
         [&](const LinearLayout &src, const LinearLayout &dst,
             unsigned bitwidth) {
@@ -145,21 +145,15 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
               src, dst, bitwidth, targetInfo.getSharedMemoryBanks(), srcTile,
               dstTile);
         });
-  auto baseOffsetAttr =
-      op->template getAttrOfType<IntegerAttr>("allocation.offset");
-  assert((!scratch.sizeInBytes || baseOffsetAttr) &&
-         "expected allocation.offset for shared-memory conversion");
-  assert((!storePred || scratch.sizeInBytes) &&
-         "selected producers require a shared-memory conversion");
-  // Batch tuple transfers. For a single unpredicated operand, let the
-  // backend select its preferred convert_layout instructions.
-  if (scratch.sizeInBytes && (storePred || inVals.size() > 1)) {
-    auto types = llvm::map_to_vector(
-        elemTypes, [&](Type ty) { return typeConverter->convertType(ty); });
-    return convertLayoutViaSharedMemory(loc, rewriter, srcLayout, dstLayout,
-                                        inVals, types, scratch.offsets, op,
-                                        targetInfo, storePred);
+    if (scratch.sizeInBytes) {
+      auto types = llvm::map_to_vector(
+          elemTypes, [&](Type ty) { return typeConverter->convertType(ty); });
+      return convertLayoutViaSharedMemory(loc, rewriter, srcLayout, dstLayout,
+                                          inVals, types, scratch.offsets, op,
+                                          targetInfo, storePred);
+    }
   }
+  assert(!storePred && "selected producers require a shared-memory conversion");
 
   SmallVector<int64_t> shape;
   for (auto dim : srcLayout.getOutDimNames())
@@ -179,9 +173,9 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
         triton::gpu::ConvertLayoutOp::create(rewriter, loc, dstTy, srcTensor);
     if (forceWarpShuffle)
       cvt.setForceWarpShuffleAttr(rewriter.getUnitAttr());
+    else if (auto offset = op->getAttr("allocation.offset"))
+      cvt->setAttr("allocation.offset", offset);
     triton::nvidia_gpu::copyClusterBarrierMbarOffset(op, cvt);
-    if (scratch.sizeInBytes)
-      cvt->setAttr("allocation.offset", baseOffsetAttr);
     Type packedDstTy = typeConverter->convertType(dstTy);
     auto packedDst = UnrealizedConversionCastOp::create(
                          rewriter, loc, packedDstTy, cvt.getResult())

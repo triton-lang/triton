@@ -365,9 +365,9 @@ private:
     auto types = llvm::map_to_vector(op.getElementTypes(), [&](Type ty) {
       return getTypeConverter()->convertType(ty);
     });
-    unsigned numScans = independentScans.getInDimSize(kReg);
-    auto packs = getSharedMemoryPacks(b, smem, types, scratch.offsets,
-                                      numScans > 1 ? 128 : 0);
+    // Load one total at a time, so the full vector width is available to
+    // its fields regardless of how many independent scans a thread owns.
+    auto packs = getSharedMemoryPacks(b, smem, types, scratch.offsets);
     auto getOffsets = [&](const LinearLayout &layout) {
       auto regs =
           llvm::to_vector(llvm::seq<uint32_t>(layout.getInDimSize(kReg)));
@@ -429,6 +429,7 @@ private:
     ScanValues carries(totals.size());
 
     auto loadOffsets = getOffsets(loadLayout);
+    unsigned numScans = loadOffsets.size();
     for (unsigned n = 0; n < numScans; ++n) {
       unsigned scanIndex = reverse ? numScans - 1 - n : n;
       unsigned boundaryReg =

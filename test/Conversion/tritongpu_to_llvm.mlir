@@ -2886,7 +2886,7 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
     tt.return %result#0, %result#1, %result#2 : i64, i64, i64
   }
 
-  // Filling a bank with a warp bit leaves all 128 bits available for tuple fields.
+  // With no common register bits, all 128 bits are available for tuple fields.
   // CHECK-LABEL: @reduce_eight_i16
   // CHECK: llvm.store {{.*}} vector<4xi32>, !llvm.ptr<3>
   // CHECK: nvvm.barrier

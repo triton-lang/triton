@@ -1,6 +1,6 @@
 // RUN: split-file %s %t
-// RUN: triton-opt %t/tuple.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --convert-nv-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=TUPLE --implicit-check-not=nvvm.barrier
-// RUN: triton-opt %t/tuple.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=TUPLE --implicit-check-not=rocdl.s.barrier
+// RUN: triton-opt %t/tuple.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --convert-nv-gpu-to-llvm --canonicalize | FileCheck %s --check-prefixes=TUPLE,NV-TUPLE --implicit-check-not=nvvm.barrier
+// RUN: triton-opt %t/tuple.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefixes=TUPLE,AMD-TUPLE --implicit-check-not=rocdl.s.barrier
 // RUN: triton-opt %t/warp-transpose.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=TRANSPOSE
 // RUN: triton-opt %t/warp-transpose.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=AMD-TRANSPOSE
 // RUN: triton-opt %t/cross-cta.mlir --allocate-shared-memory --triton-nvidia-gpu-membar=compute-capability=90 | FileCheck %s --check-prefix=SCRATCH-REUSE
@@ -52,34 +52,59 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 //--- tuple.mlir
 
 // Thirty-two warp-segment totals share lanes with independent columns.
-// Their scan spans registers and lanes in each warp. Reverse tuple operands
-// require separate, aligned shared-memory allocations.
+// Four common register elements already fill a 128-bit access for each i32.
+// Keep the fields separate even though the tuple itself fits in 128 bits.
 #tuple = #ttg.linear<{register = [[8, 0], [16, 0], [32, 0], [64, 0]], lane = [[1, 0], [2, 0], [0, 1], [0, 2], [0, 4]], warp = [[4, 0], [0, 0]], block = []}>
+!word = tensor<128x8xi32, #tuple>
+!wide = tensor<128x8xi64, #tuple>
+#columns = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [0, 1]}>
+!t = tensor<4x32xi16, #columns>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-// Both operands share the first barrier. Only i64 reuses scratch for a second tile.
-// TUPLE: ttg.shared = 2048 : i32
+// All operands share the first barrier. Only i64 reuses scratch for a second tile.
+// TUPLE: ttg.shared = 3072 : i32
 // TUPLE-LABEL: llvm.func {{.*}}@test_scan_tuple_reverse
-// TUPLE: llvm.getelementptr %arg2[1024]
-// TUPLE: llvm.store {{.*}}i64>, !llvm.ptr<3>
-// TUPLE: llvm.store {{.*}}i32>, !llvm.ptr<3>
+// TUPLE-DAG: llvm.getelementptr %arg3[1024]
+// TUPLE-DAG: llvm.getelementptr %arg3[2048]
+// TUPLE: llvm.store {{.*}}vector<2xi64>, !llvm.ptr<3>
+// TUPLE-COUNT-2: llvm.store {{.*}}vector<4xi32>, !llvm.ptr<3>
 // TUPLE: [[BARRIER:nvvm.barrier|rocdl.s.barrier]]
-// TUPLE: llvm.load {{.*}} : !llvm.ptr<3> -> vector<{{.*}}i64>
-// TUPLE: llvm.load {{.*}} : !llvm.ptr<3> -> vector<{{.*}}i32>
+// TUPLE-COUNT-2: llvm.load {{.*}} : !llvm.ptr<3> -> vector<2xi64>
+// TUPLE-COUNT-4: llvm.load {{.*}} : !llvm.ptr<3> -> vector<4xi32>
 // TUPLE: [[BARRIER]]
-// TUPLE: llvm.store {{.*}}i64>, !llvm.ptr<3>
+// TUPLE: llvm.store {{.*}}vector<2xi64>, !llvm.ptr<3>
 // TUPLE: [[BARRIER]]
-// TUPLE: llvm.load {{.*}} : !llvm.ptr<3> -> vector<{{.*}}i64>
+// TUPLE-COUNT-2: llvm.load {{.*}} : !llvm.ptr<3> -> vector<2xi64>
 // TUPLE: llvm.return
-tt.func private @test_scan_tuple_reverse(%a: tensor<128x8xi32, #tuple>, %b: tensor<128x8xi64, #tuple>) -> (tensor<128x8xi32, #tuple>, tensor<128x8xi64, #tuple>) {
-  %a_out, %b_out = "tt.scan"(%a, %b) <{axis = 0 : i32, reverse = true}> ({
-  ^bb0(%a1: i32, %b1: i64, %a2: i32, %b2: i64):
+tt.func private @test_scan_tuple_reverse(%a: !word, %b: !wide, %c: !word) -> (!word, !wide, !word) {
+  %result:3 = "tt.scan"(%a, %b, %c) <{axis = 0 : i32, reverse = true}> ({
+  ^bb0(%a1: i32, %b1: i64, %c1: i32, %a2: i32, %b2: i64, %c2: i32):
     %a12 = arith.muli %a1, %a2 : i32
     %a2_wide = arith.extsi %a2 : i32 to i64
     %b12 = arith.muli %b1, %a2_wide : i64
     %b_sum = arith.addi %b12, %b2 : i64
-    tt.scan.return %a12, %b_sum : i32, i64
-  }) : (tensor<128x8xi32, #tuple>, tensor<128x8xi64, #tuple>) -> (tensor<128x8xi32, #tuple>, tensor<128x8xi64, #tuple>)
-  tt.return %a_out, %b_out : tensor<128x8xi32, #tuple>, tensor<128x8xi64, #tuple>
+    %c_sum = arith.addi %c1, %c2 : i32
+    tt.scan.return %a12, %b_sum, %c_sum : i32, i64, i32
+  }) : (!word, !wide, !word) -> (!word, !wide, !word)
+  tt.return %result#0, %result#1, %result#2 : !word, !wide, !word
+}
+
+// The two fields together fill one bank. On 32 banks, each row must
+// span all the banks to avoid store conflicts. With 64 banks, two rows
+// can be interleaved, allowing each lane to load two totals at a time.
+// TUPLE-LABEL: llvm.func {{.*}}@test_scan_packed_bank
+// TUPLE: llvm.store {{.*}}vector<2xi16>, !llvm.ptr<3>
+// TUPLE: {{nvvm.barrier|rocdl.s.barrier}}
+// NV-TUPLE: llvm.load {{.*}}!llvm.ptr<3> -> vector<2xi16>
+// AMD-TUPLE: llvm.load {{.*}}!llvm.ptr<3> -> vector<4xi16>
+// TUPLE: llvm.return
+tt.func private @test_scan_packed_bank(%x: !t, %y: !t) -> (!t, !t) {
+  %result:2 = "tt.scan"(%x, %y) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%x0: i16, %y0: i16, %x1: i16, %y1: i16):
+    %a = arith.addi %x0, %x1 : i16
+    %b = arith.addi %y0, %y1 : i16
+    tt.scan.return %a, %b : i16, i16
+  }) : (!t, !t) -> (!t, !t)
+  tt.return %result#0, %result#1 : !t, !t
 }
 
 }
@@ -340,6 +365,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 !values = tensor<64x64xf32, #columns>
 !keys = tensor<64x64xi64, #columns>
 !counts = tensor<64x64xi32, #columns>
+!single = tensor<64x32xi64, #columns>
 // Each lane scans two columns of 64 totals. All three fields share a 128-bit vector.
 // INTERWARP-PACKED: ttg.shared = 65536 : i32
 // INTERWARP-PACKED-LABEL: llvm.func {{.*}}@test_scan_interwarp_packed(
@@ -358,6 +384,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
       tt.scan.return %value, %kb, %count : f32, i64, i32
     }) : (!values, !keys, !counts) -> (!values, !keys, !counts)
     tt.return %result#0, %result#1, %result#2 : !values, !keys, !counts
+  }
+
+  // A lane scanning one column also transfers a full 128-bit total at once.
+  // INTERWARP-PACKED-LABEL: llvm.func {{.*}}@test_scan_interwarp_single_column(
+  // INTERWARP-PACKED: llvm.store {{.*}}vector<2xi64>, !llvm.ptr<3>
+  // INTERWARP-PACKED: {{nvvm.barrier|rocdl.s.barrier}}
+  // INTERWARP-PACKED-COUNT-64: llvm.load {{.*}} !llvm.ptr<3> -> vector<2xi64>
+  // INTERWARP-PACKED: llvm.return
+  tt.func private @test_scan_interwarp_single_column(%a: !single, %b: !single) -> (!single, !single) {
+    %result:2 = "tt.scan"(%a, %b) <{axis = 0 : i32, reverse = false}> ({
+    ^bb0(%a1: i64, %b1: i64, %a2: i64, %b2: i64):
+      %a_sum = arith.addi %a1, %a2 : i64
+      %b_sum = arith.addi %b1, %b2 : i64
+      tt.scan.return %a_sum, %b_sum : i64, i64
+    }) : (!single, !single) -> (!single, !single)
+    tt.return %result#0, %result#1 : !single, !single
   }
 }
 
