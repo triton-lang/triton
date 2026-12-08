@@ -348,9 +348,9 @@ def test_mbarrier_conditional_retry_visibility(producer_warps, device, run_wrapp
         for attempt in ttgl.static_range(2):
             mbarrier.expect(full, 256)
             if attempt == 0:
-                rubin.tma.async_load(invalid, [0], full, smem, report_validity="per_16B_fp16")
+                rubin.tma.async_load(invalid, [0], full, smem, report_validity="auto")
             else:
-                rubin.tma.async_load(valid, [0], full, smem, report_validity="per_16B_fp16")
+                rubin.tma.async_load(valid, [0], full, smem, report_validity="auto")
             rubin.mbarrier.wait(full, attempt)
             done, valid_data = rubin.mbarrier.test_wait_validity(full, attempt)
             ttgl.device_assert(done & (valid_data == (attempt == 1)), "unexpected validity report")
