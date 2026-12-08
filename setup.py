@@ -350,6 +350,7 @@ class CMakeBuild(build_ext):
         passthrough_args = [
             "TRITON_BUILD_PROTON",
             "TRITON_BUILD_NVIDIA_GSAN_RUNTIME",
+            "TRITON_BUILD_AMD_GSAN_RUNTIME",
             "TRITON_BUILD_WITH_CCACHE",
             "TRITON_PARALLEL_LINK_JOBS",
             "TRITON_OFFLINE_BUILD",

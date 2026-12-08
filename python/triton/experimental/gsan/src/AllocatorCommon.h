@@ -239,11 +239,37 @@ inline CUresult ensureContext(int device) {
 }
 #endif
 
+// Grants `device` access to user memory at [addr, addr + size). With
+// `hostAccess`, first tries to also grant host access, falling back to
+// device-only access.
+inline drv::Result setUserMemoryAccess(uintptr_t addr, size_t size, int device,
+                                       bool hostAccess) {
+  if (hostAccess) {
+    drv::Result err =
+        drv::memSetAccess(addr, size, device, /*hostAccess*/ true);
+    if (err == drv::kSuccess)
+      return err;
+    static bool warned = false;
+    if (!warned) {
+      warned = true;
+      fprintf(stderr,
+              "allocator: cannot grant host access to device memory (%s); "
+              "falling back to device-only access. On large-BAR GPUs, ROCm "
+              "PyTorch may then crash in Tensor.item() on these tensors.\n",
+              drv::errorString(err));
+    }
+  }
+  return drv::memSetAccess(addr, size, device);
+}
+
+// Maps an allocation's real and shadow memory. `hostAccess` requests host
+// access to the real memory (see setUserMemoryAccess); shadow memory stays
+// device-only.
 inline drv::Result mapNodeHandles(AllocNode *node, drv::Handle realHandle,
                                   drv::Handle shadowHandle, size_t allocSize,
                                   uintptr_t shadowAddress, size_t shadowSize,
                                   int device, bool *realMapped,
-                                  bool *shadowMapped) {
+                                  bool *shadowMapped, bool hostAccess = false) {
   assert(node != nullptr);
   assert(realMapped != nullptr);
   assert(shadowMapped != nullptr);
@@ -258,7 +284,8 @@ inline drv::Result mapNodeHandles(AllocNode *node, drv::Handle realHandle,
     return err;
   *shadowMapped = true;
 
-  err = drv::memSetAccess(node->virtualAddress, allocSize, device);
+  err =
+      setUserMemoryAccess(node->virtualAddress, allocSize, device, hostAccess);
   if (err != drv::kSuccess)
     return err;
 
@@ -289,19 +316,23 @@ inline drv::HandleType defaultShareableHandleType() {
              : drv::HandleType::PosixFileDescriptor;
 }
 
+// `hostAccess` is forwarded to mapNodeHandles. Imported allocations never
+// request it: they never back caching-allocator tensors, and HIP rejects host
+// access to them.
 inline drv::Result createAllocation(AllocNode *node, size_t allocSize,
                                     uintptr_t shadowAddress, size_t shadowSize,
                                     int device, drv::HandleType handleType,
-                                    drv::Stream stream) {
+                                    drv::Stream stream,
+                                    bool hostAccess = false) {
   drv::Handle realHandle = 0, shadowHandle = 0;
   bool realMapped = false, shadowMapped = false;
   drv::Result err = drv::memCreate(&realHandle, allocSize, device, handleType);
   if (err == drv::kSuccess)
     err = drv::memCreate(&shadowHandle, shadowSize, device, handleType);
   if (err == drv::kSuccess)
-    err =
-        mapNodeHandles(node, realHandle, shadowHandle, allocSize, shadowAddress,
-                       shadowSize, device, &realMapped, &shadowMapped);
+    err = mapNodeHandles(node, realHandle, shadowHandle, allocSize,
+                         shadowAddress, shadowSize, device, &realMapped,
+                         &shadowMapped, hostAccess);
   if (err == drv::kSuccess)
     err = drv::memsetD8Async(shadowAddress, shadowSize, stream);
   if (err != drv::kSuccess) {
