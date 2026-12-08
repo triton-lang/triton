@@ -305,20 +305,27 @@ def is_in_thread_transpose_enabled(arch):
         if knobs.amd.use_in_thread_transpose is None else knobs.amd.use_in_thread_transpose
 
 
+def is_cdna5(base_arch):
+    # Ask C++ so this stays in sync with ISAFamily::CDNA5 in TargetFeatures.cpp
+    return amd.is_cdna5(base_arch)
+
+
 def is_async_copy_enabled(base_arch):
-    return (base_arch in ["gfx950", "gfx1250"]) if knobs.amd.use_async_copy is None else knobs.amd.use_async_copy
+    if knobs.amd.use_async_copy is not None:
+        return knobs.amd.use_async_copy
+    return base_arch == "gfx950" or is_cdna5(base_arch)
 
 
 def is_coexec_scheduler_enabled(base_arch):
     if knobs.amd.use_coexec_scheduler is not None:
         return knobs.amd.use_coexec_scheduler
-    return base_arch == "gfx1250"
+    return is_cdna5(base_arch)
 
 
 def is_expert_scheduling_enabled(base_arch):
     if knobs.amd.use_expert_scheduling is not None:
         return knobs.amd.use_expert_scheduling
-    return base_arch == "gfx1250"
+    return is_cdna5(base_arch)
 
 
 def get_llvm_flags(options):
@@ -337,7 +344,7 @@ def get_llvm_flags(options):
     flags.append("instcombine-simplify-vector-elts-depth=32")
     # Discourage VGPR reuse that creates VALU-to-DS WAR hazards and requires
     # s_wait_alu va_vdst waits in expert scheduling mode.
-    if options.arch == "gfx1250" and is_expert_scheduling_enabled(options.arch):
+    if options.arch in ("gfx1250", "gfx1251") and is_expert_scheduling_enabled(options.arch):
         flags.append("amdgpu-anti-hints-for-va-vdst")
     # User-requested options come last so they override the defaults above.
     flags.extend(f"{name}={value}" for name, value in options.llvm_cl_opts)
@@ -345,11 +352,11 @@ def get_llvm_flags(options):
 
 
 def is_fpsan_supported(base_arch):
-    return base_arch in ["gfx942", "gfx950", "gfx1250"]
+    return base_arch in ["gfx942", "gfx950"] or is_cdna5(base_arch)
 
 
 def is_consan_supported(base_arch):
-    return base_arch == "gfx1250"
+    return is_cdna5(base_arch)
 
 
 def _parse_llvm_key_values(attrs, bare_value=""):
