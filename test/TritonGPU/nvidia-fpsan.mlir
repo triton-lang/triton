@@ -698,31 +698,80 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   }
 }
 
+// -----
+
+// Unit scales can skip the scratch round trip. A possible overwrite or
+// a predicated copy must still take the ordinary path.
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [0, 4], [0, 8], [0, 16]]}, alignment = 16>
+#scales = #ttng.tensor_memory_scales_encoding<>
+!tile = tensor<128x32xi8, #blocked>
+!src = !ttg.memdesc<128x32xi8, #shared, #ttg.shared_memory, mutable>
+!dst = !ttg.memdesc<128x32xi8, #scales, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @copied_unit_scale
+  tt.func public @copied_unit_scale() {
+    // CHECK-NOT: ttg.global_scratch_alloc
+    // CHECK-NOT: ttng.tmem_copy
+    // CHECK: ttg.barrier global_read|global_write
+    %one = arith.constant dense<127> : !tile
+    %src = ttg.local_alloc : () -> !src
+    ttg.local_store %one, %src : !tile -> !src
+    %dst = ttng.tmem_alloc : () -> !dst
+    ttng.tmem_copy %src, %dst : !src, !dst
+    tt.return
+  }
+
+  // CHECK-LABEL: @overwritten_unit_scale
+  tt.func public @overwritten_unit_scale(%value: !tile) {
+    // CHECK: ttg.global_scratch_alloc
+    // CHECK: tt.store
+    %one = arith.constant dense<127> : !tile
+    %src = ttg.local_alloc : () -> !src
+    ttg.local_store %one, %src : !tile -> !src
+    ttg.local_store %value, %src : !tile -> !src
+    %dst = ttng.tmem_alloc : () -> !dst
+    ttng.tmem_copy %src, %dst : !src, !dst
+    tt.return
+  }
+
+  // CHECK-LABEL: @conditional_unit_scale
+  tt.func public @conditional_unit_scale(%pred: i1) {
+    // CHECK: ttg.global_scratch_alloc
+    // CHECK: scf.if
+    // CHECK: tt.store
+    %one = arith.constant dense<127> : !tile
+    %src = ttg.local_alloc : () -> !src
+    ttg.local_store %one, %src : !tile -> !src
+    %dst = ttng.tmem_alloc : () -> !dst
+    ttng.tmem_copy %src, %dst, %pred : !src, !dst
+    tt.return
+  }
+}
+
 //--- preserve-calls.mlir
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!src = !ttg.memdesc<128x128xf32, #shared, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @preserve_calls
   tt.func public @preserve_calls() -> tensor<128x128xf32, #blocked> {
-    %memory = ttng.tmem_alloc : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
-    // CHECK: tt.call @unused_argument
-    tt.call @unused_argument(%memory) : (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>) -> ()
-    %shared = ttg.local_alloc : () -> !ttg.memdesc<128x128xf32, #shared, #ttg.shared_memory, mutable>
-    // CHECK: tt.call @shared_load
-    %value = tt.call @shared_load(%shared) : (!ttg.memdesc<128x128xf32, #shared, #ttg.shared_memory, mutable>) -> tensor<128x128xf32, #blocked>
+    %memory = ttng.tmem_alloc : () -> !acc
+    // CHECK-NOT: ttng.tmem_alloc
+    // CHECK: %[[SHARED:.*]] = ttg.local_alloc
+    %shared = ttg.local_alloc : () -> !src
+    // CHECK: tt.call @shared_load(%[[SHARED]]) {arg_attrs = [{test.tag = "shared"}]}
+    %value = tt.call @shared_load(%memory, %shared) {arg_attrs = [{test.tag = "unused"}, {test.tag = "shared"}]} : (!acc, !src) -> tensor<128x128xf32, #blocked>
     tt.return %value : tensor<128x128xf32, #blocked>
   }
-  // CHECK-LABEL: tt.func private @unused_argument
+  // CHECK-LABEL: tt.func private @shared_load(
+  // CHECK-SAME: %{{[^:]+}}: !ttg.memdesc<128x128xf32, #shared,
   // CHECK-SAME: noinline = true
-  tt.func private @unused_argument(%memory: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>) attributes {noinline = true} {
-    tt.return
-  }
-  // CHECK-LABEL: tt.func private @shared_load
-  // CHECK-SAME: noinline = true
-  tt.func private @shared_load(%memory: !ttg.memdesc<128x128xf32, #shared, #ttg.shared_memory, mutable>) -> tensor<128x128xf32, #blocked> attributes {noinline = true} {
-    %value = ttg.local_load %memory : !ttg.memdesc<128x128xf32, #shared, #ttg.shared_memory, mutable> -> tensor<128x128xf32, #blocked>
+  tt.func private @shared_load(%unused: !acc, %memory: !src) -> tensor<128x128xf32, #blocked> attributes {noinline = true} {
+    %value = ttg.local_load %memory : !src -> tensor<128x128xf32, #blocked>
     tt.return %value : tensor<128x128xf32, #blocked>
   }
 }
