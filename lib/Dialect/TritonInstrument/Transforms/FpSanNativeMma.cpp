@@ -1,0 +1,491 @@
+#include "FpSanNativeMma.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Matchers.h"
+#include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/IR/FpSan.h"
+#include "triton/Dialect/TritonInstrument/Transforms/FpSanNvidia.h"
+
+namespace mlir::triton::instrument {
+namespace ttg = mlir::triton::gpu;
+namespace ttng = mlir::triton::nvidia_gpu;
+
+namespace {
+
+// The last MMA commits all the products issued by the same warp. Require
+// the private, single-arrival completion barrier and its unconditional wait
+// in every iteration, so no other user can observe a partial product.
+// Capture the whole lifecycle before inserting any operations around the MMA.
+struct PrivateBarrier {
+  ttng::InitBarrierOp init;
+  ttng::WaitBarrierOp wait;
+  ttng::InvalBarrierOp end;
+};
+
+std::optional<PrivateBarrier> matchPrivateBarrier(ttng::TCGen5MMAOp mma) {
+  if (!mma.getIsAsync() || mma.getBarriers().size() != 1 ||
+      mma.getBarrierPreds().size() != 1 ||
+      !matchPattern(mma.getBarrierPreds()[0], m_One()))
+    return {};
+  Value bar = mma.getBarriers()[0];
+  auto alloc = bar.getDefiningOp<ttg::LocalAllocOp>();
+  auto init = dyn_cast_or_null<ttng::InitBarrierOp>(mma->getPrevNode());
+  auto wait = dyn_cast_or_null<ttng::WaitBarrierOp>(mma->getNextNode());
+  auto end = wait ? dyn_cast_or_null<ttng::InvalBarrierOp>(wait->getNextNode())
+                  : nullptr;
+  if (alloc && alloc->getBlock() == mma->getBlock() && bar.hasNUses(4) &&
+      init && init.getAlloc() == bar && init.getCount() == 1 && wait &&
+      wait.getAlloc() == bar && !wait.getPred() &&
+      matchPattern(wait.getPhase(), m_Zero()) && end && end.getAlloc() == bar)
+    return PrivateBarrier{init, wait, end};
+  return {};
+}
+
+bool isPrivateInput(ttg::LocalAllocOp alloc, Block *body) {
+  return alloc && alloc->getBlock() == body && alloc.getSrc() &&
+         alloc->hasOneUse() && !alloc.getType().getMutableMemory();
+}
+
+bool isByte(Type type) { return isa<Float8E4M3FNType, Float8E5M2Type>(type); }
+
+// Return the value of useD on entry if all subsequent iterations accumulate.
+Value initialUseD(scf::ForOp loop, Value useD) {
+  if (matchPattern(useD, m_One()))
+    return useD;
+  auto arg = dyn_cast<BlockArgument>(useD);
+  if (!arg || arg.getOwner() != loop.getBody() || !arg.getArgNumber())
+    return {};
+  unsigned i = arg.getArgNumber() - 1;
+  if (!matchPattern(loop.getBody()->getTerminator()->getOperand(i), m_One()))
+    return {};
+  return loop.getInitArgs()[i];
+}
+
+// Return bits from inline asm so FPSan leaves the conversion alone. The
+// bitcast then gives the real f16 operands of the generated MMA.
+SmallVector<Value> getDigits(OpBuilder &b, Location loc, Value x) {
+  auto ints = cast<RankedTensorType>(x.getType());
+  auto half = ints.clone(b.getF16Type());
+  if (ints.getElementType().isInteger(8)) {
+    auto pairs = ElementwiseInlineAsmOp::create(
+        b, loc, TypeRange{ints.clone(b.getI16Type())}, expandSignedBytesPTX,
+        "=r,=r,r", true, 4, ValueRange{x});
+    return {BitcastOp::create(b, loc, half, pairs.getResult()[0])};
+  }
+  // For longer dots, balance x = lo + 256 * hi by taking lo = int8(x).
+  // Both digits are in [-128,128] and exact in f16.
+  // Form two halves at a time. Flipping byte sign bits biases each digit
+  // by 128. Insert the bytes as mantissas of 1024 (0x6400, spacing 1)
+  // and subtract 1152. Add the sign of lo to hi before subtracting.
+  static constexpr char balanced[] = "{ .reg .b32 x, lo, hi, carry, bias; "
+                                     "xor.b32 x, $2, 0x80808080; "
+                                     "prmt.b32 lo, x, 0x64646464, 0x4240; "
+                                     "prmt.b32 hi, x, 0x64646464, 0x4341; "
+                                     "and.b32 carry, $2, 0x00800080; "
+                                     "shr.u32 carry, carry, 7; "
+                                     "add.u32 hi, hi, carry; "
+                                     "mov.b32 bias, 0x64806480; "
+                                     "sub.f16x2 $0, lo, bias; "
+                                     "sub.f16x2 $1, hi, bias; }";
+  auto digits =
+      ElementwiseInlineAsmOp::create(b, loc, TypeRange{ints, ints}, balanced,
+                                     "=r,=r,r", true, 2, ValueRange{x});
+  SmallVector<Value> halves;
+  for (Value digit : digits.getResult())
+    halves.push_back(BitcastOp::create(b, loc, half, digit));
+  return halves;
+}
+
+// Use register inputs directly. For prefetched tiles, read the same stage
+// at the original MMA, after the pipeline's wait.
+ttg::LocalAllocOp inputStorage(Value input, Block *body) {
+  auto type = cast<ttg::MemDescType>(input.getType());
+  auto enc = dyn_cast<ttg::NVMMASharedEncodingAttr>(type.getEncoding());
+  if (!enc || enc.isPaddedFp6() || type.getRank() != 2)
+    return {};
+  // The conversion packs one 32-bit word per group of elements per thread.
+  unsigned pack = 32 / type.getElementType().getIntOrFloatBitWidth();
+  if (auto alloc = input.getDefiningOp<ttg::LocalAllocOp>()) {
+    if (!isPrivateInput(alloc, body) ||
+        ttg::getTotalElemsPerThread(alloc.getSrc().getType()) % pack != 0)
+      return {};
+    return alloc;
+  }
+  auto stage = input.getDefiningOp<ttg::MemDescIndexOp>();
+  if (!stage)
+    return {};
+  auto alloc = stage.getSrc().getDefiningOp<ttg::LocalAllocOp>();
+  if (!alloc || alloc.getSrc())
+    return {};
+  // Read an existing cp.async stage at the original point of consumption.
+  // Reject other writers, in particular those using the asynchronous proxy.
+  for (Operation *user : alloc.getResult().getUsers()) {
+    if (isa<ttg::LocalDeallocOp>(user))
+      continue;
+    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
+    if (!view || !llvm::all_of(view->getUsers(), [](Operation *use) {
+          return isa<ttg::AsyncCopyGlobalToLocalOp, ttng::TCGen5MMAOp,
+                     ttng::WaitBarrierOp>(use);
+        }))
+      return {};
+  }
+  return alloc;
+}
+
+ttg::MemDescType sharedType(RankedTensorType type, ArrayRef<unsigned> order) {
+  auto ctx = type.getContext();
+  auto cga = ttg::getCGALayout(type.getEncoding());
+  auto shared = ttg::NVMMASharedEncodingAttr::get(
+      ctx, type.getShape(), order, cga, type.getElementType(), false);
+  return ttg::MemDescType::get(type.getShape(), type.getElementType(), shared,
+                               ttg::SharedMemorySpaceAttr::get(ctx), true);
+}
+
+struct Digits {
+  ttg::MemDescType memory;
+  SmallVector<Value> values;
+};
+
+Digits prepareDigits(OpBuilder &b, Location loc, Value payload,
+                     ArrayRef<unsigned> order) {
+  auto type = cast<RankedTensorType>(payload.getType());
+  return {sharedType(type.clone(b.getF16Type()), order),
+          getDigits(b, loc, payload)};
+}
+
+Digits prepareOperand(OpBuilder &b, Location loc, Value input,
+                      ArrayRef<unsigned> order) {
+  auto type = cast<ttg::MemDescType>(input.getType());
+  Value raw;
+  if (auto alloc = input.getDefiningOp<ttg::LocalAllocOp>()) {
+    raw = alloc.getSrc();
+  } else {
+    SmallVector<unsigned> size(2, 1);
+    size[order[0]] = 128 / type.getElementType().getIntOrFloatBitWidth();
+    auto layout = ttg::BlockedEncodingAttr::get(b.getContext(), type.getShape(),
+                                                size, order, 4, 32, 1);
+    auto reg =
+        RankedTensorType::get(type.getShape(), type.getElementType(), layout);
+    raw = ttg::LocalLoadOp::create(b, loc, reg, input);
+  }
+  auto reg = cast<RankedTensorType>(raw.getType());
+  auto ints = reg.clone(b.getIntegerType(reg.getElementTypeBitWidth()));
+  Value payload = ExperimentalFPSanEmbedOp::create(b, loc, ints, raw);
+  return prepareDigits(b, loc, payload, order);
+}
+
+Value i32(OpBuilder &b, Location loc, int32_t value) {
+  return arith::ConstantIntOp::create(b, loc, value, 32);
+}
+
+// Each term is indexed by its left and right digit. A single stack makes
+// the readout loop small. For 64 rows, use two stacks of two so the TMEM
+// allocator can place them in different row halves of the same columns.
+struct Products {
+  ttg::MemDescType tile;
+  SmallVector<Value> stacks;
+  unsigned depth;
+
+  Value at(OpBuilder &b, Location loc, Value stack, Value index) const {
+    if (depth == 1)
+      return stack;
+    return ttg::MemDescIndexOp::create(b, loc, tile, stack, index);
+  }
+
+  void issue(OpBuilder &b, Location loc, ArrayRef<Value> lhs,
+             ArrayRef<Value> rhs, Value accumulate, Value barrier) const {
+    Value yes = arith::ConstantIntOp::create(b, loc, 1, 1);
+    unsigned i = 0;
+    assert(lhs.size() * rhs.size() == stacks.size() * depth);
+    for (Value a : lhs) {
+      for (Value rhsDigit : rhs) {
+        Value d = at(b, loc, stacks[i / depth], i32(b, loc, i % depth));
+        auto product = ttng::TCGen5MMAOp::create(b, loc, Type(), a, rhsDigit, d,
+                                                 Value(), accumulate, yes);
+        product.setIsAsync(true);
+        if (++i == stacks.size() * depth)
+          product.addCompletionBarrier(barrier, yes);
+      }
+    }
+  }
+
+  // Reconstruct the dot modulo 2^32. Loop over the stack to share the
+  // large TMEM reads, conversions and integer adds in the generated code.
+  Value addTo(OpBuilder &b, Location loc, Value sum) const {
+    auto ints = cast<RankedTensorType>(sum.getType());
+    auto read = [&](Value stack, Value index = Value()) -> Value {
+      Value d = at(b, loc, stack, index);
+      return ttng::TMEMLoadOp::create(b, loc, ints.clone(b.getF32Type()), d)
+          .getResult();
+    };
+    if (depth == 1) {
+      Value part = arith::FPToSIOp::create(b, loc, ints, read(stacks.front()));
+      return arith::AddIOp::create(b, loc, sum, part);
+    }
+
+    // Keep the conversion and weighted add together. This gives the assembler
+    // one IMAD per element and avoids expanding a shift and add for every
+    // register in the LLVM optimizer.
+    auto add = [&](Value acc, Value product, Value weight) {
+      const char *code = "{ .reg .b32 x; cvt.rzi.s32.f32 x, $1; "
+                         "mad.lo.u32 $0, x, $2, $3; }";
+      Value weights = SplatOp::create(b, loc, ints, weight);
+      return ElementwiseInlineAsmOp::create(b, loc, TypeRange{ints}, code,
+                                            "=r,r,r,r", true, 1,
+                                            ValueRange{product, weights, acc})
+          .getResult()
+          .front();
+    };
+
+    auto loop = scf::ForOp::create(b, loc, i32(b, loc, 0), i32(b, loc, depth),
+                                   i32(b, loc, 1), ValueRange{sum});
+    b.setInsertionPointToStart(loop.getBody());
+    Value j = loop.getInductionVar();
+    // Each high digit contributes a factor of 256. For a single
+    // four-entry stack the shifts are 0, 8, 8 and 16.
+    Value bytes = depth == 4 ? math::CtPopOp::create(b, loc, j).getResult() : j;
+    Value bits = i32(b, loc, 8);
+    Value shift = arith::MulIOp::create(b, loc, bytes, bits);
+    Value weight = arith::ShLIOp::create(b, loc, i32(b, loc, 1), shift);
+    Value next = add(loop.getRegionIterArg(0), read(stacks.front(), j), weight);
+    if (stacks.size() == 2) {
+      Value high = arith::ShLIOp::create(b, loc, weight, bits);
+      next = add(next, read(stacks.back(), j), high);
+    }
+    scf::YieldOp::create(b, loc, next);
+    b.setInsertionPointAfter(loop);
+    return loop.getResult(0);
+  }
+};
+
+Products allocateProducts(OpBuilder &b, Location loc, ttg::MemDescType type,
+                          unsigned count) {
+  auto shape = type.getShape();
+  unsigned n = count == 4 && shape[0] == 64 ? 2 : 1;
+  Products result{type, {}, count / n};
+  auto storage = type;
+  if (result.depth != 1)
+    storage = ttg::MemDescType::get({result.depth, shape[0], shape[1]},
+                                    type.getElementType(), type.getEncoding(),
+                                    type.getMemorySpace(), true);
+  for (unsigned i = 0; i < n; ++i)
+    result.stacks.push_back(
+        ttng::TMEMAllocOp::create(b, loc, storage, Type(), Value())
+            .getResult());
+  return result;
+}
+
+// Check the storage that the rewrite will replace before changing the IR.
+struct Inputs {
+  int64_t k;
+  unsigned products;
+};
+
+std::optional<Inputs> matchInputs(ttng::TCGen5MMAOp mma, int64_t m, int64_t n) {
+  auto a = inputStorage(mma.getA(), mma->getBlock());
+  auto b = inputStorage(mma.getB(), mma->getBlock());
+  auto lhs = mma.getA().getType(), rhs = mma.getB().getType();
+  auto elem = lhs.getElementType();
+  bool wide = elem.isF16() || elem.isBF16();
+  if (!a || !b || mma.getAType() || mma.getBType() ||
+      (wide ? rhs.getElementType() != elem
+            : !isByte(elem) || !isByte(rhs.getElementType())))
+    return {};
+  int64_t k = lhs.getShape()[1];
+  if (k < 16 || k > 128 || !llvm::isPowerOf2_64(k) || lhs.getShape()[0] != m ||
+      rhs.getShape() != ArrayRef<int64_t>({k, n}))
+    return {};
+  return Inputs{k, wide ? 4u : 1u};
+}
+
+std::optional<Inputs> matchTile(ModuleOp mod, ttng::TCGen5MMAOp mma) {
+  auto type = mma.getD().getType();
+  auto enc = dyn_cast<ttng::TensorMemoryEncodingAttr>(type.getEncoding());
+  auto shape = type.getShape();
+  if (!enc || enc.getColStride() != 1 || enc.getBlockM() != shape[0] ||
+      enc.getBlockN() != shape[1] || shape[1] > 128 || shape[1] < 16 ||
+      (shape[0] != 64 && shape[0] != 128) || type.getAllocShape() != shape)
+    return {};
+  auto inputs = matchInputs(mma, shape[0], shape[1]);
+  if (!inputs)
+    return {};
+  auto check = mod.walk([&](Operation *op) {
+    if ((isa<ttng::MMAv5OpInterface>(op) && op != mma.getOperation()) ||
+        isa<ttng::TCGen5CommitOp, ttg::WarpSpecializeOp, CallOp>(op))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (check.wasInterrupted())
+    return {};
+  return inputs;
+}
+
+// Allocate before the loop and write only after the previous use completes.
+SmallVector<Value> storeDigits(PatternRewriter &rw, Location loc,
+                               scf::ForOp loop, const Digits &digits) {
+  SmallVector<Value> buffers;
+  for (Value value : digits.values) {
+    Value mem;
+    {
+      OpBuilder::InsertionGuard guard(rw);
+      rw.setInsertionPoint(loop);
+      mem = ttg::LocalAllocOp::create(rw, loc, digits.memory, Value());
+    }
+    ttg::LocalStoreOp::create(rw, loc, value, mem);
+    buffers.push_back(mem);
+  }
+  return buffers;
+}
+
+// One barrier and one set of digit buffers serve a nonempty loop. Each
+// iteration computes the next digits in registers while the previous
+// tensor core operations consume the buffers. Wait only at the overwrite.
+// The normal shared-store to MMA synchronization keeps the next issue
+// behind every warp's wait. Drain the last issue before invalidation.
+SmallVector<Value> issueLoop(PatternRewriter &rw, Location loc, scf::ForOp loop,
+                             const Products &products, const Digits &lhs,
+                             const Digits &rhs, Value accumulate) {
+  Value bar, one;
+  {
+    OpBuilder::InsertionGuard guard(rw);
+    rw.setInsertionPoint(loop);
+    auto ctx = rw.getContext();
+    constexpr int ctas = 1;
+    auto enc = ttg::SwizzledSharedEncodingAttr::get(
+        ctx, 1, 1, 1, {0}, ttg::CGAEncodingAttr::get1DLayout(ctx, ctas));
+    auto type =
+        ttg::MemDescType::get({ctas}, rw.getI64Type(), enc,
+                              ttg::SharedMemorySpaceAttr::get(ctx), true);
+    bar = ttg::LocalAllocOp::create(rw, loc, type, Value());
+    ttng::InitBarrierOp::create(rw, loc, bar, 1);
+    one = i32(rw, loc, 1);
+  }
+
+  // The original IV can start below zero and have a non-unit step.
+  // Unsigned distance fits i32 even if the loop crosses zero.
+  auto index = [&](Value x) -> Value {
+    Value delta = arith::SubIOp::create(rw, loc, x, loop.getLowerBound());
+    return arith::DivUIOp::create(rw, loc, delta, loop.getStep());
+  };
+  Value iv = loop.getInductionVar();
+  Value previous = arith::SubIOp::create(rw, loc, index(iv), one);
+  Value phase = arith::AndIOp::create(rw, loc, previous, one);
+  Value active = arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::ne, iv,
+                                       loop.getLowerBound());
+  auto wait = ttng::WaitBarrierOp::create(rw, loc, bar, phase, active);
+
+  SmallVector<Value> native(products.stacks);
+  auto a = storeDigits(rw, loc, loop, lhs);
+  auto b = storeDigits(rw, loc, loop, rhs);
+  wait.getDepsMutable().append(a);
+  wait.getDepsMutable().append(b);
+  products.issue(rw, loc, a, b, accumulate, bar);
+
+  rw.setInsertionPointAfter(loop);
+  Value last = arith::SubIOp::create(rw, loc, loop.getUpperBound(), one);
+  Value finalPhase = arith::AndIOp::create(rw, loc, index(last), one);
+  ttng::WaitBarrierOp::create(rw, loc, bar, finalPhase, wait.getDeps());
+  ttng::InvalBarrierOp::create(rw, loc, bar);
+  return native;
+}
+
+SmallVector<Value> issuePrivate(PatternRewriter &rw, ttng::TCGen5MMAOp mma,
+                                const Products &products, Value more) {
+  Location loc = mma.getLoc();
+  auto lhs = prepareOperand(rw, loc, mma.getA(), {1, 0});
+  auto rhs = prepareOperand(rw, loc, mma.getB(), {0, 1});
+  return issueLoop(rw, loc, cast<scf::ForOp>(mma->getParentOp()), products, lhs,
+                   rhs, more);
+}
+
+} // namespace
+
+SmallVector<Value> tryLowerNativeMma(PatternRewriter &rw, ttng::TCGen5MMAOp mma,
+                                     ttng::TMEMStoreOp init,
+                                     ttng::TMEMLoadOp load) {
+  auto mod = mma->getParentOfType<ModuleOp>();
+  auto loop = dyn_cast<scf::ForOp>(mma->getParentOp());
+  if (!loop || ttg::lookupNumWarps(mma->getParentRegion()) != 4 ||
+      mma.getTwoCtas() || mma.getMulticast() ||
+      init.getSrc().getType() != load.getResult().getType())
+    return {};
+  auto barrier = matchPrivateBarrier(mma);
+  if (!barrier)
+    return {};
+  auto inputs = matchTile(mod, mma);
+  if (!inputs)
+    return {};
+  Value useD = initialUseD(loop, mma.getUseD());
+  if (!useD || !loop.getInductionVar().getType().isInteger(32) ||
+      loop.getUnsignedCmp())
+    return {};
+  OpBuilder::InsertionGuard guard(rw);
+  auto loc = mma.getLoc();
+  auto out = load.getResult().getType();
+  auto ints = out.clone(rw.getI32Type());
+  rw.setInsertionPoint(loop);
+  Value seed = ExperimentalFPSanEmbedOp::create(rw, loc, ints, init.getSrc());
+  if (!matchPattern(useD, m_One())) {
+    Value zero = arith::ConstantOp::create(rw, loc, rw.getZeroAttr(ints));
+    Value empty =
+        arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::sge,
+                              loop.getLowerBound(), loop.getUpperBound());
+    Value useSeed = arith::OrIOp::create(rw, loc, useD, empty);
+    seed = arith::SelectOp::create(rw, loc, useSeed, seed, zero);
+  }
+  // Thread all original iter_args (including any pipeline state) through
+  // the groups unchanged. Only the digit accumulators reset at a boundary.
+  SmallVector<Value> state(loop.getInitArgs());
+  state.push_back(seed);
+  // Widen the group induction variable. Its step and clipped end can
+  // overflow i32 even when all of the original loop indices fit.
+  auto extend = [&](Value v) {
+    return arith::ExtSIOp::create(rw, loc, rw.getI64Type(), v);
+  };
+  auto narrow = [&](Value v) {
+    return arith::TruncIOp::create(rw, loc, rw.getI32Type(), v);
+  };
+  Value lower = extend(loop.getLowerBound()),
+        upper = extend(loop.getUpperBound());
+  Value count =
+      arith::ConstantIntOp::create(rw, loc, maxExactK / inputs->k, 64);
+  Value step = arith::MulIOp::create(rw, loc, extend(loop.getStep()), count);
+  auto groups = scf::ForOp::create(rw, loc, lower, upper, step, state);
+  for (auto [old, next] :
+       llvm::zip(loop.getResults(), groups.getResults().drop_back()))
+    old.replaceAllUsesWith(next);
+  rw.setInsertionPointToStart(groups.getBody());
+  Value start = groups.getInductionVar();
+  Value stop = arith::MinSIOp::create(
+      rw, loc, arith::AddIOp::create(rw, loc, start, step), upper);
+  start = narrow(start);
+  stop = narrow(stop);
+  loop->moveBefore(groups.getBody(), groups.getBody()->end());
+  loop.getLowerBoundMutable().assign(start);
+  loop.getUpperBoundMutable().assign(stop);
+  loop.getInitArgsMutable().assign(groups.getRegionIterArgs().drop_back());
+  rw.setInsertionPoint(loop);
+  auto products =
+      allocateProducts(rw, loc, mma.getD().getType(), inputs->products);
+  rw.setInsertionPoint(mma);
+  Value more = arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::ne,
+                                     loop.getInductionVar(), start);
+  auto native = issuePrivate(rw, mma, products, more);
+  rw.eraseOp(barrier->init);
+  rw.eraseOp(barrier->wait);
+  rw.eraseOp(barrier->end);
+  rw.eraseOp(mma);
+  rw.setInsertionPointToEnd(groups.getBody());
+  Value sum = products.addTo(rw, loc, groups.getRegionIterArgs().back());
+  SmallVector<Value> results(loop.getResults());
+  results.push_back(sum);
+  scf::YieldOp::create(rw, loc, results);
+  rw.setInsertionPoint(load);
+  rw.replaceOpWithNewOp<ExperimentalFPSanUnembedOp>(load, out,
+                                                    groups.getResults().back());
+  rw.eraseOp(init);
+  return native;
+}
+
+} // namespace mlir::triton::instrument
