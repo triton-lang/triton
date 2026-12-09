@@ -225,6 +225,7 @@ void ConvertTritonGPUToLLVM::populateConversionPatterns(
       typeConverter, patterns, patternBenefitNvidiaTensorCoreSubviewPattern);
   mlir::triton::NVIDIA::populateTMAToLLVMPatterns(
       typeConverter, targetInfo, axisInfoAnalysis, patterns, benefit);
+  populateFPSanDotToLLVMPatterns(typeConverter, patterns, benefit);
   populateDotOpToLLVMPatterns(typeConverter, patterns, computeCapability,
                               benefit);
   populateElementwiseOpToLLVMPatterns(typeConverter, patterns, axisInfoAnalysis,
