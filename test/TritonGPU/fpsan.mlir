@@ -6,6 +6,32 @@
 
 //--- success.mlir
 
+// CHECK-LABEL: @loop_payload
+tt.func public @loop_payload(%x: f32, %y: f32, %n: i32) -> (f32, f32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  // The comparison still needs the second accumulator as a float.
+  // CHECK: %[[INIT:.*]] = tti.experimental_fpsan_embed %arg0
+  // CHECK: %[[LOOP:.*]]:2 = scf.for
+  // CHECK-SAME: iter_args(%[[I:.*]] = %[[INIT]], %[[F:.*]] = %arg1) -> (i32, f32)
+  // CHECK: arith.cmpf ogt, %[[F]]
+  // CHECK: %[[SUM:.*]] = arith.addi %[[I]],
+  // CHECK: %[[NEXT:.*]] = arith.muli %[[SUM]], %[[I]]
+  // CHECK: scf.yield %[[NEXT]], {{.*}} : i32, f32
+  // CHECK: tti.experimental_fpsan_unembed %[[LOOP]]#0
+  %out:2 = scf.for %i = %c0 to %n step %c1 iter_args(%a = %x, %b = %y) -> (f32, f32) : i32 {
+    %pred = arith.cmpf ogt, %b, %x : f32
+    %v = arith.select %pred, %x, %y : f32
+    %sum = arith.addf %a, %v : f32
+    %a1 = arith.mulf %sum, %a : f32
+    %b1 = arith.addf %b, %v : f32
+    scf.yield %a1, %b1 : f32, f32
+  }
+  tt.return %out#0, %out#1 : f32, f32
+}
+
+// -----
+
 // CHECK-LABEL: @reduce_payload
 tt.func public @reduce_payload(%arg: tensor<128xf32>) -> f32 {
   // CHECK: %[[PAYLOAD:.*]] = tti.experimental_fpsan_embed %arg0
@@ -301,6 +327,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %b = tt.splat %one : f16 -> tensor<32x32xf16, #dot_operand_b>
     %out = tt.dot %a, %b, %zero : tensor<32x32xf16, #dot_operand_a> * tensor<32x32xf16, #dot_operand_b> -> tensor<32x32xf32, #blocked>
     tt.return %out : tensor<32x32xf32, #blocked>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread=[1], threadsPerWarp=[32], warpsPerCTA=[1], order=[0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32,
+                   "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:103"} {
+  // CHECK-LABEL: @compact_payload_math
+  tt.func public @compact_payload_math(%a: tensor<128xf32, #blocked>,
+                                      %b: tensor<128xf32, #blocked>) -> tensor<128xf16, #blocked> {
+    // CHECK-DAG: tt.elementwise_inline_asm {{.*}}mad.lo.u32{{.*}}prmt.b32
+    // CHECK-DAG: tt.elementwise_inline_asm {{.*}}brev.b32{{.*}}mad.lo.u32
+    // CHECK: arith.muli
+    // CHECK: tt.elementwise_inline_asm {{.*}}prmt.b32{{.*}}lop3.b32
+    // CHECK: arith.trunci
+    %e = math.exp2 %a : tensor<128xf32, #blocked>
+    %d = arith.divf %e, %b : tensor<128xf32, #blocked>
+    %h = arith.truncf %d : tensor<128xf32, #blocked> to tensor<128xf16, #blocked>
+    tt.return %h : tensor<128xf16, #blocked>
   }
 }
 
@@ -1104,6 +1150,22 @@ tt.func public @inline_asm_multi_result(%a: tensor<4xi64>) -> (tensor<4xf32>, te
 //--- canonicalize.mlir
 
 module {
+  // CHECK-LABEL: @embed_mask
+  tt.func public @embed_mask(%mask: tensor<4xi1>, %bits: tensor<4xi32>, %x: tensor<4xf32>) -> (tensor<4xi32>, tensor<4xi32>) {
+    %negzero = arith.constant dense<-0.0> : tensor<4xf32>
+    %f = tti.experimental_fpsan_unembed %bits : (tensor<4xi32>) -> tensor<4xf32>
+    // CHECK: %[[Z:.*]] = tti.experimental_fpsan_embed %{{.*}} : (tensor<4xf32>)
+    // CHECK: arith.select %arg0, %arg1, %[[Z]] : tensor<4xi1>, tensor<4xi32>
+    %a = arith.select %mask, %f, %negzero : tensor<4xi1>, tensor<4xf32>
+    %ea = tti.experimental_fpsan_embed %a : (tensor<4xf32>) -> tensor<4xi32>
+    // Keep a single mix when the other arm needs per-element work.
+    // CHECK: %[[SEL:.*]] = arith.select %arg0, %arg2, {{.*}} : tensor<4xi1>, tensor<4xf32>
+    // CHECK: tti.experimental_fpsan_embed %[[SEL]]
+    %b = arith.select %mask, %x, %negzero : tensor<4xi1>, tensor<4xf32>
+    %eb = tti.experimental_fpsan_embed %b : (tensor<4xf32>) -> tensor<4xi32>
+    tt.return %ea, %eb : tensor<4xi32>, tensor<4xi32>
+  }
+
   // CHECK-LABEL: @embed_compact_broadcast
   tt.func public @embed_compact_broadcast(%arg: tensor<1x32xf32>) -> tensor<64x32xi32> {
     // CHECK: %[[SMALL:.*]] = tti.experimental_fpsan_embed %arg0 : (tensor<1x32xf32>) -> tensor<1x32xi32>
@@ -1130,6 +1192,17 @@ module {
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [0, 1]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @split_payload
+  tt.func public @split_payload(%arg0: tensor<16x2xi32>) -> (tensor<16xi32>, tensor<16xf32>) {
+    // CHECK: %[[L:.*]], %[[R:.*]] = tt.split %arg0 : tensor<16x2xi32> -> tensor<16xi32>
+    // CHECK-NEXT: %[[RIGHT:.*]] = tti.experimental_fpsan_unembed %[[R]]
+    // CHECK-NEXT: tt.return %[[L]], %[[RIGHT]]
+    %x = tti.experimental_fpsan_unembed %arg0 : (tensor<16x2xi32>) -> tensor<16x2xf32>
+    %left, %right = tt.split %x : tensor<16x2xf32> -> tensor<16xf32>
+    %bits = tti.experimental_fpsan_embed %left : (tensor<16xf32>) -> tensor<16xi32>
+    tt.return %bits, %right : tensor<16xi32>, tensor<16xf32>
+  }
+
   // CHECK-LABEL: @push_unembed_through_views
   tt.func public @push_unembed_through_views(
       %arg0: tensor<16x16xi32, #blocked>,

@@ -18,6 +18,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/bit.h"
+#include "llvm/Support/raw_ostream.h"
 #include <cassert>
 #include <functional>
 
@@ -687,6 +688,92 @@ Value castSignedIntValueToType(PatternRewriter &rewriter, Location loc, Value v,
   return v;
 }
 
+// The generic expansion creates a separate tensor and then an LLVM
+// aggregate for every scalar arithmetic step. On NVIDIA, keep long i32
+// chains in one pure elementwise operation. PTXAS can schedule the integer
+// instructions across elements without expanding those aggregates.
+static bool usePtxMath(PatternRewriter &rw, Value input) {
+  auto type = dyn_cast<RankedTensorType>(input.getType());
+  if (!type || !type.getElementType().isInteger(32))
+    return false;
+  auto module =
+      rw.getInsertionBlock()->getParentOp()->getParentOfType<ModuleOp>();
+  auto target = module->getAttrOfType<StringAttr>(ttg::AttrTargetName);
+  return target && target.getValue().starts_with("cuda:");
+}
+
+// Keep generated PTX on a single line so LLVM preserves the source location.
+static Value emitPtxMath(PatternRewriter &rw, Location loc, Value input,
+                         StringRef code) {
+  return tt::ElementwiseInlineAsmOp::create(rw, loc, TypeRange{input.getType()},
+                                            code, "=r,r", true, 1,
+                                            ValueRange{input})
+      .getResult()
+      .front();
+}
+
+// If t is odd, (3*t) xor 2 is its inverse modulo 32. Each update
+// x <- x + x*y squares the error y = 1-t*x, so three updates give
+// at least 40 correct bits. Computing y*y independently shortens the
+// dependency chain. For zero, k=31 and the even x shifts out entirely.
+static Value emitPtxInverse(PatternRewriter &rw, Location loc, Value input) {
+  return emitPtxMath(rw, loc, input,
+                     "{ "
+                     ".reg .b32 k, t, x, y; "
+                     "or.b32 k, $1, 0x80000000; "
+                     "brev.b32 k, k; "
+                     "clz.b32 k, k; "
+                     "shr.u32 t, $1, k; "
+                     "mul.lo.u32 x, t, 3; "
+                     "xor.b32 x, x, 2; "
+                     "neg.s32 t, t; "
+                     "mad.lo.u32 y, t, x, 1; "
+                     "mad.lo.u32 x, x, y, x; "
+                     "mul.lo.u32 y, y, y; "
+                     "mad.lo.u32 x, x, y, x; "
+                     "mul.lo.u32 y, y, y; "
+                     "mad.lo.u32 x, x, y, x; "
+                     "shl.b32 $0, x, k; "
+                     "}");
+}
+
+// Evaluate the same polynomial as the generic path. Use the low two
+// bits to select 3^r from the bytes [1, 3, 9, 27].
+static Value emitPtxExp2(PatternRewriter &rw, Location loc, Value input,
+                         ArrayRef<uint64_t> coefficients) {
+  std::string code;
+  llvm::raw_string_ostream os(code);
+  os << "{ .reg .b32 u, r, x; and.b32 u, $1, 0x3ffffffc; "
+     << "mov.b32 x, " << static_cast<uint32_t>(coefficients.back()) << "; ";
+  for (uint64_t c : llvm::reverse(coefficients.drop_back()))
+    os << "mad.lo.u32 x, x, u, " << static_cast<uint32_t>(c) << "; ";
+  os << "and.b32 r, $1, 3; "
+        "prmt.b32 r, 0x1b090301, 0, r; "
+        "and.b32 r, r, 255; "
+        "mul.lo.u32 $0, x, r; "
+        "}";
+  return emitPtxMath(rw, loc, input, code);
+}
+
+static constexpr uint64_t narrowMultiplier = 3511;
+
+// prmt sign extends the low half. The residual has 16 trailing zeros,
+// so only the low half of the repeated multiplier affects the product.
+static Value emitPtxNarrow(PatternRewriter &rw, Location loc, Value input) {
+  return emitPtxMath(rw, loc, input,
+                     "{ "
+                     ".reg .b32 x, y; "
+                     "prmt.b32 x, $1, 0, 0x9910; "
+                     "xor.b32 x, x, $1; "
+                     "mul.lo.u32 x, x, " +
+                         std::to_string(narrowMultiplier) +
+                         "; "
+                         "shr.u32 y, x, 24; "
+                         "shr.u32 x, x, 16; "
+                         "lop3.b32 $0, $1, x, y, 0x96; "
+                         "}");
+}
+
 // Widening a floating-point payload is signed extension. When narrowing, the
 // xor with the sign extension of the retained low bits vanishes for widened
 // payloads. A repeated odd multiplier folds every discarded residual bit into
@@ -710,9 +797,13 @@ Value castFloatPayloadToType(PatternRewriter &rewriter, Location loc, Value v,
     return arith::TruncIOp::create(rewriter, loc, targetTy, v);
 
   assert(srcWidth <= 64 && "expected at most a 64-bit floating-point payload");
+  if (dstWidth == 16 && usePtxMath(rewriter, v))
+    return arith::TruncIOp::create(rewriter, loc, targetTy,
+                                   emitPtxNarrow(rewriter, loc, v));
+
   uint64_t dstMask = (uint64_t{1} << dstWidth) - 1;
   uint64_t repeatedMultiplier =
-      (uint64_t{3511} & dstMask) * (~uint64_t{0} / dstMask);
+      (narrowMultiplier & dstMask) * (~uint64_t{0} / dstMask);
 
   Value low = arith::TruncIOp::create(rewriter, loc, targetTy, v);
   Value canonical = arith::ExtSIOp::create(rewriter, loc, v.getType(), low);
@@ -814,6 +905,8 @@ Value fpsanIntInv(PatternRewriter &rewriter, Location loc, Value u) {
   // For u = 2^k * t with t odd, return 2^k * inv(t). Setting the high bit
   // before counting trailing zeros keeps both shifts in range for u = 0.
   unsigned width = getIntBitwidth(u.getType());
+  if (usePtxMath(rewriter, u))
+    return emitPtxInverse(rewriter, loc, u);
   Value highBit = getUIntConstantLike(rewriter, loc, u.getType(),
                                       uint64_t{1} << (width - 1));
   Value nonzero = arith::OrIOp::create(rewriter, loc, u, highBit);
@@ -904,9 +997,14 @@ Value fpsanExp2FromInt(PatternRewriter &rewriter, Location loc, Value xI,
 
   // u = x-r modulo the period. Evaluate directly in u to avoid shifting it.
   uint64_t period = uint64_t{1} << (bitWidth - 2);
-  Value u = arith::AndIOp::create(rewriter, loc, xI, constant(period - stride));
   unsigned degree = (bitWidth - 1) / (lowBits + 2);
   auto coeffs = getExp2Coefficients(powers.back(), stride, degree);
+  if (lowBits == 2 && usePtxMath(rewriter, xI)) {
+    Value result = emitPtxExp2(rewriter, loc, xI, coeffs);
+    return unembedToFloat(rewriter, loc, result, floatTy);
+  }
+
+  Value u = arith::AndIOp::create(rewriter, loc, xI, constant(period - stride));
   Value result = constant(coeffs.pop_back_val());
   for (uint64_t c : llvm::reverse(coeffs)) {
     result = arith::MulIOp::create(rewriter, loc, result, u);
@@ -2107,6 +2205,48 @@ struct BinaryFloatToIntPattern : public OpRewritePattern<OpF> {
     auto resF = unembedToFloat(rewriter, loc, resI, op.getType());
     rewriter.replaceOp(op, resF);
     return success();
+  }
+};
+
+// If the loop only consumes the embedded value, carry the payload directly.
+// The two conversions are inverses even when the loop executes zero times.
+struct PayloadLoopPattern : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rw) const override {
+    auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
+      auto unembed =
+          yield.getOperand(i).getDefiningOp<ExperimentalFPSanUnembedOp>();
+      if (!unembed || arg.use_empty())
+        continue;
+      Type type = unembed.getVal().getType();
+      // Each consumer may have inserted its own embed before CSE.
+      if (!llvm::all_of(arg.getUsers(), [&](Operation *user) {
+            auto embed = dyn_cast<ExperimentalFPSanEmbedOp>(user);
+            return embed && embed.getType() == type;
+          }))
+        continue;
+      Value result = loop.getResult(i);
+      auto outputType = result.getType();
+      Value init = ExperimentalFPSanEmbedOp::create(rw, loop.getLoc(), type,
+                                                    loop.getInitArgs()[i]);
+      rw.modifyOpInPlace(loop, [&] {
+        loop.getInitArgsMutable()[i].set(init);
+        arg.setType(init.getType());
+        result.setType(init.getType());
+      });
+      for (Operation *embed : llvm::to_vector(arg.getUsers()))
+        rw.replaceOp(embed, arg);
+      rw.modifyOpInPlace(yield, [&] { yield.setOperand(i, unembed.getVal()); });
+      rw.setInsertionPointAfter(loop);
+      auto out = ExperimentalFPSanUnembedOp::create(rw, unembed.getLoc(),
+                                                    outputType, result);
+      rw.replaceAllUsesExcept(result, out, out);
+      return success();
+    }
+    return failure();
   }
 };
 
@@ -4073,6 +4213,7 @@ public:
         ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern, ExtFOpPattern,
         TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern, PackedArithPattern,
         DotPattern, DotScaledPattern>(&getContext());
+    patterns.add<PayloadLoopPattern>(&getContext());
     patterns.add<UnaryPattern<math::LogOp>>(&getContext(), UnaryOpId::Log);
     patterns.add<UnaryPattern<math::Log2Op>>(&getContext(), UnaryOpId::Log2);
     patterns.add<UnaryPattern<math::SqrtOp>>(&getContext(), UnaryOpId::Sqrt);

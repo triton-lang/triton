@@ -1,3 +1,5 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -121,12 +123,16 @@ struct PushFPSanThroughViewPattern : public OpRewritePattern<ViewOp> {
     auto payloadViewTy = resultTy.clone(payloadTy.getElementType());
     OperationState state(view.getLoc(), view->getName());
     state.addOperands(fpsan.getVal());
-    state.addTypes(payloadViewTy);
+    // All supported views have one operand. Both tt.split results have
+    // the same type and can fold independently with their users.
+    state.addTypes(SmallVector<Type>(view->getNumResults(), payloadViewTy));
     state.addAttributes(view->getAttrs());
     Operation *payloadView = rewriter.create(state);
-    auto moved = FPSanOp::create(rewriter, view.getLoc(), resultTy,
-                                 payloadView->getResult(0));
-    rewriter.replaceOp(view, moved->getResults());
+    SmallVector<Value> results;
+    for (Value part : payloadView->getResults())
+      results.push_back(
+          FPSanOp::create(rewriter, view.getLoc(), resultTy, part));
+    rewriter.replaceOp(view, results);
     return success();
   }
 };
@@ -135,6 +141,7 @@ template <typename FPSanOp>
 void addPushFPSanThroughViewPatterns(RewritePatternSet &patterns,
                                      MLIRContext *context) {
   patterns.add<PushFPSanThroughViewPattern<ttg::ConvertLayoutOp, FPSanOp>,
+               PushFPSanThroughViewPattern<tt::SplitOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::TransOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::ReshapeOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::ExpandDimsOp, FPSanOp>>(context);
@@ -162,9 +169,40 @@ struct EmbedBeforeBroadcast : OpRewritePattern<ExperimentalFPSanEmbedOp> {
   }
 };
 
+// A mask often selects between two splats. Mix those uniform values
+// before the select, so each element only has to choose a payload.
+// An unembed is cheap here too because it cancels the new embed.
+struct EmbedBeforeSelect : OpRewritePattern<ExperimentalFPSanEmbedOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ExperimentalFPSanEmbedOp op,
+                                PatternRewriter &rw) const override {
+    auto select = op.getVal().getDefiningOp<arith::SelectOp>();
+    if (!select || !isa<RankedTensorType>(select.getCondition().getType()))
+      return failure();
+    auto cheap = [](Value value) {
+      Attribute attr;
+      return value.getDefiningOp<ExperimentalFPSanUnembedOp>() ||
+             (matchPattern(value, m_Constant(&attr)) &&
+              isa<SplatElementsAttr>(attr));
+    };
+    if (!cheap(select.getTrueValue()) || !cheap(select.getFalseValue()))
+      return failure();
+    auto embed = [&](Value value) {
+      return ExperimentalFPSanEmbedOp::create(rw, op.getLoc(), op.getType(),
+                                              value)
+          .getResult();
+    };
+    Value lhs = embed(select.getTrueValue());
+    Value rhs = embed(select.getFalseValue());
+    rw.replaceOpWithNewOp<arith::SelectOp>(op, select.getCondition(), lhs, rhs);
+    return success();
+  }
+};
+
 void ExperimentalFPSanEmbedOp::getCanonicalizationPatterns(
     RewritePatternSet &patterns, MLIRContext *context) {
-  patterns.add<EmbedBeforeBroadcast<tt::BroadcastOp>,
+  patterns.add<EmbedBeforeSelect, EmbedBeforeBroadcast<tt::BroadcastOp>,
                EmbedBeforeBroadcast<tt::SplatOp>>(context);
   // view(embed(x)) -> embed(view(x))
   addPushFPSanThroughViewPatterns<ExperimentalFPSanEmbedOp>(patterns, context);
