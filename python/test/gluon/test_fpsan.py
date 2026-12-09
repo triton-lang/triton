@@ -3086,6 +3086,29 @@ def test_tcgen05_mma_two_ctas(device, use_acc, fresh_knobs):
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize(("type_a", "type_b", "m", "n", "k", "scale_factor", "scale_type"), _TCGEN05_MMA_SCALED_CASES)
 def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale_type, fresh_knobs):
+    _check_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale_type, fresh_knobs)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize(("a_scale", "b_scale", "conditional"), [
+    (127, None, False),
+    (None, 127, False),
+    (127, 127, False),
+    (126, None, False),
+    (None, None, True),
+])
+def test_tcgen05_mma_scaled_constant(device, fresh_knobs, a_scale, b_scale, conditional):
+    compiled = _check_tcgen05_mma_scaled(device, "e4m3", "e4m3", 128, 128, 128, 32, "e8m0", fresh_knobs, a_scale,
+                                         b_scale, conditional)
+    if is_blackwell_ultra():
+        dots = [line for line in compiled.asm["ttgir"].splitlines() if "tti.dot_i" in line]
+        assert dots
+        narrow = int(a_scale == 127) + int(b_scale == 127)
+        assert all(line.count("xi8,") == narrow for line in dots)
+
+
+def _check_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale_type, fresh_knobs, const_a=None,
+                              const_b=None, conditional=False):
     _require_cuda_backend(device)
 
     M = gl.constexpr(m)
@@ -3097,7 +3120,7 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
 
     @gluon.jit
     def kernel(a_ptr, b_ptr, a_scale_ptr, b_scale_ptr, c_ptr, out_ptr, TYPE_A: gl.constexpr, TYPE_B: gl.constexpr,
-               SCALE_DTYPE: gl.constexpr):
+               SCALE_DTYPE: gl.constexpr, CONST_A: gl.constexpr, CONST_B: gl.constexpr, CONDITIONAL: gl.constexpr):
         layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0])
         IS_FP4_A: gl.constexpr = TYPE_A == "e2m1"
         IS_FP4_B: gl.constexpr = TYPE_B == "e2m1"
@@ -3143,8 +3166,18 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
         scale_offs_k = gl.arange(0, SCALE_K, layout=gl.SliceLayout(0, a_scale_reg_layout))[None, :]
         scale_offs_m = gl.arange(0, M, layout=gl.SliceLayout(1, a_scale_reg_layout))[:, None]
         scale_offs_n = gl.arange(0, N, layout=gl.SliceLayout(1, b_scale_reg_layout))[:, None]
-        a_scale_tmem.store(gl.load(a_scale_ptr + scale_offs_m * SCALE_K + scale_offs_k))
-        b_scale_tmem.store(gl.load(b_scale_ptr + scale_offs_n * SCALE_K + scale_offs_k))
+        if CONST_A is None:
+            a_scale_tmem.store(gl.load(a_scale_ptr + scale_offs_m * SCALE_K + scale_offs_k))
+        else:
+            a_scale_tmem.store(gl.full([M, SCALE_K], CONST_A, SCALE_DTYPE, layout=a_scale_reg_layout))
+        if CONDITIONAL:
+            # The predicated store must not hide the preceding dynamic scale.
+            a_scale_tmem.store(gl.full([M, SCALE_K], 127, SCALE_DTYPE, layout=a_scale_reg_layout), pred=gl.program_id(0)
+                               != 0)
+        if CONST_B is None:
+            b_scale_tmem.store(gl.load(b_scale_ptr + scale_offs_n * SCALE_K + scale_offs_k))
+        else:
+            b_scale_tmem.store(gl.full([N, SCALE_K], CONST_B, SCALE_DTYPE, layout=b_scale_reg_layout))
 
         bar = gl.allocate_shared_memory(gl.int64, [1], gl.constexpr(mbarrier.MBarrierLayout()))
         mbarrier.init(bar, count=1)
@@ -3174,6 +3207,23 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
     if scale_type == "e4m3":
         a_scale_bits = rs.randint(1, 0x40, size=(m, k // scale_factor), dtype=np.uint8)
         b_scale_bits = rs.randint(1, 0x40, size=(n, k // scale_factor), dtype=np.uint8)
+    if const_a is not None or const_b is not None or conditional:
+        # Exercise signed bytes, including sign-bit-only and NaN encodings.
+        a_bits = rs.randint(0, 256, size=a_bits.shape, dtype=np.uint8)
+        b_ref_bits = b_bits = rs.randint(0, 256, size=b_bits.shape, dtype=np.uint8)
+        a_scale_bits = rs.randint(-128, 128, size=a_scale_bits.shape, dtype=np.int8)
+        b_scale_bits = rs.randint(-128, 128, size=b_scale_bits.shape, dtype=np.int8)
+    if const_a == 127 and const_b is None:
+        # Repeat the extreme signed byte (-128) across K. E8M0 129 embeds
+        # to 32767, so scaling +1 and -1 gives 0x7fff and 0x8001. This
+        # exercises both signs of the high product and the largest low byte.
+        a_bits[0, :] = 0x80
+        b_bits[:, :2] = [0x38, 0xb8]
+        b_scale_bits[:2, :] = -127  # raw byte 129
+    if const_a is not None:
+        a_scale_bits.fill(const_a)
+    if const_b is not None:
+        b_scale_bits.fill(const_b)
     c_bits = rs.randint(-(2**31), 2**31 - 1, size=(m, n), dtype=np.int32)
     exp_bits = _mm_scaled_payload_u32(a_bits, b_ref_bits, a_scale_bits.view(np.uint8), b_scale_bits.view(np.uint8),
                                       c_bits, a_pack=pack_factor_a, b_pack=pack_factor_b, type_a=type_a, type_b=type_b,
@@ -3201,9 +3251,11 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
     cw = triton.TensorWrapper(c, dtype=torch.float32)
     outw = triton.TensorWrapper(out, dtype=torch.float32)
 
-    kernel[(1, )](a, b, a_scale, b_scale, cw, outw, TYPE_A=type_a, TYPE_B=type_b, SCALE_DTYPE=scale_dtype)
+    compiled = kernel[(1, )](a, b, a_scale, b_scale, cw, outw, TYPE_A=type_a, TYPE_B=type_b, SCALE_DTYPE=scale_dtype,
+                             CONST_A=const_a, CONST_B=const_b, CONDITIONAL=conditional)
 
     _assert_payload_equal(out, exp_bits)
+    return compiled
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")

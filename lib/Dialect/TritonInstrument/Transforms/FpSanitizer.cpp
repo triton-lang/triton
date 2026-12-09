@@ -211,6 +211,8 @@ struct ScratchInfo {
   Value ptr;
   RankedTensorType tensorType;
   ttg::MemDescType scaleSourceType;
+  // A proven unit scale needs no backing storage and has a null pointer.
+  bool unitScale = false;
 };
 
 struct MmaOperandSource {
@@ -311,6 +313,67 @@ static FpSanMmaKind getFpSanMmaKind(ttng::TCGen5MMAOp mma) {
   return FpSanMmaKind::Mixed;
 }
 
+// Follow explicit captures into every worker that can access the allocation.
+static bool checkBufferUses(Value root,
+                            function_ref<bool(OpOperand &)> accept) {
+  SmallVector<Value> pending{root};
+  while (!pending.empty()) {
+    for (OpOperand &use : pending.pop_back_val().getUses()) {
+      Operation *op = use.getOwner();
+      if (auto ws = dyn_cast<ttg::WarpSpecializePartitionsOp>(op)) {
+        for (Region &region : ws->getRegions())
+          pending.push_back(region.getArgument(use.getOperandNumber()));
+        continue;
+      }
+      if (!accept(use))
+        return false;
+    }
+  }
+  return true;
+}
+
+static bool isE8M0One(Value value) {
+  DenseIntElementsAttr bits;
+  return value && matchPattern(value, m_Constant(&bits)) && bits.isSplat() &&
+         bits.getSplatValue<APInt>() == 127;
+}
+
+// Recognize a single full write of E8M0 one before rewriting any accesses.
+// Reject unknown aliases, including calls that can use the descriptor.
+static bool isUnitScale(ttng::TMEMAllocOp alloc) {
+  Value root = alloc.getResult();
+  if (!alloc.getResult().getType().getElementType().isInteger(8) ||
+      alloc.getToken() || (alloc.getSrc() && !isE8M0One(alloc.getSrc())))
+    return false;
+  Operation *write = nullptr;
+  SmallVector<Operation *> reads;
+  bool known = checkBufferUses(root, [&](OpOperand &use) {
+    Value value = use.get();
+    Operation *user = use.getOwner();
+    if (auto mma = dyn_cast<ttng::TCGen5MMAScaledOp>(user)) {
+      if (mma.getA() == value || mma.getB() == value || mma.getD() == value ||
+          (mma.getAScale() != value && mma.getBScale() != value))
+        return false;
+      reads.push_back(user);
+      return true;
+    }
+    if (write || alloc.getSrc())
+      return false;
+    write = user;
+    if (auto store = dyn_cast<ttng::TMEMStoreOp>(user))
+      return !store.getToken() && !store.getDep() &&
+             matchPattern(store.getPred(), m_One()) &&
+             isE8M0One(store.getSrc());
+    return false;
+  });
+  if (!known || !write)
+    return known && static_cast<bool>(alloc.getSrc());
+  return llvm::all_of(reads, [&](Operation *read) {
+    Operation *parent = write->getBlock()->findAncestorOpInBlock(*read);
+    return parent && write->isBeforeInBlock(parent);
+  });
+}
+
 class TmemScratchManager {
 public:
   explicit TmemScratchManager(bool sharedClusterState)
@@ -381,6 +444,20 @@ public:
 
     if (auto alloc = memdesc.getDefiningOp<ttng::TMEMAllocOp>()) {
       ScratchState &state = scratchMap[memdesc];
+      // Decide on the first access, while the store and all descriptor
+      // users are still visible. A constant scale needs no scratch
+      // allocation in any scope. Keep the original synchronization.
+      if (!state.canonical && isUnitScale(alloc)) {
+        if (alloc.getSrc()) {
+          OpBuilder::InsertionGuard guard(rewriter);
+          rewriter.setInsertionPointAfter(alloc);
+          createGlobalScratchBarrier(rewriter, alloc.getLoc(),
+                                     sharedClusterState);
+        }
+        state.canonical = ScratchInfo{{}, {}, {}, /*unitScale=*/true};
+      }
+      if (state.canonical && state.canonical->unitScale)
+        return state.canonical;
       auto itRegion = state.byScope.find(scope);
       if (itRegion != state.byScope.end()) {
         if (itRegion->second.ptr && itRegion->second.ptr.getType())
@@ -1799,6 +1876,25 @@ Value extractLimb(PatternRewriter &rewriter, Location loc, Value payload,
 Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
                              Value aPayload, Value bPayload,
                              IntegerType accElem, Value initialAccumulator) {
+  // Leave sign-extended bytes narrow when the exact half products
+  // can consume mixed widths. Two bytes can use a single integer MMA.
+  bool halfProducts =
+      accElem.getWidth() == 32 &&
+      cast<RankedTensorType>(aPayload.getType()).getShape().back() <= 32 &&
+      preferFpSanHalfProducts(rewriter.getInsertionBlock()
+                                  ->getParentOp()
+                                  ->getParentOfType<ModuleOp>());
+  if (halfProducts && getElementTypeOrSelf(aPayload).isInteger(16) &&
+      getElementTypeOrSelf(bPayload).isInteger(16)) {
+    auto stripExtension = [](Value v) -> Value {
+      if (auto ext = v.getDefiningOp<arith::ExtSIOp>())
+        if (getElementTypeOrSelf(ext.getIn()).isInteger(8))
+          return ext.getIn();
+      return v;
+    };
+    aPayload = stripExtension(aPayload);
+    bPayload = stripExtension(bPayload);
+  }
   auto aPayloadTy = cast<RankedTensorType>(aPayload.getType());
   auto bPayloadTy = cast<RankedTensorType>(bPayload.getType());
   auto workMmaTy = cast<RankedTensorType>(initialAccumulator.getType());
@@ -1838,7 +1934,8 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
     return DotI8Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
                            initialAccumulator, true, true);
 
-  if (aLimbs == 2 && bLimbs == 2 && accElem.getWidth() == 32)
+  if (accElem.getWidth() == 32 &&
+      ((aLimbs == 2 && bLimbs == 2) || (halfProducts && aLimbs + bLimbs == 3)))
     return DotI16Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
                             initialAccumulator);
 
@@ -3113,22 +3210,24 @@ struct TMEMStorePattern : public OpRewritePattern<ttng::TMEMStoreOp> {
       return emitFpSanUnsupported(op.getOperation());
 
     auto loc = op.getLoc();
-    auto srcTy = cast<RankedTensorType>(op.getSrc().getType());
-    if (!srcTy.getEncoding())
-      return emitFpSanUnsupported(op.getOperation());
-    auto storageTy = getScratchStorageType(srcTy);
-    int64_t stride = info->tensorType.getShape().front();
-    Value stored = embedToInt(rewriter, loc, op.getSrc());
-    if (!matchPattern(op.getPred(), m_One())) {
-      Value previous =
-          loadScratchStrided2D(rewriter, loc, info->ptr, storageTy, stride);
-      Value pred = castScalarIntToIntLike(
-          rewriter, loc, op.getPred(), storageTy.clone(rewriter.getI1Type()));
-      stored = arith::SelectOp::create(rewriter, loc, pred, stored, previous);
+    if (!info->unitScale) {
+      auto srcTy = cast<RankedTensorType>(op.getSrc().getType());
+      if (!srcTy.getEncoding())
+        return emitFpSanUnsupported(op.getOperation());
+      auto storageTy = getScratchStorageType(srcTy);
+      int64_t stride = info->tensorType.getShape().front();
+      Value stored = embedToInt(rewriter, loc, op.getSrc());
+      if (!matchPattern(op.getPred(), m_One())) {
+        Value previous =
+            loadScratchStrided2D(rewriter, loc, info->ptr, storageTy, stride);
+        Value pred = castScalarIntToIntLike(
+            rewriter, loc, op.getPred(), storageTy.clone(rewriter.getI1Type()));
+        stored = arith::SelectOp::create(rewriter, loc, pred, stored, previous);
+      }
+      if (!storeScratchStrided2D(rewriter, loc, info->ptr, stored, storageTy,
+                                 /*stride0=*/1, stride, /*ignoreCTA=*/true))
+        return emitFpSanCodegenError(op.getOperation());
     }
-    if (!storeScratchStrided2D(rewriter, loc, info->ptr, stored, storageTy,
-                               /*stride0=*/1, stride, /*ignoreCTA=*/true))
-      return emitFpSanCodegenError(op.getOperation());
 
     createGlobalScratchBarrier(rewriter, loc,
                                scratch->usesSharedClusterState());
@@ -3915,6 +4014,7 @@ struct TCGen5MMAScaledPattern
     scale.bElemType = op.getBType();
     scale.computeElem = getDotScaledComputeFloatType(rewriter, scale.aElemType,
                                                      scale.bElemType);
+    // E8M0 127 is one in both compute formats and maps to payload one.
     scale.aScalePtr = aScaleScratch->ptr;
     scale.bScalePtr = bScaleScratch->ptr;
     scale.aScaleTileTy = RankedTensorType::get(

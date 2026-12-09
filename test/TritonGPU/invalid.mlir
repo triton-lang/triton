@@ -1250,3 +1250,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [1, 1], instrShape = [16, 8]}>
+#a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
+#b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
+  tt.func @mixed_i16_dot(%a: tensor<16x32xi8, #a>, %b: tensor<32x8xi16, #b>, %c: tensor<16x8xi32, #mma>) {
+    // expected-error @+1 {{mixed widths require the exact half product lowering}}
+    %d = tti.dot_i16 %a, %b, %c : tensor<16x32xi8, #a> * tensor<32x8xi16, #b> -> tensor<16x8xi32, #mma>
+    tt.return
+  }
+}
