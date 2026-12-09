@@ -147,8 +147,8 @@ AMDRotatingSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   // Add the remaining dimensions.
   for (int i = 2; i < rank; i++) {
     int dim = shared.getOrder()[i];
-    ctaLayout *=
-        LinearLayout::identity1D(shapePerCTA[dim], S("offset"), outDimNames[dim]);
+    ctaLayout *= LinearLayout::identity1D(shapePerCTA[dim], S("offset"),
+                                          outDimNames[dim]);
   }
 
   return combineCtaCgaWithShape(ctaLayout, shared.getCGALayout(), shape);
