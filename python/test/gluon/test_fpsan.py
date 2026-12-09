@@ -3259,10 +3259,12 @@ def _check_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, sca
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-def test_tcgen05_mma_scaled_two_ctas(device, fresh_knobs):
+@pytest.mark.parametrize("num_ctas, partition, copy_enabled", [(2, False, None), (1, True, None), (2, True, None),
+                                                               (1, True, True), (1, True, False)])
+def test_tcgen05_mma_scaled_copy(device, fresh_knobs, num_ctas, partition, copy_enabled):
     _require_cuda_backend(device)
 
-    M = 256
+    M = 128 * num_ctas
     N = 128
     K = 128
     BLOCK_M = gl.constexpr(M)
@@ -3272,11 +3274,27 @@ def test_tcgen05_mma_scaled_two_ctas(device, fresh_knobs):
 
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
 
+    PAIR = gl.constexpr(num_ctas == 2)
+    ROWS = gl.constexpr(((1, 0), ) if num_ctas == 2 else ())
+    REPLICATED = gl.constexpr(((0, 0), ) if num_ctas == 2 else ())
+    PARTITION = gl.constexpr(partition)
+    CONDITIONAL = gl.constexpr(copy_enabled is not None)
+    INIT_SCALE = gl.constexpr(copy_enabled is False)
+
     @gluon.jit
-    def kernel(a_ptr, b_ptr, a_scale_ptr, b_scale_ptr, c_ptr, out_ptr):
-        a_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0], cga_layout=((1, 0), ))
-        b_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0], cga_layout=((1, 0), ))
-        out_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0], cga_layout=((1, 0), ))
+    def idle():
+        pass
+
+    @gluon.jit
+    def issue(a, b, acc, sa, sb, src, bar, enable):
+        tcgen05_copy(src, sb if PAIR else sa, pred=enable > 0 if CONDITIONAL else True)
+        tcgen05_mma_scaled(a, b, acc, sa, sb, "e5m2", "e5m2", use_acc=True, mbarriers=[bar])
+
+    @gluon.jit
+    def kernel(a_ptr, b_ptr, a_scale_ptr, b_scale_ptr, c_ptr, out_ptr, enable):
+        a_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0], cga_layout=ROWS)
+        b_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0], cga_layout=ROWS)
+        out_layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [gl.num_warps(), 1], [1, 0], cga_layout=ROWS)
 
         offs_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, a_layout))[:, None]
         offs_k_a = gl.arange(0, BLOCK_K, layout=gl.SliceLayout(0, a_layout))[None, :]
@@ -3290,19 +3308,18 @@ def test_tcgen05_mma_scaled_two_ctas(device, fresh_knobs):
         c_tile = gl.load(c_ptr + out_offs_m * BLOCK_N + out_offs_n)
 
         a_smem_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_M, BLOCK_K], gl.float8e5,
-                                                                           cga_layout=((1, 0), ))
+                                                                           cga_layout=ROWS)
         b_smem_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_N, BLOCK_K], gl.float8e5,
-                                                                           cga_layout=((1, 0), ))
+                                                                           cga_layout=ROWS)
         a_smem = gl.allocate_shared_memory(gl.float8e5, [BLOCK_M, BLOCK_K], a_smem_layout, a_tile)
         b_smem = gl.allocate_shared_memory(gl.float8e5, [BLOCK_N, BLOCK_K], b_smem_layout, b_tile)
 
-        acc_layout: gl.constexpr = TensorMemoryLayout((128, BLOCK_N), col_stride=1, cga_layout=((1, 0), ),
-                                                      two_ctas=True)
+        acc_layout: gl.constexpr = TensorMemoryLayout((128, BLOCK_N), col_stride=1, cga_layout=ROWS, two_ctas=PAIR)
         acc = allocate_tensor_memory(gl.float32, [BLOCK_M, BLOCK_N], acc_layout)
         acc.store(gl.convert_layout(c_tile, acc.get_reg_layout()))
 
-        a_scale_layout: gl.constexpr = TensorMemoryScalesLayout(cga_layout=((1, 0), ))
-        b_scale_layout: gl.constexpr = TensorMemoryScalesLayout(cga_layout=((0, 0), ))
+        a_scale_layout: gl.constexpr = TensorMemoryScalesLayout(cga_layout=ROWS)
+        b_scale_layout: gl.constexpr = TensorMemoryScalesLayout(cga_layout=REPLICATED)
         a_scale = allocate_tensor_memory(gl.int8, [BLOCK_M, SCALE_K], a_scale_layout)
         b_scale = allocate_tensor_memory(gl.int8, [BLOCK_N, SCALE_K], b_scale_layout)
         a_scale_reg_layout: gl.constexpr = a_scale.get_reg_layout()
@@ -3326,24 +3343,35 @@ def test_tcgen05_mma_scaled_two_ctas(device, fresh_knobs):
         ]
         a_scale_smem_layout: gl.constexpr = gl.SharedLinearLayout(
             offset_bases=scale_smem_offset_bases,
-            block_bases=((128, 0), ),
+            block_bases=((128, 0), ) if PAIR else (),
         )
         b_scale_smem_layout: gl.constexpr = gl.SharedLinearLayout(
             offset_bases=scale_smem_offset_bases,
-            block_bases=((0, 0), ),
+            block_bases=REPLICATED,
         )
         a_scale_smem = gl.allocate_shared_memory(gl.int8, [BLOCK_M, SCALE_K], a_scale_smem_layout)
         b_scale_smem = gl.allocate_shared_memory(gl.int8, [BLOCK_N, SCALE_K], b_scale_smem_layout)
         a_scale_smem.store(a_scale_values)
         b_scale_smem.store(b_scale_values)
-        tcgen05_copy(a_scale_smem, a_scale)
-        tcgen05_copy(b_scale_smem, b_scale)
-
         bar = mbarrier.allocate_mbarrier()
         mbarrier.init(bar, count=1)
-        tcgen05_mma_scaled(a_smem, b_smem.permute((1, 0)), acc, a_scale, b_scale, "e5m2", "e5m2", use_acc=True,
-                           mbarriers=[bar])
-        mbarrier.wait(bar, phase=0, deps=[a_smem, b_smem])
+        b = b_smem.permute((1, 0))
+        if PARTITION:
+            # Keep one scale at E8M0 one and copy the other in the issuing
+            # partition. Exercise both operand orders and replicated scales.
+            if PAIR:
+                a_scale.store(gl.full([BLOCK_M, SCALE_K], 127, gl.int8, layout=a_scale_reg_layout))
+            else:
+                b_scale.store(gl.full([BLOCK_N, SCALE_K], 127, gl.int8, layout=b_scale_reg_layout))
+            if INIT_SCALE:
+                a_scale.store(gl.full([BLOCK_M, SCALE_K], 5, gl.int8, layout=a_scale_reg_layout))
+            src = b_scale_smem if PAIR else a_scale_smem
+            gl.warp_specialize([(idle, ()), (issue, (a_smem, b, acc, a_scale, b_scale, src, bar, enable))], [1])
+        else:
+            tcgen05_copy(a_scale_smem, a_scale)
+            tcgen05_copy(b_scale_smem, b_scale)
+            tcgen05_mma_scaled(a_smem, b, acc, a_scale, b_scale, "e5m2", "e5m2", use_acc=True, mbarriers=[bar])
+        mbarrier.wait(bar, phase=0, deps=[a_smem, b_smem, a_scale_smem, b_scale_smem])
         mbarrier.invalidate(bar)
 
         out = gl.convert_layout(acc.load(), out_layout)
@@ -3356,8 +3384,11 @@ def test_tcgen05_mma_scaled_two_ctas(device, fresh_knobs):
     b_bits = rs.randint(20, 40, size=(N, K), dtype=np.uint8)
     a_scale_bits = rs.randint(1, 4, size=(M, K // 32), dtype=np.int8)
     b_scale_bits = rs.randint(1, 4, size=(N, K // 32), dtype=np.int8)
+    if partition:
+        (a_scale_bits if num_ctas == 2 else b_scale_bits).fill(127)
     c_bits = rs.randint(-(2**31), 2**31 - 1, size=(M, N), dtype=np.int32)
-    exp_bits = _mm_scaled_payload_u32(a_bits, b_bits.T, a_scale_bits.view(np.uint8), b_scale_bits.view(np.uint8),
+    expected_a_scale = np.full_like(a_scale_bits, 5) if copy_enabled is False else a_scale_bits
+    exp_bits = _mm_scaled_payload_u32(a_bits, b_bits.T, expected_a_scale.view(np.uint8), b_scale_bits.view(np.uint8),
                                       c_bits, a_pack=1, b_pack=1, type_a="e5m2", type_b="e5m2")
 
     a = torch.tensor(a_bits, device="cuda", dtype=torch.uint8).view(torch.float8_e5m2)
@@ -3374,8 +3405,9 @@ def test_tcgen05_mma_scaled_two_ctas(device, fresh_knobs):
         b_scale,
         triton.TensorWrapper(c, dtype=torch.float32),
         triton.TensorWrapper(out, dtype=torch.float32),
+        -128 if copy_enabled is False else 128,
         num_warps=4,
-        num_ctas=2,
+        num_ctas=num_ctas,
     )
 
     _assert_payload_equal(out, exp_bits)

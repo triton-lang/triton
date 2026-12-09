@@ -17,6 +17,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/bit.h"
 #include "llvm/Support/raw_ostream.h"
@@ -274,12 +275,22 @@ Operation *storeFpSanScratchMemory(PatternRewriter &rewriter, Location loc,
   return createStoreScratchMemory(rewriter, loc, alloc, stored, storageTy);
 }
 
+static Value getCaptureSource(Value value) {
+  auto arg = dyn_cast<BlockArgument>(value);
+  if (!arg)
+    return {};
+  auto partitions =
+      dyn_cast<ttg::WarpSpecializePartitionsOp>(arg.getOwner()->getParentOp());
+  return partitions ? partitions.getExplicitCaptures()[arg.getArgNumber()]
+                    : Value{};
+}
+
 // Return one forwarding step, preserving view operations for scratch emission.
 static Value getFpSanTmemSource(Value value) {
+  if (Value capture = getCaptureSource(value))
+    return capture;
   if (auto arg = dyn_cast<BlockArgument>(value)) {
     Operation *parent = arg.getOwner()->getParentOp();
-    if (auto partitions = dyn_cast<ttg::WarpSpecializePartitionsOp>(parent))
-      return partitions.getExplicitCaptures()[arg.getArgNumber()];
     if (auto loop = dyn_cast<scf::ForOp>(parent)) {
       if (arg.getArgNumber() != 0)
         return loop.getInitArgs()[arg.getArgNumber() - 1];
@@ -313,9 +324,10 @@ static FpSanMmaKind getFpSanMmaKind(ttng::TCGen5MMAOp mma) {
   return FpSanMmaKind::Mixed;
 }
 
-// Follow explicit captures into every worker that can access the allocation.
-static bool checkBufferUses(Value root,
-                            function_ref<bool(OpOperand &)> accept) {
+// Inspect all explicit captures. Callers opt in to the descriptor views
+// that preserve the property they are checking.
+static bool checkBufferUses(Value root, function_ref<bool(OpOperand &)> accept,
+                            function_ref<bool(Operation *)> isView = {}) {
   SmallVector<Value> pending{root};
   while (!pending.empty()) {
     for (OpOperand &use : pending.pop_back_val().getUses()) {
@@ -323,6 +335,10 @@ static bool checkBufferUses(Value root,
       if (auto ws = dyn_cast<ttg::WarpSpecializePartitionsOp>(op)) {
         for (Region &region : ws->getRegions())
           pending.push_back(region.getArgument(use.getOperandNumber()));
+        continue;
+      }
+      if (isView && isView(op)) {
+        pending.push_back(op->getResult(0));
         continue;
       }
       if (!accept(use))
@@ -336,6 +352,46 @@ static bool isE8M0One(Value value) {
   DenseIntElementsAttr bits;
   return value && matchPattern(value, m_Constant(&bits)) && bits.isSplat() &&
          bits.getSplatValue<APInt>() == 127;
+}
+
+// A copy can permute scale elements, but cannot change a splat. The producer
+// may run in another partition. Every defined read must see the same value
+// if the only writer initializes the entire buffer with that splat.
+static bool copiesUnitScale(ttng::TMEMCopyOp copy) {
+  if (copy.getPred() && !matchPattern(copy.getPred(), m_One()))
+    return false;
+  Value root = copy.getSrc();
+  while (true) {
+    if (auto view = root.getDefiningOp<ttg::MemDescTransOp>())
+      root = view.getSrc();
+    else if (auto view = root.getDefiningOp<ttg::MemDescReshapeOp>())
+      root = view.getSrc();
+    else if (Value capture = getCaptureSource(root))
+      root = capture;
+    else
+      break;
+  }
+  auto alloc = root.getDefiningOp<ttg::LocalAllocOp>();
+  if (!alloc || !alloc.getType().getElementType().isInteger(8))
+    return false;
+  bool initialized = isE8M0One(alloc.getSrc());
+  if (alloc.getSrc() && !initialized)
+    return false;
+  return checkBufferUses(
+             root,
+             [&](OpOperand &use) {
+               if (use.getOwner() == copy)
+                 return true;
+               auto store = dyn_cast<ttg::LocalStoreOp>(use.getOwner());
+               if (!store || initialized || !isE8M0One(store.getSrc()))
+                 return false;
+               initialized = true;
+               return true;
+             },
+             [](Operation *op) {
+               return isa<ttg::MemDescTransOp, ttg::MemDescReshapeOp>(op);
+             }) &&
+         initialized;
 }
 
 // Recognize a single full write of E8M0 one before rewriting any accesses.
@@ -364,7 +420,8 @@ static bool isUnitScale(ttng::TMEMAllocOp alloc) {
       return !store.getToken() && !store.getDep() &&
              matchPattern(store.getPred(), m_One()) &&
              isE8M0One(store.getSrc());
-    return false;
+    auto copy = dyn_cast<ttng::TMEMCopyOp>(user);
+    return copy && copy.getDst() == value && copiesUnitScale(copy);
   });
   if (!known || !write)
     return known && static_cast<bool>(alloc.getSrc());
@@ -3262,17 +3319,17 @@ struct TMEMCopyPattern : public OpRewritePattern<ttng::TMEMCopyOp> {
       return emitFpSanUnsupported(op.getOperation());
 
     auto loc = op.getLoc();
-    auto srcMemTy = cast<ttg::MemDescType>(op.getSrc().getType());
-    auto dstMemTy = cast<ttg::MemDescType>(op.getDst().getType());
-    auto srcEncoding =
-        scratch->getScratchEncoding(rewriter, op.getDst(), dstMemTy);
-    auto srcRegTy = RankedTensorType::get(
-        srcMemTy.getShape(), srcMemTy.getElementType(), srcEncoding);
     if (scratch->usesSharedClusterState()) {
       // Make shared operands visible before the CTAs emulate the TMEM copy.
       ttng::ClusterBarrierOp::create(rewriter, loc);
     }
-    {
+    if (!info->unitScale) {
+      auto srcMemTy = cast<ttg::MemDescType>(op.getSrc().getType());
+      auto dstMemTy = cast<ttg::MemDescType>(op.getDst().getType());
+      auto srcEncoding =
+          scratch->getScratchEncoding(rewriter, op.getDst(), dstMemTy);
+      auto srcRegTy = RankedTensorType::get(
+          srcMemTy.getShape(), srcMemTy.getElementType(), srcEncoding);
       OpBuilder::InsertionGuard guard(rewriter);
       if (Value pred = op.getPred()) {
         auto ifOp = scf::IfOp::create(rewriter, loc, pred, false);
@@ -4500,6 +4557,52 @@ static void widenMmaPartitions(ttg::WarpSpecializeOp ws) {
     ws.setRequestedRegisters(regs);
 }
 
+// Gluon helpers can capture an entire pipeline even when they only compute
+// indices. Drop unused private TMEM parameters so dead emulated allocations
+// can be reclaimed before allocating native products. Keep the calls intact.
+static void dropUnusedTmemArguments(ModuleOp mod) {
+  for (auto fn : mod.getOps<tt::FuncOp>()) {
+    if (!fn.isPrivate() || fn.isExternal())
+      continue;
+    llvm::BitVector unused(fn.getNumArguments());
+    for (BlockArgument arg : fn.getArguments()) {
+      auto type = dyn_cast<ttg::MemDescType>(arg.getType());
+      if (type && isa<ttng::TensorMemorySpaceAttr>(type.getMemorySpace()) &&
+          arg.use_empty())
+        unused.set(arg.getArgNumber());
+    }
+    if (unused.none())
+      continue;
+    auto uses = SymbolTable::getSymbolUses(fn, mod);
+    llvm::SmallSetVector<tt::CallOp, 4> calls;
+    if (!uses || !llvm::all_of(*uses, [&](const SymbolTable::SymbolUse &use) {
+          auto call = dyn_cast<tt::CallOp>(use.getUser());
+          if (!call || call.getCalleeAttr() != use.getSymbolRef() ||
+              SymbolTable::lookupNearestSymbolFrom(call,
+                                                   call.getCalleeAttr()) != fn)
+            return false;
+          if (auto attrs = call.getArgAttrsAttr();
+              attrs && attrs.size() != fn.getNumArguments())
+            return false;
+          calls.insert(call);
+          return true;
+        }))
+      continue;
+    if (failed(fn.eraseArguments(unused)))
+      continue;
+    for (tt::CallOp call : calls) {
+      if (auto attrs = call.getArgAttrsAttr()) {
+        SmallVector<Attribute> kept;
+        for (auto [i, attr] : llvm::enumerate(attrs))
+          if (!unused.test(i))
+            kept.push_back(attr);
+        call.setArgAttrsAttr(ArrayAttr::get(mod.getContext(), kept));
+      }
+      call->eraseOperands(unused);
+    }
+  }
+}
+
 class FpSanitizerPass
     : public impl::TritonInstrumentFpSanitizerBase<FpSanitizerPass> {
 public:
@@ -4507,6 +4610,7 @@ public:
       FpSanitizerPass>::TritonInstrumentFpSanitizerBase;
 
   void runOnOperation() override {
+    dropUnusedTmemArguments(getOperation());
     auto calls = getFpSanCallsRequiringInlining(getOperation());
     for (auto [call, requirement] : calls) {
       auto diagnostic = call.emitOpError("must be inlined before FPSan");
