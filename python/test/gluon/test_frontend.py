@@ -1893,6 +1893,58 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 """)
 
 
+@pytest.mark.parametrize("schedule_after", [None, 1])
+def test_warpgroup_mma_wait_schedule_after(schedule_after):
+
+    @gluon.jit
+    def kernel(S, V, O, SCHEDULE_AFTER: ttgl.constexpr):
+        mma: ttgl.constexpr = ttgl.NVMMADistributedLayout([3, 0], [4, 1], [16, 16, 16])
+        a: ttgl.constexpr = ttgl.DotOperandLayout(0, mma, 2)
+        b: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
+        r = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, mma))
+        c = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, mma))
+        vr = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, b))
+        vc = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, b))
+        sm = ttgl.allocate_shared_memory(ttgl.bfloat16, [128, 16], ttgl.NVMMASharedLayout(32, 16, 2))
+        zero = ttgl.full((64, 16), 0, ttgl.float32, layout=mma)
+        total = zero
+        inflight = hopper.warpgroup_mma_init(zero)
+        for i in range(2):
+            scores = ttgl.load(S + r[:, None] * 256 + i * 128 + c[None, :])
+            frag = ttgl.convert_layout(ttgl.exp2(scores).to(ttgl.bfloat16), a)
+            ready, frag = hopper.warpgroup_mma_wait(0, deps=(inflight, frag), schedule_after=SCHEDULE_AFTER)
+            sm.store(ttgl.load(V + (i * 128 + vr[:, None]) * 16 + vc[None, :]))
+            hopper.fence_async_shared()
+            total += ready
+            inflight = hopper.warpgroup_mma(frag, sm, zero, use_acc=False, is_async=True)
+        ready = hopper.warpgroup_mma_wait(0, deps=(inflight, ))
+        oc = ttgl.arange(0, 16, layout=ttgl.SliceLayout(0, mma))
+        ttgl.store(O + r[:, None] * 16 + oc[None, :], total + ready)
+
+    source = gluon.GluonASTSource(kernel, {"S": "*fp32", "V": "*bf16", "O": "*fp32", "SCHEDULE_AFTER": "constexpr"},
+                                  {"SCHEDULE_AFTER": schedule_after})
+    ptx = triton.compile(source, target=HOPPER_TARGET).asm["ptx"]
+    wait = "wgmma.wait_group.sync.aligned 0;"
+    assert ptx.count(wait) == 2
+    if schedule_after is None:
+        assert "WAIT_FRAGMENT_READY" not in ptx
+    else:
+        assert ptx.index("@ready bra.uni WAIT_FRAGMENT_READY;") < ptx.index("WAIT_FRAGMENT_READY:") < ptx.index(wait)
+
+
+@pytest.mark.parametrize("schedule_after, error", [(0, "ready, distributed BF16 tensor"), (1, "an index into deps")])
+def test_warpgroup_mma_wait_rejects_invalid_schedule_after(schedule_after, error):
+
+    @gluon.jit
+    def kernel(SCHEDULE_AFTER: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.NVMMADistributedLayout([3, 0], [4, 1], [16, 16, 16])
+        acc = hopper.warpgroup_mma_init(ttgl.full([64, 16], 0, ttgl.float32, layout=layout))
+        hopper.warpgroup_mma_wait(0, deps=(acc, ), schedule_after=SCHEDULE_AFTER)
+
+    with pytest.raises(CompilationError, match=error):
+        run_parser(kernel, (schedule_after, ), target=HOPPER_TARGET)
+
+
 @gluon.jit
 def async_tma_kernel(input_desc, XBLOCK: ttgl.constexpr):
     smem = ttgl.allocate_shared_memory(ttgl.float16, [XBLOCK, XBLOCK], input_desc.layout)
