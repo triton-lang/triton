@@ -1797,3 +1797,67 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 }
+
+// -----
+
+// A loop-carried `scf.if` updating load pointers is a distance-1 dependency
+// and should be scheduled at stage 1 so software pipelining remains enabled.
+// COMMON-LABEL: tt.func @dist1_if_ptr_update_pipeline
+// CHECK: ttg.local_alloc
+// CHECK: ttg.local_alloc
+// CHECK-COUNT-4: ttg.async_copy_global_to_local
+// CHECK: scf.for
+// CHECK:   ttg.async_wait {{.*}} {num = 2 : i32}
+// CHECK:   tt.dot
+// CHECK:   scf.if
+// CHECK-COUNT-2: ttg.async_copy_global_to_local
+// CHECK:   scf.yield
+// CHECK: tt.return
+#AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#BL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#ALs0 = #ttg.slice<{parent=#AL, dim=0}>
+#BLs0 = #ttg.slice<{parent=#BL, dim=0}>
+#C = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
+#A = #ttg.dot_op<{opIdx = 0, parent = #C, kWidth=2}>
+#B = #ttg.dot_op<{opIdx = 1, parent = #C, kWidth=2}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  tt.func @dist1_if_ptr_update_pipeline(%lb : i32, %ub : i32, %step : i32, %limit : i32,
+                                        %A : !tt.ptr<f16> {tt.divisibility = 16 : i32},
+                                        %B : !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<128x128xf32, #C> {
+    %a_ptr_splat = tt.splat %A : !tt.ptr<f16> -> tensor<128x32x!tt.ptr<f16>, #AL>
+    %a_tmp0 = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32, #ALs0>
+    %a_tmp1 = tt.expand_dims %a_tmp0 {axis = 0 : i32} : tensor<32xi32, #ALs0> -> tensor<1x32xi32, #AL>
+    %a_offs = tt.broadcast %a_tmp1 : tensor<1x32xi32, #AL> -> tensor<128x32xi32, #AL>
+    %a_ptr_init = tt.addptr %a_ptr_splat, %a_offs : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<128x32xi32, #AL>
+
+    %b_ptr_splat = tt.splat %B : !tt.ptr<f16> -> tensor<32x128x!tt.ptr<f16>, #BL>
+    %b_tmp0 = tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #BLs0>
+    %b_tmp1 = tt.expand_dims %b_tmp0 {axis = 0 : i32} : tensor<128xi32, #BLs0> -> tensor<1x128xi32, #BL>
+    %b_offs = tt.broadcast %b_tmp1 : tensor<1x128xi32, #BL> -> tensor<32x128xi32, #BL>
+    %b_ptr_init = tt.addptr %b_ptr_splat, %b_offs : tensor<32x128x!tt.ptr<f16>, #BL>, tensor<32x128xi32, #BL>
+
+    %c_init = arith.constant dense<0.00e+00> : tensor<128x128xf32, #C>
+    %a_off1 = arith.constant dense<32> : tensor<128x32xi32, #AL>
+    %a_off2 = arith.constant dense<64> : tensor<128x32xi32, #AL>
+    %b_off = arith.constant dense<32> : tensor<32x128xi32, #BL>
+
+    %loop:3 = scf.for %iv = %lb to %ub step %step iter_args(%a_ptr = %a_ptr_init, %b_ptr = %b_ptr_init, %prev_c = %c_init) -> (tensor<128x32x!tt.ptr<f16>, #AL>, tensor<32x128x!tt.ptr<f16>, #BL>, tensor<128x128xf32, #C>) : i32 {
+      %a_ = tt.load %a_ptr : tensor<128x32x!tt.ptr<f16>, #AL>
+      %a = ttg.convert_layout %a_ : tensor<128x32xf16, #AL> -> tensor<128x32xf16, #A>
+      %b_ = tt.load %b_ptr : tensor<32x128x!tt.ptr<f16>, #BL>
+      %b = ttg.convert_layout %b_ : tensor<32x128xf16, #BL> -> tensor<32x128xf16, #B>
+      %c = tt.dot %a, %b, %prev_c : tensor<128x32xf16, #A> * tensor<32x128xf16, #B> -> tensor<128x128xf32, #C>
+      %cond = arith.cmpi slt, %iv, %limit : i32
+      %next_a_ptr = scf.if %cond -> tensor<128x32x!tt.ptr<f16>, #AL> {
+        %p = tt.addptr %a_ptr, %a_off1 : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<128x32xi32, #AL>
+        scf.yield %p : tensor<128x32x!tt.ptr<f16>, #AL>
+      } else {
+        %p = tt.addptr %a_ptr, %a_off2 : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<128x32xi32, #AL>
+        scf.yield %p : tensor<128x32x!tt.ptr<f16>, #AL>
+      }
+      %next_b_ptr = tt.addptr %b_ptr, %b_off : tensor<32x128x!tt.ptr<f16>, #BL>, tensor<32x128xi32, #BL>
+      scf.yield %next_a_ptr, %next_b_ptr, %c : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<32x128x!tt.ptr<f16>, #BL>, tensor<128x128xf32, #C>
+    }
+    tt.return %loop#2 : tensor<128x128xf32, #C>
+  }
+}
