@@ -2745,14 +2745,17 @@ def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("partition_warps", [4, 2, 1])
-def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_knobs):
+@pytest.mark.parametrize("partition_warps,n,reinterpret", [(4, 32, False), (2, 32, False), (1, 32, False),
+                                                           (1, 128, False), (2, 128, False), (1, 128, True)])
+def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, n, reinterpret, fresh_knobs):
     _require_cuda_backend(device)
 
     M = gl.constexpr(64)
-    N = gl.constexpr(32)
+    N = gl.constexpr(n)
     K = gl.constexpr(32)
     PARTITION_WARPS = gl.constexpr(partition_warps)
+    REUSE = gl.constexpr(n == 128)
+    REINTERPRET = gl.constexpr(reinterpret)
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
 
     @gluon.jit
@@ -2761,7 +2764,12 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
 
     @gluon.jit
     def mma_partition(smem_a, smem_b, acc_tmem, bar):
+        if REINTERPRET:
+            smem_a = smem_a.reinterpret(dtype=gl.float32)
         tcgen05_mma(smem_a, smem_b.permute((1, 0)), acc_tmem, use_acc=False, pred=True, mbarriers=[bar])
+        if REUSE:
+            mbarrier.wait(bar, phase=0, deps=[smem_a, smem_b])
+            tcgen05_mma(smem_a, smem_b.permute((1, 0)), acc_tmem, use_acc=True, pred=True, mbarriers=[bar])
 
     @gluon.jit
     def kernel(a_ptr, b_ptr, out_ptr):
@@ -2781,12 +2789,14 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
         bar = mbarrier.allocate_mbarrier()
         mbarrier.init(bar, count=1)
 
+        # A descriptor view in the worker does not fix its warp count.
+        worker_a = smem_a.reinterpret(dtype=gl.int32) if REINTERPRET else smem_a
         gl.warp_specialize([
             (default_partition, ()),
-            (mma_partition, (smem_a, smem_b, acc_tmem, bar)),
+            (mma_partition, (worker_a, smem_b, acc_tmem, bar)),
         ], [PARTITION_WARPS])
 
-        mbarrier.wait(bar, phase=0, deps=[smem_a, smem_b])
+        mbarrier.wait(bar, phase=1 if REUSE else 0, deps=[smem_a, smem_b])
         mbarrier.invalidate(bar)
         out = gl.convert_layout(acc_tmem.load(), layout)
         gl.store(out_ptr + offs_m * N + out_offs_n, out)
@@ -2795,17 +2805,22 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
     a_bits = rs.randint(-(2**31), 2**31 - 1, size=(M.value, K.value), dtype=np.int32)
     b_bits = rs.randint(-(2**31), 2**31 - 1, size=(N.value, K.value), dtype=np.int32)
     exp_bits = _mm_payload_u32(a_bits, b_bits.T)
+    if n == 128:
+        exp_bits = _mm_payload_u32(a_bits, b_bits.T, exp_bits)
     a = torch.tensor(a_bits, device=device, dtype=torch.int32)
     b = torch.tensor(b_bits, device=device, dtype=torch.int32)
     out = torch.empty((M.value, N.value), device=device, dtype=torch.int32)
 
-    kernel[(1, )](
+    compiled = kernel[(1, )](
         triton.TensorWrapper(a, dtype=torch.float32),
         triton.TensorWrapper(b, dtype=torch.float32),
         triton.TensorWrapper(out, dtype=torch.float32),
         num_warps=4,
     )
     _assert_payload_equal(out, exp_bits)
+    if is_blackwell_ultra():
+        # Four default warps, plus worker partitions padded to a warp group.
+        assert compiled.metadata.num_warps == (12 if partition_warps == 1 and n == 128 else 8)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -2856,6 +2871,74 @@ def test_tcgen05_partition_tma_reuse(device, fresh_knobs):
     for a in np.split(bits, 2):
         expected = _mm_payload_bits(a, a.T, expected, "f16", "f16", "f32")
     _assert_payload_equal(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("separate_last", [False, True])
+def test_tcgen05_unrolled_partition(device, fresh_knobs, separate_last):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    M = gl.constexpr(64)
+    K = gl.constexpr(32)
+    STEPS = gl.constexpr(4)
+    SEPARATE_LAST = gl.constexpr(separate_last)
+
+    @gluon.jit
+    def idle():
+        pass
+
+    @gluon.jit
+    def multiply(a, tail, b, acc, ready, step, done):
+        for i in gl.static_range(STEPS):
+            mbarrier.wait(ready, phase=0)
+            lhs = tail.index(0) if SEPARATE_LAST and i == STEPS - 1 else a.index(i)
+            tcgen05_mma(lhs, b, acc, use_acc=i != 0)
+            if i + 1 < STEPS:
+                tcgen05_commit(step)
+                mbarrier.wait(step, phase=i % 2)
+            else:
+                tcgen05_commit(done)
+
+    @gluon.jit
+    def kernel(a_ptr, b_ptr, out_ptr):
+        layout: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [gl.num_warps(), 1], [1, 0])
+        rows = gl.arange(0, M, layout=gl.SliceLayout(1, layout))[:, None]
+        cols = gl.arange(0, K, layout=gl.SliceLayout(0, layout))[None, :]
+        offsets = rows * K + cols
+        shared: gl.constexpr = gl.NVMMASharedLayout.get_default_for([M, K], gl.float16)
+        a = gl.allocate_shared_memory(gl.float16, [STEPS, M, K], shared)
+        for i in gl.static_range(STEPS):
+            a.index(i).store(gl.load(a_ptr + i * M * K + offsets))
+        tail = gl.allocate_shared_memory(gl.float16, [1, M, K], shared)
+        tail.index(0).store(gl.load(a_ptr + offsets))
+        b = gl.allocate_shared_memory(gl.float16, [M, K], shared, gl.load(b_ptr + offsets))
+        acc = allocate_tensor_memory(gl.float32, [M, M], layout=TensorMemoryLayout((M, M), col_stride=1))
+        ready = mbarrier.allocate_mbarrier()
+        step = mbarrier.allocate_mbarrier()
+        done = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(step, count=1)
+        mbarrier.init(done, count=1)
+        mbarrier.arrive(ready, count=1)
+        gl.warp_specialize([(idle, ()), (multiply, (a, tail, b.permute((1, 0)), acc, ready, step, done))], [1])
+        mbarrier.wait(done, phase=0, deps=[a, tail, b])
+        mbarrier.invalidate(ready)
+        mbarrier.invalidate(step)
+        mbarrier.invalidate(done)
+        out_cols = gl.arange(0, M, layout=gl.SliceLayout(0, layout))[None, :]
+        gl.store(out_ptr + rows * M + out_cols, gl.convert_layout(acc.load(), layout))
+
+    rs = np.random.RandomState(0)
+    a = rs.randint(-32768, 32768, size=(STEPS.value, M.value, K.value), dtype=np.int16)
+    b = rs.randint(-32768, 32768, size=(M.value, K.value), dtype=np.int16)
+    expected = None
+    for tile in [*a[:-1], a[0] if separate_last else a[-1]]:
+        expected = _mm_payload_bits(tile, b.T, expected, "f16", "f16", "f32")
+    out = torch.empty((M.value, M.value), device=device, dtype=torch.int32)
+    compiled = kernel[(1, )](torch.tensor(a, device=device).view(torch.float16),
+                             torch.tensor(b, device=device).view(torch.float16), out.view(torch.float32))
+    _assert_payload_equal(out, expected)
+    assert compiled.asm["ttgir"].count("tti.dot_i16") == (STEPS.value if separate_last else 1)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")

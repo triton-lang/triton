@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -allow-unregistered-dialect -tritongpu-optimize-partition-warps | FileCheck %s
+// RUN: triton-opt %s -allow-unregistered-dialect -tritongpu-optimize-partition-warps=emulate-mma | FileCheck %s --check-prefix=EMULATE
 
 #blocked8 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [8], order = [0]}>
 #blocked4 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
@@ -217,6 +218,31 @@ tt.func @tmem_min_4_warps(%tensor_desc: !ttg.memdesc<64x64xf32, #tmem, #ttng.ten
     "use"(%result) : (!ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory>) -> ()
     ttg.warp_return
   } : (!ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>) -> ()
+  tt.return
+}
+
+// CHECK-LABEL: @software_mma
+// EMULATE-LABEL: @software_mma
+tt.func @software_mma(%a: !ttg.memdesc<128x32xbf16, #shared_bf16, #smem>, %b: !ttg.memdesc<32x64xbf16, #shared_bf16, #smem>, %d: !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable>) {
+  ttg.warp_specialize(%a, %b, %d)
+  // CHECK: requestedRegisters = array<i32: 24, 24>
+  // EMULATE: requestedRegisters = array<i32: 144, 24>
+  default {
+    ttg.warp_yield
+  }
+  // CHECK: partition0{{.*}} num_warps(1)
+  // EMULATE: partition0{{.*}} num_warps(4)
+  partition0(%x: !ttg.memdesc<128x32xbf16, #shared_bf16, #smem>, %y: !ttg.memdesc<32x64xbf16, #shared_bf16, #smem>, %z: !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable>) num_warps(4) {
+    %true = arith.constant true
+    ttng.tc_gen5_mma %x, %y, %z[], %true, %true : !ttg.memdesc<128x32xbf16, #shared_bf16, #smem>, !ttg.memdesc<32x64xbf16, #shared_bf16, #smem>, !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable>
+    ttg.warp_return
+  }
+  // CHECK: partition1{{.*}} num_warps(1)
+  // EMULATE: partition1{{.*}} num_warps(1)
+  partition1(%x: !ttg.memdesc<128x32xbf16, #shared_bf16, #smem>, %y: !ttg.memdesc<32x64xbf16, #shared_bf16, #smem>, %z: !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable>) num_warps(4) {
+    ttg.warp_return
+  }
+  : (!ttg.memdesc<128x32xbf16, #shared_bf16, #smem>, !ttg.memdesc<32x64xbf16, #shared_bf16, #smem>, !ttg.memdesc<128x64xf32, #tmem1, #ttng.tensor_memory, mutable>) -> ()
   tt.return
 }
 
