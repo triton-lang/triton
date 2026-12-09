@@ -8,7 +8,12 @@
 namespace mlir {
 namespace triton {
 
+struct FpSanMix;
+
 namespace NVIDIA {
+
+void mixFpSanWords(ConversionPatternRewriter &rw, Location loc,
+                   const FpSanMix &mix, MutableArrayRef<Value> words);
 
 void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                      RewritePatternSet &patterns,
