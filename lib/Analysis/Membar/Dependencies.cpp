@@ -137,7 +137,7 @@ void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
   // A strong cluster barrier orders synchronous accesses, including scratch.
   // An outstanding asynchronous access can complete at a later wait and
   // require another barrier before a peer reuses the storage.
-  bool trackWait = access.mayCompleteLater();
+  bool trackWait = access.completion != SMemAccess::Completion::Synchronous;
   // Track each allocation separately across backedges. A zero frame
   // denotes multiple possible views or unknown storage.
   llvm::SmallDenseMap<Operation *, unsigned> frames;

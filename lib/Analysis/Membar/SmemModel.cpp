@@ -63,27 +63,35 @@ const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op) {
   return it->second.get();
 }
 
+static SMemAccess::Completion getCompletion(Operation *op) {
+  using namespace nvidia_gpu;
+  using Completion = SMemAccess::Completion;
+  // A separate tcgen05.commit can cover both MMA and TMEM copy reads.
+  if (auto mma = dyn_cast<MMAv5OpInterface>(op))
+    return mma.isAsync() ? Completion::MBarrier : Completion::Synchronous;
+  // Include asynchronous arrivals even when the only access is to the counter.
+  if (completesTransactions(op) ||
+      isa<TMEMCopyOp, TCGen5CommitOp, AsyncCopyMbarrierArriveOp>(op))
+    return Completion::MBarrier;
+  // Group waits can leave other threads' accesses outstanding. A cp.async
+  // can also signal an mbarrier, but the copy alone gives no such guarantee.
+  if (auto dot = dyn_cast<WarpGroupDotOp>(op))
+    return dot.getIsAsync() ? Completion::OtherAsync : Completion::Synchronous;
+  if (op->hasTrait<OpTrait::GlobalToLocalCopyTrait>() ||
+      isa<AsyncStoreOpInterface>(op) || isOpaqueCall(op))
+    return Completion::OtherAsync;
+  return Completion::Synchronous;
+}
+
 SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
                                       RelativeAddress relative) {
   Kind kind = effect.isWrite ? Write : Read;
   return {.entry = kind,
           .exit = kind,
           .isMBarrier = effect.isShared(gpu::SharedKind::Barrier),
+          .completion = getCompletion(op),
           .issuer = op,
           .relative = relative};
-}
-
-bool SMemAccess::mayCompleteLater() const {
-  using namespace nvidia_gpu;
-  if (!issuer)
-    return false;
-  if (auto dot = dyn_cast<WarpGroupDotOp>(issuer))
-    return dot.getIsAsync();
-  // Track both the payload and any asynchronous update to its counter.
-  return completesTransactions(issuer) || isOpaqueCall(issuer) ||
-         isa<gpu::AsyncCopyGlobalToLocalOp, AsyncCopyMbarrierArriveOp,
-             AsyncStoreOpInterface, MMAv5OpInterface, TMEMCopyOp,
-             TCGen5CommitOp>(issuer);
 }
 
 bool SMemAccess::hasStorageHazard(const SMemAccess &sink, ViewFilter filter,

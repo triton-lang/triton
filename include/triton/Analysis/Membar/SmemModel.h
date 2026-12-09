@@ -17,6 +17,7 @@
 //     │       ├── exit               Kind          Exposed to later ops
 //     │       │                                    None | Read | Write
 //     │       ├── isMBarrier         bool          Mbarrier protocol access
+//     │       ├── completion         Completion    How the access finishes
 //     │       ├── warpLayout         const SMemWarpLayout*  Warp per element
 //     │       ├── issuer             Operation*    Op that issued this access
 //     │       ├── footprint          const BufferRegionFootprint*
@@ -116,6 +117,9 @@ struct SMemAccess {
   bool exitCrossCTA = false;
   // A transfer can signal a counter and access a separate payload.
   bool isMBarrier = false;
+  // How the access finishes, independently of whether it touches a counter.
+  enum class Completion : uint8_t { Synchronous, MBarrier, OtherAsync };
+  Completion completion = Completion::Synchronous;
   // A synchronous access can have a unique issuing warp for each element.
   const SMemWarpLayout *warpLayout = nullptr;
   // Null for implicit scratch, which is synchronous.
@@ -132,7 +136,6 @@ struct SMemAccess {
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
                                    RelativeAddress relative);
   bool sameWarp(const SMemAccess &sink, bool rebound) const;
-  bool mayCompleteLater() const;
   bool hasStorageHazard(const SMemAccess &sink, ViewFilter filter = {},
                         Operation *sourceAllocation = nullptr) const;
   bool conflicts(const SMemAccess &sink, const MembarFilterFn &filter,
