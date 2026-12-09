@@ -64,9 +64,10 @@ Value initialUseD(scf::ForOp loop, Value useD) {
   return loop.getInitArgs()[i];
 }
 
-// Return bits from inline asm so FPSan leaves the conversion alone. The
-// bitcast then gives the real f16 operands of the generated MMA.
-SmallVector<Value> getDigits(OpBuilder &b, Location loc, Value x) {
+// Keep the packed result typed as bits. The digits represent real half
+// values and must not be instrumented as floating-point arithmetic.
+SmallVector<Value> getDigits(OpBuilder &b, Location loc, Value x,
+                             bool unsignedLow = false) {
   auto ints = cast<RankedTensorType>(x.getType());
   auto half = ints.clone(b.getF16Type());
   if (ints.getElementType().isInteger(8)) {
@@ -90,9 +91,9 @@ SmallVector<Value> getDigits(OpBuilder &b, Location loc, Value x) {
                                      "mov.b32 bias, 0x64806480; "
                                      "sub.f16x2 $0, lo, bias; "
                                      "sub.f16x2 $1, hi, bias; }";
-  auto digits =
-      ElementwiseInlineAsmOp::create(b, loc, TypeRange{ints, ints}, balanced,
-                                     "=r,=r,r", true, 2, ValueRange{x});
+  auto digits = ElementwiseInlineAsmOp::create(
+      b, loc, TypeRange{ints, ints}, unsignedLow ? splitI16PTX : balanced,
+      "=r,=r,r", true, 2, ValueRange{x});
   SmallVector<Value> halves;
   for (Value digit : digits.getResult())
     halves.push_back(BitcastOp::create(b, loc, half, digit));
@@ -151,10 +152,10 @@ struct Digits {
 };
 
 Digits prepareDigits(OpBuilder &b, Location loc, Value payload,
-                     ArrayRef<unsigned> order) {
+                     ArrayRef<unsigned> order, bool unsignedLow = false) {
   auto type = cast<RankedTensorType>(payload.getType());
   return {sharedType(type.clone(b.getF16Type()), order, true),
-          getDigits(b, loc, payload)};
+          getDigits(b, loc, payload, unsignedLow)};
 }
 
 Digits prepareOperand(OpBuilder &b, Location loc, Value input,
@@ -217,7 +218,8 @@ struct Products {
 
   // Reconstruct the dot modulo 2^32. Loop over the stack to share the
   // large TMEM reads, conversions and integer adds in the generated code.
-  Value addTo(OpBuilder &b, Location loc, Value sum, Value strip = {}) const {
+  Value addTo(OpBuilder &b, Location loc, Value sum, Value strip = {},
+              bool biased = false) const {
     auto ints = cast<RankedTensorType>(sum.getType());
     auto read = [&](Value stack, Value index = Value()) -> Value {
       if (strip) {
@@ -234,6 +236,7 @@ struct Products {
           .getResult();
     };
     if (depth == 1) {
+      assert(!biased);
       Value part = arith::FPToSIOp::create(b, loc, ints, read(stacks.front()));
       return arith::AddIOp::create(b, loc, sum, part);
     }
@@ -242,8 +245,13 @@ struct Products {
     // one IMAD per element and avoids expanding a shift and add for every
     // register in the LLVM optimizer.
     auto add = [&](Value acc, Value product, Value weight) {
-      const char *code = "{ .reg .b32 x; cvt.rzi.s32.f32 x, $1; "
-                         "mad.lo.u32 $0, x, $2, $3; }";
+      // For integral x in [-2^22, 2^22], the bits of 1.5 * 2^23 + x
+      // are exactly 0x4b400000 + x. The caller cancels the bias in the seed.
+      const char *code = biased
+                             ? "{ .reg .b32 x; add.rn.f32 x, $1, 0f4b400000; "
+                               "mad.lo.u32 $0, x, $2, $3; }"
+                             : "{ .reg .b32 x; cvt.rzi.s32.f32 x, $1; "
+                               "mad.lo.u32 $0, x, $2, $3; }";
       Value weights = SplatOp::create(b, loc, ints, weight);
       return ElementwiseInlineAsmOp::create(b, loc, TypeRange{ints}, code,
                                             "=r,r,r,r", true, 1,
@@ -727,6 +735,14 @@ SmallVector<Value> emitPartitionProducts(
     rw.setInsertionPointToStart(op.getBody());
     return op;
   };
+  // The biased conversion needs every partial sum in [-2^22, 2^22].
+  // A short dot can also afford unsigned low digits, saving a carry.
+  // For scaled products the unit-scale operand is a signed byte.
+  auto fitsBias = [&](int lhs, int rhs) {
+    return int64_t(k) * lhs * rhs <= (1 << 22);
+  };
+  bool biased = fitsBias(128, 128);
+  bool unsignedLow = fitsBias(255, scaled ? 128 : 255);
   auto rows = loop(dst.getShape()[0], m);
   Value row = rows.getInductionVar();
   auto products =
@@ -747,11 +763,11 @@ SmallVector<Value> emitPartitionProducts(
     Value offset = lhs ? row : zero;
     Value payload = load(lhs, offset, group, tile);
     if (!scaled || !lhs || pair)
-      return prepareDigits(rw, loc, payload, order);
+      return prepareDigits(rw, loc, payload, order, unsignedLow);
     // On one CTA there is room alongside D in TMEM. This saves scarce
     // shared storage in kernels with several prefetched stages.
     auto mem = type(32, rw.getF16Type(), true);
-    Digits result{mem, getDigits(rw, loc, payload)};
+    Digits result{mem, getDigits(rw, loc, payload, unsignedLow)};
     for (Value &digit : result.values)
       digit = ttg::ConvertLayoutOp::create(rw, loc, regs(mem), digit);
     return result;
@@ -778,8 +794,12 @@ SmallVector<Value> emitPartitionProducts(
   auto columns = loop(n / stripWidth, 1);
   Value j = columns.getInductionVar();
   auto ints = regs(strip).clone(rw.getI32Type());
-  Value seed = arith::ConstantOp::create(rw, loc, rw.getZeroAttr(ints));
-  Value sum = sliced.addTo(rw, loc, seed, j);
+  // Cancel the bias once, weighted by the sum of the place values.
+  uint32_t weights = scaled ? 257 : 257 * 257;
+  uint32_t correction = biased ? 0u - 0x4b400000u * weights : 0u;
+  Value seed = arith::ConstantOp::create(
+      rw, loc, DenseElementsAttr::get(ints, rw.getI32IntegerAttr(correction)));
+  Value sum = sliced.addTo(rw, loc, seed, j, biased);
   Value col = arith::MulIOp::create(rw, loc, j, i32(rw, loc, stripWidth));
   store(row, col, sum, mma.useAccumulator());
   // Finish reading all products before reusing their storage.
