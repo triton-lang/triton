@@ -2698,27 +2698,31 @@ def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, subview
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("block_k", [16, 32, 64])
-@pytest.mark.parametrize("steps", [0, 1, 3])
+@pytest.mark.parametrize("steps", [0, 1, 3, 19])
 def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
     _require_cuda_backend(device)
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
 
     @triton.jit
-    def kernel(A, B, C, OUT, STEPS, BK: tl.constexpr):
+    def kernel(A, B, C, OUT, STEPS, BK: tl.constexpr, LD: tl.constexpr):
         i = tl.arange(0, 128)
         j = tl.arange(0, 128)
         k = tl.arange(0, BK)
         idx = i[:, None] * 128 + j[None, :]
         acc = tl.load(C + idx)
-        for t in range(STEPS):
-            a = tl.load(A + i[:, None] * (3 * BK) + t * BK + k[None, :])
-            b = tl.load(B + j[None, :] * (3 * BK) + t * BK + k[:, None])
+        # Barrier phases follow the iteration number. Cross zero with a
+        # non-unit stride and, for BK=64, drain a partial second group.
+        for index in range(-7, -7 + 3 * STEPS, 3):
+            t = (index + 7) // 3
+            a = tl.load(A + i[:, None] * LD + t * BK + k[None, :])
+            b = tl.load(B + j[None, :] * LD + t * BK + k[:, None])
             acc = tl.dot(a, b, acc)
         tl.store(OUT + idx, acc)
 
     rs = np.random.RandomState(27)
-    a = _random_float_bits(rs, (128, 3 * block_k), "bf16")
-    b = _random_float_bits(rs, (128, 3 * block_k), "bf16")
+    ld = max(1, steps) * block_k
+    a = _random_float_bits(rs, (128, ld), "bf16")
+    b = _random_float_bits(rs, (128, ld), "bf16")
     c = _random_float_bits(rs, (128, 128), "f32")
     # Repeat the extrema of the low byte, signed high byte and their sum
     # across K. Cross every pair and exercise wraparound with a nonzero C.
@@ -2731,7 +2735,7 @@ def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
     _, bw = _as_float_bits_tensor(b, "bf16")
     _, cw = _as_float_bits_tensor(c, "f32")
     out, outw = _as_float_bits_tensor(np.empty_like(c), "f32")
-    compiled = kernel[(1, )](aw, bw, cw, outw, steps, block_k, num_warps=4, num_stages=1)
+    compiled = kernel[(1, )](aw, bw, cw, outw, steps, block_k, ld, num_warps=4, num_stages=1)
     end = steps * block_k
     expected = _mm_payload_bits(a[:, :end], b[:, :end].T, c, "bf16", "bf16", "f32")
     _assert_payload_equal(out, expected)
@@ -2739,7 +2743,11 @@ def test_tcgen05_mma_loop_payload(device, fresh_knobs, block_k, steps):
         # The dynamic loop carries its accumulator without emulated TMEM.
         assert compiled.metadata.profile_scratch_size == 0
     if is_blackwell_ultra():
-        assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in compiled.asm["ptx"]
+        # STEPS=1 specializes away the loop, leaving a single emulated dot.
+        if steps == 1:
+            assert "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32" in compiled.asm["ptx"]
+        else:
+            assert compiled.asm["ttgir"].count("ttng.tc_gen5_mma ") == 4
     elif block_k == 16:
         assert "mma.sync.aligned.m16n8k16.row.col.s32" in compiled.asm["ptx"]
 
@@ -4232,6 +4240,81 @@ def test_fpsan_pipelined_dot_payload(device, fresh_knobs, stages, bk, k, dtype):
     kernel[(1, )](x, y, out, k, bk, num_stages=stages)
     initial = np.ones((128, 128), dtype=np.float32).view(np.int32)
     _assert_payload_equal(out, _mm_payload_bits(a, b.T, initial, dtype, dtype, "f32"))
+
+
+@pytest.mark.skipif(not is_blackwell_ultra(), reason="SM103 exact FP8 accumulation")
+@pytest.mark.parametrize("k,load_init,stages,native", [
+    (1024, False, None, True),
+    (991, False, None, True),
+    (1152, False, None, True),
+    (1024, True, None, True),
+    (1024, False, 3, False),
+])
+def test_fpsan_fp8_accumulation_bound(device, fresh_knobs, k, load_init, stages, native):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(A, B, Out, K: tl.constexpr, LOAD_INIT: tl.constexpr, STAGES: tl.constexpr):
+        row = tl.arange(0, 128)
+        offsets = row[:, None] * 128 + row[None, :]
+        acc = tl.load(Out + offsets) if LOAD_INIT else tl.full((128, 128), 0., tl.float32)
+        for i in tl.range(0, K, 128, num_stages=STAGES):
+            r = i + tl.arange(0, 128)
+            a = tl.load(A + row[:, None] * K + r[None, :], r[None, :] < K, 0.)
+            b = tl.load(B + row[None, :] * K + r[:, None], r[:, None] < K, 0.)
+            acc = tl.dot(a, b, acc)
+        tl.store(Out + offsets, acc)
+
+    rng = np.random.RandomState(90)
+    a = _random_float_bits(rng, (128, k), "e4m3")
+    b = _random_float_bits(rng, (128, k), "e5m2")
+    # The first output accumulates (-128) * (-128) at every step.
+    for bits, dtype in [(a, "e4m3"), (b, "e5m2")]:
+        bits[0, :] = _unmix_payload_to_float_bits(np.array([128], dtype=np.uint64), dtype)[0]
+    _, x = _as_float_bits_tensor(a, "e4m3")
+    _, y = _as_float_bits_tensor(b, "e5m2")
+    # Load -0 from memory so accumulator initialization cannot fold it to +0.
+    initial = -0. if load_init else 0.
+    out = torch.full((128, 128), initial, dtype=torch.float32, device=device)
+    compiled = kernel[(1, )](x, y, out, k, load_init, stages, num_stages=3)
+    assert ("ttng.tc_gen5_mma " in compiled.asm["ttgir"]) == native
+    c = np.full((128, 128), initial, dtype=np.float32).view(np.int32)
+    _assert_payload_equal(out, _mm_payload_bits(a, b.T, c, "e4m3", "e5m2", "f32"))
+
+
+@pytest.mark.skipif(not is_blackwell_ultra(), reason="SM103 exact payload products")
+@pytest.mark.parametrize("dtype,load_init,stages", [("f16", True, 1), ("bf16", False, 3)])
+def test_fpsan_grouped_dot(device, fresh_knobs, dtype, load_init, stages):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit(do_not_specialize=["K"])
+    def kernel(A, B, Out, K, STRIDE: tl.constexpr, LOAD_INIT: tl.constexpr):
+        row = tl.arange(0, 128)
+        offsets = row[:, None] * 128 + row[None, :]
+        acc = tl.load(Out + offsets) if LOAD_INIT else tl.full((128, 128), 0., tl.float32)
+        for i in range(0, K, 64):
+            r = i + tl.arange(0, 64)
+            a = tl.load(A + row[:, None] * STRIDE + r[None, :], r[None, :] < K, 0.)
+            b = tl.load(B + row[None, :] * STRIDE + r[:, None], r[:, None] < K, 0.)
+            acc = tl.dot(a, b, acc)
+        tl.store(Out + offsets, acc)
+
+    rng = np.random.RandomState(732)
+    stride = 2112
+    a, b = [_random_float_bits(rng, (128, stride), dtype) for _ in range(2)]
+    # Repeated extremal digits reach both signs of the exact f32 bound.
+    edges = np.array([0x7f80, 0x8000, 0x8080, 0x7fff, 0xff80, 0xffff], dtype=np.uint64)
+    for matrix in (a, b):
+        matrix[:len(edges)] = _unmix_payload_to_float_bits(edges, dtype)[:, None]
+    _, x = _as_float_bits_tensor(a, dtype)
+    _, y = _as_float_bits_tensor(b, dtype)
+    initial = _random_float_bits(rng, (128, 128), "f32")
+    for k in (0, 1024, 1025, 2097):
+        raw, out = _as_float_bits_tensor(initial, "f32")
+        compiled = kernel[(1, )](x, y, out, k, stride, load_init, num_stages=stages)
+        assert compiled.asm["ttgir"].count("ttng.tc_gen5_mma ") == 4
+        expected = _mm_payload_bits(a[:, :k], b[:, :k].T, initial if load_init else None, dtype, dtype, "f32")
+        _assert_payload_equal(raw.view(torch.float32), expected)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="TCGen5 accumulator promotion")

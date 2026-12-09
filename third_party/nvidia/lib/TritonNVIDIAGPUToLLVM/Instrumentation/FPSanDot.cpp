@@ -4,6 +4,7 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/FpSan.h"
+#include "triton/Dialect/TritonInstrument/Transforms/FpSanNvidia.h"
 
 namespace mlir::triton::NVIDIA {
 namespace {
@@ -28,33 +29,6 @@ LogicalResult convertMMA(instrument::DotI8Op op,
 // independent of the floating-point bit pattern that FPSan encoded.
 using HalfPlanes = std::array<ValueTableV2, 3>;
 
-// Convert one word of signed bytes to two pairs of f16 values. Flip each
-// sign bit to bias by 128. The f16 spacing at 1024 is one, so insert the
-// biased bytes into the mantissa of 1024 and subtract 1152.
-static constexpr char expandSignedBytesPTX[] =
-    "{ "
-    ".reg .b32 x, l, h, bias; "
-    "xor.b32 x, $2, 0x80808080; "
-    "prmt.b32 l, x, 0x64646464, 0x4140; "
-    "prmt.b32 h, x, 0x64646464, 0x4342; "
-    "mov.b32 bias, 0x64806480; "
-    "sub.f16x2 $0, l, bias; "
-    "sub.f16x2 $1, h, bias; "
-    "}";
-
-// Split two signed words into f16 low and high bytes. Only the high
-// byte is signed, so only it needs the sign flip and extra bias.
-static constexpr char splitI16PTX[] = "{ "
-                                      ".reg .b32 l, h, bias, signedBias; "
-                                      "mov.b32 bias, 0x64006400; "
-                                      "mov.b32 signedBias, 0x64806480; "
-                                      "prmt.b32 l, $2, 0x64646464, 0x4240; "
-                                      "prmt.b32 h, $2, 0x64646464, 0x4341; "
-                                      "xor.b32 h, h, 0x00800080; "
-                                      "sub.f16x2 $0, l, bias; "
-                                      "sub.f16x2 $1, h, signedBias; "
-                                      "}";
-
 // Expand four adjacent bytes before the MMA fragment permutation so they
 // share the XOR and neither pair needs zero-extension and repacking.
 static void expandSignedBytes(Location loc, ConversionPatternRewriter &rw,
@@ -71,8 +45,9 @@ static void expandSignedBytes(Location loc, ConversionPatternRewriter &rw,
     Value word = b.bitcast(
         packLLVector(loc, ArrayRef<Value>(elems).slice(i, 4), rw), i32);
     auto parts = LLVM::InlineAsmOp::create(
-        rw, loc, both, ValueRange{word}, expandSignedBytesPTX, "=r,=r,r", false,
-        false, LLVM::TailCallKind::None, false,
+        rw, loc, both, ValueRange{word},
+        triton::instrument::expandSignedBytesPTX, "=r,=r,r", false, false,
+        LLVM::TailCallKind::None, false,
         LLVM::AsmDialectAttr::get(rw.getContext(), LLVM::AsmDialect::AD_ATT),
         ArrayAttr());
     for (unsigned j = 0; j < 2; ++j) {
@@ -111,8 +86,8 @@ static HalfPlanes getHalfPlanes(Location loc, ConversionPatternRewriter &rw,
     }
     // The low byte is unsigned. Only the high byte needs the sign flip.
     auto parts = LLVM::InlineAsmOp::create(
-        rw, loc, halves, ValueRange{pair}, splitI16PTX, "=r,=r,r", false, false,
-        LLVM::TailCallKind::None, false,
+        rw, loc, halves, ValueRange{pair}, triton::instrument::splitI16PTX,
+        "=r,=r,r", false, false, LLVM::TailCallKind::None, false,
         LLVM::AsmDialectAttr::get(rw.getContext(), LLVM::AsmDialect::AD_ATT),
         ArrayAttr());
     Value lo = b.extract_val(i32, parts.getResult(0), 0);
