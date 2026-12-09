@@ -449,6 +449,20 @@ void initializeAllocation(ImplicitLocOpBuilder &b, Value alloc,
   ttg::BarrierOp::create(b, b.getLoc(), barrierSpace);
   for (Value leaf : leaves) {
     auto leafType = cast<ttg::MemDescType>(leaf.getType());
+    if (isa<ttg::SharedLinearEncodingAttr>(leafType.getEncoding())) {
+      // CTA and offset bits can mix in a linear layout. Poison each CTA's
+      // physical storage locally, including any replicated elements.
+      auto *ctx = b.getContext();
+      int numCTAs = ttg::lookupNumCTAs(b);
+      int64_t size =
+          ttg::getAllocationElems(leafType.getEncoding(), leafType.getShape());
+      auto layout = ttg::SwizzledSharedEncodingAttr::get(
+          ctx, 1, 1, 1, {0}, ttg::CGAEncodingAttr::get1DLayout(ctx, numCTAs));
+      leafType = ttg::MemDescType::get(
+          {size * numCTAs}, leafType.getElementType(), layout,
+          leafType.getMemorySpace(), leafType.getMutableMemory());
+      leaf = ttg::MemDescReinterpretOp::create(b, leafType, leaf);
+    }
     Value poison = createPoisonTensor(b, leafType);
     if (isTensorMemory) {
       Value pred = arith::ConstantIntOp::create(b, 1, 1);
