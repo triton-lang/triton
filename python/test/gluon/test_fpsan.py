@@ -2883,11 +2883,12 @@ def test_tcgen05_partition_tma_reuse(device, fresh_knobs):
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("separate_last", [False, True])
-def test_tcgen05_unrolled_partition(device, fresh_knobs, separate_last):
+@pytest.mark.parametrize("m, separate_last, stages", [(64, False, 4), (64, True, 4), (128, False, 4), (128, False, 26)])
+def test_tcgen05_unrolled_partition(device, fresh_knobs, m, separate_last, stages):
     _require_cuda_backend(device)
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
-    M = gl.constexpr(64)
+    M = gl.constexpr(m)
+    STAGES = gl.constexpr(stages)
     K = gl.constexpr(32)
     STEPS = gl.constexpr(4)
     SEPARATE_LAST = gl.constexpr(separate_last)
@@ -2897,11 +2898,11 @@ def test_tcgen05_unrolled_partition(device, fresh_knobs, separate_last):
         pass
 
     @gluon.jit
-    def multiply(a, tail, b, acc, ready, step, done):
+    def multiply(a, tail, b, acc, ready, step, done, last):
         for i in gl.static_range(STEPS):
             mbarrier.wait(ready, phase=0)
             lhs = tail.index(0) if SEPARATE_LAST and i == STEPS - 1 else a.index(i)
-            tcgen05_mma(lhs, b, acc, use_acc=i != 0)
+            tcgen05_mma(lhs, b, acc, use_acc=i != 0, pred=last if i == STEPS - 1 else True)
             if i + 1 < STEPS:
                 tcgen05_commit(step)
                 mbarrier.wait(step, phase=i % 2)
@@ -2915,7 +2916,7 @@ def test_tcgen05_unrolled_partition(device, fresh_knobs, separate_last):
         cols = gl.arange(0, K, layout=gl.SliceLayout(0, layout))[None, :]
         offsets = rows * K + cols
         shared: gl.constexpr = gl.NVMMASharedLayout.get_default_for([M, K], gl.float16)
-        a = gl.allocate_shared_memory(gl.float16, [STEPS, M, K], shared)
+        a = gl.allocate_shared_memory(gl.float16, [STAGES, M, K], shared)
         for i in gl.static_range(STEPS):
             a.index(i).store(gl.load(a_ptr + i * M * K + offsets))
         tail = gl.allocate_shared_memory(gl.float16, [1, M, K], shared)
@@ -2929,25 +2930,45 @@ def test_tcgen05_unrolled_partition(device, fresh_knobs, separate_last):
         mbarrier.init(step, count=1)
         mbarrier.init(done, count=1)
         mbarrier.arrive(ready, count=1)
-        gl.warp_specialize([(idle, ()), (multiply, (a, tail, b.permute((1, 0)), acc, ready, step, done))], [1])
+        # Program 1 skips only the last MMA. Both programs commit and
+        # must observe all earlier writes, including after rerolling.
+        args = (a, tail, b.permute((1, 0)), acc, ready, step, done, gl.program_id(0) == 0)
+        gl.warp_specialize([(idle, ()), (multiply, args)], [1])
         mbarrier.wait(done, phase=0, deps=[a, tail, b])
         mbarrier.invalidate(ready)
         mbarrier.invalidate(step)
         mbarrier.invalidate(done)
+        # Exercise both paths through a predicated write to a column slice.
+        # The partition, slices and whole-buffer load must agree on storage.
+        left = acc.slice(0, M // 2)
+        right = acc.slice(M // 2, M // 2)
+        right.store(left.load(), pred=gl.program_id(0) == 1)
         out_cols = gl.arange(0, M, layout=gl.SliceLayout(0, layout))[None, :]
-        gl.store(out_ptr + rows * M + out_cols, gl.convert_layout(acc.load(), layout))
+        gl.store(out_ptr + gl.program_id(0) * M * M + rows * M + out_cols, gl.convert_layout(acc.load(), layout))
 
     rs = np.random.RandomState(0)
     a = rs.randint(-32768, 32768, size=(STEPS.value, M.value, K.value), dtype=np.int16)
     b = rs.randint(-32768, 32768, size=(M.value, K.value), dtype=np.int16)
     expected = None
-    for tile in [*a[:-1], a[0] if separate_last else a[-1]]:
+    for tile in a[:-1]:
         expected = _mm_payload_bits(tile, b.T, expected, "f16", "f16", "f32")
-    out = torch.empty((M.value, M.value), device=device, dtype=torch.int32)
-    compiled = kernel[(1, )](torch.tensor(a, device=device).view(torch.float16),
+    before_last = expected
+    expected = _mm_payload_bits(a[0] if separate_last else a[-1], b.T, before_last, "f16", "f16", "f32")
+    out = torch.empty((2, M.value, M.value), device=device, dtype=torch.int32)
+    compiled = kernel[(2, )](torch.tensor(a, device=device).view(torch.float16),
                              torch.tensor(b, device=device).view(torch.float16), out.view(torch.float32))
-    _assert_payload_equal(out, expected)
-    assert compiled.asm["ttgir"].count("tti.dot_i16") == (STEPS.value if separate_last else 1)
+    _assert_payload_equal(out[0], expected)
+    _assert_payload_equal(out[1], np.tile(before_last[:, :m // 2], (1, 2)))
+    # Reserving 26 input stages leaves room for emulation, but adding
+    # native digit planes would exceed the SM103 shared memory limit.
+    ir = compiled.asm["ttgir"]
+    copies = STEPS.value if separate_last else 1
+    if is_blackwell_ultra() and stages == 4:
+        # One product for each pair of low and high digits.
+        assert ir.count("ttng.tc_gen5_mma ") == 4 * copies
+        assert "tti.dot_i16" not in ir
+    else:
+        assert ir.count("tti.dot_i16") == copies
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
@@ -3407,7 +3428,7 @@ def test_tcgen05_mma_scaled_copy(device, fresh_knobs, num_ctas, partition, copy_
     c = torch.tensor(c_bits, device="cuda", dtype=torch.int32)
     out = torch.empty((M, N), device="cuda", dtype=torch.int32)
 
-    kernel[(1, )](
+    compiled = kernel[(1, )](
         a,
         b,
         a_scale,
@@ -3420,6 +3441,8 @@ def test_tcgen05_mma_scaled_copy(device, fresh_knobs, num_ctas, partition, copy_
     )
 
     _assert_payload_equal(out, exp_bits)
+    if is_blackwell_ultra() and partition:
+        assert ("ttng.tc_gen5_mma " in compiled.asm["ttgir"]) == (copy_enabled is None)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
