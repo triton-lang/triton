@@ -132,6 +132,18 @@ Operation *createGlobalScratchBarrier(PatternRewriter &rewriter, Location loc,
   return barrier;
 }
 
+void fenceEmulatedSharedReads(PatternRewriter &rewriter, Operation *op) {
+  // The proxy fence pass cannot follow a handoff between partitions. A
+  // producer may refill the buffer through the async proxy as soon as
+  // completion is signaled. Fence the generic loads before that handoff,
+  // including in private helpers called from a partition.
+  if (!op->getParentOfType<ttg::WarpSpecializeOp>() &&
+      op->getParentOfType<tt::FuncOp>().isPublic())
+    return;
+  ttng::FenceAsyncSharedOp::create(rewriter, op->getLoc(),
+                                   /*bCluster=*/ttg::lookupNumCTAs(op) > 1);
+}
+
 void createSynchronousCompletionArrive(PatternRewriter &rewriter, Location loc,
                                        Value barrier, Value pred) {
   // Hardware two-CTA tcgen05 completion is issued by the lead CTA and
@@ -3170,6 +3182,7 @@ struct TMEMCopyPattern : public OpRewritePattern<ttng::TMEMCopyOp> {
         return emitFpSanCodegenError(op.getOperation());
     }
 
+    fenceEmulatedSharedReads(rewriter, op);
     createGlobalScratchBarrier(rewriter, loc,
                                scratch->usesSharedClusterState());
 
@@ -3276,6 +3289,7 @@ struct WarpGroupDotPattern : public OpRewritePattern<ttng::WarpGroupDotOp> {
     auto bTileTy =
         RankedTensorType::get({k, tileN}, bMemTy.getElementType(), bTileLayout);
 
+    fenceEmulatedSharedReads(rewriter, op);
     createGlobalScratchBarrier(rewriter, loc);
 
     auto mLoop = emitMmaEmulationLoops(
@@ -3735,6 +3749,7 @@ struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
       return emitFpSanUnsupported(op.getOperation());
     rewriter.setInsertionPointAfter(*mLoop);
 
+    fenceEmulatedSharedReads(rewriter, op);
     // The emulation loop also writes D through scratch memory from multiple
     // warps, so make those stores visible before signaling completion.
     auto postLoopBarrier = createGlobalScratchBarrier(
@@ -3923,6 +3938,7 @@ struct TCGen5MMAScaledPattern
       return emitFpSanUnsupported(op.getOperation());
     rewriter.setInsertionPointAfter(*mLoop);
 
+    fenceEmulatedSharedReads(rewriter, op);
     // The emulated MMA updates the accumulator scratch cooperatively as well.
     // Flush those stores before completion barriers or later TMEM loads.
     auto postLoopBarrier = createGlobalScratchBarrier(
