@@ -3618,6 +3618,7 @@ static void promoteMmaAccumulator(PatternRewriter &rw, ttng::TCGen5MMAOp op,
     Value zero = arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(0));
     Value result = emitByteLoop(rw, loc, a, b, {}, zero, zero, k, layout,
                                 rw.getI32Type(), acc, /*reuseB=*/false);
+    fenceEmulatedSharedReads(rw, op);
     createGlobalScratchBarrier(rw, loc);
     for (auto [barrier, pred] :
          llvm::zip(op.getBarriers(), op.getBarrierPreds()))
