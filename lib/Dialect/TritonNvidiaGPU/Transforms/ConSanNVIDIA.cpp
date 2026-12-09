@@ -45,14 +45,9 @@ int getAsyncStoreBytesPerBarrier(AsyncSharedStoreOp store) {
   auto writes = ttg::getLayoutWithinBlock(access->conversion);
   auto targets =
       writes.sublayout(llvm::to_vector(writes.getInDimNames()), {block});
-  auto barrier =
-      ttg::toLinearLayoutIgnoringPadding(store.getMbarrier().getType());
-  auto counters = targets.compose(
-      barrier.sublayout({block}, llvm::to_vector(barrier.getOutDimNames())));
-
-  // For one issuing CTA, each target counter receives the same number of
-  // distinct writes. Several target CTAs can share a counter.
-  int elems = 1 << (writes.getImageSizeLog2() - counters.getImageSizeLog2());
+  // st.async requires the destination and its mbarrier to be in the same
+  // CTA. Each target CTA receives the same number of distinct writes.
+  int elems = 1 << (writes.getImageSizeLog2() - targets.getImageSizeLog2());
   return elems * store.getDst().getType().getElementTypeBitWidth() / 8;
 }
 
