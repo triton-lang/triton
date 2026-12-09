@@ -102,6 +102,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.tmem_store %cvt, %arg0, %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
     tt.return
   }
+
+  // CHECK-LABEL: @subtile_tmem_store_pred
+  tt.func public @subtile_tmem_store_pred(
+    %arg0: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+    %arg1: tensor<128x64xf32, #blocked5>,
+    %arg2: tensor<128x64xf32, #blocked5>,
+    %arg3: i1
+  ) {
+    // CHECK: [[S0:%.+]] = ttng.tmem_subslice %arg0 {offset = 0 : i32}
+    // CHECK: [[V0:%.+]] = ttg.convert_layout %arg1
+    // CHECK: ttng.tmem_store [[V0]], [[S0]], %arg3
+    // CHECK: [[S1:%.+]] = ttng.tmem_subslice %arg0 {offset = 64 : i32}
+    // CHECK: [[V1:%.+]] = ttg.convert_layout %arg2
+    // CHECK: ttng.tmem_store [[V1]], [[S1]], %arg3
+    %joined = tt.join %arg1, %arg2 : tensor<128x64xf32, #blocked5> -> tensor<128x64x2xf32, #blocked6>
+    %trans = tt.trans %joined {order = array<i32: 0, 2, 1>} : tensor<128x64x2xf32, #blocked6> -> tensor<128x2x64xf32, #blocked7>
+    %reshaped = tt.reshape %trans : tensor<128x2x64xf32, #blocked7> -> tensor<128x128xf32, #linear>
+    %cvt = ttg.convert_layout %reshaped : tensor<128x128xf32, #linear> -> tensor<128x128xf32, #blocked>
+    ttng.tmem_store %cvt, %arg0, %arg3 : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
 }
 
 // -----

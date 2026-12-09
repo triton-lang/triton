@@ -182,7 +182,7 @@ public:
     Location loc = storeOp.getLoc();
     Value tmem = storeOp.getDst();
     int numWarps = ttg::lookupNumWarps(storeOp);
-    Value truePred = arith::ConstantOp::create(b, loc, b.getBoolAttr(true));
+    Value pred = storeOp.getPred();
 
     auto createSlice = [&](TypedValue<RankedTensorType> input, int offset) {
       auto subSlice =
@@ -191,7 +191,7 @@ public:
           nvidia_gpu::getDefaultLayoutForTmemLdSt(subSlice.getType(), numWarps);
       auto newType = input.getType().cloneWithEncoding(distLayout);
       auto cvt = ttg::ConvertLayoutOp::create(b, loc, newType, input);
-      TMEMStoreOp::create(b, loc, subSlice, cvt.getResult(), truePred);
+      TMEMStoreOp::create(b, loc, subSlice, cvt.getResult(), pred);
     };
 
     createSlice(joinOp.getLhs(), 0);
