@@ -1,4 +1,5 @@
 #include "triton/Analysis/Allocation.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/Transforms/ConSanTargetHooks.h"
@@ -240,7 +241,10 @@ public:
     if (auto loadOp = dyn_cast<ttng::TMALoadLikeOpInterface>(op)) {
       info->pred = loadOp.getPred();
       auto resultTy = cast<ttg::MemDescType>(loadOp.getResult().getType());
-      int txCount = tti::getSharedBytesPerCTA(loadOp.getResult());
+      // TMA splits the logical tile across issuers even when the entire
+      // destination slice resides in one CTA's allocation.
+      int txCount = product(ttg::getShapePerCTA(resultTy)) *
+                    resultTy.getElementTypeBitWidth() / 8;
       // Packed FP6 completes 12 payload bytes per 16-byte shared memory group.
       if (ttg::NVMMASharedEncodingAttr::isPackedFp6(resultTy.getEncoding()))
         txCount = txCount * 3 / 4;
