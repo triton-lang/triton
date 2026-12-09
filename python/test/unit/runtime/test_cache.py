@@ -1557,7 +1557,6 @@ def test_async_compile_exit_drains_all_futures_ignore_errors():
     assert cleaned == ["k"]
 
 
-
 def test_async_compile_exit_body_error_wins_over_drain_error():
         # Regression test for #12996: when the with body raises and a drain
         # also fails, the body's exception propagates and every future is
