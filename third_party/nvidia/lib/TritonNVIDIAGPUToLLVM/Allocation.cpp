@@ -3,6 +3,7 @@
 #include "Allocation.h"
 #include "TargetInfo.h"
 #include "TritonNVIDIAGPUToLLVM/Passes.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Conversion/TritonGPUToLLVM/AllocateSharedMemoryUtility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -22,6 +23,36 @@ namespace triton {
 } // namespace mlir
 
 namespace {
+// SM80 has 164 KiB of shared memory per SM, with 1 KiB reserved per CTA.
+constexpr size_t sm80MaxSharedPerCTA = 163 * 1024;
+
+bool sinkOverflowingLocalAllocs(ModuleOp mod, ModuleAllocation &allocation) {
+  bool changed = false;
+  mod.walk([&](FunctionOpInterface func) {
+    auto *info = allocation.getFuncData(func);
+    if (info->getSharedMemorySize() <= sm80MaxSharedPerCTA)
+      return;
+    func.walk([&](gpu::LocalLoadOp load) {
+      auto alloc = load.getSrc().getDefiningOp<gpu::LocalAllocOp>();
+      // Before assigning offsets, an immutable local_alloc merely stages its
+      // SSA input. Leave the producer, including any global load, in place.
+      if (!alloc || !isMemoryEffectFree(alloc) || !alloc->hasOneUse() ||
+          alloc->getBlock() != load->getBlock() ||
+          alloc->getNextNode() == load.getOperation())
+        return;
+      if (llvm::none_of(info->getBufferIds(alloc.getResult()),
+                        [&](Allocation::BufferId id) {
+                          return info->getAllocatedInterval(id).end() >
+                                 sm80MaxSharedPerCTA;
+                        }))
+        return;
+      alloc->moveBefore(load);
+      changed = true;
+    });
+  });
+  return changed;
+}
+
 struct AllocateSharedMemoryNv
     : public mlir::triton::impl::AllocateSharedMemoryNvBase<
           AllocateSharedMemoryNv> {
@@ -33,9 +64,13 @@ struct AllocateSharedMemoryNv
   void runOnOperation() override {
     ModuleOp mod = getOperation();
     mlir::triton::NVIDIA::TargetInfo targetInfo(computeCapability, ptxVersion);
-    ModuleAllocation allocation(
-        mod, mlir::triton::nvidia_gpu::getNvidiaAllocationAnalysisScratchSizeFn(
-                 targetInfo));
+    auto scratch =
+        nvidia_gpu::getNvidiaAllocationAnalysisScratchSizeFn(targetInfo);
+    ModuleAllocation allocation(mod, scratch);
+    if (computeCapability == 80 &&
+        allocation.getSharedMemorySize() > sm80MaxSharedPerCTA &&
+        sinkOverflowingLocalAllocs(mod, allocation))
+      allocation = ModuleAllocation(mod, scratch);
     mlir::triton::gpu::attachAllocationSizeAndOffsetAttr(mod, allocation);
   }
 };
