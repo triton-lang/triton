@@ -10,7 +10,7 @@ from triton.experimental.gluon import language as gl
 from triton import language as tl
 from triton._internal_testing import is_blackwell, is_cuda, is_hip, is_hip_cdna3, is_hip_cdna4, is_hip_cdna5, is_hopper, is_interpreter
 from triton._internal_testing import is_blackwell_ultra
-from triton.experimental.gluon.language.nvidia.ampere import mma_v2
+from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
 from triton.experimental.gluon.language.nvidia import hopper
 from triton.experimental.gluon.language.nvidia.blackwell import (
     TensorMemoryLayout,
@@ -2725,8 +2725,8 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("num_ctas", [1, 2, 4])
-def test_tcgen05_mma_independent_ctas(device, num_ctas, fresh_knobs):
+@pytest.mark.parametrize("num_ctas,async_uses", [(1, 0), (2, 0), (4, 0), (1, 1), (1, 2), (2, 2)])
+def test_tcgen05_mma_independent_ctas(device, num_ctas, async_uses, fresh_knobs):
     _require_cuda_backend(device)
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
     m, n, k = 64, 64 * num_ctas, 32
@@ -2735,18 +2735,26 @@ def test_tcgen05_mma_independent_ctas(device, num_ctas, fresh_knobs):
     b_rows = tuple((1 << i, 0) for i in range(num_ctas.bit_length() - 1))
 
     @gluon.jit
-    def kernel(a_ptr, b_ptr, out_ptr, N: gl.constexpr, ACGA: gl.constexpr, BCGA: gl.constexpr, DCGA: gl.constexpr):
+    def kernel(a_ptr, b_ptr, out_ptr, N: gl.constexpr, ACGA: gl.constexpr, BCGA: gl.constexpr, DCGA: gl.constexpr,
+               ASYNC_USES: gl.constexpr):
         al: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=ACGA)
         bl: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=BCGA)
         am = gl.arange(0, 64, gl.SliceLayout(1, al))
         ak = gl.arange(0, 32, gl.SliceLayout(0, al))
         bn = gl.arange(0, N, gl.SliceLayout(1, bl))
         bk = gl.arange(0, 32, gl.SliceLayout(0, bl))
-        a = gl.load(a_ptr + am[:, None] * 32 + ak[None, :])
+        a_ptrs = a_ptr + am[:, None] * 32 + ak[None, :]
         b = gl.load(b_ptr + bn[:, None] * 32 + bk[None, :])
         ash: gl.constexpr = gl.NVMMASharedLayout.get_default_for((64, 32), gl.bfloat16, cga_layout=ACGA)
         bsh: gl.constexpr = gl.NVMMASharedLayout.get_default_for((N, 32), gl.bfloat16, cga_layout=BCGA)
-        smem_a = gl.allocate_shared_memory(gl.bfloat16, (64, 32), ash, a)
+        if ASYNC_USES:
+            stages = gl.allocate_shared_memory(gl.bfloat16, (2, 64, 32), ash)
+            smem_a = stages.index(0)
+            async_copy.async_load(smem_a, a_ptrs)
+            async_copy.commit_group()
+            async_copy.wait_group(0)
+        else:
+            smem_a = gl.allocate_shared_memory(gl.bfloat16, (64, 32), ash, gl.load(a_ptrs))
         smem_b = gl.allocate_shared_memory(gl.bfloat16, (N, 32), bsh, b)
         tmem_layout: gl.constexpr = TensorMemoryLayout((64, 64), col_stride=1, cga_layout=DCGA)
         acc = allocate_tensor_memory(gl.float32, (64, N), tmem_layout)
@@ -2757,19 +2765,25 @@ def test_tcgen05_mma_independent_ctas(device, num_ctas, fresh_knobs):
         bar = mbarrier.allocate_mbarrier()
         mbarrier.init(bar, count=1)
         # Independent MMAs own columns; FPSan may compute using a row partition.
-        tcgen05_mma(smem_a, smem_b.permute((1, 0)), acc, use_acc=False, multicast=False, mbarriers=[bar])
-        mbarrier.wait(bar, phase=0, deps=[smem_a, smem_b])
+        for i in gl.static_range(ASYNC_USES if ASYNC_USES else 1):
+            tcgen05_mma(smem_a, smem_b.permute((1, 0)), acc, use_acc=i != 0, multicast=False, mbarriers=[bar])
+            mbarrier.wait(bar, phase=i % 2, deps=[smem_a, smem_b])
         mbarrier.invalidate(bar)
         gl.store(out_ptr + offsets, acc.load())
 
     rs = np.random.RandomState(0)
     a_bits = _random_float_bits(rs, (m, k), "bf16")
     b_bits = _random_float_bits(rs, (n, k), "bf16")
-    expected = _mm_payload_bits(a_bits, b_bits.T, None, "bf16", "bf16", "f32")
+    expected = None
+    for _ in range(async_uses or 1):
+        expected = _mm_payload_bits(a_bits, b_bits.T, expected, "bf16", "bf16", "f32")
     _, a = _as_float_bits_tensor(a_bits, "bf16")
     _, b = _as_float_bits_tensor(b_bits, "bf16")
     out, output = _as_float_bits_tensor(np.empty((m, n), dtype=np.int32), "f32")
-    kernel[(1, )](a, b, output, n, replicated, b_rows, columns, num_warps=4, num_ctas=num_ctas)
+    compiled = kernel[(1, )](a, b, output, n, replicated, b_rows, columns, async_uses, num_warps=4, num_ctas=num_ctas)
+    if async_uses:
+        # Only a reused single-CTA stage should give up cp.async.
+        assert ("ttg.async_copy_global_to_local" in compiled.asm["ttgir"]) == (async_uses == 1 or num_ctas > 1)
     _assert_payload_equal(out, expected)
 
 
@@ -3881,6 +3895,35 @@ def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector):
     expected = _mix_float_bits(bits, dtype).astype(unsigned).view(storage)
     np.testing.assert_array_equal(encoded.cpu().numpy(), expected)
     np.testing.assert_array_equal(decoded.cpu().numpy(), _unmix_payload_to_float_bits(bits.astype(np.uint64), dtype))
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="TCGen5")
+@pytest.mark.parametrize("stages,bk,k", [(1, 16, 48), (1, 64, 192), (3, 64, 128), (3, 64, 288)])
+@pytest.mark.parametrize("dtype", ["bf16", "e4m3"])
+def test_fpsan_pipelined_dot_payload(device, fresh_knobs, stages, bk, k, dtype):
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+    if dtype == "e4m3" and bk < 32:
+        pytest.skip("FP8 TCGen5 uses a K multiple of 32")
+
+    @triton.jit
+    def kernel(A, B, Out, K: tl.constexpr, BK: tl.constexpr):
+        row = tl.arange(0, 128)
+        acc = tl.full((128, 128), 1, tl.float32)
+        for i in range(tl.cdiv(K, BK)):
+            r = i * BK + tl.arange(0, BK)
+            a = tl.load(A + row[:, None] * K + r[None, :], mask=r[None, :] < K, other=0.0)
+            b = tl.load(B + row[:, None] * K + r[None, :], mask=r[None, :] < K, other=0.0)
+            acc = tl.dot(a, tl.trans(b), acc)
+        tl.store(Out + row[:, None] * 128 + row[None, :], acc)
+
+    rng = np.random.RandomState(711)
+    a, b = [_random_float_bits(rng, (128, k), dtype) for _ in range(2)]
+    _, x = _as_float_bits_tensor(a, dtype)
+    _, y = _as_float_bits_tensor(b, dtype)
+    out = torch.empty((128, 128), dtype=torch.float32, device=device)
+    kernel[(1, )](x, y, out, k, bk, num_stages=stages)
+    initial = np.ones((128, 128), dtype=np.float32).view(np.int32)
+    _assert_payload_equal(out, _mm_payload_bits(a, b.T, initial, dtype, dtype, "f32"))
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="TCGen5 descriptor loads")
