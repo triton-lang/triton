@@ -105,8 +105,6 @@ class GluonCallerContext:
 class GluonSemantic(TritonSemantic[TensorTy]):
     tensor = ttgl.tensor
     lang = ttgl
-    # FP6 operands are only accepted by AMD's cdna4.mfma_scaled.
-    dot_scaled_formats = TritonSemantic.dot_scaled_formats | {"e2m3", "e3m2"}
 
     builder: GluonOpBuilder
 

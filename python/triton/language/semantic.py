@@ -28,7 +28,6 @@ class IncompatibleTypeErrorImpl(Exception):
 class TritonSemantic(Generic[TensorTy]):
     tensor: Type[TensorTy] = tl.tensor
     lang = tl
-    dot_scaled_formats = frozenset({"e2m1", "e4m3", "e5m2", "bf16", "fp16"})
 
     builder: ir.builder
 
@@ -1680,9 +1679,6 @@ class TritonSemantic(Generic[TensorTy]):
         triton_ty = {"e5m2": tl.float8e5, "e4m3": tl.float8e4nv, "bf16": tl.bfloat16, "fp16":
                      tl.float16}.get(float_format)
         if triton_ty is None:
-            if float_format in ("e2m3", "e3m2"):
-                assert val.dtype == tl.uint8, f"{float_format} format must be packed as uint8. Got {val.dtype}"
-                return val
             assert float_format == "e2m1", f"Internal Error: Unexpected float format: {float_format}"
             assert val.dtype in (tl.uint8, tl.float4e2m1x2), f"e2m1 format must be packed as uint8. Got {val.dtype}"
             return val
@@ -1726,8 +1722,9 @@ class TritonSemantic(Generic[TensorTy]):
         assert lhs_rank == rhs_rank == 2 or lhs_rank == rhs_rank == 3, f"Both inputs must be either 2D or 3D; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
         lhs_format_enum = self._str_to_fp_type(lhs_format)
         rhs_format_enum = self._str_to_fp_type(rhs_format)
-        assert lhs_format in self.dot_scaled_formats, f"NYI: lhs_format {lhs_format}"
-        assert rhs_format in self.dot_scaled_formats, f"NYI: rhs_format {rhs_format}"
+        allowed_formats = {"e2m1", "e4m3", "e5m2", "bf16", "fp16"}
+        assert lhs_format in allowed_formats, f"NYI: lhs_format {lhs_format}"
+        assert rhs_format in allowed_formats, f"NYI: rhs_format {rhs_format}"
         rhs_scale_is_none = rhs_scale is None or (isinstance(rhs_scale, tl.constexpr) and rhs_scale.value is None)
         lhs_scale_is_none = lhs_scale is None or (isinstance(lhs_scale, tl.constexpr) and lhs_scale.value is None)
         lhs = self._bitcast_to_fp_type(lhs, lhs_format)

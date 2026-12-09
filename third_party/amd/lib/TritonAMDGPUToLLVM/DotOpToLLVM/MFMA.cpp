@@ -641,24 +641,6 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
     return rewriter.create(loweredOp)->getResult(0);
   }
 
-  // A lane's FP6 operand is 32 bytes (kWidth = 32): 32 codes packed in dwords
-  // 0-5 followed by 8 padding bytes. The instruction takes the six dwords.
-  Value dropFp6Padding(Value bytes) const {
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
-    auto vecTy = vec_ty(i32_ty, 6);
-    Value result = b.undef(vecTy);
-    for (int i = 0; i < 6; ++i)
-      result = b.insert_element(vecTy, result,
-                                b.extract_element(i32_ty, bytes, b.i32_val(i)),
-                                b.i32_val(i));
-    return result;
-  }
-
-  void dropFp6Padding(ValueTable &operands) const {
-    for (auto &[key, value] : operands)
-      value = dropFp6Padding(value);
-  }
-
   LogicalResult convertScaledDot(DotScaledOp op,
                                  DotScaledOpAdaptor adaptor) const {
     // Check if this dot has come with priority set by setprio.
@@ -784,11 +766,16 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
         bTensorTy.getElementType(), allowXF32,
         /*preserveBF16=*/false);
 
-    // The instruction reads 32 FP6 codes packed into six dwords.
-    if (isFp6(aElemType))
-      dropFp6Padding(operandA);
-    if (isFp6(bElemType))
-      dropFp6Padding(operandB);
+    // A lane's FP6 operand is 32 bytes (kWidth = 32): 32 codes packed in dwords
+    // 0-5 followed by 8 padding bytes. The instruction takes the six dwords.
+    for (auto [elemType, operands] :
+         {std::pair{aElemType, &operandA}, std::pair{bElemType, &operandB}}) {
+      if (!isFp6(elemType))
+        continue;
+      for (auto &[key, value] : *operands)
+        value = LLVM::ShuffleVectorOp::create(
+            rewriter, loc, value, value, ArrayRef<int32_t>{0, 1, 2, 3, 4, 5});
+    }
 
     // Scales have the same replica distributions as their corresponding
     // operands.

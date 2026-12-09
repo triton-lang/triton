@@ -221,9 +221,36 @@ def _mma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, scale_fn, seman
 
     a_scale = _create_and_broadcast_default_scale(0, a_scale, a_format, scale_factor)
     b_scale = _create_and_broadcast_default_scale(1, b_scale, b_format, scale_factor)
+    if a_format in _FP6_FORMATS or b_format in _FP6_FORMATS:
+        return _dot_scaled_fp6(a, a_scale, a_format, b, b_scale, b_format, acc, scale_factor, semantic)
     output = semantic.dot_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, fast_math=False, lhs_k_pack=True,
                                  rhs_k_pack=True, out_dtype=ttgl.float32)
     return ttgl.tensor(output.handle, acc.type)
+
+
+_FP6_FORMATS = ("e2m3", "e3m2")
+
+
+def _dot_scaled_fp6(a, a_scale, a_format, b, b_scale, b_format, acc, scale_factor, semantic):
+    """Builds tt.dot_scaled with FP6 operands, which semantic.dot_scaled does not accept."""
+
+    def operand(x, fmt):
+        return x if fmt in _FP6_FORMATS else semantic._bitcast_to_fp_type(x, fmt)
+
+    def k_extent(x, fmt, k_dim):
+        return x.type.shape[k_dim] * (2 if fmt == "e2m1" else 1)
+
+    M, K = a.type.shape[-2], k_extent(a, a_format, -1)
+    N = b.type.shape[-1]
+    _check(
+        K == k_extent(b, b_format, -2), lambda: f"Reduction dimension should pack the same number of elements; "
+        f"(lhs: {a.type.shape} vs rhs: {b.type.shape})")
+    semantic.verify_scaled_shape(M, N, K, a_scale, b_scale, scale_factor)
+    a, b = operand(a, a_format), operand(b, b_format)
+    handle = semantic.builder.create_dot_scaled(a.handle, a_scale.handle,
+                                                semantic._str_to_fp_type(a_format), b.handle, b_scale.handle,
+                                                semantic._str_to_fp_type(b_format), False, True, True, acc.handle)
+    return ttgl.tensor(handle, acc.type)
 
 
 def _scaled_upcast(src, scale, elem_type, axis, semantic):

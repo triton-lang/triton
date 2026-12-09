@@ -159,7 +159,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 // CHECK-LABEL: mfma_scaled_fp6_16x16x128
 // CHECK: %[[B:.*]] = llvm.bitcast %{{.*}} : vector<32xi8> to vector<8xi32>
 // CHECK-NOT: llvm.lshr
-// CHECK-DAG: llvm.extractelement %[[B]][%{{.*}} : i32] : vector<8xi32>
+// CHECK: llvm.shufflevector %[[B]], %[[B]] [0, 1, 2, 3, 4, 5] : vector<8xi32>
 // CHECK: rocdl.mfma.scale.f32.16x16x128.f8f6f4 {{.*}}, fp6_e3m2, fp6_e2m3, {{.*}} : (vector<6xi32>, vector<6xi32>, vector<4xf32>, i32, i32) -> vector<4xf32>
 // CHECK-NOT: rocdl.mfma
 #linear = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 1], [0, 2]], warp = [[16, 0], [32, 0]], block = []}>
