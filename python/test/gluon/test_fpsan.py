@@ -2130,11 +2130,14 @@ _WARP_GROUP_MMA_CASES = [
 ]
 
 _TCGEN05_MMA_CASES = [
-    *[pytest.param(*dtypes, 64, 64, 64, id=f"{'-'.join(dtypes)}-broad") for dtypes in _TCGEN05_FLOAT_DTYPES],
+    *[pytest.param(*dtypes, 64, 64, 64, False, id=f"{'-'.join(dtypes)}-broad") for dtypes in _TCGEN05_FLOAT_DTYPES],
     *[
-        pytest.param(*dtypes, 64, 8, _native_mma_k(dtypes[0]), id=f"{'-'.join(dtypes)}-minimum")
+        pytest.param(*dtypes, 64, 8, _native_mma_k(dtypes[0]), False, id=f"{'-'.join(dtypes)}-minimum")
         for dtypes in _TCGEN05_FLOAT_DTYPES
     ],
+    pytest.param("bf16", "bf16", "f32", 64, 64, 64, True, id="nonzero-shared-subviews"),
+    # FPSan tiles A in M but loads the entire transposed B subview.
+    pytest.param("bf16", "bf16", "f32", 128, 64, 32, True, id="whole-and-tiled-subviews"),
 ]
 
 _TCGEN05_MMA_SCALED_CASES = [
@@ -2570,13 +2573,14 @@ def test_dot_scaled(device, type_a, type_b, fresh_knobs):
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("use_acc", [False, True])
-@pytest.mark.parametrize(("type_a", "type_b", "acc_type", "m", "n", "k"), _TCGEN05_MMA_CASES)
-def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, fresh_knobs):
+@pytest.mark.parametrize(("type_a", "type_b", "acc_type", "m", "n", "k", "subview"), _TCGEN05_MMA_CASES)
+def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, subview, fresh_knobs):
     _require_cuda_backend(device)
 
     M = gl.constexpr(m)
     N = gl.constexpr(n)
     K = gl.constexpr(k)
+    SUBVIEW = gl.constexpr(subview)
 
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
 
@@ -2599,8 +2603,16 @@ def test_tcgen05_mma(device, use_acc, type_a, type_b, acc_type, m, n, k, fresh_k
 
         smem_layout_a: gl.constexpr = gl.NVMMASharedLayout.get_default_for([M, K], A_DTYPE)
         smem_layout_b: gl.constexpr = gl.NVMMASharedLayout.get_default_for([N, K], B_DTYPE)
-        smem_a = gl.allocate_shared_memory(A_DTYPE, [M, K], smem_layout_a)
-        smem_b = gl.allocate_shared_memory(B_DTYPE, [N, K], smem_layout_b)
+        if SUBVIEW:
+            # Both the parent's offset and the dynamic MMA tile offset contribute
+            # to the shared address, including after the RHS transpose.
+            parent_a = gl.allocate_shared_memory(A_DTYPE, [2 * M, K], smem_layout_a)
+            parent_b = gl.allocate_shared_memory(B_DTYPE, [N, 2 * K], smem_layout_b)
+            smem_a = parent_a.slice(M, M, dim=0)
+            smem_b = parent_b.slice(K, K, dim=1)
+        else:
+            smem_a = gl.allocate_shared_memory(A_DTYPE, [M, K], smem_layout_a)
+            smem_b = gl.allocate_shared_memory(B_DTYPE, [N, K], smem_layout_b)
         smem_a.store(a_tile)
         smem_b.store(b_tile)
 

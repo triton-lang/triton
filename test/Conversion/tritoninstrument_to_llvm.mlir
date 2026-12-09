@@ -201,25 +201,35 @@ tt.func private @experimental_fpsan_unembed(%arg0: i32) -> f32 {
 
 // -----
 
-#local_gather_blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[0, 1]]}>
-#local_gather_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1]]}>
-
-module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
-// CHECK-LABEL: @experimental_local_gather
-// CHECK: nvvm.mapa
-// CHECK: llvm.load {{.*}} : !llvm.ptr<7> -> i32
-tt.func private @experimental_local_gather(%out: !tt.ptr<i32>) {
-  %src = ttg.local_alloc {allocation.offset = [0 : i32, 256 : i32]} : () -> !ttg.memdesc<2x32xi32, #local_gather_shared, #ttg.shared_memory, mutable>
-  %idx = arith.constant dense<0> : tensor<2x32xi32, #local_gather_blocked>
-  %c0 = arith.constant 0 : i32
-  %c1 = arith.constant 1 : i32
-  %g = tti.experimental_local_gather %src[%idx] offsets = [%c1, %c0] {axis = 0 : i32} : !ttg.memdesc<2x32xi32, #local_gather_shared, #ttg.shared_memory, mutable>, tensor<2x32xi32, #local_gather_blocked> -> tensor<2x32xi32, #local_gather_blocked>
-  %ptrs = tt.splat %out : !tt.ptr<i32> -> tensor<2x32x!tt.ptr<i32>, #local_gather_blocked>
-  %offs = arith.constant dense<0> : tensor<2x32xi32, #local_gather_blocked>
-  %out_ptrs = tt.addptr %ptrs, %offs : tensor<2x32x!tt.ptr<i32>, #local_gather_blocked>, tensor<2x32xi32, #local_gather_blocked>
-  tt.store %out_ptrs, %g : tensor<2x32x!tt.ptr<i32>, #local_gather_blocked>
-  tt.return
+#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [2, 2], instrShape = [16, 8]}>
+#tile = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  // CHECK-LABEL: @load_shared_tile
+  // CHECK: llvm.load {{.*}} : !llvm.ptr<3> -> vector<4xi16>
+  tt.func private @load_shared_tile(%i: i32, %j: i32) -> tensor<64x32xi16, #tile> {
+    %src = ttg.local_alloc : () -> !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable>
+    %tile = tti.experimental_local_load_tile %src[%i, %j] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<64x32xi16, #tile>
+    tt.return %tile : tensor<64x32xi16, #tile>
+  }
 }
+
+// -----
+
+#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [2, 2], CGALayout = [[1, 0]], instrShape = [16, 8]}>
+#tile = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, CGALayout = [[1, 0]]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {
+  // The row tile selects the source CTA, even though both CTAs load the tile.
+  // CHECK-LABEL: @load_cluster_tile
+  // CHECK: %[[REMOTE:.*]] = nvvm.mapa
+  // CHECK: llvm.load %[[REMOTE]] {{.*}} : !llvm.ptr<7>
+  tt.func private @load_cluster_tile(%i: i32) -> tensor<64x32xi16, #tile> {
+    %src = ttg.local_alloc : () -> !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable>
+    %zero = arith.constant 0 : i32
+    %tile = tti.experimental_local_load_tile %src[%i, %zero] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<64x32xi16, #tile>
+    tt.return %tile : tensor<64x32xi16, #tile>
+  }
 }
 
 // -----
