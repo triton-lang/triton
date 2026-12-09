@@ -2110,6 +2110,48 @@ struct BinaryFloatToIntPattern : public OpRewritePattern<OpF> {
   }
 };
 
+// If the loop only consumes the embedded value, carry the payload directly.
+// The two conversions are inverses even when the loop executes zero times.
+struct PayloadLoopPattern : OpRewritePattern<scf::ForOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::ForOp loop,
+                                PatternRewriter &rw) const override {
+    auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+    for (auto [i, arg] : llvm::enumerate(loop.getRegionIterArgs())) {
+      auto unembed =
+          yield.getOperand(i).getDefiningOp<ExperimentalFPSanUnembedOp>();
+      if (!unembed || arg.use_empty())
+        continue;
+      Type type = unembed.getVal().getType();
+      // Each consumer may have inserted its own embed before CSE.
+      if (!llvm::all_of(arg.getUsers(), [&](Operation *user) {
+            auto embed = dyn_cast<ExperimentalFPSanEmbedOp>(user);
+            return embed && embed.getType() == type;
+          }))
+        continue;
+      Value result = loop.getResult(i);
+      auto outputType = result.getType();
+      Value init = ExperimentalFPSanEmbedOp::create(rw, loop.getLoc(), type,
+                                                    loop.getInitArgs()[i]);
+      rw.modifyOpInPlace(loop, [&] {
+        loop.getInitArgsMutable()[i].set(init);
+        arg.setType(init.getType());
+        result.setType(init.getType());
+      });
+      for (Operation *embed : llvm::to_vector(arg.getUsers()))
+        rw.replaceOp(embed, arg);
+      rw.modifyOpInPlace(yield, [&] { yield.setOperand(i, unembed.getVal()); });
+      rw.setInsertionPointAfter(loop);
+      auto out = ExperimentalFPSanUnembedOp::create(rw, unembed.getLoc(),
+                                                    outputType, result);
+      rw.replaceAllUsesExcept(result, out, out);
+      return success();
+    }
+    return failure();
+  }
+};
+
 // Keep the accumulator in payload space across the entire reduction. Otherwise
 // each combine unembeds its result only for the next combine to embed it again.
 struct PayloadReducePattern : OpRewritePattern<tt::ReduceOp> {
@@ -4073,6 +4115,7 @@ public:
         ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern, ExtFOpPattern,
         TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern, PackedArithPattern,
         DotPattern, DotScaledPattern>(&getContext());
+    patterns.add<PayloadLoopPattern>(&getContext());
     patterns.add<UnaryPattern<math::LogOp>>(&getContext(), UnaryOpId::Log);
     patterns.add<UnaryPattern<math::Log2Op>>(&getContext(), UnaryOpId::Log2);
     patterns.add<UnaryPattern<math::SqrtOp>>(&getContext(), UnaryOpId::Sqrt);
