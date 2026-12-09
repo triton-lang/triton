@@ -1527,6 +1527,26 @@ LogicalResult setProbabilityFormats(Operation *op, Type a, Type b, Type d,
   return success();
 }
 
+Value loadSharedTile(PatternRewriter &rewriter, Location loc, Value shared,
+                     RankedTensorType resultTy, bool isLhs, Value tileOffset,
+                     Value kOffset) {
+  Value rowOffset = isLhs ? tileOffset : kOffset;
+  Value colOffset = isLhs ? kOffset : tileOffset;
+  auto shape = resultTy.getShape();
+  if (cast<ttg::MemDescType>(shared.getType()).getShape() == shape)
+    return ttg::LocalLoadOp::create(rewriter, loc, resultTy, shared);
+
+  auto tileIndex = [&](Value offset, int64_t extent) -> Value {
+    Value size = arith::ConstantOp::create(rewriter, loc,
+                                           rewriter.getI32IntegerAttr(extent));
+    return arith::DivUIOp::create(rewriter, loc, offset, size);
+  };
+  return ExperimentalLocalLoadTileOp::create(
+      rewriter, loc, resultTy, shared,
+      ValueRange{tileIndex(rowOffset, shape[0]),
+                 tileIndex(colOffset, shape[1])});
+}
+
 Value loadMmaOperand(PatternRewriter &rewriter, Location loc,
                      const MmaOperandSource &source, RankedTensorType resultTy,
                      bool isLhs, Value tileOffset, Value kOffset) {
@@ -1546,20 +1566,8 @@ Value loadMmaOperand(PatternRewriter &rewriter, Location loc,
                                 source.stride);
   }
 
-  Value shared = source.sharedMemdesc;
-  auto shape = resultTy.getShape();
-  if (cast<ttg::MemDescType>(shared.getType()).getShape() == shape)
-    return ttg::LocalLoadOp::create(rewriter, loc, resultTy, shared);
-
-  auto tileIndex = [&](Value offset, int64_t extent) -> Value {
-    Value size = arith::ConstantOp::create(rewriter, loc,
-                                           rewriter.getI32IntegerAttr(extent));
-    return arith::DivUIOp::create(rewriter, loc, offset, size);
-  };
-  return ExperimentalLocalLoadTileOp::create(
-      rewriter, loc, resultTy, shared,
-      ValueRange{tileIndex(rowOffset, shape[0]),
-                 tileIndex(colOffset, shape[1])});
+  return loadSharedTile(rewriter, loc, source.sharedMemdesc, resultTy, isLhs,
+                        tileOffset, kOffset);
 }
 
 Value unpackPackedFp4Slice(PatternRewriter &rewriter, Location loc,
@@ -3705,7 +3713,7 @@ static void embedPipelineOperand(PatternRewriter &rw, ttg::LocalAllocOp alloc,
 // loops. Collect every access in execution order. Reject aliases, conditional
 // accesses and nested loops. A dominating store supplies the zero-trip value.
 static SmallVector<Operation *>
-getAccumulatorAccesses(ttng::TMEMAllocOp alloc) {
+getAccumulatorAccesses(ttng::TMEMAllocOp alloc, bool allowScaled = false) {
   Value d = alloc.getResult();
   auto type = alloc.getResult().getType();
   if (alloc.getSrc() || alloc.getToken() || type.getRank() != 2 ||
@@ -3742,6 +3750,13 @@ getAccumulatorAccesses(ttng::TMEMAllocOp alloc) {
             !preferFpSanHalfProducts(mma->getParentOfType<ModuleOp>()))
           return {};
       }
+      hasLoopMma |= top(user) != user;
+    } else if (auto mma = dyn_cast<ttng::TCGen5MMAScaledOp>(user)) {
+      if (!allowScaled || mma->hasAttr("tti.fpsan_probability_a") ||
+          mma->hasAttr("tti.fpsan_probability_b") || mma.getD() != d ||
+          mma.getAccDep() || mma.getToken() ||
+          !matchPattern(mma.getPred(), m_One()))
+        return {};
       hasLoopMma |= top(user) != user;
     } else {
       return {};
@@ -4797,15 +4812,14 @@ public:
     SmallVector<Value> native;
     if (extraMmaStorage && preferFpSanHalfProducts(getOperation())) {
       for (auto alloc : allocs) {
-        auto accesses = getAccumulatorAccesses(alloc);
+        auto accesses = getAccumulatorAccesses(alloc, /*allowScaled=*/true);
         if (accesses.size() != 3)
           continue;
         auto init = cast<ttng::TMEMStoreOp>(accesses[0]);
         auto load = dyn_cast<ttng::TMEMLoadOp>(accesses[2]);
         if (!load || load->getBlock() != init->getBlock())
           continue;
-        native = tryLowerNativeMma(rw, cast<ttng::TCGen5MMAOp>(accesses[1]),
-                                   init, load);
+        native = tryLowerNativeMma(rw, accesses[1], init, load);
         if (!native.empty())
           break;
       }
@@ -4895,6 +4909,42 @@ public:
 };
 
 } // namespace
+
+// Use the same unpacking, scale embedding and modular multiplication for
+// native products as for the software dot. Each K tile has one E8M0 group.
+Value loadScaledPayload(PatternRewriter &rw, ttng::TCGen5MMAScaledOp mma,
+                        bool lhs, Value desc, Value offset, Value group,
+                        RankedTensorType logical, Value scale) {
+  Location loc = mma.getLoc();
+  auto format = lhs ? mma.getAType() : mma.getBType();
+  auto mem = cast<ttg::MemDescType>(desc.getType());
+  unsigned axis = lhs ? 1 : 0;
+  bool packed = format == tt::ScaleDotElemType::E2M1;
+  SmallVector<int64_t> shape(logical.getShape());
+  if (packed)
+    shape[axis] /= 2;
+  Value width = arith::ConstantIntOp::create(rw, loc, shape[axis], 32);
+  Value k = arith::MulIOp::create(rw, loc, group, width);
+  auto rawTy =
+      RankedTensorType::get(shape, mem.getElementType(), logical.getEncoding());
+  Value raw = loadSharedTile(rw, loc, desc, rawTy, lhs, offset, k);
+  if (packed)
+    raw = unpackPackedFp4Tensor(rw, loc, raw, axis,
+                                logical.clone(rw.getI8Type()));
+  auto compute =
+      getDotScaledComputeFloatType(rw, mma.getAType(), mma.getBType());
+  Value payload =
+      castDotScaledOperandToComputePayload(rw, loc, raw, format, compute);
+  Value factor = castDotScaledScaleToComputePayload(rw, loc, scale, compute);
+  factor = ttg::ConvertLayoutOp::create(
+      rw, loc,
+      cast<RankedTensorType>(factor.getType())
+          .cloneWithEncoding(logical.getEncoding()),
+      factor);
+  factor = tt::BroadcastOp::create(
+      rw, loc, cast<RankedTensorType>(payload.getType()), factor);
+  return arith::MulIOp::create(rw, loc, payload, factor);
+}
 
 } // namespace instrument
 } // namespace triton
