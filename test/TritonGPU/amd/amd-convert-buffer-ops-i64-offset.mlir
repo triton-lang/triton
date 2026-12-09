@@ -187,9 +187,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-LABEL: tt.func public @copy_large_index
   // CHECK: scf.for
   // CHECK-NOT: arith.trunci
+  // CHECK-NOT: amdg.buffer_store
   // CHECK: tt.load
   // CHECK-NOT: arith.trunci
+  // CHECK-NOT: amdg.buffer_store
   // CHECK: tt.store
+  // CHECK-NOT: amdg.buffer_store
+  // CHECK: tt.return
   tt.func public @copy_large_index(%src: !tt.ptr<i8>, %dst: !tt.ptr<i8>, %n: i64) {
     %block = arith.constant 1024 : i64
     %pad = arith.constant 1023 : i64
