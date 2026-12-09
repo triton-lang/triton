@@ -361,6 +361,11 @@ void init_gluon_ir(py::module_ &m) {
       .value("MAX", ttng::TMEMLoadReduceModifier::MAX)
       .export_values();
 
+  py::enum_<ttng::MBarrierPhaseType>(m, "MBARRIER_PHASE_TYPE")
+      .value("PRIMARY", ttng::MBarrierPhaseType::PRIMARY)
+      .value("CONDITIONAL", ttng::MBarrierPhaseType::CONDITIONAL)
+      .export_values();
+
   py::class_<GluonOpBuilder, TritonOpBuilder>(m, "GluonOpBuilder",
                                               py::dynamic_attr())
       .def(py::init<MLIRContext *, std::string>(), py::arg("context"),
@@ -494,6 +499,10 @@ void init_gluon_ir(py::module_ &m) {
            [](GluonOpBuilder &self, Attribute layout,
               std::vector<int64_t> &shape) -> py::object {
              auto ctx = self.getContext();
+             if (ttg::isPaddedEncoding(layout))
+               throw py::value_error(
+                   "padded shared layouts have no linear layout "
+                   "representation");
              auto linearLayout = ttg::toLinearLayout(shape, layout);
 
              if (isa<ttg::DistributedEncodingTrait>(layout)) {
@@ -769,6 +778,13 @@ void init_gluon_ir(py::module_ &m) {
           },
           py::arg("operand"), py::arg("numBins"), py::arg("mask").none(),
           py::arg("layout"))
+      .def(
+          "create_fpsan_probability_cast",
+          [](GluonOpBuilder &self, Value &src, Type &dstType) -> Value {
+            return self
+                .create<triton::instrument::ExperimentalFPSanProbabilityCastOp>(
+                    dstType, src);
+          })
       .def("create_experimental_fpsan_embed",
            [](GluonOpBuilder &self, Value &src, Type &dstType) -> Value {
              return self.create<triton::instrument::ExperimentalFPSanEmbedOp>(
@@ -1090,10 +1106,23 @@ void init_gluon_ir(py::module_ &m) {
           },
           py::arg("memDesc"), py::arg("bytes"), py::arg("pred"),
           (py::arg("from_cta").none() = py::none()))
-      .def("create_mbarrier_wait",
-           [](GluonOpBuilder &self, Value memDesc, Value phase, Value pred,
-              std::vector<Value> &deps) {
-             self.create<ttng::WaitBarrierOp>(memDesc, phase, pred, deps);
+      .def(
+          "create_mbarrier_wait",
+          [](GluonOpBuilder &self, Value memDesc, Value phase, Value pred,
+             std::vector<Value> &deps, ttng::MBarrierPhaseType phaseType) {
+            self.create<ttng::WaitBarrierOp>(memDesc, phase, pred, phaseType,
+                                             deps);
+          },
+          py::arg("memDesc"), py::arg("phase"), py::arg("pred"),
+          py::arg("deps"),
+          py::arg("phase_type") = ttng::MBarrierPhaseType::PRIMARY)
+      .def("create_mbarrier_test_wait_report",
+           [](GluonOpBuilder &self, Value memDesc, Value phase,
+              Value pred) -> std::pair<Value, Value> {
+             auto op = self.create<ttng::BarrierTestWaitReportOp>(memDesc,
+                                                                  phase, pred);
+             return std::make_pair(op.getWaitComplete(),
+                                   op.getReportPredicate());
            })
       .def(
           "create_mbarrier_arrive",
@@ -1139,7 +1168,7 @@ void init_gluon_ir(py::module_ &m) {
              std::optional<tt::ScaleDotElemType> bType) {
             Value accDep;
             auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
-            self.create<ttng::TCGen5MMAOp>(
+            auto mma = self.create<ttng::TCGen5MMAOp>(
                 tokType, a, b, acc, accDep, useAcc, pred, two_ctas, multicast,
                 mbarriers, mbarrier_preds,
                 /*isAsync=*/true, /*isUnsigned=*/false,
@@ -1147,6 +1176,7 @@ void init_gluon_ir(py::module_ &m) {
                       : tt::ScaleDotElemTypeAttr{},
                 bType ? tt::ScaleDotElemTypeAttr::get(self.getContext(), *bType)
                       : tt::ScaleDotElemTypeAttr{});
+            return mma->getResult(0);
           },
           py::arg("a"), py::arg("b"), py::arg("acc"), py::arg("useAcc"),
           py::arg("pred"), py::arg("mbarriers"), py::arg("mbarrier_preds"),
@@ -1160,10 +1190,11 @@ void init_gluon_ir(py::module_ &m) {
               bool two_ctas, bool multicast) {
              Value accDep;
              auto tokType = self.getBuilder().getType<ttg::AsyncTokenType>();
-             self.create<ttng::TCGen5MMAScaledOp>(
+             auto mma = self.create<ttng::TCGen5MMAScaledOp>(
                  tokType, a, b, acc, accDep, aScale, bScale, aType, bType,
                  useAcc, pred, mbarriers, mbarrier_preds, two_ctas,
                  /*isAsync=*/true, multicast);
+             return mma->getResult(0);
            })
       .def("create_tcgen05_commit",
            [](GluonOpBuilder &self, Value &barrier, Value &pred,
@@ -1172,6 +1203,10 @@ void init_gluon_ir(py::module_ &m) {
                                                earlyARelease);
            })
 
+      .def("create_prefetch_bulk",
+           [](GluonOpBuilder &self, Value ptr, Value numBytes, Value pred) {
+             self.create<ttng::PrefetchBulkOp>(ptr, numBytes, pred);
+           })
       .def("create_async_bulk_copy_global_to_local",
            [](GluonOpBuilder &self, Value dst, Value src, int32_t numBytes,
               Value barrier, Value pred, bool multicast) {
@@ -1190,18 +1225,20 @@ void init_gluon_ir(py::module_ &m) {
           "create_async_tma_copy_global_to_local",
           [](GluonOpBuilder &self, Value descPtr, std::vector<Value> &coord,
              Value barrier, Value result, Value pred, bool multicast,
-             std::optional<std::vector<Value>> offsets, Attribute cachePolicy) {
+             std::optional<std::vector<Value>> offsets, Attribute cachePolicy,
+             triton::ReportValidity reportValidity) {
             multicast &=
                 ttng::hasCGABroadcast(cast<ttg::MemDescType>(result.getType()));
             ValueRange offsetsRange =
                 offsets.has_value() ? ValueRange(*offsets) : ValueRange{};
             self.create<ttng::AsyncTMACopyGlobalToLocalOp>(
                 descPtr, coord, offsetsRange, barrier, result, pred, multicast,
-                cachePolicy, false);
+                cachePolicy, false, reportValidity);
           },
           py::arg("descPtr"), py::arg("coord"), py::arg("barrier"),
           py::arg("result"), py::arg("pred"), py::arg("multicast"),
-          py::arg("offsets").none(), py::arg("cachePolicy") = Attribute())
+          py::arg("offsets").none(), py::arg("cachePolicy") = Attribute(),
+          py::arg("report_validity") = triton::ReportValidity::NONE)
       .def(
           "create_async_tma_copy_local_to_global",
           [](GluonOpBuilder &self, Value descPtr, std::vector<Value> &coord,
@@ -1217,8 +1254,9 @@ void init_gluon_ir(py::module_ &m) {
              self.create<ttng::AsyncTMAReduceOp>(kind, descPtr, coord, src);
            })
       .def("create_async_tma_store_wait",
-           [](GluonOpBuilder &self, int pendings, bool readOnly) {
-             self.create<ttng::TMAStoreWaitOp>(pendings, readOnly);
+           [](GluonOpBuilder &self, int pendings, bool readOnly,
+              std::vector<Value> &deps) {
+             self.create<ttng::TMAStoreWaitOp>(pendings, readOnly, deps);
            })
       .def(
           "create_async_tma_gather",
@@ -1243,6 +1281,10 @@ void init_gluon_ir(py::module_ &m) {
           },
           py::arg("descPtr"), py::arg("xOffsets"), py::arg("yOffset"),
           py::arg("src"), py::arg("cachePolicy") = Attribute())
+      .def("create_fence_async_global",
+           [](GluonOpBuilder &self) -> OpState {
+             return self.create<ttng::FenceAsyncGlobalOp>();
+           })
       .def("create_fence_async_shared",
            [](GluonOpBuilder &self, bool bCluster) -> OpState {
              return self.create<ttng::FenceAsyncSharedOp>(bCluster);
@@ -1366,10 +1408,18 @@ void init_gluon_ir(py::module_ &m) {
       .def("create_buffer_atomic_rmw",
            [](GluonOpBuilder &self, tt::RMWOp op, Value ptr, Value offsets,
               Value value, tt::MemSemantic sem, tt::MemSyncScope scope,
-              Value mask) -> Value {
+              Value mask, Value soffset) -> Value {
              return self.create<ttag::BufferAtomicRMWOp>(
                  value.getType(), op, ptr, offsets, value, Value() /*stride*/,
-                 sem, scope, mask);
+                 sem, scope, mask, soffset);
+           })
+      .def("create_buffer_atomic_cas",
+           [](GluonOpBuilder &self, Value ptr, Value offsets, Value cmp,
+              Value val, tt::MemSemantic sem, tt::MemSyncScope scope,
+              Value soffset) -> Value {
+             return self.create<ttag::BufferAtomicCASOp>(
+                 val.getType(), ptr, offsets, cmp, val, Value() /*stride*/, sem,
+                 scope, soffset);
            })
       .def(
           "create_buffer_desc_load_to_local",
@@ -1579,9 +1629,11 @@ void init_gluon_ir(py::module_ &m) {
                                            std::to_string(mask));
            })
       .def("create_warp_pipeline_border",
-           [](GluonOpBuilder &self, const std::string &marker, int priority) {
-             ttag::createWarpPipelineBorder(
-                 self.getBuilder(), self.getLastLoc(), marker, priority);
+           [](GluonOpBuilder &self, const std::string &marker, int priority,
+              const std::string &scheduleHint, int delay) {
+             ttag::createWarpPipelineBorder(self.getBuilder(),
+                                            self.getLastLoc(), marker, priority,
+                                            scheduleHint, delay);
            });
 
   m.def("compute_tmem_reg_layout",
@@ -1767,7 +1819,7 @@ void init_gluon_ir(py::module_ &m) {
             throw py::value_error("AutoLayout cannot be visualized");
           if (isa<gluon::CoalescedEncodingAttr>(attr))
             throw py::value_error("CoalescedLayout cannot be visualized");
-          if (isa<ttg::PaddedSharedEncodingAttr>(attr))
+          if (ttg::isPaddedEncoding(attr))
             throw py::value_error("PaddedSharedLayout cannot be visualized: "
                                   "toLinearLayout not implemented");
 

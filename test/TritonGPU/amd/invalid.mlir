@@ -1658,6 +1658,122 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+#in4 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0]}>
+#out2 = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale32 = #ttg.linear<{register = [[0, 4]], lane = [[0, 0], [0, 0], [0, 0], [0, 1], [0, 2]], warp = [], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @scaled_downcast_fp4_pk8_group_spans_scales(%input: tensor<1x256xf32, #in4>, %scale: tensor<1x8xi8, #scale32>) {
+    // expected-error @+1 {{each v_cvt_scalef32 group of 8 fp4 values must share a single scale}}
+    %0 = amdg.scaled_downcast_fp4 %input scale %scale {axis = 1 : i32} : tensor<1x256xf32, #in4>, tensor<1x8xi8, #scale32> -> tensor<1x128xi8, #out2>
+    tt.return
+  }
+}
+
+// -----
+
+#layout = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 64], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @scaled_downcast_fp8_pk2_one_scale_per_value(%input: tensor<1x512xf32, #layout>, %scale: tensor<1x512xi8, #layout>) {
+    // expected-error @+1 {{each scale block along the scaled axis must cover a multiple of 2 fp8 values, but got 1 fp8 value per scale}}
+    %0 = amdg.scaled_downcast_fp8 %input scale %scale {axis = 1 : i32} : tensor<1x512xf32, #layout>, tensor<1x512xi8, #layout> -> tensor<1x512xf8E4M3FN, #layout>
+    tt.return
+  }
+}
+
+// -----
+
+#bcast = #ttg.linear<{register = [[0, 0], [0, 8]], lane = [[0, 1], [0, 2], [0, 4], [0, 16], [0, 32], [0, 64]], warp = [], block = []}>
+#bcast_scale = #ttg.linear<{register = [[0, 1]], lane = [[0, 0], [0, 0], [0, 0], [0, 2], [0, 4], [0, 8]], warp = [], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @scaled_downcast_fp8_pk2_broadcast_register(%input: tensor<1x128xf32, #bcast>, %scale: tensor<1x16xi8, #bcast_scale>) {
+    // expected-error @+1 {{each v_cvt_scalef32 group of 2 fp8 values must share a single scale}}
+    %0 = amdg.scaled_downcast_fp8 %input scale %scale {axis = 1 : i32} : tensor<1x128xf32, #bcast>, tensor<1x16xi8, #bcast_scale> -> tensor<1x128xf8E4M3FN, #bcast>
+    tt.return
+  }
+}
+
+// -----
+
+#unpacked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [1, 64], warpsPerCTA = [1, 1], order = [1, 0]}>
+#packed = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [1, 64], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func @scaled_downcast_fp4_unsupported_target(%input: tensor<1x512xbf16, #unpacked>, %scale: tensor<1x64xi8, #scale>) {
+    // expected-error @+1 {{scaled downcast requires a CDNA4 or CDNA5 target, but the module targets gfx942}}
+    %0 = amdg.scaled_downcast_fp4 %input scale %scale {axis = 1 : i32} : tensor<1x512xbf16, #unpacked>, tensor<1x64xi8, #scale> -> tensor<1x256xi8, #packed>
+    tt.return
+  }
+}
+
+// -----
+
+// A subslice of a partitioned buffer that is not exactly one piece is still verified as partitioned.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #shared}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_load_partial_piece_of_partitioned(%desc: !tt.tensordesc<1x64x256xui8, #shared>) {
+    %lds = ttg.local_alloc : () -> !ttg.memdesc<4x64x256xi8, #partitioned, #smem, mutable>
+    %part = ttg.memdesc_subslice %lds[1, 0, 0] : !ttg.memdesc<4x64x256xi8, #partitioned, #smem, mutable> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 4x64x256>
+    // expected-error @+1 {{partitioned TDM shape per CTA must be divisible by numLogicalPieces along partitionDim}}
+    %0 = amdg.async_tdm_copy_global_to_local %desc into %part : !tt.tensordesc<1x64x256xui8, #shared> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 4x64x256>
+    tt.return
+  }
+}
+
+// -----
+
+// partitionDim split across CTAs: a view sized like one piece of the whole allocation is not one piece of a CTA, so
+// it is still verified as partitioned.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0], CGALayout = [[1, 0, 0]]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #shared}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_load_piece_of_cta_split_partitioned(%desc: !tt.tensordesc<2x64x256xui8, #shared>) {
+    %lds = ttg.local_alloc : () -> !ttg.memdesc<4x64x256xi8, #partitioned, #smem, mutable>
+    %part = ttg.memdesc_subslice %lds[2, 0, 0] : !ttg.memdesc<4x64x256xi8, #partitioned, #smem, mutable> -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable, 4x64x256>
+    // expected-error @+1 {{partitioned TDM shape per CTA must be divisible by numLogicalPieces along partitionDim}}
+    %0 = amdg.async_tdm_copy_global_to_local %desc into %part : !tt.tensordesc<2x64x256xui8, #shared> -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable, 4x64x256>
+    tt.return
+  }
+}
+
+// -----
+
+// One piece of a partitioned buffer whose padded inner layout permutes rows (1 and 2): the load lowering writes each
+// warp's tile row-major, so it is rejected.
+#inner = #ttg.padded_shared<[128:+4] {offset = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32], [0, 0, 64], [0, 0, 128], [0, 2, 0], [0, 1, 0], [0, 4, 0], [0, 8, 0], [0, 16, 0], [0, 32, 0]], block = []}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_load_piece_with_permuted_padded_layout(%desc: !tt.tensordesc<1x64x256xui8, #inner>) {
+    %lds = ttg.local_alloc : () -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable>
+    %part = ttg.memdesc_subslice %lds[1, 0, 0] : !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    // expected-error @+1 {{TDM load into one piece of a partitioned buffer requires a row-major layout}}
+    %0 = amdg.async_tdm_copy_global_to_local %desc into %part : !tt.tensordesc<1x64x256xui8, #inner> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    tt.return
+  }
+}
+
+// -----
+
+// One piece of a partitioned buffer whose swizzled inner layout is not row-major: the load lowering writes each warp's
+// tile row-major, so it is rejected.
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 2, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_load_piece_with_column_major_swizzled_layout(%desc: !tt.tensordesc<1x64x256xui8, #inner>) {
+    %lds = ttg.local_alloc : () -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable>
+    %part = ttg.memdesc_subslice %lds[1, 0, 0] : !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    // expected-error @+1 {{TDM load into one piece of a partitioned buffer requires a row-major layout}}
+    %0 = amdg.async_tdm_copy_global_to_local %desc into %part : !tt.tensordesc<1x64x256xui8, #inner> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    tt.return
+  }
+}
+
+// -----
+
 #fp6 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [1, 64], warpsPerCTA = [1, 1], order = [1, 0]}>
 #scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [1, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
@@ -1674,7 +1790,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
 #scale = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [1, 1], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
   tt.func @scaled_downcast_fp6_scale_block(%input: tensor<1x2048xf32, #fp6>, %scale: tensor<1x128xi8, #scale>) {
-    // expected-error @+1 {{each scale block along the scaled axis must cover a multiple of 32 elements}}
+    // expected-error @+1 {{each scale block along the scaled axis must cover a multiple of 32 fp6 values, but got 16 fp6 values per scale}}
     %0 = amdg.scaled_downcast_fp6 %input scale %scale {axis = 1 : i32, format = 2 : i32} : tensor<1x2048xf32, #fp6>, tensor<1x128xi8, #scale> -> tensor<1x2048xi8, #fp6>
     tt.return
   }

@@ -269,9 +269,16 @@ struct ThreadPredicateOpConversion
   LogicalResult
   matchAndRewrite(ThreadPredicateOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value predicate =
-        emitThreadPredicate(op.getDomain(), rewriter, op.getLoc(), targetInfo);
-    rewriter.replaceOp(op, predicate);
+    auto *ctx = op.getContext();
+    llvm::MapVector<StringAttr, int32_t> masks;
+    masks[str_attr("warp")] = op.getDomain().getWarp();
+    masks[str_attr("block")] = op.getDomain().getBlock();
+    auto loc = op.getLoc();
+    // Let ptxas see that all lanes take the same branch into the warp scope.
+    Value pred = emitRedundantThreadPredicate(masks, rewriter, loc, targetInfo,
+                                              /*omitUniformHint=*/false);
+    rewriter.replaceOp(
+        op, pred ? pred : TritonLLVMOpBuilder(loc, rewriter).true_val());
     return success();
   }
 
@@ -289,14 +296,6 @@ struct ThreadHandoffOpConversion
   LogicalResult
   matchAndRewrite(ThreadHandoffOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Value result = adaptor.getSrc();
-    auto source = op.getSource();
-    auto destination = op.getDestination();
-    if (source == destination) {
-      rewriter.replaceOp(op, result);
-      return success();
-    }
-
     auto loc = op.getLoc();
     // Work around https://github.com/llvm/llvm-project/issues/224146:
     // peeling can split convergent handoffs into owner/non-owner loops.
@@ -309,20 +308,13 @@ struct ThreadHandoffOpConversion
     auto call = LLVM::CallOp::create(rewriter, loc, boundary, ValueRange{});
     call.setNoduplicate(true);
     call.setConvergent(true);
-    if (source.hasSameWarpAndBlock(destination)) {
-      shuffleFromCanonicalLane(loc, MutableArrayRef<Value>(result),
-                               source.getLane(), rewriter, targetInfo);
-    } else {
-      // Publish from lane zero of warp zero in each source CTA.
-      auto publisher = ThreadDomainAttr::get(
-          op.getContext(), lookupThreadsPerWarp(rewriter) - 1,
-          lookupNumWarps(op) - 1, source.getBlock());
-      Value predicate =
-          emitThreadPredicate(publisher, rewriter, loc, targetInfo);
-      result =
-          broadcastScalarResult(op, result, rewriter, predicate, targetInfo);
-    }
-    rewriter.replaceOp(op, result);
+    // Publish from lane zero of warp zero in each source CTA.
+    auto *ctx = op.getContext();
+    auto masks = getAllFreeVarMasks(ctx);
+    masks[str_attr("block")] = op.getSource().getBlock();
+    Value pred = emitRedundantThreadPredicate(masks, rewriter, loc, targetInfo);
+    rewriter.replaceOp(op, broadcastScalarResult(op, adaptor.getSrc(), rewriter,
+                                                 pred, targetInfo));
     return success();
   }
 
@@ -490,6 +482,7 @@ struct AtomicPollOpConversion
         targetInfo.barrier(loc, rewriter, AddrSpace::Local);
       else
         targetInfo.clusterBarrier(loc, rewriter, op);
+      acquireAfterAtomicBarrier(op, op.getSem(), rewriter, targetInfo);
     };
 
     // All elements have completed before the block continues, even when the
@@ -550,10 +543,15 @@ private:
     rewriter.setInsertionPointToEnd(pollLoopBlock);
     Value loaded = targetInfo.loadRelaxed(
         rewriter, loc, ptr, expected.getType(), threadPred, op.getScope());
-    // Inactive replicas leave the loop without accessing memory. Use select
-    // so their unspecified load result cannot affect the loop condition.
+    bool warpUniform =
+        targetInfo.isCuda() && !isa<RankedTensorType>(op.getType());
     Value pollMatched = b.icmp_eq(loaded, expected);
-    pollMatched = b.select(threadPred, pollMatched, b.true_val());
+    // Inactive replicas must exit. For a single warp polling a scalar,
+    // lane zero always owns the load and supplies the decision to every lane.
+    if (!warpUniform || lookupNumWarps(op) != 1 || lookupNumCTAs(op) != 1)
+      pollMatched = b.select(threadPred, pollMatched, b.true_val());
+    if (warpUniform)
+      pollMatched = targetInfo.shuffleIdx(rewriter, loc, pollMatched, 0);
     if (timeout) {
       LLVM::CondBrOp::create(rewriter, loc, pollMatched, pollSuccessBlock,
                              timeoutCheckBlock);
@@ -561,6 +559,9 @@ private:
       rewriter.setInsertionPointToEnd(timeoutCheckBlock);
       Value elapsed = b.sub(targetInfo.getGlobalTimer(rewriter, loc), start);
       Value timedOut = b.icmp_uge(elapsed, timeout);
+      // Lanes can observe different timer values.
+      if (warpUniform)
+        timedOut = targetInfo.shuffleIdx(rewriter, loc, timedOut, 0);
       LLVM::CondBrOp::create(rewriter, loc, timedOut, doneBlock,
                              ValueRange{b.false_val()}, pollLoopBlock,
                              ValueRange{});

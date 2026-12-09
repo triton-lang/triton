@@ -66,6 +66,9 @@ public:
 
   std::optional<BarrierWaitInfo>
   getBarrierWaitInfo(Operation *op) const override {
+    if (auto poll = dyn_cast<ttng::BarrierTestWaitReportOp>(op))
+      return BarrierWaitInfo{poll.getBarrier(), poll.getPhase(), poll.getPred(),
+                             poll.getWaitComplete()};
     if (auto waitOp = dyn_cast<ttng::WaitBarrierOp>(op))
       return BarrierWaitInfo{waitOp.getBarrier(), waitOp.getPhase(),
                              waitOp.getPred()};
@@ -112,6 +115,8 @@ public:
       mask = getBlockBroadcastMask(initOp.getAlloc().getType());
     if (auto waitOp = dyn_cast<ttng::WaitBarrierOp>(op))
       mask = getBlockBroadcastMask(waitOp.getAlloc().getType());
+    if (auto poll = dyn_cast<ttng::BarrierTestWaitReportOp>(op))
+      mask = getBlockBroadcastMask(poll.getAlloc().getType());
     if (auto invalOp = dyn_cast<ttng::InvalBarrierOp>(op))
       mask = getBlockBroadcastMask(invalOp.getAlloc().getType());
     if (isa<ttng::BarrierExpectOp, ttng::ArriveBarrierOp>(op)) {
@@ -129,7 +134,8 @@ public:
     }
     if (auto storeOp = dyn_cast<ttng::AsyncStoreOpInterface>(op))
       mask = getBlockBroadcastMask(storeOp.getSrc().getType());
-    if (op->hasAttr("allocation.size"))
+    // Replicated CTAs skip local atomics even when the result needs no scratch.
+    if (op->hasAttr("allocation.size") || isa<ttg::LocalAtomicScatterRMWOp>(op))
       mask = getResultScratchBroadcastMask(op).value_or(mask);
     if (isa<ttng::CLCTryCancelOp>(op) && ttg::lookupNumCTAs(op) > 1) {
       Value ctaId = tti::ExperimentalClusterCTAIdOp::create(b, b.getLoc());
@@ -151,6 +157,10 @@ public:
   SmallVector<Operation *>
   createInitClusterBarrier(ImplicitLocOpBuilder &b) const override {
     return {ClusterBarrierOp::create(b, b.getLoc()).getOperation()};
+  }
+
+  BarrierStages getClusterBarrierStages(Operation *op) const override {
+    return ttng::getClusterBarrierStages(op);
   }
 
   bool hasUnsummarizableCalleeState(Operation *op) const override {
@@ -215,10 +225,13 @@ public:
     }
     if (auto loadOp = dyn_cast<ttng::TMALoadLikeOpInterface>(op)) {
       info->pred = loadOp.getPred();
+      auto resultTy = cast<ttg::MemDescType>(loadOp.getResult().getType());
       int txCount = tti::getMemDescLength(loadOp.getResult());
+      // Packed FP6 completes 12 payload bytes per 16-byte shared memory group.
+      if (ttg::NVMMASharedEncodingAttr::isPackedFp6(resultTy.getEncoding()))
+        txCount = txCount * 3 / 4;
       if (loadOp.getMulticast()) {
-        uint32_t resultMask =
-            getBlockBroadcastMask(loadOp.getResult().getType());
+        uint32_t resultMask = getBlockBroadcastMask(resultTy);
         uint32_t barrierMask =
             getBlockBroadcastMask(loadOp.getBarrier().getType());
         uint32_t collapsedMask = resultMask & barrierMask;

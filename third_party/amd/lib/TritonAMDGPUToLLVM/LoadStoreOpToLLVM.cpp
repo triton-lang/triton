@@ -254,11 +254,6 @@ std::pair<Block *, Block *> emitBranch(RewriterBase &rewriter, Location loc,
   return {body, after};
 }
 
-bool isRedundantThreadPredWarpUniform(
-    const llvm::MapVector<StringAttr, int32_t> &masks, MLIRContext *ctx) {
-  return masks.lookup(StringAttr::get(ctx, "lane")) == 0;
-}
-
 Value selectLdsAddressForPredicate(TritonLLVMOpBuilder &b, Value pred,
                                    Value shmemAddr) {
   Value outOfRangeAddress =
@@ -620,8 +615,7 @@ struct DirectToLdsLoadConversionBase : public LoadStoreConversionBase {
     auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, llShared,
                                                          resElemTy, rewriter);
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, sharedTy);
-    auto maskSpanAffineOffset =
-        SharedMemoryObject::getMaskSpanOffsets(sharedTy);
+    auto maskSpanAffineOffset = getSharedSubviewMasks(sharedTy).offset;
 
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 
@@ -805,7 +799,9 @@ struct BufferLoadOpConversion
       return failure();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     // original values
     Value ptr = op.getPtr();
@@ -939,7 +935,9 @@ struct BufferLoadToLocalOpConversion
       return failure();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     // Original values
     Value ptr = op.getPtr();
@@ -1034,8 +1032,8 @@ struct BufferLoadToLocalOpConversion
     auto freeVarMasks = getFreeVariableMasks(ptrType);
     Value threadPred = emitRedundantThreadPredicateNonNull(
         freeVarMasks, rewriter, loc, targetInfo);
-    bool isThreadPredWarpUniform =
-        isRedundantThreadPredWarpUniform(freeVarMasks, rewriter.getContext());
+    bool masksViaLdsAddress =
+        AMD::bufferLoadToLdsMasksViaLdsAddress(ptrType, hasOther);
 
     auto laneId = getLaneId(rewriter, loc);
     auto emitBufferLoadLds = [&](RewriterBase &rewriter, Location loc,
@@ -1063,7 +1061,7 @@ struct BufferLoadToLocalOpConversion
       // HW will drop the load before fetching the data from global memory so we
       // will not overwrite values. This LDS address is scalar for the whole
       // instruction, so it can only mask threads uniformly across the warp.
-      if (isThreadPredWarpUniform && !hasOther) {
+      if (masksViaLdsAddress) {
         Value predicatedAddress =
             selectLdsAddressForPredicate(b, threadPred, shmemAddr);
         auto bufferLoadToLds = bufferEmitter.emitLoadToLds(
@@ -1197,9 +1195,9 @@ struct AsyncCopyGlobalToLocalOpConversion
     freeVarMasks[rewriter.getStringAttr("block")] = 0;
     Value threadPred = emitRedundantThreadPredicateNonNull(
         freeVarMasks, rewriter, loc, targetInfo);
-    bool hasMask = static_cast<bool>(op.getMask());
-    bool threadPredIsWarpUniform =
-        isRedundantThreadPredWarpUniform(freeVarMasks, rewriter.getContext());
+    bool masksViaLdsAddress = AMD::globalLoadToLdsMasksViaLdsAddress(
+        targetInfo.supportsDirectToLdsScatter(), srcTy,
+        /*hasMask=*/static_cast<bool>(op.getMask()));
 
     auto laneId = getLaneId(rewriter, loc);
     auto emitGlobalLoadLds = [&](RewriterBase &rewriter, Location loc,
@@ -1220,8 +1218,7 @@ struct AsyncCopyGlobalToLocalOpConversion
       // Predicate load based on threadPred && swizzledMask
       auto cond = b.and_(threadPred, maybeSwizzledMaskElem);
 
-      if (targetInfo.supportsDirectToLdsScatter() ||
-          (threadPredIsWarpUniform && !hasMask)) {
+      if (masksViaLdsAddress) {
         // For architectures supporting per lane LDS addresses or if the
         // predicate is warp-uniform, mask loads by setting the *shared* address
         // to out of range, the HW will drop the load before fetching the data
@@ -1980,8 +1977,6 @@ struct BufferAtomicRMWOpConversion
   matchAndRewrite(triton::amdgpu::BufferAtomicRMWOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op->getLoc();
-    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
-                                 targetInfo);
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
 
@@ -2006,19 +2001,48 @@ struct BufferAtomicRMWOpConversion
     unsigned numElems = getUniqueElemsPerThread(ptrType);
     unsigned vec = getVectorSize(ptr, offset, axisAnalysisPass);
 
-    // v4f16 and v4bf16 variants of buffer atomics do not exist.
-    // only v2f16 and v2bf16.
+    // Descriptor APIs share frontend dispatch across architectures. Preserve
+    // legacy pointer lowering while validating newly exposed descriptor ops.
+    if (isa<triton::amdgpu::BufferDescType>(ptr.getType()) &&
+        (!targetInfo.supportsBufferAtomicRMW() ||
+         (atomicRmwAttr == RMWOp::FADD &&
+          !targetInfo.supportsBufferAtomicFadd(valueElemTy)) ||
+         ((atomicRmwAttr == RMWOp::MIN || atomicRmwAttr == RMWOp::MAX) &&
+          isa<FloatType>(valueElemTy) &&
+          !targetInfo.supportsBufferAtomicFMinMax(valueElemTy))))
+      return op.emitOpError(
+          "buffer atomic operation/type is unsupported on this target");
+
+    Value soffset = op.getSoffset();
+    bool tensorSoffset = soffset && isa<RankedTensorType>(soffset.getType());
+    if (tensorSoffset && !isLaneUniform(soffset))
+      return op.emitOpError("can't prove the soffset tensor is the same across "
+                            "the lanes of a wave");
+    if (mask)
+      vec = std::min<unsigned>(vec, getMaskAlignment(mask));
+    if (tensorSoffset)
+      vec = std::min<unsigned>(vec, getMaskAlignment(soffset));
+
+    // Hardware half atomics operate on aligned, contiguous pairs. Check the
+    // final access width, including mask and scalar-offset constancy, before
+    // changing IR. Direct Gluon ops do not pass through ConvertToBufferOps.
     if (valueElemTy.isBF16() || valueElemTy.isF16()) {
-      // We clamp to the only supported vectorization width here (2).
-      // In ConvertToBufferOps we check that we have a large enough vector size
-      assert(vec >= 2);
-      vec = 2u;
-      // The max width of a buffer atomic op is 64-bits
-      // Some types like F32 don't have a 2x vectorized version
-    } else if (valueElemTy.isF32() || valueElemTy.isF64() ||
-               valueElemTy.isInteger(32) || valueElemTy.isInteger(64)) {
-      vec = 1u;
+      bool alignedSoffset = true;
+      if (soffset) {
+        auto *info = axisAnalysisPass.getAxisInfo(soffset);
+        alignedSoffset =
+            info && llvm::all_of(info->getDivisibility(),
+                                 [](int64_t d) { return d % 2 == 0; });
+      }
+      if (vec < 2 || numElems % 2 != 0 || !alignedSoffset)
+        return op.emitOpError("buffer half atomics require aligned contiguous "
+                              "pairs with a common mask and soffset");
+      vec = 2;
+    } else {
+      vec = 1;
     }
+    insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
+                                 targetInfo);
 
     // Get the offsets and value
     SmallVector<Value> offsetElems =
@@ -2029,12 +2053,15 @@ struct BufferAtomicRMWOpConversion
     // Get the mask
     SmallVector<Value> maskElems;
     if (llMask) {
-      vec = std::min<unsigned>(vec, getMaskAlignment(mask));
       maskElems = unpackUniqueTensorElements(loc, llMask, rewriter);
     }
 
-    Value rsrcDesc =
-        bufferEmitter.createResourceDescriptor(llPtr, /*numRecords=*/Value());
+    auto soffsetBytes = getAtomicScalarOffsetBytes(
+        op, rewriter, loc, bufferEmitter, valueElemTy, op.getSoffset(),
+        adaptor.getSoffset(), numElems);
+    if (failed(soffsetBytes))
+      return failure();
+    Value rsrcDesc = getResourceDescriptor(bufferEmitter, ptr, llPtr);
     SmallVector<Value> loadedVals;
 
     // We need to manually emit memory fences (LLVM doesn't do this for buffer
@@ -2045,8 +2072,6 @@ struct BufferAtomicRMWOpConversion
                          true /*preAtomic*/))) {
       return failure();
     }
-
-    mlir::Operation *lastRMWOp;
 
     //    We set GLC=1, to return the old value. Atomics in GFX942 execute with
     //    either device (default) or system scope (controlled by the sc1 flag).
@@ -2071,9 +2096,7 @@ struct BufferAtomicRMWOpConversion
 
       Value loadVal = bufferEmitter.emitAtomicRMW(
           atomicRmwAttr, vecTy, rsrcDesc, offsetElems[vecStart], storeVal, pred,
-          hasUsers);
-      // Track the last op, so we can emit a fenceop after the loop
-      lastRMWOp = loadVal.getDefiningOp();
+          hasUsers, (*soffsetBytes)[vecStart]);
 
       for (size_t ii = 0; ii < vec; ++ii) {
         Value vecIdx = createIndexAttrConstant(
@@ -2084,8 +2107,8 @@ struct BufferAtomicRMWOpConversion
     } // end vec
 
     // Acquire Fence post-atomic
-    if (failed(emitFence(op, rewriter, lastRMWOp->getLoc(), memOrdering,
-                         memScope, false /*preAtomic*/))) {
+    if (failed(emitFence(op, rewriter, loc, memOrdering, memScope,
+                         false /*preAtomic*/))) {
       return failure();
     }
 
@@ -2108,9 +2131,13 @@ struct BufferAtomicCASOpConversion
   LogicalResult
   matchAndRewrite(triton::amdgpu::BufferAtomicCASOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto loc = op->getLoc();
+    if (op.getSoffset() && isa<RankedTensorType>(op.getSoffset().getType()) &&
+        !isLaneUniform(op.getSoffset()))
+      return op.emitOpError("can't prove the soffset tensor is the same across "
+                            "the lanes of a wave");
     insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
                                  targetInfo);
+    auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
 
@@ -2144,8 +2171,12 @@ struct BufferAtomicCASOpConversion
     SmallVector<Value> cmpElems =
         unpackUniqueTensorElements(loc, llCmp, rewriter);
 
-    Value rsrcDesc =
-        bufferEmitter.createResourceDescriptor(llPtr, /*numRecords=*/Value());
+    auto soffsetBytes = getAtomicScalarOffsetBytes(
+        op, rewriter, loc, bufferEmitter, valueElemTy, op.getSoffset(),
+        adaptor.getSoffset(), numElems);
+    if (failed(soffsetBytes))
+      return failure();
+    Value rsrcDesc = getResourceDescriptor(bufferEmitter, ptr, llPtr);
     SmallVector<Value> loadedVals;
 
     // We need to manually emit memory fences (LLVM doesn't do this for buffer
@@ -2157,8 +2188,6 @@ struct BufferAtomicCASOpConversion
                          true /*preAtomic*/))) {
       return failure();
     }
-
-    mlir::Operation *lastCASOp;
 
     // Check if the op has users, if it does we set GLC=1, otherwise GLC=0
     bool hasUsers = !op.getResult().use_empty();
@@ -2178,11 +2207,9 @@ struct BufferAtomicCASOpConversion
           rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
           cmpElems, vecStart);
 
-      Value loadVal =
-          bufferEmitter.emitAtomicCAS(vecTy, rsrcDesc, offsetElems[vecStart],
-                                      casCmpVal, casStoreVal, pred, hasUsers);
-      // Track the last op, so we can emit a fenceop after the loop
-      lastCASOp = loadVal.getDefiningOp();
+      Value loadVal = bufferEmitter.emitAtomicCAS(
+          vecTy, rsrcDesc, offsetElems[vecStart], casCmpVal, casStoreVal, pred,
+          hasUsers, (*soffsetBytes)[vecStart]);
 
       for (size_t ii = 0; ii < vec; ++ii) {
         Value vecIdx = createIndexAttrConstant(
@@ -2193,8 +2220,8 @@ struct BufferAtomicCASOpConversion
     } // end vec
 
     // Emit post-atomic acquire fence
-    if (failed(emitFence(op, rewriter, lastCASOp->getLoc(), memOrdering,
-                         memScope, false /*preAtomic*/))) {
+    if (failed(emitFence(op, rewriter, loc, memOrdering, memScope,
+                         false /*preAtomic*/))) {
       return failure();
     }
 
@@ -2228,7 +2255,9 @@ struct BufferAtomicLoadOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto sem = op.getSem();
     insertAtomicOrderingBarriers(op, sem, op.getScope(), rewriter, targetInfo);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     Type resultTy = op.getType();
     Type valueElemTy =
@@ -2295,7 +2324,9 @@ struct BufferAtomicStoreOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     insertAtomicOrderingBarriers(op, op.getSem(), op.getScope(), rewriter,
                                  targetInfo);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     Type valueTy = op.getValue().getType();
     Type valueElemTy =
@@ -2356,7 +2387,9 @@ struct BufferStoreOpConversion
       return failure();
     auto loc = op->getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    LLVM::AMD::BufferEmitter bufferEmitter(rewriter, loc, targetInfo);
+    LLVM::AMD::BufferEmitter bufferEmitter(
+        rewriter, loc, targetInfo,
+        isa<triton::PointerType>(op.getPtr().getType()));
 
     // original values
     Value ptr = op.getPtr();
@@ -2875,7 +2908,8 @@ struct TDMPrefetchConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
     auto tdescType = op.getDesc().getType();
-    SmallVector<int64_t> blockShape = llvm::to_vector(tdescType.getShape());
+    SmallVector<int64_t> prefetchShape =
+        triton::amdgpu::getTDMPrefetchShape(tdescType);
     Type elementType =
         getTypeConverter()->convertType(tdescType.getElementType());
     SmallVector<Value> desc =
@@ -2889,11 +2923,12 @@ struct TDMPrefetchConversion
 
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
     auto ctaId = targetInfo.getClusterCTAId(rewriter, loc);
+    Attribute issueEncoding = triton::amdgpu::getTDMPrefetchIssueEncoding(
+        op.getContext(), tdescType, numWarps, threadsPerWarp, numCTAs);
 
     auto offsets = mlir::LLVM::AMD::emitTDMPrefetch(
-        rewriter, loc, desc, blockShape, threadsPerWarp, numWarps, numCTAs,
-        offset, op.getPred(), elementType, laneId, warpId, ctaId,
-        op.getSpeculative());
+        rewriter, loc, desc, prefetchShape, issueEncoding, offset, op.getPred(),
+        elementType, laneId, warpId, ctaId, op.getSpeculative());
 
     // If the op has no results, just erase it
     if (op->getNumResults() == 0) {

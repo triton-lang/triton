@@ -39,14 +39,6 @@ struct L2Cache : public SideEffects::Resource::Base<L2Cache> {
 } // namespace mlir::triton::amd
 
 namespace mlir::triton::amdgpu {
-/// Internal wait annotation computed by UpdateAsyncWaitCount and consumed by
-/// AMD Membar. "shared" rules out pending async global writes for the waited
-/// queue using target capabilities or dataflow; "all" retains conservative
-/// ordering. The annotation neither replaces the hardware wait nor proves
-/// that accesses are warp-local.
-inline constexpr llvm::StringLiteral kAsyncCompletionScopeAttrName =
-    "amdg.completion_scope";
-
 /// Returns the number of dwords for a TDM tensor descriptor based on rank.
 /// 2D tensors: group0 (4) + group1 (8) = 12 dwords
 /// 3D-5D tensors: group0 (4) + group1 (8) + group2 (4) + group3 (4) = 20 dwords
@@ -63,6 +55,18 @@ inline int getTensorDescNumDwords(triton::TensorDescType type) {
 FailureOr<triton::LinearLayout> inferScaledUpcastFp4ScaleLayout(
     const triton::LinearLayout &outputLL, ArrayRef<int64_t> scaleShape,
     int64_t axis, function_ref<InFlightDiagnostic()> emitError = nullptr);
+
+/// Number of elements of `elementType` in one 256-byte TDM prefetch.
+int getTDMPrefetchWidthInElem(Type elementType);
+
+/// Scales last dimension by prefetch width
+SmallVector<int64_t> getTDMPrefetchShape(triton::TensorDescType descType);
+
+/// Encoding that maps (register, lane, warp, block) to the prefetch chunk each
+/// thread issues.
+Attribute getTDMPrefetchIssueEncoding(MLIRContext *ctx,
+                                      triton::TensorDescType descType,
+                                      int numWarps, int numLanes, int numCTAs);
 } // namespace mlir::triton::amdgpu
 
 // clang-format off

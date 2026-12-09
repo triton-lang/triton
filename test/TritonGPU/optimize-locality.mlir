@@ -856,6 +856,23 @@ tt.func @set_warp_shuffle_layout_large_source(%arg0: tensor<256x256xf32, #blocke
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [16, 2], warpsPerCTA = [2, 2], order = [1, 0]}>
+
+// CHECK: [[LAYOUT:#.*]] = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+
+// CHECK: set_warp_shuffle_layout_long_indices
+tt.func @set_warp_shuffle_layout_long_indices(%arg0: tensor<2x64xf32, #blocked>, %arg1: tensor<2x256xi32, #blocked>) -> tensor<2x256xf32, #blocked> {
+  // CHECK: tt.gather {{.*}} (tensor<2x64xf32, [[LAYOUT]]>, tensor<2x256xi32, [[LAYOUT]]>) -> tensor<2x256xf32, [[LAYOUT]]>
+  %0 = tt.gather %arg0[%arg1] {axis = 1 : i32} : (tensor<2x64xf32, #blocked>, tensor<2x256xi32, #blocked>) -> tensor<2x256xf32, #blocked>
+  tt.return %0 : tensor<2x256xf32, #blocked>
+}
+
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 
 // CHECK: [[LAYOUT:#.*]] = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>

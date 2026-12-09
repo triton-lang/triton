@@ -132,27 +132,21 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
 namespace SingleDotSchedule {
 namespace {
 using namespace mlir::SingleDotSchedule;
-using ClusterMap = DenseMap<tt::CoarseSchedule::ClusterHash, int>;
+using OldClusterIds = DenseMap<Operation *, int>;
 
-ClusterMap createClusterMap(tt::CoarseSchedule &schedule) {
-  DenseMap<tt::CoarseSchedule::ClusterHash, int> clusterMap;
-  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    auto [stage, cluster] = stageAndCluster;
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(cluster);
-    clusterMap[clusterHash] = *cluster;
-  }
-
-  return clusterMap;
+// Must run before schedule.clusters.clear() invalidates the stored iterators.
+OldClusterIds getOldClusterIds(tt::CoarseSchedule &schedule) {
+  OldClusterIds oldClusterIds;
+  for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster)
+    oldClusterIds[op] = *stageAndCluster.second;
+  return oldClusterIds;
 }
 
 // Remap global and compute clusters to the right place
-void remapClusters(tt::CoarseSchedule &schedule, ClusterMap clusterMap,
-                   Clusters &clusters) {
+void remapClusters(tt::CoarseSchedule &schedule,
+                   const OldClusterIds &oldClusterIds, Clusters &clusters) {
   for (auto &[op, stageAndCluster] : schedule.opToStageAndCluster) {
-    tt::CoarseSchedule::ClusterHash clusterHash =
-        tt::CoarseSchedule::hashCluster(stageAndCluster.second);
-    int oldClusterId = clusterMap[clusterHash];
+    int oldClusterId = oldClusterIds.lookup(op);
     if (oldClusterId == 0) {
       stageAndCluster.second = clusters[SCHED_GLOBAL_LOAD];
     } else {
@@ -170,8 +164,8 @@ void remapClusters(tt::CoarseSchedule &schedule, ClusterMap clusterMap,
 //            can cause invalid schedules to be produced.
 LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
                            int &numBuffers, bool useAsyncCopy, bool hasTDMLoad,
-                           bool hasScaledDot, bool waitAtTail,
-                           Clusters &clusters, tt::CoarseSchedule &schedule) {
+                           bool waitAtTail, Clusters &clusters,
+                           tt::CoarseSchedule &schedule) {
   LDBG("Init SingleDotSchedule");
   int lastStage = numStages - 1;
   stages[SCHED_GLOBAL_LOAD] = 0;
@@ -281,12 +275,12 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   // TDM copy reordering to improve latency hiding. Only for the stage schedules
   // LDS prefetch does not already cover (i.e. numStages < 3), since the
   // prefetch ordering above subsumes it and must not be overwritten here.
-  bool tdmReorder = hasTDMLoad && hasScaledDot && !waitAtTail && !ldsPrefetch;
+  bool tdmReorder = hasTDMLoad && !waitAtTail && !ldsPrefetch;
   if (tdmReorder) {
     globalLoadCluster = 0; // all TDM copies first
     asyncWaitCluster = 1;  // single wait after the copies
     localLoadCluster = 2;  // local_loads after the wait
-    computeCluster = 3;    // dot_scaled last
+    computeCluster = 3;    // the dot last
     localStoreCluster = 4;
   }
 
@@ -297,9 +291,7 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
     localStoreCluster = 4;
   }
 
-  // Create a hash map to associate cluster hash in old schedule with its
-  // clusterID
-  ClusterMap clusterMap = createClusterMap(schedule);
+  OldClusterIds oldClusterIds = getOldClusterIds(schedule);
 
   // Make assignments
   Clusters clusterVec;
@@ -313,7 +305,7 @@ LogicalResult initSchedule(int maxDist, Stages &stages, int numStages,
   clusters[SCHED_COMPUTE] = clusterVec[computeCluster];
   clusters[SCHED_ASYNC_WAIT] = clusterVec[asyncWaitCluster];
 
-  remapClusters(schedule, clusterMap, clusters);
+  remapClusters(schedule, oldClusterIds, clusters);
 
   LDBG("Cluster schedule:" << "  GLOBAL_LOAD cluster = " << globalLoadCluster
                            << ", LOCAL_STORE cluster = " << localStoreCluster
@@ -419,13 +411,10 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
     maxDist = std::max(maxDist, info.distToUse);
   }
 
-  bool hasScaledDot = false;
-  forOp.walk([&](tt::DotScaledOp) { hasScaledDot = true; });
-
   int numBuffers = 1;
   if (failed(initSchedule(maxDist, stages, schedule.getNumStages(), numBuffers,
-                          useAsyncCopy, hasTDMLoad, hasScaledDot, waitAtTail,
-                          clusters, schedule)))
+                          useAsyncCopy, hasTDMLoad, waitAtTail, clusters,
+                          schedule)))
     return;
 
   // Convert the loads into shared memory allocations and loads from them.

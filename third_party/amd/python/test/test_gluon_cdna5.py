@@ -9,7 +9,7 @@ from itertools import product
 import triton
 import triton.language as tl
 from triton.backends.compiler import GPUTarget
-from triton._internal_testing import get_current_target, is_hip_cdna5, str_to_triton_dtype, numpy_random, to_triton, unwrap_tensor, float_dtypes, int_dtypes, uint_dtypes
+from triton._internal_testing import get_current_target, is_hip_cdna5, str_to_triton_dtype, numpy_random, to_triton, unwrap_tensor, float_dtypes, int_dtypes, uint_dtypes, create_mxfp_operand, create_mxfp_scale
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 from triton.experimental import gluon
 import triton.experimental.gluon.language as ttgl
@@ -1173,35 +1173,6 @@ def torch_gemm_mxfp(a, b, a_scale, b_scale, scale_block, M, N, K):
     return torch.matmul(a_f32 * a_scale_f32, b_f32 * b_scale_f32).to(torch.float32)
 
 
-def create_mxfp_operand(operand: int, m: int, n: int, dtype: str):
-    size = (m, n)
-    if dtype == 'e4m3':
-        v = torch.randint(20, 40, size, dtype=torch.uint8)
-        v_ref = v.view(torch.float8_e4m3fn).to(torch.float32)
-    elif dtype == 'e5m2':
-        v = torch.randint(20, 40, size, dtype=torch.uint8)
-        v_ref = v.view(torch.float8_e5m2).to(torch.float32)
-    else:
-        assert dtype == 'e2m1'
-        pack_dim = 1 if operand == 0 else 0
-        v_mxfp4 = MXFP4Tensor(size=size).random()
-        v = v_mxfp4.to_packed_tensor(pack_dim)
-        v_ref = v_mxfp4.to(torch.float32)
-    return v, v_ref
-
-
-def create_mxfp_scale(operand: int, m: int, n: int, scale_dtype: str, scale_factor: int):
-    pack_dim = 1 if operand == 0 else 0
-    size = (m, n // scale_factor) if pack_dim == 1 else (m // scale_factor, n)
-    if scale_dtype == "e8m0":
-        scale = MXScaleTensor(size=tuple(size)).random(low=1.0, high=scale_factor)
-    else:
-        assert scale_dtype == "e4m3"
-        scale = torch.randint(20, 40, size, dtype=torch.uint8).view(torch.float8_e4m3fn)
-    scale_ref = scale.to(torch.float32).repeat_interleave(scale_factor, dim=pack_dim)
-    return scale.data, scale_ref
-
-
 def get_test_mxfp_block_mnk():
     return [(m, n, k) for m, n in [(16, 16), (32, 32), (64, 64)] for k in [64, 128, 256]]
 
@@ -2080,6 +2051,48 @@ def test_runtime_partitioned_tdm_store(BLOCK_M, BLOCK_N, NUM_PARTITIONS, NUM_GRO
 
 
 @gluon.jit
+def partitioned_piece_tdm_load_kernel(src, dst, INDEX: ttgl.constexpr, LAYOUT: ttgl.constexpr,
+                                      PIECE_LAYOUT: ttgl.constexpr, HINT: ttgl.constexpr):
+    blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 1, 16], [1, 2, 16], [1, 4, 1], [2, 1, 0])
+    i0 = ttgl.arange(0, 2, layout=ttgl.SliceLayout(1, ttgl.SliceLayout(2, blocked)))[:, None, None]
+    i1 = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, ttgl.SliceLayout(2, blocked)))[None, :, None]
+    i2 = ttgl.arange(0, 256, layout=ttgl.SliceLayout(0, ttgl.SliceLayout(1, blocked)))[None, None, :]
+    offs = i0 * (64 * 256) + i1 * 256 + i2
+    buffer = ttgl.allocate_shared_memory(ttgl.uint8, [2, 64, 256], LAYOUT)
+    desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(src, shape=(1, 64, 256), strides=(64 * 256, 256, 1),
+                                                     block_shape=(1, 64, 256), layout=PIECE_LAYOUT)
+    # Fill with a sentinel, TDM-load one piece, read the whole buffer back.
+    buffer.store(ttgl.full([2, 64, 256], 0xEE, ttgl.uint8, blocked))
+    ttgl.amd.cdna5.tdm.async_load(desc, [0, 0, 0], buffer.slice(INDEX, 1, 0), warp_used_hint=HINT)
+    ttgl.amd.cdna5.tdm.async_wait(0)
+    ttgl.store(dst + offs, buffer.load(blocked))
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("hint", [None, 1])
+@pytest.mark.parametrize("inner", ["swizzled", "padded"])
+def test_runtime_partitioned_piece_tdm_load(index, hint, inner):
+    """A TDM load into one piece of a partitioned buffer (buffer.slice(index, 1, 0)) fills that piece only.
+
+    The descriptor uses the piece's inner layout; hint=1 lets one warp issue the load; the padded inner layout
+    checks that TDM writes the padding the readers expect.
+    """
+    if inner == "padded":
+        piece_layout = ttgl.PaddedSharedLayout.with_identity_for([[128, 4]], [1, 64, 256], [2, 1, 0])
+    else:
+        piece_layout = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[2, 1, 0])
+    layout = PartitionedSharedLayout(2, 1, 0, piece_layout)
+    torch.manual_seed(0)
+    src = torch.randint(0, 256, (64, 256), dtype=torch.uint8)
+    dst = torch.zeros((2, 64, 256), dtype=torch.uint8, device="cuda")
+    partitioned_piece_tdm_load_kernel[(1, )](src.cuda(), dst, index, layout, piece_layout, hint, num_warps=4)
+    expected = torch.full((2, 64, 256), 0xEE, dtype=torch.uint8)
+    expected[index] = src
+    assert torch.equal(dst.cpu(), expected)
+
+
+@gluon.jit
 def partitioned_local_load_kernel(src_ptr, dst_ptr, M: ttgl.constexpr, N: ttgl.constexpr, shared_layout: ttgl.constexpr,
                                   load_layout: ttgl.constexpr):
     blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [16, 2], [4, 1], [1, 0])
@@ -2638,8 +2651,9 @@ def test_runtime_tensor_descriptor_prefetch_nd(dtype_str, ndim, INNER_BLOCK, SPE
 
 
 @gluon.jit
-def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides, out_strides, block_shape,
-                                           prefetch_block_shape: ttgl.constexpr, rank: ttgl.constexpr):
+def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides, out_strides, block_shape, pred,
+                                           speculative: ttgl.constexpr, prefetch_block_shape: ttgl.constexpr,
+                                           rank: ttgl.constexpr):
     pid = (ttgl.program_id(0), ttgl.program_id(1), ttgl.program_id(2))
 
     if rank == 1:
@@ -2661,7 +2675,7 @@ def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides,
 
     desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(inp_ptr, shape=shape, strides=inp_strides, block_shape=block_shape,
                                                      layout=layout)
-    prefetch_offsets = ttgl.amd.cdna5.tdm._test_prefetch_with_offsets(desc, indices, pred=True, speculative=False)
+    prefetch_offsets = ttgl.amd.cdna5.tdm._test_prefetch_with_offsets(desc, indices, pred=pred, speculative=speculative)
 
     out_layout: ttgl.constexpr = prefetch_offsets.type.layout
 
@@ -2703,12 +2717,16 @@ def tdm_prefetch_store_back_offsets_kernel(inp_ptr, out_ptr, shape, inp_strides,
     ((2, 4, 64), (1, 1, 32)),
     ((2, 4, 64), (4, 8, 128)),
 ])
-def test_tdm_prefetch_offsets(shape, block_shape):
+@pytest.mark.parametrize("row_padding", [0, 64])
+@pytest.mark.parametrize("pred", [True, False])
+@pytest.mark.parametrize("speculative", [False, True])
+def test_tdm_prefetch_offsets(shape, block_shape, row_padding, pred, speculative):
     rank = len(shape)
     grid = tuple(triton.cdiv(shape[i], block_shape[i]) for i in range(rank))
 
-    inp = torch.empty(shape, dtype=torch.int32)
-    inp_handle = inp.cuda()
+    # Padded rows put the end of the last row past the last element.
+    padded_shape = shape[:-1] + (shape[-1] + row_padding, )
+    inp = torch.empty(padded_shape, dtype=torch.int32, device="cuda")[..., :shape[-1]]
 
     # Each prefetch loads 256B along the fastest dim; scale that axis accordingly.
     prefetch_byte_width = 256
@@ -2724,15 +2742,17 @@ def test_tdm_prefetch_offsets(shape, block_shape):
     constexpr_block_shape = tuple(ttgl.constexpr(v) for v in block_shape)
     constexpr_prefetch_block_shape = tuple(ttgl.constexpr(v) for v in prefetch_block_shape)
 
-    tdm_prefetch_store_back_offsets_kernel[grid](inp_handle, out_handle, inp.shape, inp.stride(), out_handle.stride(),
-                                                 constexpr_block_shape, constexpr_prefetch_block_shape,
-                                                 ttgl.constexpr(rank), num_warps=1, num_ctas=1)
+    tdm_prefetch_store_back_offsets_kernel[grid](inp, out_handle, inp.shape, inp.stride(), out_handle.stride(),
+                                                 constexpr_block_shape, pred, speculative,
+                                                 constexpr_prefetch_block_shape, ttgl.constexpr(rank), num_warps=1,
+                                                 num_ctas=1)
 
     # Compute reference values for prefetch offsets
     out_ref = torch.zeros(out_shape, dtype=torch.int64)
 
-    # Last dimension steps by prefetch chunk size
-    prefetch_strides = inp.stride()[:-1] + (elems_per_prefetch, )
+    strides = inp.stride()
+    # A false pred sends every lane to the last element.
+    last_offset = sum((shape[d] - 1) * strides[d] for d in range(rank))
 
     cta_idx = 0
     # Pad grid and block size to 3D to generalize the loop for 1D - 3D
@@ -2742,8 +2762,6 @@ def test_tdm_prefetch_offsets(shape, block_shape):
     # Compute for each CTA it's expected prefetch offsets, see TDMPrefetchOp for more details.
     for pid_x, pid_y, pid_z in product(range(grid_3d[0]), range(grid_3d[1]), range(grid_3d[2])):
         pid = [pid_x, pid_y, pid_z]
-        # Compute base offset for the CTA
-        base = sum(pid[d] * block_shape[d] * inp.stride()[d] for d in range(rank))
 
         # Create a flattened view into the nD reference to unify the indexing logic over all dimensions
         cta_ref = out_ref[cta_idx].reshape(-1)
@@ -2752,9 +2770,14 @@ def test_tdm_prefetch_offsets(shape, block_shape):
         for x, y, z in product(range(prefetch_block_shape_3d[0]), range(prefetch_block_shape_3d[1]),
                                range(prefetch_block_shape_3d[2])):
             indices = [x, y, z]
-            offset = base + sum(indices[d] * prefetch_strides[d] for d in range(rank))
-            # We only mask at the end of the tensor. Rows are allowed to wrap into the next one
-            cta_ref[flat_offset_idx] = 0 if offset >= inp.numel() else offset
+            coords = [
+                pid[d] * block_shape[d] + indices[d] * (elems_per_prefetch if d == rank - 1 else 1) for d in range(rank)
+            ]
+            # Non-speculative prefetches clamp each coordinate to its own dimension, as TDM loads do.
+            if not speculative:
+                coords = [min(coords[d], shape[d] - 1) for d in range(rank)]
+            offset = sum(coords[d] * strides[d] for d in range(rank))
+            cta_ref[flat_offset_idx] = offset if pred else last_offset
             flat_offset_idx += 1
         cta_idx += 1
 
@@ -4425,6 +4448,8 @@ def test_compile_cluster_barrier_wait():
 @gluon.jit(noinline=True)
 def ws_noinline_barrier_helper(smem, layout: ttgl.constexpr):
     smem.store(ttgl.arange(0, 128, layout))
+    # Exercise the partition's named barrier even when the accesses are warp-local.
+    ttgl.barrier()
     smem.store(smem.load(layout) + 1)
 
 
