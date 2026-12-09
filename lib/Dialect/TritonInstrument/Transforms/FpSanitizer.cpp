@@ -3317,6 +3317,128 @@ static void embedPipelineOperand(PatternRewriter &rw, ttg::LocalAllocOp alloc,
   embedded.insert(readers.begin(), readers.end());
 }
 
+// A peeled iteration duplicates the byte products of a narrow i16 tile.
+// Otherwise allow up to half the register budget for the accumulator.
+static bool shouldPromoteAccumulator(ttng::TCGen5MMAOp op, bool peeled,
+                                     int warps) {
+  auto a = op.getA().getType(), b = op.getB().getType();
+  auto shape = op.getD().getType().getShape();
+  int64_t registers = llvm::divideCeil(product(shape), 32LL * warps);
+  if (peeled && a.getElementTypeBitWidth() == 16 &&
+      b.getElementTypeBitWidth() == 16 && registers <= 64)
+    return false;
+  return registers <= ttng::getContextualMaxNReg(op) / 2 &&
+         supportsI8K(a.getShape()[1], false, op) &&
+         canUseI8MmaTile(shape[0], shape[1], warps);
+}
+
+// Recognize a private accumulator by its uses in execution order:
+// initialization, optional peeled MMA, loop update, final load.
+static void promoteMmaAccumulator(PatternRewriter &rw, ttng::TCGen5MMAOp op,
+                                  const DenseSet<Value> &embedded) {
+  auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+  auto alloc = op.getD().getDefiningOp<ttng::TMEMAllocOp>();
+  if (!loop || !alloc || alloc.getToken() || ttg::lookupNumCTAs(op) != 1)
+    return;
+  auto aTy = op.getA().getType(), bTy = op.getB().getType();
+  auto dTy = op.getD().getType();
+  if (!isa<ttg::SharedMemorySpaceAttr>(aTy.getMemorySpace()) ||
+      !dTy.getElementType().isF32())
+    return;
+  auto canUpdate = [](ttng::TCGen5MMAOp mma) {
+    return isPlainFloatingMma(mma) && !mma.getAccDep() && mma->use_empty() &&
+           matchPattern(mma.getPred(), m_One());
+  };
+  if (!canUpdate(op))
+    return;
+
+  ttng::TMEMStoreOp init;
+  ttng::TCGen5MMAOp prologue;
+  ttng::TMEMLoadOp load;
+  for (Operation *user : op.getD().getUsers()) {
+    if (user == op.getOperation())
+      continue;
+    if (user->getBlock() != loop->getBlock())
+      return;
+    if (auto store = dyn_cast<ttng::TMEMStoreOp>(user); store && !init)
+      init = store;
+    else if (auto read = dyn_cast<ttng::TMEMLoadOp>(user); read && !load)
+      load = read;
+    else if (auto first = dyn_cast<ttng::TCGen5MMAOp>(user); first && !prologue)
+      prologue = first;
+    else
+      return;
+  }
+  if (!init || !load || !init->isBeforeInBlock(loop) ||
+      !loop->isBeforeInBlock(load) || !matchPattern(init.getPred(), m_One()) ||
+      init.getDep() || init.getToken() || load.getDep() || load.getToken() ||
+      load.getRed())
+    return;
+  if (prologue &&
+      (!init->isBeforeInBlock(prologue) || !prologue->isBeforeInBlock(loop) ||
+       !canUpdate(prologue) || prologue.getA().getType() != aTy ||
+       prologue.getB().getType() != bTy))
+    return;
+  int warps = ttg::lookupNumWarps(op->getParentRegion());
+  if (!shouldPromoteAccumulator(op, bool(prologue), warps))
+    return;
+  int64_t m = dTy.getShape()[0], n = dTy.getShape()[1], k = aTy.getShape()[1];
+  auto loc = op.getLoc();
+  auto layout = ttg::NvidiaMmaEncodingAttr::get(
+      rw.getContext(), 2, 0, ttg::getMmaV2WarpsPerCTA({m, n}, warps),
+      ttg::getCGALayout(dTy.getEncoding()),
+      SmallVector<unsigned>{kI8MmaM, kI8MmaN});
+  auto accTy = RankedTensorType::get({m, n}, rw.getI32Type(), layout);
+  rw.setInsertionPoint(init);
+  Value start = ttg::ConvertLayoutOp::create(
+      rw, loc, accTy, embedToInt(rw, loc, init.getSrc()));
+  createGlobalScratchBarrier(rw, loc);
+  auto update = [&](ttng::TCGen5MMAOp op, Value incoming) -> Value {
+    auto loc = op.getLoc();
+    rw.setInsertionPoint(op);
+    MmaOperandSource a{
+        Value(), op.getA(),
+        RankedTensorType::get(aTy.getShape(), aTy.getElementType()), 1, m};
+    MmaOperandSource b{
+        Value(), op.getB(),
+        RankedTensorType::get(bTy.getShape(), bTy.getElementType()), 1, k};
+    embedSharedOperand(rw, a);
+    embedSharedOperand(rw, b);
+    createGlobalScratchBarrier(rw, loc);
+    a.preEmbedded |= embedded.contains(op.getA());
+    b.preEmbedded |= embedded.contains(op.getB());
+
+    Value acc = arith::SelectOp::create(rw, loc, op.getUseD(), incoming,
+                                        getIntConstantLike(rw, loc, accTy, 0));
+    Value zero = arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(0));
+    Value result = emitByteLoop(rw, loc, a, b, {}, zero, zero, k, layout,
+                                rw.getI32Type(), acc, /*reuseB=*/false);
+    createGlobalScratchBarrier(rw, loc);
+    for (auto [barrier, pred] :
+         llvm::zip(op.getBarriers(), op.getBarrierPreds()))
+      createSynchronousCompletionArrive(rw, loc, barrier, pred);
+    return result;
+  };
+  if (prologue) {
+    start = update(prologue, start);
+    rw.eraseOp(prologue);
+  }
+  rw.setInsertionPoint(loop);
+  loop = addIterArgsToLoop(rw, loop, start);
+  Value result = update(op, loop.getRegionIterArgs().back());
+  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  rw.modifyOpInPlace(yield, [&] { yield.getResultsMutable().append(result); });
+  rw.setInsertionPoint(load);
+  auto outTy = load.getResult().getType();
+  Value out = ttg::ConvertLayoutOp::create(
+      rw, loc, outTy.clone(rw.getI32Type()), loop.getResults().back());
+  createGlobalScratchBarrier(rw, loc);
+  rw.replaceOp(load, unembedToFloat(rw, loc, out, outTy));
+  rw.eraseOp(op);
+  rw.eraseOp(init);
+  rw.eraseOp(alloc);
+}
+
 struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
   TCGen5MMAPattern(MLIRContext *ctx, TmemScratchManager *scratch)
       : OpRewritePattern(ctx), scratch(scratch) {}
@@ -3913,6 +4035,11 @@ public:
     getOperation().walk([&](ttg::LocalAllocOp alloc) {
       embedPipelineOperand(rw, alloc, embedded);
     });
+    // Promotion replaces the enclosing loop, so don't mutate it during a walk.
+    SmallVector<ttng::TCGen5MMAOp> mmas;
+    getOperation().walk([&](ttng::TCGen5MMAOp op) { mmas.push_back(op); });
+    for (auto mma : mmas)
+      promoteMmaAccumulator(rw, mma, embedded);
 
     // MMA emulation can redistribute accumulator elements across all CTAs.
     bool sharedClusterState = ttg::lookupNumCTAs(getOperation()) > 1;
