@@ -3899,17 +3899,17 @@ def test_fpsan_probability_roundtrip(device, fresh_knobs, dst, tag):
 
 
 @pytest.mark.parametrize("dtype", ["e4m3", "e5m2", "f16", "bf16", "f32"])
-@pytest.mark.parametrize("vector", [1, 4])
-def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector):
+@pytest.mark.parametrize(("vector", "block"), [(1, 128), (1, 512), (4, 512)])
+def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector, block):
     _require_cuda_backend(device)
     if not is_cuda() or (dtype == "e4m3" and torch.cuda.get_device_capability()[0] < 9):
         pytest.skip("NVIDIA packed payload lowering")
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
 
     @gluon.jit
-    def kernel(X, I, Encoded, Decoded, N: gl.constexpr, TY: gl.constexpr, V: gl.constexpr):
+    def kernel(X, I, Encoded, Decoded, N: gl.constexpr, TY: gl.constexpr, V: gl.constexpr, BLOCK: gl.constexpr):
         layout: gl.constexpr = gl.BlockedLayout([V], [32], [4], [0])
-        i = gl.program_id(0) * 512 + gl.arange(0, 512, layout=layout)
+        i = gl.program_id(0) * BLOCK + gl.arange(0, BLOCK, layout=layout)
         x = gl.load(X + i, mask=i < N)
         bits = gl.load(I + i, mask=i < N)
         gl.store(Encoded + i, gl.fpsan.embed(x), mask=i < N)
@@ -3929,8 +3929,8 @@ def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector):
     raw, x = _as_float_bits_tensor(bits, dtype)
     encoded = torch.empty_like(raw)
     decoded = torch.empty_like(raw)
-    kernel[(triton.cdiv(len(bits), 512), )](x, raw, encoded, triton.TensorWrapper(decoded, dtype=torch_type), len(bits),
-                                            ty, vector)
+    output = triton.TensorWrapper(decoded, dtype=torch_type)
+    kernel[(triton.cdiv(len(bits), block), )](x, raw, encoded, output, len(bits), ty, vector, block)
     expected = _mix_float_bits(bits, dtype).astype(unsigned).view(storage)
     np.testing.assert_array_equal(encoded.cpu().numpy(), expected)
     np.testing.assert_array_equal(decoded.cpu().numpy(), _unmix_payload_to_float_bits(bits.astype(np.uint64), dtype))

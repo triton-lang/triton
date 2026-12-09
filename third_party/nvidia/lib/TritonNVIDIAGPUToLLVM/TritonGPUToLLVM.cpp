@@ -278,21 +278,8 @@ void ConvertTritonGPUToLLVM::populateConversionPatterns(
                                                       targetInfo, benefit);
   mlir::triton::populateInstrumentationToLLVMPatterns(typeConverter, patterns,
                                                       targetInfo);
-  // Keep this bitwise. Floating-point abs/copy-sign can change NaN payloads.
-  auto copySign = [](ConversionPatternRewriter &rw, Location loc, Value bits,
-                     Value sign) -> Value {
-    // lop3(a, mask, b, 0xb8) selects b where mask is set and a elsewhere.
-    return LLVM::InlineAsmOp::create(
-               rw, loc, rw.getI32Type(), ValueRange{bits, sign},
-               "lop3.b32 $0, $1, 0x80000000, $2, 0xb8;", "=r,r,r", false, false,
-               LLVM::TailCallKind::None, false,
-               LLVM::AsmDialectAttr::get(rw.getContext(),
-                                         LLVM::AsmDialect::AD_ATT),
-               ArrayAttr())
-        .getResult(0);
-  };
-  mlir::triton::populateFpSanToLLVMPatterns(
-      typeConverter, patterns, {copySign, /*packNarrowPayloads=*/true});
+  mlir::triton::populateFpSanToLLVMPatterns(typeConverter, patterns,
+                                            mixFpSanWords);
   mlir::triton::populateGSanToLLVMPatterns(typeConverter, patterns,
                                            axisInfoAnalysis, targetInfo);
 }
