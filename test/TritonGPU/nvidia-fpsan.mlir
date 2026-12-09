@@ -523,6 +523,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NEXT: scf.for
     // CHECK: tti.experimental_local_load_tile
     // CHECK: tti.experimental_local_load_tile
+    // CHECK: tti.dot_i16
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
     // CHECK-NEXT: ttng.cluster_barrier
@@ -626,6 +627,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NEXT: scf.for
     // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 0{{.*}}kWidth = 2
     // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 1{{.*}}kWidth = 2
+    // CHECK: tt.broadcast {{.*}}#ttg.dot_op
+    // CHECK: tti.dot_i16
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
     // CHECK-NEXT: ttng.cluster_barrier
