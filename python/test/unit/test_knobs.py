@@ -1,3 +1,4 @@
+import itertools
 import os
 import pytest
 import shutil
@@ -486,6 +487,13 @@ def _loop_strength_reduction_kernel():
 target triple = "nvptx64-nvidia-cuda"
 define ptx_kernel void @lsr_kernel(ptr addrspace(1) %out, i64 %stride, i64 %count) {
 entry:
+  ; SLSR can reuse the first product to compute the second.
+  %x = add i64 %count, 1
+  %y = add i64 %count, 4
+  %a = mul i64 %x, %stride
+  %b = mul i64 %y, %stride
+  store volatile i64 %a, ptr addrspace(1) %out
+  store volatile i64 %b, ptr addrspace(1) %out
   %empty = icmp eq i64 %count, 0
   br i1 %empty, label %exit, label %loop
 loop:
@@ -524,24 +532,31 @@ def test_nvidia_lsr_concurrent():
     backend, source = _loop_strength_reduction_kernel()
 
     def emit(policy):
-        disable_lsr, sched4reg = policy
-        options = backend.parse_options({"ptx_version": 80, "disable_lsr": disable_lsr, "sched4reg": sched4reg})
+        disable_lsr, sched4reg, fpsan = policy
+        options = backend.parse_options({
+            "ptx_version": 80,
+            "disable_lsr": disable_lsr,
+            "sched4reg": sched4reg,
+            "instrumentation_mode": "fpsan" if fpsan else "",
+        })
         return backend.make_ptx(source, {}, options, 90)
 
-    policies = [(False, False), (True, False), (False, True), (True, True)]
+    policies = list(itertools.product((False, True), repeat=3))
     expected = {policy: emit(policy) for policy in policies}
-    assert expected[False, False] != expected[True, False]
+    assert expected[False, False, False] != expected[False, False, True]
+    for fpsan in (False, True):
+        assert expected[False, False, fpsan] != expected[True, False, fpsan]
     barrier = Barrier(8, timeout=30)
 
     def concurrent_emit(policy):
         barrier.wait()
         return emit(policy)
 
-    policies *= 8
+    policies *= 4
     with ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(concurrent_emit, policies))
     assert results == [expected[policy] for policy in policies]
-    assert emit((False, False)) == expected[False, False]
+    assert emit((False, False, False)) == expected[False, False, False]
 
 
 def test_knobs_scope(fresh_knobs, monkeypatch):
