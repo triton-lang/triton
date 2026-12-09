@@ -25,6 +25,8 @@ template <typename Facts> struct CutSolver {
   void refine(ArrayRef<Demand> required, CutSolution &best,
               SmallVectorImpl<SiteList> &rows, ArrayRef<Score> costs) const;
 
+  void deferToConsumer(ArrayRef<Demand> required, CutSolution &best) const;
+
   std::optional<SiteList> search(const llvm::BitVector &selected,
                                  ArrayRef<Demand> &pending,
                                  SiteList *sinks = nullptr) const;
@@ -433,6 +435,58 @@ void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,
   best.lowerBound = best.cost;
 }
 
+template <typename Facts>
+void CutSolver<Facts>::deferToConsumer(ArrayRef<Demand> required,
+                                       CutSolution &best) const {
+  // A later-selected site may cover a demand that originally anchored an
+  // earlier site, leaving that earlier site only covering a later consumer.
+  // At equal (cost, multiWarpCost) and non-increasing loop depth, defer each
+  // site to the consumer-nearest site (`cut` lists consumer-to-producer) that
+  // still covers every demand.
+  auto siteScore = [&](unsigned id) {
+    const auto &node = cfg.nodes[id / actions.size()];
+    return Score{node.insertionCost,
+                 regionCost(node, actions[id % actions.size()])};
+  };
+  SmallVector<unsigned> sites(best.sites.set_bits());
+  for (unsigned site : llvm::reverse(sites)) {
+    if (!best.sites.test(site))
+      continue;
+    best.sites.reset(site);
+    ArrayRef<Demand> pending = required;
+    auto cut = search(best.sites, pending);
+    if (!cut) {
+      best.cost -= cfg.nodes[site / actions.size()].insertionCost;
+      continue;
+    }
+    const auto &oldNode = cfg.nodes[site / actions.size()];
+    Score oldScore = siteScore(site);
+    unsigned chosen = site;
+    for (unsigned cand : *cut) {
+      if (cand == site)
+        break;
+      if (best.sites.test(cand))
+        continue;
+      const auto &candNode = cfg.nodes[cand / actions.size()];
+      if (oldNode.op && candNode.op &&
+          candNode.op->getBlock() != oldNode.op->getBlock())
+        continue;
+      if (candNode.loopDepth > oldNode.loopDepth || siteScore(cand) > oldScore)
+        continue;
+      best.sites.set(cand);
+      ArrayRef<Demand> check = required;
+      if (!search(best.sites, check)) {
+        chosen = cand;
+        best.cost = best.cost - oldNode.insertionCost + candNode.insertionCost;
+        break;
+      }
+      best.sites.reset(cand);
+    }
+    if (chosen == site)
+      best.sites.set(site);
+  }
+}
+
 } // namespace
 
 template <typename Facts>
@@ -451,34 +505,36 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
   if (!best)
     return best;
   auto bestScore = solver.score(*best);
-  if (bestScore == Score{best->lowerBound, 0})
-    return best;
+  if (bestScore != Score{best->lowerBound, 0}) {
+    SmallVector<Score> costs;
+    costs.reserve(best->sites.size());
+    for (const Node<Facts> &node : cfg.nodes)
+      for (SyncKind action : actions)
+        costs.emplace_back(node.insertionCost, solver.regionCost(node, action));
 
-  SmallVector<Score> costs;
-  costs.reserve(best->sites.size());
-  for (const Node<Facts> &node : cfg.nodes)
-    for (SyncKind action : actions)
-      costs.emplace_back(node.insertionCost, solver.regionCost(node, action));
+    bool provedOptimal = false;
+    if (best->cost == best->lowerBound) {
+      // The first walk already proves the total. Charge its paths in both
+      // dimensions to check whether it also proves the multi-warp tie-break.
+      SmallVector<Score> slack = costs;
+      Score bound{};
+      for (const auto &row : rows)
+        addScore(bound, chargeRow(row, slack));
+      provedOptimal = (bound == bestScore);
+    }
 
-  if (best->cost == best->lowerBound) {
-    // The first walk already proves the total. Charge its paths in both
-    // dimensions to check whether it also proves the multi-warp tie-break.
-    SmallVector<Score> slack = costs;
-    Score bound{};
-    for (const auto &row : rows)
-      addScore(bound, chargeRow(row, slack));
-    if (bound == bestScore)
-      return best;
+    if (!provedOptimal) {
+      // The two greedy orders can expose different paths through the same
+      // handoff. Keep both sets of constraints for refinement.
+      auto other = solver.choose(required, true, rows);
+      assert(other && "changing ties cannot change feasibility");
+      if (solver.score(*other) < bestScore)
+        best.swap(other);
+      best->lowerBound = std::max(best->lowerBound, other->lowerBound);
+      solver.refine(required, *best, rows, costs);
+    }
   }
-
-  // The two greedy orders can expose different paths through the same
-  // handoff. Keep both sets of constraints for refinement.
-  auto other = solver.choose(required, true, rows);
-  assert(other && "changing ties cannot change feasibility");
-  if (solver.score(*other) < bestScore)
-    best.swap(other);
-  best->lowerBound = std::max(best->lowerBound, other->lowerBound);
-  solver.refine(required, *best, rows, costs);
+  solver.deferToConsumer(required, *best);
   return best;
 }
 
