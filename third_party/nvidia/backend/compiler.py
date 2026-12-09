@@ -381,16 +381,7 @@ class CUDABackend(BaseBackend):
         passes.common.add_sccp(pm)
         passes.common.add_cse(pm)
         passes.common.add_canonicalizer(pm)
-        if is_enabled(opt, "fpsan"):
-            passes.ttgpuir.add_fp_sanitizer(pm, opt.fpsan_homomorphic_casts)
-            passes.ttgpuir.add_remove_layout_conversions(pm, True)
-            passes.common.add_canonicalizer(pm)
-            passes.common.add_cse(pm)
-
-        nvidia.passes.ttnvgpuir.add_insert_remote_shared_store_barriers(pm, capability)
-        pm.run(mod, 'make_ttgir')
-        metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
-        return mod
+        return CUDABackend._finish_ttgir(pm, mod, metadata, opt, capability, gluon=False)
 
     def gluon_to_ttgir(self, src, metadata, options, capability):
         mod = src
@@ -409,26 +400,64 @@ class CUDABackend(BaseBackend):
         passes.common.add_symbol_dce(pm)
         nvidia.passes.ttnvgpuir.add_check_matmul_two_cta(pm)
 
-        if is_enabled(options, "fpsan"):
-            passes.ttgpuir.add_fp_sanitizer(pm, options.fpsan_homomorphic_casts)
-        if any(is_enabled(options, mode) for mode in ["consan", "fpsan"]):
-            passes.ttgpuir.add_remove_layout_conversions(pm, True)
-            passes.common.add_canonicalizer(pm)
-            passes.common.add_cse(pm)
+        return self._finish_ttgir(pm, mod, metadata, options, capability, gluon=True)
 
-        pm.run(mod, 'gluon_to_ttgir')
+    @staticmethod
+    def _finish_ttgir(pm, mod, metadata, options, capability, *, gluon):
+        stage = 'gluon_to_ttgir' if gluon else 'make_ttgir'
+        fpsan = is_enabled(options, "fpsan")
+
+        def finish(src, pipeline=None, extra_mma_storage=True):
+            if pipeline is None:
+                pipeline = ir.pass_manager(src.context)
+                pipeline.enable_debug()
+            if fpsan:
+                passes.ttgpuir.add_fp_sanitizer(pipeline, options.fpsan_homomorphic_casts, extra_mma_storage)
+            if fpsan or (gluon and is_enabled(options, "consan")):
+                passes.ttgpuir.add_remove_layout_conversions(pipeline, True)
+                passes.common.add_canonicalizer(pipeline)
+                passes.common.add_cse(pipeline)
+            if not gluon:
+                nvidia.passes.ttnvgpuir.add_insert_remote_shared_store_barriers(pipeline, capability)
+            pipeline.run(src, stage)
+            return src
+
+        if fpsan and capability == 103:
+            # Save the IR just before instrumentation so only FPSan and
+            # its cleanup need to run again if the new buffers do not fit.
+            pm.run(mod, stage + '_before_fpsan')
+            if mod.has_op("ttng.tmem_alloc"):
+                candidate = finish(mod.clone())
+                # Ordinary emulation does not need a second allocation pass.
+                added_storage = candidate.remove_attr("tti.fpsan_extra_mma_storage")
+                if added_storage and not CUDABackend._fits_sm103(candidate, options):
+                    finish(mod, extra_mma_storage=False)
+                else:
+                    mod = candidate
+            else:
+                finish(mod)
+        else:
+            finish(mod, pm)
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
-    def make_llir(self, src, metadata, options, capability):
-        ptx_version = get_ptx_version_from_options(options, self.target.arch)
+    @staticmethod
+    def _fits_sm103(mod, options):
+        # Staged operands can overlap with the existing pipeline buffers.
+        # Run the actual allocators on a copy so the cached TTGIR stays reusable.
+        probe = mod.clone()
+        pm = ir.pass_manager(probe.context)
+        CUDABackend._add_memory_allocation(pm, options, 103, get_ptx_version_from_options(options, 103))
+        pm.run(probe, 'fpsan_memory')
+        # The SM103 per-CTA opt-in shared limit excludes 1 KiB reserved by
+        # the driver. Use target limits here so offline compilation works.
+        shared_bytes = probe.get_int_attr("ttg.shared") or 0
+        tmem_columns = probe.get_int_attr("ttg.tensor_memory_size") or 0
+        return shared_bytes <= 227 * 1024 and tmem_columns <= 512
 
+    @staticmethod
+    def _add_memory_allocation(pm, options, capability, ptx_version):
         consan = is_enabled(options, "consan")
-        mod = src
-        # TritonGPU -> LLVM-IR (MLIR)
-        pm = ir.pass_manager(mod.context)
-        pm.enable_debug()
-
         if is_enabled(options, "gsan") or is_enabled(options, "gsan-profile"):
             # GSan introduces layout conversions, so it must run before shared-memory allocation.
             passes.ttgpuir.add_global_sanitizer(pm)
@@ -443,6 +472,17 @@ class CUDABackend(BaseBackend):
         passes.gluon.add_inliner(pm)
         nvidia.passes.ttgpuir.add_allocate_shared_memory_nv(pm, capability, ptx_version)
         nvidia.passes.ttnvgpuir.add_allocate_tensor_memory(pm)
+
+    def make_llir(self, src, metadata, options, capability):
+        ptx_version = get_ptx_version_from_options(options, self.target.arch)
+
+        consan = is_enabled(options, "consan")
+        mod = src
+        # TritonGPU -> LLVM-IR (MLIR)
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
+
+        self._add_memory_allocation(pm, options, capability, ptx_version)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
         nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
