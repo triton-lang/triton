@@ -3283,6 +3283,8 @@ struct TMEMStorePattern : public OpRewritePattern<ttng::TMEMStoreOp> {
 
   LogicalResult matchAndRewrite(ttng::TMEMStoreOp op,
                                 PatternRewriter &rewriter) const override {
+    if (scratch->isNative(op.getDst()))
+      return failure();
     auto scope = getScratchScopeRegion(op);
     auto info = scratch->getOrCreate(op.getDst(), rewriter, scope);
     if (!info)
@@ -3902,6 +3904,27 @@ static void promoteMmaAccumulator(PatternRewriter &rw, ttng::TMEMAllocOp alloc,
   rw.eraseOp(alloc);
 }
 
+// Publish the cooperative stores to D before signaling completion.
+static void finishMma(PatternRewriter &rw, ttng::MMAv5OpInterface op,
+                      bool cluster) {
+  auto loc = op.getLoc();
+  fenceEmulatedSharedReads(rw, op);
+  createGlobalScratchBarrier(rw, loc, cluster);
+  for (auto [barrier, enabled] :
+       llvm::zip(op.getCompletionBarriers(), op.getCompletionBarrierPreds())) {
+    Value pred = arith::AndIOp::create(rw, loc, op.getPredicate(), enabled);
+    createSynchronousCompletionArrive(rw, loc, barrier, pred);
+  }
+  if (!op.getToken()) {
+    rw.eraseOp(op);
+    return;
+  }
+  SmallVector<Value> deps;
+  if (op.getAccDep())
+    deps.push_back(op.getAccDep());
+  rw.replaceOp(op, createAsyncToken(rw, loc, deps));
+}
+
 struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
   TCGen5MMAPattern(MLIRContext *ctx, TmemScratchManager *scratch)
       : OpRewritePattern(ctx), scratch(scratch) {}
@@ -4009,33 +4032,7 @@ struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
       return emitFpSanUnsupported(op.getOperation());
     rewriter.setInsertionPointAfter(*mLoop);
 
-    fenceEmulatedSharedReads(rewriter, op);
-    // The emulation loop also writes D through scratch memory from multiple
-    // warps, so make those stores visible before signaling completion.
-    auto postLoopBarrier = createGlobalScratchBarrier(
-        rewriter, loc, scratch->usesSharedClusterState());
-
-    if (!op.getBarriers().empty()) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointAfter(postLoopBarrier);
-      auto barriers = op.getBarriers();
-      auto barrierPreds = op.getBarrierPreds();
-      for (size_t i = 0; i < barriers.size(); ++i) {
-        Value pred =
-            arith::AndIOp::create(rewriter, loc, op.getPred(), barrierPreds[i]);
-        createSynchronousCompletionArrive(rewriter, loc, barriers[i], pred);
-      }
-    }
-
-    if (op.getNumResults() == 0) {
-      rewriter.eraseOp(op);
-      return success();
-    }
-    SmallVector<Value> deps;
-    if (op.getAccDep())
-      deps.push_back(op.getAccDep());
-    Value token = createAsyncToken(rewriter, loc, deps);
-    rewriter.replaceOp(op, token);
+    finishMma(rewriter, op, scratch->usesSharedClusterState());
     return success();
   }
 
@@ -4199,33 +4196,7 @@ struct TCGen5MMAScaledPattern
       return emitFpSanUnsupported(op.getOperation());
     rewriter.setInsertionPointAfter(*mLoop);
 
-    fenceEmulatedSharedReads(rewriter, op);
-    // The emulated MMA updates the accumulator scratch cooperatively as well.
-    // Flush those stores before completion barriers or later TMEM loads.
-    auto postLoopBarrier = createGlobalScratchBarrier(
-        rewriter, loc, scratch->usesSharedClusterState());
-
-    if (!op.getBarriers().empty()) {
-      OpBuilder::InsertionGuard guard(rewriter);
-      rewriter.setInsertionPointAfter(postLoopBarrier);
-      auto barriers = op.getBarriers();
-      auto barrierPreds = op.getBarrierPreds();
-      for (size_t i = 0; i < barriers.size(); ++i) {
-        Value pred =
-            arith::AndIOp::create(rewriter, loc, op.getPred(), barrierPreds[i]);
-        createSynchronousCompletionArrive(rewriter, loc, barriers[i], pred);
-      }
-    }
-
-    if (op.getNumResults() == 0) {
-      rewriter.eraseOp(op);
-      return success();
-    }
-    SmallVector<Value> deps;
-    if (op.getAccDep())
-      deps.push_back(op.getAccDep());
-    Value token = createAsyncToken(rewriter, loc, deps);
-    rewriter.replaceOp(op, token);
+    finishMma(rewriter, op, scratch->usesSharedClusterState());
     return success();
   }
 
@@ -4614,24 +4585,183 @@ static bool canWidenMmaPartition(Region &region) {
   return emulatesMma && !result.wasInterrupted();
 }
 
-static void widenMmaPartitions(ttg::WarpSpecializeOp ws) {
+static ttng::TMEMAllocOp getCapturedAlloc(Value value) {
+  while (Value src = getCaptureSource(value))
+    value = src;
+  return value.getDefiningOp<ttng::TMEMAllocOp>();
+}
+
+// A well-synchronized producer cannot recycle the source of an asynchronous
+// tcgen05.cp before its completion is signaled. Forward that shared source
+// to its sole reader only across descriptor views and waits. In particular,
+// do not cross a commit, a release, or another write.
+static ttng::TMEMCopyOp findScaleCopy(ttng::TCGen5MMAScaledOp mma,
+                                      Value scale) {
+  auto alloc = getCapturedAlloc(scale);
+  if (!alloc || alloc.getSrc() || alloc.getToken())
+    return {};
+  ttng::TMEMCopyOp copy;
+  if (!checkBufferUses(alloc.getResult(),
+                       [&](OpOperand &use) {
+                         if (use.get() != scale)
+                           return false;
+                         if (use.getOwner() == mma)
+                           return true;
+                         auto cp = dyn_cast<ttng::TMEMCopyOp>(use.getOwner());
+                         if (!cp || copy || cp.getDst() != scale ||
+                             (cp.getPred() &&
+                              !matchPattern(cp.getPred(), m_One())))
+                           return false;
+                         copy = cp;
+                         return true;
+                       }) ||
+      !copy || copy->getBlock() != mma->getBlock() ||
+      !copy->isBeforeInBlock(mma))
+    return {};
+  auto src = copy.getSrc().getType(), dst = copy.getDst().getType();
+  auto layout = ttg::getCGALayout(src.getEncoding());
+  if (src.getRank() != 2 || src.getShape() != dst.getShape() ||
+      src.getElementType() != dst.getElementType() ||
+      layout != ttg::getCGALayout(dst.getEncoding()) ||
+      layout.getCTASplitNum()[1] != 1)
+    return {};
+  for (Operation *op = copy->getNextNode(); op != mma; op = op->getNextNode())
+    if (!isa<ttng::WaitBarrierOp, ttg::MemDescIndexOp, ttg::MemDescTransOp,
+             ttg::MemDescReshapeOp, arith::ConstantOp>(op))
+      return {};
+  return copy;
+}
+
+struct PartitionMma {
+  ttng::MMAv5OpInterface op;
+  ttng::TMEMCopyOp scale;
+};
+
+// Partition products publish to the same scratch buffer as software MMAs.
+// They can be chosen independently. The backend checks the resulting
+// allocation sizes, including the lifetime of any other TMEM allocations.
+static SmallVector<PartitionMma> matchNativePartition(Region &region) {
+  SmallVector<PartitionMma> plan;
+  region.walk([&](ttng::MMAv5OpInterface mma) {
+    if (mma->getParentOfType<ttg::WarpSpecializeOp>() !=
+            region.getParentOfType<ttg::WarpSpecializeOp>() ||
+        mma->hasAttr("tti.fpsan_probability_a") ||
+        mma->hasAttr("tti.fpsan_probability_b"))
+      return;
+    bool lhsUnit = false;
+    ttng::TMEMCopyOp copy;
+    if (auto scaled = dyn_cast<ttng::TCGen5MMAScaledOp>(mma.getOperation())) {
+      auto unit = [](Value value) {
+        auto alloc = getCapturedAlloc(value);
+        return alloc && isUnitScale(alloc);
+      };
+      lhsUnit = unit(scaled.getAScale());
+      if (lhsUnit == unit(scaled.getBScale()))
+        return;
+      copy = findScaleCopy(scaled,
+                           lhsUnit ? scaled.getBScale() : scaled.getAScale());
+      if (!copy)
+        return;
+    }
+    if (supportsPartitionProducts(mma, lhsUnit))
+      plan.push_back({mma, copy});
+  });
+  return plan;
+}
+
+static LogicalResult lowerPartitionMma(PatternRewriter &rw, PartitionMma plan,
+                                       TmemScratchManager &scratch,
+                                       SmallVectorImpl<Value> &native) {
+  auto [mma, copy] = plan;
+  auto loc = mma.getLoc();
+  auto d =
+      scratch.getOrCreate(mma.getAccumulator(), rw, getScratchScopeRegion(mma));
+  if (!d || d->scaleSourceType)
+    return emitFpSanCodegenError(mma);
+  rw.setInsertionPoint(mma);
+  auto scaled = dyn_cast<ttng::TCGen5MMAScaledOp>(mma.getOperation());
+  Value aScale, bScale;
+  if (copy) {
+    if (copy.getDst() == scaled.getAScale())
+      aScale = copy.getSrc();
+    else
+      bScale = ttg::MemDescTransOp::create(rw, loc, copy.getSrc(),
+                                           ArrayRef<int32_t>{1, 0});
+    rw.eraseOp(copy);
+  }
+  auto load = [&](bool lhs, Value offset, Value group,
+                  RankedTensorType tile) -> Value {
+    auto desc = lhs ? mma.getA() : mma.getB();
+    if (!scaled) {
+      Value width = arith::ConstantIntOp::create(
+          rw, loc, tile.getShape()[lhs ? 1 : 0], 32);
+      Value k = arith::MulIOp::create(rw, loc, group, width);
+      auto type = tile.clone(desc.getType().getElementType());
+      return embedToInt(rw, loc,
+                        loadSharedTile(rw, loc, desc, type, lhs, offset, k));
+    }
+    Value scale;
+    if (Value src = lhs ? aScale : bScale) {
+      SmallVector<int64_t> shape(tile.getShape());
+      shape[lhs ? 1 : 0] = 1;
+      auto type =
+          RankedTensorType::get(shape, rw.getI8Type(), tile.getEncoding());
+      scale = loadSharedTile(rw, loc, src, type, lhs, offset, group);
+    }
+    return loadScaledPayload(rw, scaled, lhs, desc, offset, group, tile, scale);
+  };
+  auto store = [&](Value row, Value col, Value sum, Value useD) {
+    auto type = cast<RankedTensorType>(sum.getType());
+    int64_t stride = d->tensorType.getShape().front();
+    Value pitch = arith::ConstantIntOp::create(rw, loc, stride, 32);
+    Value offset = arith::AddIOp::create(
+        rw, loc, row, arith::MulIOp::create(rw, loc, col, pitch));
+    Value ptr = tt::AddPtrOp::create(rw, loc, d->ptr.getType(), d->ptr, offset);
+    Value old = loadScratchStrided2D(rw, loc, ptr, type, 1, stride);
+    Value zeros = arith::ConstantOp::create(rw, loc, rw.getZeroAttr(type));
+    Value seed = arith::SelectOp::create(rw, loc, useD, old, zeros);
+    Value result = arith::AddIOp::create(rw, loc, seed, sum);
+    storeScratchStrided2D(rw, loc, ptr, result, type, 1, stride,
+                          /*ignoreCTA=*/false);
+  };
+  createGlobalScratchBarrier(rw, loc, scratch.usesSharedClusterState());
+  if (!matchPattern(mma.getPredicate(), m_One())) {
+    auto active = scf::IfOp::create(rw, loc, mma.getPredicate(), false);
+    rw.setInsertionPointToStart(active.thenBlock());
+  }
+  llvm::append_range(native, emitPartitionProducts(rw, mma, load, store));
+  rw.setInsertionPoint(mma);
+  finishMma(rw, mma, scratch.usesSharedClusterState());
+  return success();
+}
+
+static void widenMmaPartitions(ttg::WarpSpecializeOp ws, bool allowNative,
+                               SmallVectorImpl<PartitionMma> &native) {
   auto mod = ws->getParentOfType<ModuleOp>();
   auto target = mod->getAttrOfType<StringAttr>(ttg::AttrTargetName);
   if (!target || target.getValue() != "cuda:103" || ws.getActualRegisters() ||
       ws.getWarpGroupStartIds() || mod->hasAttr("ttg.total-num-warps") ||
       mod->hasAttr(ttg::AttrMaxRegistersName))
     return;
-  // Two warp groups amortize the tile loop and leave at least 96
-  // registers per thread on average for a CTA of at most 20 warps.
-  constexpr int targetWarps = 8;
   auto warps = llvm::to_vector(ws.getPartitionNumWarps());
   auto regs =
       llvm::to_vector(ws.getRequestedRegisters().value_or(ArrayRef<int32_t>{}));
   int total = ttg::lookupNumWarps(ws) + ws.getTotalPartitionWarps();
   for (auto [i, region] : llvm::enumerate(ws.getPartitionRegions())) {
-    if (warps[i] != 1 || total + targetWarps - 1 > 20 ||
-        !canWidenMmaPartition(*region))
+    if (warps[i] == 4 && allowNative) {
+      llvm::append_range(native, matchNativePartition(*region));
       continue;
+    }
+    if (warps[i] != 1 || !canWidenMmaPartition(*region))
+      continue;
+    auto plan = allowNative ? matchNativePartition(*region)
+                            : SmallVector<PartitionMma>{};
+    // One warp group issues native products. Two groups amortize the
+    // software tile loop. Leave at least 96 registers per thread on average.
+    int targetWarps = plan.empty() ? 8 : 4;
+    if (total + targetWarps - 1 > 20)
+      continue;
+    llvm::append_range(native, plan);
     warps[i] = targetWarps;
     total += targetWarps - 1;
     // The original issuer generally asks for the minimum. Reserve room
@@ -4790,10 +4920,11 @@ public:
           return failure();
         });
 
-    getOperation().walk([](ttg::WarpSpecializeOp ws) {
+    SmallVector<PartitionMma> partition;
+    getOperation().walk([&](ttg::WarpSpecializeOp ws) {
       for (Region *region : ws.getPartitionRegions())
         rollMmaPartition(*region);
-      widenMmaPartitions(ws);
+      widenMmaPartitions(ws, extraMmaStorage, partition);
     });
     bool twoCTAs = hasTwoCTAMma(getOperation());
 
@@ -4810,7 +4941,11 @@ public:
     bool sharedClusterState = ttg::lookupNumCTAs(getOperation()) > 1;
     TmemScratchManager scratch(sharedClusterState);
     SmallVector<Value> native;
-    if (extraMmaStorage && preferFpSanHalfProducts(getOperation())) {
+    for (auto plan : partition)
+      if (failed(lowerPartitionMma(rw, plan, scratch, native)))
+        return signalPassFailure();
+    if (native.empty() && extraMmaStorage &&
+        preferFpSanHalfProducts(getOperation())) {
       for (auto alloc : allocs) {
         auto accesses = getAccumulatorAccesses(alloc, /*allowScaled=*/true);
         if (accesses.size() != 3)
@@ -4931,6 +5066,11 @@ Value loadScaledPayload(PatternRewriter &rw, ttng::TCGen5MMAScaledOp mma,
   if (packed)
     raw = unpackPackedFp4Tensor(rw, loc, raw, axis,
                                 logical.clone(rw.getI8Type()));
+  if (!scale) {
+    // A proven E8M0 unit scale leaves a signed FP8 payload unchanged.
+    assert(!packed && isFloatLike(raw.getType()));
+    return embedToInt(rw, loc, raw);
+  }
   auto compute =
       getDotScaledComputeFloatType(rw, mma.getAType(), mma.getBType());
   Value payload =
