@@ -1255,10 +1255,12 @@ static SmallVector<Value> truncF32PairsToBf16(RewriterBase &rewriter,
   return results;
 }
 
-SmallVector<Value> scaledUpcast8xMxfp4ToBf16_Fnuz(RewriterBase &rewriter,
-                                                  Operation *op,
-                                                  Value packedVec,
-                                                  Value scaleF32) {
+SmallVector<Value>
+scaledUpcast8xMxfp4ToBf16_Fnuz(RewriterBase &rewriter, Operation *op,
+                               Value packedVec, Value scaleF32,
+                               const triton::AMD::TargetInfo &targetInfo) {
+  // The fp8 LUT encodes FNUZ (bias 8) values; an OCP cvt would double them.
+  assert(targetInfo.supportsCvtFp8Fnuz() && "requires the FNUZ fp8 cvt");
   auto b = TritonLLVMOpBuilder(op->getLoc(), rewriter);
   SmallVector<Value, 8> f32Vals =
       upcast8xMxfp4ToF32_Fnuz(rewriter, op, b.bitcast(packedVec, i32_ty));

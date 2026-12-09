@@ -343,7 +343,7 @@ struct ScaledUpcastFp4OpPattern
         // instead of round-tripping each value through bf16.
         if (!toFp16 && targetInfo.supportsCvtFp8Fnuz()) {
           SmallVector<Value> scaled = scaledUpcast8xMxfp4ToBf16_Fnuz(
-              rewriter, upcastOp, packedVec, scaleF32);
+              rewriter, upcastOp, packedVec, scaleF32, targetInfo);
           results.append(scaled.begin(), scaled.end());
           continue;
         }
