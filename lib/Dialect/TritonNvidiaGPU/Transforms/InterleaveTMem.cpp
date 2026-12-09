@@ -72,7 +72,7 @@ findBufferAccessMemdescSubview(Operation *subview) {
     src = indexOp.getSrc();
     shape = to_vector(indexOp.getType().getShape());
     offsets = {indexOp.getIndex()};
-    for (int i = 0, e = std::max<int>(0, shape.size() - 1); i < e; ++i)
+    for (size_t i = 0; i < shape.size(); ++i)
       offsets.push_back(arith::ConstantIntOp::create(builder, loc, 0, 32));
   } else {
     auto subsliceOp = cast<ttg::MemDescSubsliceOp>(subview);
@@ -92,8 +92,13 @@ findBufferAccessMemdescSubview(Operation *subview) {
 
   // The subview may have a smaller rank, in which case its access size is
   // just 1 for the higher dims.
-  childAccess.rankOffset = src.getType().getRank() - shape.size();
+  unsigned droppedDims = src.getType().getRank() - shape.size();
+  childAccess.rankOffset = parentAccess.rankOffset + droppedDims;
   for (auto [i, offset] : llvm::enumerate(offsets)) {
+    if (i + parentAccess.rankOffset >= parentAccess.ranges.size()) {
+      childAccess.ranges.push_back({});
+      continue;
+    }
     auto parentRange = parentAccess.ranges[i + parentAccess.rankOffset];
     if (!parentRange) {
       childAccess.ranges.push_back({});
@@ -109,8 +114,8 @@ findBufferAccessMemdescSubview(Operation *subview) {
 
     uint64_t accessStart = parentRange->start() + value.getSExtValue();
     uint64_t accessSize = 1;
-    if (i >= childAccess.rankOffset)
-      accessSize = shape[i - childAccess.rankOffset];
+    if (i >= droppedDims)
+      accessSize = shape[i - droppedDims];
     childAccess.ranges.push_back({{accessStart, accessStart + accessSize}});
   }
   return {alloc, std::move(childAccess)};
@@ -156,11 +161,12 @@ std::pair<Value, AccessRange> findBufferAccess(Value a) {
     auto [alloc, parentAccess] = findBufferAccess(subslice.getSrc());
     if (!alloc)
       return {};
-    unsigned dim = subslice.getDim();
-    if (!parentAccess.ranges[dim])
+    unsigned localDim = subslice.getDim();
+    unsigned dim = localDim + parentAccess.rankOffset;
+    if (dim >= parentAccess.ranges.size() || !parentAccess.ranges[dim])
       return {alloc, parentAccess};
     uint64_t start = parentAccess.ranges[dim]->start() + subslice.getOffset();
-    uint64_t size = subslice.getType().getShape()[dim];
+    uint64_t size = subslice.getType().getShape()[localDim];
     AccessRange childAccess = parentAccess;
     childAccess.ranges[dim] = {{start, start + size}};
     return {alloc, std::move(childAccess)};
@@ -221,6 +227,11 @@ bool sinkOps(Value buffer, ArrayRef<Operation *> useChain) {
         if (!isa<MemoryEffects::Write, MemoryEffects::Free>(effect.getEffect()))
           continue;
         if (isa<SideEffects::DefaultResource>(effect.getResource())) {
+          dep = true;
+          break;
+        }
+        if (auto smemEffect = dyn_cast<ttg::SharedMemoryEffect>(&effect);
+            smemEffect && smemEffect.getKind() == ttg::SharedKind::Barrier) {
           dep = true;
           break;
         }
