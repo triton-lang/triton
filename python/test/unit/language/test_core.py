@@ -5730,6 +5730,38 @@ def test_dot_without_load(dtype_str, device):
     assert torch.all(out == out_ref)
 
 
+def test_dot_where_mask_operand(device):
+    # A loop-carried boolean mask feeding tl.where into a dot operand gets an
+    # i1 dot-operand layout, which must not be staged through shared memory.
+
+    @triton.jit
+    def kernel(M, Q, K, B, O):
+        i = tl.arange(0, 16)
+        j = tl.arange(0, 64)
+        c = tl.load(M + i)
+        for _ in range(4):
+            c += 1
+        mask = c != 0
+        x = tl.broadcast_to(i[:, None].to(tl.float32), 16, 16)
+        x = tl.where(mask[None, :], x, 0.0)
+        q = tl.load(Q + i[:, None] * 64 + j[None, :])
+        k = tl.load(K + i[:, None] * 64 + j[None, :])
+        n = tl.max(tl.dot(q, tl.trans(k)), 1)
+        b = tl.load(B + i[:, None] * 64 + j[None, :])
+        o = tl.dot(x - n[:, None], b)
+        tl.store(O + i[:, None] * 64 + j[None, :], o)
+
+    torch.manual_seed(0)
+    m = torch.tensor([-4, 0, 1, -4] * 4, dtype=torch.int32, device=device)
+    # Small integers keep every product and sum exact, even with tf32 inputs.
+    q, k, b = (torch.randint(-2, 3, (16, 64), device=device).float() for _ in range(3))
+    out = torch.empty((16, 64), device=device)
+    kernel[(1, )](m, q, k, b, out)
+    x = torch.where(m[None, :] + 4 != 0, torch.arange(16, device=device)[:, None].float(), 0.0)
+    ref = (x - (q @ k.T).max(dim=1).values[:, None]) @ b
+    assert torch.equal(out, ref)
+
+
 # ---------------
 # test arange
 # ---------------

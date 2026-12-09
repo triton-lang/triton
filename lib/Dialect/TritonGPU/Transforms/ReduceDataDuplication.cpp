@@ -14,6 +14,7 @@
 #include "mlir/Transforms/Passes.h"
 #include "mlir/Transforms/RegionUtils.h"
 #include "triton/Analysis/Utility.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
@@ -43,6 +44,11 @@ public:
       if (!dstDotOp)
         return;
       if (!cvtNeedsSharedMemory(cvtOp))
+        return;
+      // Shared-memory descriptors must be byte-addressable. Sub-byte tensors
+      // (e.g. i1 masks rematerialized into a dot operand layout) keep the
+      // convert_layout, whose scratch lowering widens them to i8.
+      if (getIntOrFloatOrPtrBitWidth(dstType.getElementType()) % 8 != 0)
         return;
       auto order = getOrderForMemory(srcType);
       auto sharedMemorySpace =

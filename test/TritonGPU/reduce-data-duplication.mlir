@@ -15,6 +15,23 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
 // -----
 
+// Shared memory cannot hold i1, so a boolean mask converted to a dot operand
+// layout keeps its convert_layout.
+// CHECK-LABEL: keep_i1_convert_to_dot_op
+// CHECK-NOT: ttg.local_alloc
+// CHECK: ttg.convert_layout
+// CHECK-NOT: ttg.local_alloc
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [1, 4], instrShape = [16, 8]}>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @keep_i1_convert_to_dot_op(%arg0: tensor<1x16xi1, #blocked>) {
+    %0 = ttg.convert_layout %arg0 : tensor<1x16xi1, #blocked> -> tensor<1x16xi1, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>>
+    tt.return
+  }
+}
+
+// -----
+
 //       CHECK-LABEL:   conversion_shortcut_blocked_dotop_warp32
 //       CHECK-NOT:  ttg.local_alloc
 //       CHECK: ttg.convert_layout
