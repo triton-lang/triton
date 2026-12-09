@@ -1148,12 +1148,13 @@ std::optional<StringRef> getAMDArch(Operation *module) {
 }
 
 static inline ttg::SwizzledSharedEncodingAttr
-swizzleDotOperandLike(RankedTensorType type, ttg::CGAEncodingAttr cgaLayout) {
+swizzleDotOperandLike(RankedTensorType type, ttg::CGAEncodingAttr cgaLayout,
+                      ttg::TensorOrMemDesc srcType) {
   // We want to see if the linear layout has the same order as an mma microtile
-  // of shape (8, 4*kWidth) or (4*kWidth, 8). If so, we return a
-  // DotOperandEncodingAttr with a tile of this shape This works because
-  // SwizzledSharedEncodingAttr::get just looks at the microtile to determine
-  // the swizzling
+  // of shape (8, 4*kWidth) or (4*kWidth, 8). If so, we return the
+  // SwizzledSharedEncodingAttr of a dot operand with a tile of this shape.
+  // This works because SwizzledSharedEncodingAttr::get just looks at the
+  // microtile to determine the swizzling
 
   auto *ctx = type.getContext();
   auto order = ttg::getThreadOrder(type);
@@ -1180,8 +1181,16 @@ swizzleDotOperandLike(RankedTensorType type, ttg::CGAEncodingAttr cgaLayout) {
   if (!divideLeft(ttg::toLinearLayout(type), tile).has_value()) {
     return {};
   }
+  // The swizzling follows the microtile, which is in the thread order of the
+  // destination, but the buffer is laid out in the memory order of the source
+  // so that the copy into it stays coalesced. That order is not always
+  // defined for a generic linear source.
+  SmallVector<unsigned> memoryOrder = order;
+  Attribute srcEncoding = srcType.getEncoding();
+  if (srcEncoding && !ttg::isGenericLinearEncoding(srcEncoding))
+    memoryOrder = getOrderForMemory(srcType);
   return ttg::SwizzledSharedEncodingAttr::get(
-      ctx, opIdx, kWidth, type.getShape(), order, cgaLayout,
+      ctx, opIdx, kWidth, type.getShape(), memoryOrder, cgaLayout,
       getIntOrFloatOrPtrBitWidth(type.getElementType()), false);
 }
 
@@ -1229,7 +1238,7 @@ getSharedEncIfAllUsersAreDotEnc(Value val, bool &incompatible) {
             /*needTrans=*/false);
       } else {
         // Try to see if the layout is like an mma microtile
-        tempAttr = swizzleDotOperandLike(dstTy, CGALayout);
+        tempAttr = swizzleDotOperandLike(dstTy, CGALayout, srcTy);
       }
       if (!tempAttr)
         return std::nullopt;
