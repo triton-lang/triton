@@ -3881,3 +3881,37 @@ def test_fpsan_payload_lanes(device, fresh_knobs, dtype, vector):
     expected = _mix_float_bits(bits, dtype).astype(unsigned).view(storage)
     np.testing.assert_array_equal(encoded.cpu().numpy(), expected)
     np.testing.assert_array_equal(decoded.cpu().numpy(), _unmix_payload_to_float_bits(bits.astype(np.uint64), dtype))
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="TCGen5 descriptor loads")
+@pytest.mark.parametrize("observe", [False, True])
+def test_fpsan_descriptor_dot_reuse(device, fresh_knobs, observe):
+    from triton.tools.tensor_descriptor import TensorDescriptor
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @triton.jit
+    def kernel(Q, K, Out, Copy, N, OBSERVE: tl.constexpr):
+        rows = tl.arange(0, 128)
+        cols = tl.arange(0, 64)
+        q = Q.load([0, 0])
+        for i in range(N):
+            k = K.load([i * 64, 0])
+            out = tl.dot(q, tl.trans(k))
+            offs = (i * 128 + rows[:, None]) * 64 + cols[None, :]
+            tl.store(Out + offs, out)
+        if OBSERVE:
+            tl.store(Copy + rows[:, None] * 64 + cols[None, :], q)
+
+    rng = np.random.RandomState(17)
+    a = _random_float_bits(rng, (128, 64), "f16")
+    b = _random_float_bits(rng, (192, 64), "f16")
+    q = torch.tensor(a, device=device).view(torch.float16)
+    k = torch.tensor(b, device=device).view(torch.float16)
+    out = torch.empty((3, 128, 64), dtype=torch.float32, device=device)
+    copied = torch.empty_like(q)
+    kernel[(1, )](TensorDescriptor.from_tensor(q, [128, 64]), TensorDescriptor.from_tensor(k, [64, 64]), out, copied, 3,
+                  observe, num_stages=1)
+    expected = _mm_payload_bits(a, b.reshape(3, 64, 64).transpose(0, 2, 1), None, "f16", "f16", "f32")
+    _assert_payload_equal(out, expected)
+    if observe:
+        _assert_payload_equal(copied, a)
