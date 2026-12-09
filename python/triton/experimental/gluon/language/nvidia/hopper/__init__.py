@@ -181,7 +181,13 @@ def warpgroup_mma_wait(num_outstanding=0, deps=None, _semantic=None):
 
     Args:
         num_outstanding (int): Number of outstanding warpgroup MMA operations to wait for. Defaults to 0.
-        deps (Sequence[tensor]): List of dependencies that need to be kept alive while the mma is unfinished.
+        deps (Sequence[tensor]): Values to keep live across the wait. Use the returned values
+            for operations that depend on completion of the outstanding MMAs.
+
+    Passing an independently computed tensor in `deps` does not guarantee that the
+    instructions producing it execute before the wait. For example, PTXAS may
+    schedule the conversion of the next MMA operand after the wait even when
+    that operand is passed in `deps`.
     """
     if deps is None:
         raise ValueError("warpgroup_mma_wait deps must be given")
