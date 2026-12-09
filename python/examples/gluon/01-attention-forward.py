@@ -110,10 +110,7 @@ def Channel(T, alloc_fn):
             ready_bar = self.ready_bars.index(index)
             empty_bar = self.empty_bars.index(index)
 
-            # Empty barriers start in phase 0, so waiting on the opposite parity
-            # lets the producer fill each buffer once before any consumer has
-            # released it, without priming the barrier with an arrive.
-            mbarrier.wait(empty_bar, phase ^ 1)
+            mbarrier.wait(empty_bar, phase)
             return mem, ready_bar
 
         @gluon.jit
@@ -132,7 +129,10 @@ def Channel(T, alloc_fn):
 
         @gluon.jit
         def create_producer(self):
-            return Producer(self, self.create_counter())
+            # Empty barriers start in phase 0, so a producer that starts on
+            # phase 1 fills each buffer once before any consumer has released
+            # it, without priming the barrier with an arrive.
+            return Producer(self, BarrierCounter(gl.to_tensor(0), gl.to_tensor(1), self.num_buffers))
 
         @gluon.jit
         def create_consumer(self):
