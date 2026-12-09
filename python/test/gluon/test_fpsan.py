@@ -2973,7 +2973,8 @@ def test_tcgen05_partition_tma_reuse(device, fresh_knobs):
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-@pytest.mark.parametrize("m, separate_last, stages", [(64, False, 4), (64, True, 4), (128, False, 4), (128, False, 26)])
+@pytest.mark.parametrize("m, separate_last, stages", [(64, False, 4), (64, True, 4), (128, False, 4), (128, True, 4),
+                                                      (128, False, 26)])
 def test_tcgen05_unrolled_partition(device, fresh_knobs, m, separate_last, stages):
     _require_cuda_backend(device)
     fresh_knobs.compilation.instrumentation_mode = "fpsan"
@@ -3033,6 +3034,9 @@ def test_tcgen05_unrolled_partition(device, fresh_knobs, m, separate_last, stage
         left = acc.slice(0, M // 2)
         right = acc.slice(M // 2, M // 2)
         right.store(left.load(), pred=gl.program_id(0) == 1)
+        if M == 128 and SEPARATE_LAST:
+            # A second slice must still use the original matrix stride.
+            right.slice(M // 4, M // 4).store(left.slice(0, M // 4).load())
         out_cols = gl.arange(0, M, layout=gl.SliceLayout(0, layout))[None, :]
         gl.store(out_ptr + gl.program_id(0) * M * M + rows * M + out_cols, gl.convert_layout(acc.load(), layout))
 
@@ -3047,8 +3051,12 @@ def test_tcgen05_unrolled_partition(device, fresh_knobs, m, separate_last, stage
     out = torch.empty((2, M.value, M.value), device=device, dtype=torch.int32)
     compiled = kernel[(2, )](torch.tensor(a, device=device).view(torch.float16),
                              torch.tensor(b, device=device).view(torch.float16), out.view(torch.float32))
+    skipped = np.tile(before_last[:, :m // 2], (1, 2))
+    if m == 128 and separate_last:
+        for reference in (expected, skipped):
+            reference[:, -m // 4:] = reference[:, :m // 4]
     _assert_payload_equal(out[0], expected)
-    _assert_payload_equal(out[1], np.tile(before_last[:, :m // 2], (1, 2)))
+    _assert_payload_equal(out[1], skipped)
     # Reserving 26 input stages leaves room for emulation, but adding
     # native digit planes would exceed the SM103 shared memory limit.
     ir = compiled.asm["ttgir"]
