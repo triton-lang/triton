@@ -841,6 +841,8 @@ tt.func @function_no_scope() {
     ttg.warp_yield
   }
   partition0() num_warps(2) {
+    // The same tensor type is valid here and invalid in the next partition.
+    tt.make_range {end = 128 : i32, start = 0 : i32} : tensor<128xi32, #blocked_2_warps>
     ttg.warp_return
   }
   partition1() num_warps(1) {
