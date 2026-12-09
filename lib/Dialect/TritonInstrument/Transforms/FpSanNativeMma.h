@@ -24,6 +24,7 @@ bool supportsPartitionProducts(nvidia_gpu::MMAv5OpInterface mma, bool lhsUnit);
 // publish an integer tile at (row, column), optionally adding the old D.
 SmallVector<Value> emitPartitionProducts(
     PatternRewriter &rw, nvidia_gpu::MMAv5OpInterface mma,
+    bool delayPublication,
     function_ref<Value(bool, Value, Value, RankedTensorType)> load,
     function_ref<void(Value, Value, Value, Value)> store);
 

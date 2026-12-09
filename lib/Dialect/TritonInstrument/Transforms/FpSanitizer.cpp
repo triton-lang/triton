@@ -4632,9 +4632,86 @@ static ttng::TMEMCopyOp findScaleCopy(ttng::TCGen5MMAScaledOp mma,
   return copy;
 }
 
+// An intermediate D can be read legally only if there is a happens-before
+// path from an iteration to that reader. Restrict readers to the default
+// region. Then check that every notification sent by the reduction or by
+// another worker stays among workers. The only way to order a read after
+// an iteration is through the issuer leaving the loop, by which time the
+// complete result must be visible. This does not depend on barrier phases.
+static bool canDelayPublication(ttng::MMAv5OpInterface mma, Region &issuer) {
+  auto loop = dyn_cast<scf::ForOp>(mma->getParentOp());
+  if (!loop || !loop.isDefinedOutsideOfLoop(mma.getAccumulator()) ||
+      !matchPattern(mma.getPredicate(), m_One()))
+    return false;
+  auto ws = mma->getParentOfType<ttg::WarpSpecializeOp>();
+  Value root = getTmemRoot(mma.getAccumulator());
+  auto d = root.getDefiningOp<ttng::TMEMAllocOp>();
+  if (!d)
+    return false;
+  auto reader = [&](OpOperand &use) {
+    Operation *op = use.getOwner();
+    if (op == mma.getOperation())
+      return use.get() == mma.getAccumulator();
+    return isa<ttng::TMEMLoadOp>(op) &&
+           ws.getDefaultRegion().isAncestor(op->getParentRegion());
+  };
+  auto view = [](Operation *op) {
+    return isa<ttg::MemDescIndexOp, ttng::TMEMSubSliceOp>(op);
+  };
+  if (!checkBufferUses(root, reader, view))
+    return false;
+
+  auto workers = ws.getPartitionRegions();
+  auto privateBarrier = [&](Value value) {
+    Value root = getTmemRoot(value);
+    auto alloc = root.getDefiningOp<ttg::LocalAllocOp>();
+    if (!alloc)
+      return false;
+    auto internal = [&](OpOperand &use) {
+      Operation *op = use.getOwner();
+      if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp, ttg::LocalDeallocOp>(
+              op))
+        return !ws->isAncestor(op);
+      if (llvm::none_of(workers, [&](Region *r) {
+            return r->isAncestor(op->getParentRegion());
+          }))
+        return false;
+      if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op))
+        return wait.getAlloc() == use.get();
+      if (auto copy = dyn_cast<ttng::AsyncTMACopyGlobalToLocalOp>(op))
+        return copy.getBarrier() == use.get();
+      if (auto expect = dyn_cast<ttng::BarrierExpectOp>(op))
+        return expect.getAlloc() == use.get();
+      return op == mma.getOperation() &&
+             llvm::is_contained(mma.getCompletionBarriers(), use.get());
+    };
+    return checkBufferUses(root, internal, [](Operation *op) {
+      return isa<ttg::MemDescIndexOp>(op);
+    });
+  };
+
+  auto closed = [&](Operation *op) {
+    if (op == mma.getOperation())
+      return llvm::all_of(mma.getCompletionBarriers(), privateBarrier);
+    if (auto copy = dyn_cast<ttng::AsyncTMACopyGlobalToLocalOp>(op))
+      return privateBarrier(copy.getBarrier());
+    if (auto expect = dyn_cast<ttng::BarrierExpectOp>(op))
+      return privateBarrier(expect.getAlloc());
+    return isMmaPartitionControl(op);
+  };
+  auto check = [&](Operation *op) {
+    return closed(op) ? WalkResult::advance() : WalkResult::interrupt();
+  };
+  return !loop.walk(check).wasInterrupted() &&
+         llvm::all_of(workers, [&](Region *r) {
+           return r == &issuer || !r->walk(check).wasInterrupted();
+         });
+}
+
 struct PartitionMma {
   ttng::MMAv5OpInterface op;
   ttng::TMEMCopyOp scale;
+  bool delayPublication;
 };
 
 // Partition products publish to the same scratch buffer as software MMAs.
@@ -4664,7 +4741,7 @@ static SmallVector<PartitionMma> matchNativePartition(Region &region) {
         return;
     }
     if (supportsPartitionProducts(mma, lhsUnit))
-      plan.push_back({mma, copy});
+      plan.push_back({mma, copy, canDelayPublication(mma, region)});
   });
   return plan;
 }
@@ -4672,7 +4749,7 @@ static SmallVector<PartitionMma> matchNativePartition(Region &region) {
 static LogicalResult lowerPartitionMma(PatternRewriter &rw, PartitionMma plan,
                                        TmemScratchManager &scratch,
                                        SmallVectorImpl<Value> &native) {
-  auto [mma, copy] = plan;
+  auto [mma, copy, delayPublication] = plan;
   auto loc = mma.getLoc();
   auto d =
       scratch.getOrCreate(mma.getAccumulator(), rw, getScratchScopeRegion(mma));
@@ -4729,7 +4806,8 @@ static LogicalResult lowerPartitionMma(PatternRewriter &rw, PartitionMma plan,
     auto active = scf::IfOp::create(rw, loc, mma.getPredicate(), false);
     rw.setInsertionPointToStart(active.thenBlock());
   }
-  llvm::append_range(native, emitPartitionProducts(rw, mma, load, store));
+  llvm::append_range(
+      native, emitPartitionProducts(rw, mma, delayPublication, load, store));
   rw.setInsertionPoint(mma);
   finishMma(rw, mma, scratch.usesSharedClusterState());
   return success();

@@ -1,6 +1,7 @@
 #include "FpSanNativeMma.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
@@ -635,6 +636,44 @@ SmallVector<Value> lowerLoop(PatternRewriter &rw, Op mma,
   return native;
 }
 
+// Across iterations only a single row tile can keep its digit planes
+// live. A fixed trip count gives paired CTAs identical flush points.
+// The first group inherits the original seed. Subsequent groups always
+// add to the last published integer result.
+struct Publication {
+  Value useD;
+  Value accumulate;
+  Value publish;
+};
+
+static Publication planPublication(PatternRewriter &rw,
+                                   ttng::MMAv5OpInterface mma, int64_t k) {
+  Publication each{mma.useAccumulator(), {}, {}};
+  auto loop = cast<scf::ForOp>(mma->getParentOp());
+  auto iv = loop.getInductionVar();
+  auto end = getConstantIntValue(loop.getUpperBound());
+  if (!iv.getType().isInteger(32) || loop.getUnsignedCmp() ||
+      !matchPattern(loop.getLowerBound(), m_Zero()) ||
+      !matchPattern(loop.getStep(), m_One()) || !end || *end <= 1 ||
+      k >= maxExactK)
+    return each;
+  Value seed = initialUseD(loop, mma.useAccumulator());
+  if (!seed)
+    return each;
+  Location loc = mma.getLoc();
+  auto cmp = [&](arith::CmpIPredicate pred, Value x, Value y) -> Value {
+    return arith::CmpIOp::create(rw, loc, pred, x, y);
+  };
+  // Supported K sizes and maxExactK are powers of two.
+  using P = arith::CmpIPredicate;
+  Value mask = i32(rw, loc, maxExactK / k - 1);
+  Value phase = arith::AndIOp::create(rw, loc, iv, mask);
+  Value more = cmp(P::ne, phase, i32(rw, loc, 0));
+  Value last = cmp(P::eq, iv, i32(rw, loc, *end - 1));
+  return {arith::OrIOp::create(rw, loc, seed, cmp(P::ugt, iv, mask)), more,
+          arith::OrIOp::create(rw, loc, last, cmp(P::eq, phase, mask))};
+}
+
 } // namespace
 
 SmallVector<Value> tryLowerNativeMma(PatternRewriter &rw, Operation *op,
@@ -704,7 +743,7 @@ bool supportsPartitionProducts(ttng::MMAv5OpInterface mma, bool lhsUnit) {
 }
 
 SmallVector<Value> emitPartitionProducts(
-    PatternRewriter &rw, ttng::MMAv5OpInterface mma,
+    PatternRewriter &rw, ttng::MMAv5OpInterface mma, bool delayPublication,
     function_ref<Value(bool, Value, Value, RankedTensorType)> load,
     function_ref<void(Value, Value, Value, Value)> store) {
   auto scaled = dyn_cast<ttng::TCGen5MMAScaledOp>(mma.getOperation());
@@ -735,18 +774,27 @@ SmallVector<Value> emitPartitionProducts(
     rw.setInsertionPointToStart(op.getBody());
     return op;
   };
+  Publication schedule{mma.useAccumulator(), {}, {}};
+  if (delayPublication && m == dst.getShape()[0])
+    schedule = planPublication(rw, mma, k);
   // The biased conversion needs every partial sum in [-2^22, 2^22].
   // A short dot can also afford unsigned low digits, saving a carry.
   // For scaled products the unit-scale operand is a signed byte.
+  // Grouped products can span several dots and use balanced digits.
   auto fitsBias = [&](int lhs, int rhs) {
-    return int64_t(k) * lhs * rhs <= (1 << 22);
+    return !schedule.publish && int64_t(k) * lhs * rhs <= (1 << 22);
   };
   bool biased = fitsBias(128, 128);
   bool unsignedLow = fitsBias(255, scaled ? 128 : 255);
   auto rows = loop(dst.getShape()[0], m);
   Value row = rows.getInductionVar();
-  auto products =
-      allocateProducts(rw, loc, type(n, rw.getF32Type(), true), scaled ? 2 : 4);
+  auto products = [&] {
+    OpBuilder::InsertionGuard guard(rw);
+    if (schedule.publish)
+      rw.setInsertionPoint(mma->getParentOp());
+    return allocateProducts(rw, loc, type(n, rw.getF32Type(), true),
+                            scaled ? 2 : 4);
+  }();
   auto groups = loop(k / width, 1);
   Value group = groups.getInductionVar();
   auto prepare = [&](bool lhs) {
@@ -776,8 +824,14 @@ SmallVector<Value> emitPartitionProducts(
   auto rhs = prepare(false);
   Value more =
       arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::ne, group, zero);
+  if (schedule.accumulate)
+    more = arith::OrIOp::create(rw, loc, more, schedule.accumulate);
   auto native = issueLoop(rw, loc, groups, products, lhs, rhs, more, pair);
 
+  if (schedule.publish) {
+    auto active = scf::IfOp::create(rw, loc, schedule.publish, false);
+    rw.setInsertionPointToStart(active.thenBlock());
+  }
   // Each stack owns the same rows across contiguous TMEM columns,
   // including the half-row allocations for M=64. Split only the columns
   // to bound register pressure when reconstructing the result.
@@ -801,7 +855,7 @@ SmallVector<Value> emitPartitionProducts(
       rw, loc, DenseElementsAttr::get(ints, rw.getI32IntegerAttr(correction)));
   Value sum = sliced.addTo(rw, loc, seed, j, biased);
   Value col = arith::MulIOp::create(rw, loc, j, i32(rw, loc, stripWidth));
-  store(row, col, sum, mma.useAccumulator());
+  store(row, col, sum, schedule.useD);
   // Finish reading all products before reusing their storage.
   rw.setInsertionPointAfter(columns);
   ttg::BarrierOp::create(rw, loc, ttg::AddrSpace::Local);
