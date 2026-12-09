@@ -332,6 +332,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread=[1], threadsPerWarp=[32], warpsPerCTA=[1], order=[0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32,
+                   "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:103"} {
+  // CHECK-LABEL: @compact_payload_math
+  tt.func public @compact_payload_math(%a: tensor<128xf32, #blocked>,
+                                      %b: tensor<128xf32, #blocked>) -> tensor<128xf16, #blocked> {
+    // CHECK-DAG: tt.elementwise_inline_asm {{.*}}mad.lo.u32{{.*}}prmt.b32
+    // CHECK-DAG: tt.elementwise_inline_asm {{.*}}brev.b32{{.*}}mad.lo.u32
+    // CHECK: arith.muli
+    // CHECK: tt.elementwise_inline_asm {{.*}}prmt.b32{{.*}}lop3.b32
+    // CHECK: arith.trunci
+    %e = math.exp2 %a : tensor<128xf32, #blocked>
+    %d = arith.divf %e, %b : tensor<128xf32, #blocked>
+    %h = arith.truncf %d : tensor<128xf32, #blocked> to tensor<128xf16, #blocked>
+    tt.return %h : tensor<128xf16, #blocked>
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [1, 1], order = [1, 0]}>
 #dot_operand_a = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
 #dot_operand_b = #ttg.dot_op<{opIdx = 1, parent = #blocked}>
