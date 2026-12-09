@@ -104,18 +104,16 @@ def Channel(T, alloc_fn):
                 mbarrier.init(self.empty_bars.index(i), count=num_consumers)
 
         @gluon.jit
-        def prime(self, num_consumers: gl.constexpr = 1):
-            for i in gl.static_range(self.num_buffers):
-                mbarrier.arrive(self.empty_bars.index(i), count=num_consumers)
-
-        @gluon.jit
         def acquire_producer(self, counter):
             index, phase = counter.index, counter.phase
             mem = self.mem.index(index)
             ready_bar = self.ready_bars.index(index)
             empty_bar = self.empty_bars.index(index)
 
-            mbarrier.wait(empty_bar, phase)
+            # Empty barriers start in phase 0, so waiting on the opposite parity
+            # lets the producer fill each buffer once before any consumer has
+            # released it, without priming the barrier with an arrive.
+            mbarrier.wait(empty_bar, phase ^ 1)
             return mem, ready_bar
 
         @gluon.jit
@@ -935,23 +933,6 @@ def attention_kernel(  #
     c0_chnl.init()
     c1_chnl.init()
     exp_turnstile.init()
-
-    q_chnl.prime(qk_mma_barrier_count)
-    kv_chnl.prime(qk_mma_barrier_count)
-    o_chnl.prime()
-    epi_chnl.prime()
-    s0_chnl.prime()
-    s1_chnl.prime()
-    c0_chnl.prime()
-    c1_chnl.prime()
-    exp_turnstile.prime()
-    if qk_mma_barrier_count > 1:
-        # The q/kv empty barriers also receive the other CTA pair's multicast
-        # tcgen05 commits (4 CTAs). Wait until every CTA has primed, or a fast
-        # pair's commit can land before a slow CTA's prime and underflow the
-        # barrier's pending count. With 1 or 2 CTAs every commit depends on the
-        # receiving CTA's own prime, so no barrier is needed.
-        bw.cluster.barrier()
 
     chnls = (q_chnl, kv_chnl, o_chnl, epi_chnl, s0_chnl, s1_chnl, c0_chnl, c1_chnl, exp_turnstile)
     descs = (desc_q, desc_k, desc_v, desc_o)
