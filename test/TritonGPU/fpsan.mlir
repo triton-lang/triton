@@ -278,6 +278,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #dot_operand_a = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
 #dot_operand_b = #ttg.dot_op<{opIdx = 1, parent = #blocked}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @dot_i8_k16
+  tt.func public @dot_i8_k16(%a: tensor<32x16xf16, #dot_operand_a>,
+                             %b: tensor<16x32xf16, #dot_operand_b>) -> tensor<32x32xf32, #blocked> {
+    // The operands keep their true K extent all the way to the byte dots.
+    // CHECK: tt.load {{.*}}tensor<32x16x!tt.ptr<i16>
+    // CHECK: tt.load {{.*}}tensor<16x32x!tt.ptr<i16>
+    // CHECK: tti.dot_i8 {{.*}}tensor<{{[0-9]+}}x16xi8, {{.*}} * tensor<16x{{[0-9]+}}xi8,
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #blocked>
+    %out = tt.dot %a, %b, %zero : tensor<32x16xf16, #dot_operand_a> * tensor<16x32xf16, #dot_operand_b> -> tensor<32x32xf32, #blocked>
+    tt.return %out : tensor<32x32xf32, #blocked>
+  }
+
   // CHECK-LABEL: @dot_i8_decomposition
   tt.func public @dot_i8_decomposition() -> tensor<32x32xf32, #blocked> {
     // CHECK: scf.for

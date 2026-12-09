@@ -81,6 +81,13 @@ bool canUseI8MmaTile(int64_t m, int64_t n, int numWarps) {
          (m / kI8MmaM) * (n / kI8MmaN) >= numWarps;
 }
 
+bool supportsI8K(int64_t k, bool scaled, Operation *op) {
+  // Block scales are expanded in K=32 groups. Keep clustered descriptors on
+  // the existing path, where the K extent per CTA can differ from logical K.
+  return k % kI8MmaK == 0 ||
+         (k == 16 && !scaled && ttg::lookupNumCTAs(op) == 1);
+}
+
 std::pair<int64_t, int64_t> getMmaEmulationTileShape(PatternRewriter &rewriter,
                                                      Operation *op, int64_t m,
                                                      int64_t n, int64_t k,
@@ -89,7 +96,9 @@ std::pair<int64_t, int64_t> getMmaEmulationTileShape(PatternRewriter &rewriter,
                                       std::min<int64_t>(kTileN, n)};
   int64_t numWarps =
       ttg::lookupNumWarps(rewriter.getInsertionBlock()->getParent());
-  if (!supportsI8DotDecomposition(rewriter, accElem) || (k % kI8MmaK) != 0)
+  bool scaled = isa<tt::DotScaledOp, ttng::TCGen5MMAScaledOp>(op);
+  if (!supportsI8DotDecomposition(rewriter, accElem) ||
+      !supportsI8K(k, scaled, op))
     return tile;
 
   int64_t registerBudget = std::min(ttng::getContextualMaxNReg(op), 32);
@@ -1526,13 +1535,13 @@ Value unpackPackedFp4Tensor(PatternRewriter &rewriter, Location loc,
   return ttg::ConvertLayoutOp::create(rewriter, loc, logicalTy, logical);
 }
 
-Value loadOperandK32(PatternRewriter &rewriter, Location loc, bool isLhs,
-                     const MmaOperandSource &source, Value tileIdx, Value kI32,
-                     ttg::NvidiaMmaEncodingAttr mmaLayout,
-                     int64_t packFactor = 1) {
+Value loadOperandChunk(PatternRewriter &rewriter, Location loc, bool isLhs,
+                       const MmaOperandSource &source, Value tileIdx,
+                       Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout,
+                       int64_t packFactor, int64_t chunkK) {
   SmallVector<int64_t> logicalShape{
-      isLhs ? source.tileType.getShape()[0] : kI8MmaK,
-      isLhs ? kI8MmaK : source.tileType.getShape()[1]};
+      isLhs ? source.tileType.getShape()[0] : chunkK,
+      isLhs ? chunkK : source.tileType.getShape()[1]};
   SmallVector<int64_t> rawShape = logicalShape;
   rawShape[isLhs ? 1 : 0] /= packFactor;
   auto dotLayout = ttg::DotOperandEncodingAttr::get(
@@ -1626,13 +1635,14 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
   return reshaped;
 }
 
-Value loadOperandPayloadK32(PatternRewriter &rewriter, Location loc, bool isLhs,
-                            const MmaOperandSource &source,
-                            const DotScaleConfig &scale, Value tileIdx,
-                            Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout) {
+Value loadOperandPayloadChunk(PatternRewriter &rewriter, Location loc,
+                              bool isLhs, const MmaOperandSource &source,
+                              const DotScaleConfig &scale, Value tileIdx,
+                              Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout,
+                              int64_t chunkK) {
   int64_t packFactor = isLhs ? scale.aKPackFactor : scale.bKPackFactor;
-  Value chunk = loadOperandK32(rewriter, loc, isLhs, source, tileIdx, kI32,
-                               mmaLayout, packFactor);
+  Value chunk = loadOperandChunk(rewriter, loc, isLhs, source, tileIdx, kI32,
+                                 mmaLayout, packFactor, chunkK);
 
   Value payload =
       getMmaOperandPayload(rewriter, loc, chunk, source, isLhs, scale);
@@ -1655,7 +1665,8 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   auto aShape = aPayloadTy.getShape();
   auto bShape = bPayloadTy.getShape();
   auto workShape = workMmaTy.getShape();
-  assert(aShape[1] == bShape[0] && (aShape[1] % kI8MmaK) == 0);
+  assert(aShape[1] == bShape[0] &&
+         (aShape[1] == 16 || (aShape[1] % kI8MmaK) == 0));
   assert(aShape[0] == workShape[0] && bShape[1] == workShape[1]);
   auto aElem = cast<IntegerType>(aPayloadTy.getElementType());
   auto bElem = cast<IntegerType>(bPayloadTy.getElementType());
@@ -1677,6 +1688,13 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   bPayload = ttg::ConvertLayoutOp::create(rewriter, loc, bMmaTy, bPayload);
   auto workElem = cast<IntegerType>(workMmaTy.getElementType());
   assert(workElem == (accElem.getWidth() == 64 ? accElem : i32Ty));
+
+  // A one-byte dot with an i32 accumulator is already a native IMMA.
+  // There are no higher diagonals to reconstruct, so fragment splitting
+  // only creates redundant reshapes and layout conversions.
+  if (aLimbs == 1 && bLimbs == 1 && accElem.getWidth() == 32)
+    return DotI8Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
+                           initialAccumulator, true, true);
 
   // Peel register repetitions outside each native IMMA fragment from the
   // largest stride down, then reassemble them in the inverse order.
@@ -1862,7 +1880,9 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
                                              (scaleFactor % kI8MmaK) == 0));
   };
   bool canUseI8Decomposition =
-      (k % kI8MmaK) == 0 && supportsI8DotDecomposition(rewriter, accElem) &&
+      supportsI8K(k, static_cast<bool>(scale.computeElem),
+                  rewriter.getInsertionBlock()->getParentOp()) &&
+      supportsI8DotDecomposition(rewriter, accElem) &&
       isScaleK32Aligned(scale.aScalePtr, scale.aScaleFactor) &&
       isScaleK32Aligned(scale.bScalePtr, scale.bScaleFactor) &&
       canUseI8MmaTile(tileM, tileN, numWarps);
@@ -1891,18 +1911,20 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
   if (canUseI8Decomposition) {
     Value kUpper =
         arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(k));
-    Value kStep = arith::ConstantOp::create(
-        rewriter, loc, rewriter.getI32IntegerAttr(kI8MmaK));
+    int64_t chunkK = std::min(k, kI8MmaK);
+    Value kStep = arith::ConstantOp::create(rewriter, loc,
+                                            rewriter.getI32IntegerAttr(chunkK));
     auto kLoop =
         scf::ForOp::create(rewriter, loc, zero, kUpper, kStep, accInit);
     rewriter.setInsertionPointToStart(kLoop.getBody());
     Value kIdx = kLoop.getInductionVar();
     Value kI32 = arith::IndexCastOp::create(rewriter, loc, i32Ty, kIdx);
-    Value aChunk = loadOperandPayloadK32(rewriter, loc, /*isLhs=*/true, aSource,
-                                         scale, mIdxI32, kI32, mmaLayout);
+    Value aChunk =
+        loadOperandPayloadChunk(rewriter, loc, /*isLhs=*/true, aSource, scale,
+                                mIdxI32, kI32, mmaLayout, chunkK);
     Value bChunk =
-        loadOperandPayloadK32(rewriter, loc, /*isLhs=*/false, bSource, scale,
-                              nIdxI32, kI32, mmaLayout);
+        loadOperandPayloadChunk(rewriter, loc, /*isLhs=*/false, bSource, scale,
+                                nIdxI32, kI32, mmaLayout, chunkK);
     Value next = emitI8DotDecomposition(rewriter, loc, aChunk, bChunk, accElem,
                                         kLoop.getRegionIterArgs()[0]);
     scf::YieldOp::create(rewriter, loc, next);
