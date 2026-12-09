@@ -308,6 +308,9 @@ static Value getFpSanTmemSource(Value value) {
   return {};
 }
 
+// Four adjacent f32 accumulator elements fill a 128-bit access.
+static constexpr int64_t columnsPerVector = 4;
+
 static Value getTmemRoot(Value value) {
   while (Value source = getFpSanTmemSource(value))
     value = source;
@@ -448,6 +451,11 @@ public:
   // Only the products created by the native rewrite bypass emulation.
   void keepNative(Value acc) { native.insert(acc); }
   bool isNative(Value acc) const { return native.contains(getTmemRoot(acc)); }
+
+  void interleaveColumns(Value root) { interleaved.insert(root); }
+  int64_t columnGroup(Value value) const {
+    return interleaved.contains(getTmemRoot(value)) ? columnsPerVector : 1;
+  }
 
   bool usesSharedClusterState() const { return sharedClusterState; }
 
@@ -590,8 +598,8 @@ public:
       OpBuilder::InsertionGuard guard(rewriter);
       rewriter.setInsertionPoint(subslice);
       auto loc = subslice.getLoc();
-      // Scratch tensors are column-major. Keep the parent shape so a row
-      // slice and any following column slices retain the original stride.
+      // Keep the parent shape so successive slices retain the original
+      // stride. Interleaved buffers only admit whole column groups.
       auto layoutShape = ttg::dropPipeliningDim(baseInfo->tensorType.getShape(),
                                                 baseTy.getEncoding());
       int64_t stride =
@@ -717,7 +725,7 @@ private:
   }
 
   DenseMap<Value, ScratchState> scratchMap;
-  DenseSet<Value> native;
+  DenseSet<Value> native, interleaved;
   bool sharedClusterState;
 };
 
@@ -1335,7 +1343,8 @@ Value fpsanVariadicTagged(PatternRewriter &rewriter, Location loc,
 static Value createPointerTensorStrided2D(PatternRewriter &rewriter,
                                           Location loc, Value base,
                                           RankedTensorType resultTy,
-                                          int64_t stride0, int64_t stride1) {
+                                          int64_t stride0, int64_t stride1,
+                                          int64_t group = 1) {
   auto shape = resultTy.getShape();
   auto encoding = cast<ttg::DistributedEncodingTrait>(resultTy.getEncoding());
   auto ptrTy = base.getType();
@@ -1346,7 +1355,8 @@ static Value createPointerTensorStrided2D(PatternRewriter &rewriter,
 
   auto dim0Ty = getSlicedTensorType(offsetsTy, {0}, i32Ty);
   auto range0 = tt::MakeRangeOp::create(rewriter, loc, dim0Ty, 0, shape[0]);
-  auto stride0Const = createConstIntTensor(rewriter, loc, stride0, dim0Ty);
+  auto stride0Const =
+      createConstIntTensor(rewriter, loc, stride0 * group, dim0Ty);
   auto off0 =
       arith::MulIOp::create(rewriter, loc, dim0Ty, range0, stride0Const);
   auto off0Exp = reshapeAndBroadcast(rewriter, loc, off0, {0}, offsetsTy);
@@ -1355,9 +1365,22 @@ static Value createPointerTensorStrided2D(PatternRewriter &rewriter,
 
   auto dim1Ty = getSlicedTensorType(offsetsTy, {1}, i32Ty);
   auto range1 = tt::MakeRangeOp::create(rewriter, loc, dim1Ty, 0, shape[1]);
-  auto stride1Const = createConstIntTensor(rewriter, loc, stride1, dim1Ty);
-  auto off1 =
-      arith::MulIOp::create(rewriter, loc, dim1Ty, range1, stride1Const);
+  Value off1;
+  if (group == 1) {
+    auto stride = createConstIntTensor(rewriter, loc, stride1, dim1Ty);
+    off1 = arith::MulIOp::create(rewriter, loc, range1, stride);
+  } else {
+    // Store [column / group, row, column % group]. Express the column
+    // offset as a contiguous range plus a gap between groups so axis
+    // analysis can infer vector accesses, including through captures.
+    assert(stride0 == 1);
+    Value width = createConstIntTensor(rewriter, loc, group, dim1Ty);
+    Value gap =
+        createConstIntTensor(rewriter, loc, group * (stride1 - 1), dim1Ty);
+    Value index = arith::DivUIOp::create(rewriter, loc, range1, width);
+    Value skip = arith::MulIOp::create(rewriter, loc, index, gap);
+    off1 = arith::AddIOp::create(rewriter, loc, range1, skip);
+  }
   auto off1Exp = reshapeAndBroadcast(rewriter, loc, off1, {1}, offsetsTy);
   ptrTensor =
       tt::AddPtrOp::create(rewriter, loc, ptrTensorTy, ptrTensor, off1Exp);
@@ -1367,10 +1390,11 @@ static Value createPointerTensorStrided2D(PatternRewriter &rewriter,
 
 static Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc,
                                   Value base, RankedTensorType tensorTy,
-                                  int64_t stride0, int64_t stride1) {
+                                  int64_t stride0, int64_t stride1,
+                                  int64_t group = 1) {
   auto storageTy = getScratchStorageType(tensorTy);
   auto ptrTensor = createPointerTensorStrided2D(rewriter, loc, base, storageTy,
-                                                stride0, stride1);
+                                                stride0, stride1, group);
   Value stored = tt::LoadOp::create(rewriter, loc, ptrTensor);
   if (isFloatLike(tensorTy))
     return unembedToFloat(rewriter, loc, stored, tensorTy);
@@ -1388,10 +1412,11 @@ static Operation *storeScratchStrided2D(PatternRewriter &rewriter, Location loc,
                                         Value base, Value tensor,
                                         RankedTensorType tensorTy,
                                         int64_t stride0, int64_t stride1,
-                                        bool ignoreCTA = false) {
+                                        bool ignoreCTA = false,
+                                        int64_t group = 1) {
   auto storageTy = getScratchStorageType(tensorTy);
   auto ptrTensor = createPointerTensorStrided2D(rewriter, loc, base, storageTy,
-                                                stride0, stride1);
+                                                stride0, stride1, group);
   Value stored = tensor;
   if (isFloatLike(tensorTy))
     stored = embedToInt(rewriter, loc, tensor);
@@ -3220,8 +3245,9 @@ struct TMEMLoadPattern : public OpRewritePattern<ttng::TMEMLoadOp> {
       if (isFloatLike(resultTy))
         result = unembedToFloat(rewriter, loc, result, resultTy);
     } else {
-      result = loadScratchStrided2D(rewriter, loc, info->ptr, resultTy,
-                                    info->tensorType.getShape().front());
+      result = loadScratchStrided2D(rewriter, loc, info->ptr, resultTy, 1,
+                                    info->tensorType.getShape().front(),
+                                    scratch->columnGroup(op.getSrc()));
     }
 
     if (!result)
@@ -3299,16 +3325,18 @@ struct TMEMStorePattern : public OpRewritePattern<ttng::TMEMStoreOp> {
         return emitFpSanUnsupported(op.getOperation());
       auto storageTy = getScratchStorageType(srcTy);
       int64_t stride = info->tensorType.getShape().front();
+      int64_t group = scratch->columnGroup(op.getDst());
       Value stored = embedToInt(rewriter, loc, op.getSrc());
       if (!matchPattern(op.getPred(), m_One())) {
-        Value previous =
-            loadScratchStrided2D(rewriter, loc, info->ptr, storageTy, stride);
+        Value previous = loadScratchStrided2D(rewriter, loc, info->ptr,
+                                              storageTy, 1, stride, group);
         Value pred = castScalarIntToIntLike(
             rewriter, loc, op.getPred(), storageTy.clone(rewriter.getI1Type()));
         stored = arith::SelectOp::create(rewriter, loc, pred, stored, previous);
       }
       if (!storeScratchStrided2D(rewriter, loc, info->ptr, stored, storageTy,
-                                 /*stride0=*/1, stride, /*ignoreCTA=*/true))
+                                 /*stride0=*/1, stride, /*ignoreCTA=*/true,
+                                 group))
         return emitFpSanCodegenError(op.getOperation());
     }
 
@@ -4746,6 +4774,51 @@ static SmallVector<PartitionMma> matchNativePartition(Region &region) {
   return plan;
 }
 
+// TMEM loads give each thread adjacent columns. Interleave groups of four
+// so those threads can issue 128-bit scratch loads and stores. Decide once,
+// before changing any users. Only captures, whole matrices and aligned
+// column slices preserve the mapping without further offset adjustments.
+static void interleaveAccumulators(ArrayRef<PartitionMma> plan,
+                                   TmemScratchManager &scratch) {
+  DenseSet<Operation *> writers;
+  DenseSet<Value> roots;
+  for (auto entry : plan) {
+    writers.insert(entry.op.getOperation());
+    roots.insert(getTmemRoot(entry.op.getAccumulator()));
+  }
+  auto isView = [](Operation *op) {
+    if (auto index = dyn_cast<ttg::MemDescIndexOp>(op))
+      return index.getSrc().getType().getRank() == 3 &&
+             index.getType().getRank() == 2;
+    auto slice = dyn_cast<ttng::TMEMSubSliceOp>(op);
+    return slice && slice.getType().getRank() == 2 && slice.getDim() == 1 &&
+           slice.getOffset() % columnsPerVector == 0 &&
+           slice.getType().getShape().back() % columnsPerVector == 0;
+  };
+  for (Value root : roots) {
+    auto alloc = root.getDefiningOp<ttng::TMEMAllocOp>();
+    if (!alloc || alloc.getSrc())
+      continue;
+    auto type = alloc.getType();
+    if ((type.getRank() != 2 && type.getRank() != 3) ||
+        !type.getElementType().isF32() ||
+        type.getShape().back() % columnsPerVector)
+      continue;
+    bool compatible = checkBufferUses(
+        root,
+        [&](OpOperand &use) {
+          auto *op = use.getOwner();
+          if (writers.contains(op))
+            return cast<ttng::MMAv5OpInterface>(op).getAccumulator() ==
+                   use.get();
+          return isa<ttng::TMEMLoadOp, ttng::TMEMStoreOp>(op);
+        },
+        isView);
+    if (compatible)
+      scratch.interleaveColumns(root);
+  }
+}
+
 static LogicalResult lowerPartitionMma(PatternRewriter &rw, PartitionMma plan,
                                        TmemScratchManager &scratch,
                                        SmallVectorImpl<Value> &native) {
@@ -4790,16 +4863,20 @@ static LogicalResult lowerPartitionMma(PatternRewriter &rw, PartitionMma plan,
   auto store = [&](Value row, Value col, Value sum, Value useD) {
     auto type = cast<RankedTensorType>(sum.getType());
     int64_t stride = d->tensorType.getShape().front();
+    int64_t group = scratch.columnGroup(mma.getAccumulator());
+    if (group != 1)
+      row = arith::MulIOp::create(
+          rw, loc, row, arith::ConstantIntOp::create(rw, loc, group, 32));
     Value pitch = arith::ConstantIntOp::create(rw, loc, stride, 32);
     Value offset = arith::AddIOp::create(
         rw, loc, row, arith::MulIOp::create(rw, loc, col, pitch));
     Value ptr = tt::AddPtrOp::create(rw, loc, d->ptr.getType(), d->ptr, offset);
-    Value old = loadScratchStrided2D(rw, loc, ptr, type, 1, stride);
+    Value old = loadScratchStrided2D(rw, loc, ptr, type, 1, stride, group);
     Value zeros = arith::ConstantOp::create(rw, loc, rw.getZeroAttr(type));
     Value seed = arith::SelectOp::create(rw, loc, useD, old, zeros);
     Value result = arith::AddIOp::create(rw, loc, seed, sum);
     storeScratchStrided2D(rw, loc, ptr, result, type, 1, stride,
-                          /*ignoreCTA=*/false);
+                          /*ignoreCTA=*/false, group);
   };
   createGlobalScratchBarrier(rw, loc, scratch.usesSharedClusterState());
   if (!matchPattern(mma.getPredicate(), m_One())) {
@@ -5019,6 +5096,7 @@ public:
     bool sharedClusterState = ttg::lookupNumCTAs(getOperation()) > 1;
     TmemScratchManager scratch(sharedClusterState);
     SmallVector<Value> native;
+    interleaveAccumulators(partition, scratch);
     for (auto plan : partition)
       if (failed(lowerPartitionMma(rw, plan, scratch, native)))
         return signalPassFailure();
