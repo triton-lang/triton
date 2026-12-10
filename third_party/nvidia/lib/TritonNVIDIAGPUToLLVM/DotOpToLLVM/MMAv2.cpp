@@ -430,7 +430,8 @@ LogicalResult convertMMAWithType(
     const LLVMTypeConverter *typeConverter, ConversionPatternRewriter &rewriter,
     TensorCoreType mmaType,
     std::optional<std::array<bool, 2>> signedBytes = std::nullopt) {
-  auto aElemTy = cast<RankedTensorType>(op.getA().getType()).getElementType();
+  auto aTy = cast<RankedTensorType>(op.getA().getType());
+  auto aElemTy = aTy.getElementType();
   auto bElemTy = cast<RankedTensorType>(op.getB().getType()).getElementType();
   std::array<NVVM::MMATypes, 2> ptxTypes = {getMmaPtxType(aElemTy),
                                             getMmaPtxType(bElemTy)};
@@ -446,9 +447,12 @@ LogicalResult convertMMAWithType(
                                   ? NumRegisters{1, 1, 1}
                                   : NumRegisters{2, 1, 2};
 
-  if (signedBytes &&
-      cast<RankedTensorType>(op.getA().getType()).getShape().back() == 16) {
-    shape[2] = 16;
+  int64_t k = aTy.getShape().back();
+  // Some cases use smaller size tiles:
+  // 1. FPSan can produce K=16 i8 dots
+  // 2. bf16x3 FP32 dot can product K=8 bf16 dots
+  if ((signedBytes && k == 16) || (aElemTy.isBF16() && k == 8)) {
+    shape[2] = k;
     numRegisters.k = 1;
   }
 
