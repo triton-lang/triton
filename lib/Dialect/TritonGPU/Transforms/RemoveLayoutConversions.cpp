@@ -1505,6 +1505,9 @@ bool LayoutRematerialization::hoistConvertIntoConditionals(
     slice = std::move(newSlice);
     layout = std::move(newLayout);
     existingRemats = std::move(newExistingRemats);
+    // The layout conversion can be rematerialized along one edge but not the
+    // other. We can hoist the conversion into the other branch. Push this
+    // into the subslice list for analysis.
     yieldConversions[succeeded(thenResult) ? &elseRes : &thenRes] = rootLayout;
   }
 
