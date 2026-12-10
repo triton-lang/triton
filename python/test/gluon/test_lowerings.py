@@ -418,6 +418,63 @@ def test_cluster_barrier_in_warp_specialize(device, num_ctas):
     torch.testing.assert_close(out, torch.arange(2 * BLOCK.value, device=device, dtype=torch.int32))
 
 
+@pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA")
+@pytest.mark.parametrize("relaxed", [False, True])
+def test_relaxed_shared_store_predicate(relaxed, device, monkeypatch):
+    monkeypatch.setenv("TRITON_NVIDIA_RELAXED_SHARED_STORES", "1" if relaxed else "0")
+
+    @gluon.jit
+    def kernel(X, Y):
+        i = ttgl.arange(0, 512, layout=ttgl.BlockedLayout([4], [32], [4], [0]))
+        ttgl.store(Y + i, ttgl.associative_scan(ttgl.load(X + i), 0, _combine))
+
+    x = torch.arange(512, device=device, dtype=torch.int32)
+    y = torch.empty_like(x)
+    compiled = kernel[(1, )](x, y, num_warps=4)
+    torch.testing.assert_close(y, x.cumsum(0, dtype=x.dtype))
+    op = "st.relaxed.cta.shared::cta.b32" if relaxed else "st.shared::cta.b32"
+    assert any(line.strip().startswith("@") and op in line for line in compiled.asm["ptx"].splitlines())
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires NVIDIA Hopper or newer")
+@pytest.mark.parametrize("num_ctas", [1, 2])
+@pytest.mark.parametrize("vec, bits", [(2, 32), (4, 32), (2, 64)])
+def test_relaxed_shared_store_width(num_ctas, vec, bits, device, monkeypatch):
+    skip_if_unsupported_cluster_size(num_ctas)
+    monkeypatch.setenv("TRITON_NVIDIA_RELAXED_SHARED_STORES", "1")
+
+    @gluon.jit
+    def kernel(X, Y, V: ttgl.constexpr, REMOTE: ttgl.constexpr):
+        src_cga: ttgl.constexpr = ((1, 0), ) if REMOTE else ()
+        dst_cga: ttgl.constexpr = ((0, 1), ) if REMOTE else ()
+        src: ttgl.constexpr = ttgl.BlockedLayout([1, V], [4, 8], [4, 1], [1, 0], cga_layout=src_cga)
+        dst: ttgl.constexpr = ttgl.BlockedLayout([1, V], [4, 8], [4, 1], [1, 0], cga_layout=dst_cga)
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(V, 1, 8, [1, 0], cga_layout=dst_cga)
+        i = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, src))[:, None]
+        j = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, src))[None, :]
+        buf = ttgl.allocate_shared_memory(X.dtype.element_ty, [64, 64], shared)
+        buf.store(ttgl.load(X + i * 64 + j))
+        ttgl.barrier(cluster=REMOTE)
+        u = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, dst))[:, None]
+        v = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, dst))[None, :]
+        ttgl.store(Y + u * 64 + v, buf.load(dst))
+
+    x = torch.arange(64 * 64, device=device, dtype=torch.float32 if bits == 32 else torch.float64)
+    y = torch.empty_like(x)
+    compiled = kernel[(1, )](x, y, vec, num_ctas == 2, num_ctas=num_ctas, num_warps=4)
+    torch.testing.assert_close(y, x, rtol=0, atol=0)
+    scope = "cluster" if num_ctas == 2 else "cta"
+    ptx = compiled.asm["ptx"]
+    assert "exch.b128" not in ptx
+    if vec * bits == 128:
+        op = f"st.relaxed.{scope}.shared::{scope}.v{vec}.b{bits}"
+        assert op in compiled.asm["llir"]
+        assert ptx.count(op) == 64 * 64 // (num_ctas * 128 * vec)
+    else:
+        assert "store atomic i64" in compiled.asm["llir"]
+        assert f"st.relaxed.{scope}.shared" in ptx
+
+
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires NVIDIA Hopper or newer")
 @pytest.mark.parametrize("use_worker_partition", [False, True])
 def test_convert_layout_cross_cta_in_warp_specialize(use_worker_partition, device):

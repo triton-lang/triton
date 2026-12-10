@@ -11,6 +11,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include "triton/Tools/LayoutUtils.h"
+#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
@@ -178,6 +179,12 @@ static Value createReduxIdentity(TritonLLVMOpBuilder &b,
   }
   llvm_unreachable("invalid redux kind");
 }
+
+TargetInfo::TargetInfo(int computeCapability, int ptxVersion)
+    : targetFeatures(computeCapability), ptxVersion(ptxVersion),
+      relaxedSharedStores(
+          computeCapability >= 70 &&
+          tools::getBoolEnv("TRITON_NVIDIA_RELAXED_SHARED_STORES")) {}
 
 bool TargetInfo::supportMaximumMinimum() const {
   return targetFeatures.supportMaximumMinimum();
@@ -451,30 +458,37 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
     ptr = mapa(rewriter, loc, ptr, ctaId);
   }
 
-  PTXBuilder builder;
-  auto st = builder.create("st")
-                ->o(ctaId ? "shared::cluster" : "shared::cta")
-                .v(vec, /*predicate=*/vec > 1)
-                .b(elemBitwidth);
-  auto *ptrOpr = builder.newAddrOperand(ptr, "r");
-
-  if (isConstantTruePred(pred)) {
-    b.store(val, ptr, /*align=*/vec * elemBitwidth / 8);
-  } else {
-    PTXBuilder::Operand *valOpr;
-    std::string constraint = getConstraintForBitwidth(elemBitwidth);
-    if (vec > 1) {
-      SmallVector<std::pair<Value, std::string>> vecVals;
-      for (int i = 0; i < vec; i++) {
-        vecVals.push_back({b.extract_element(val, b.i32_val(i)), constraint});
-      }
-      valOpr = builder.newListOperand(vecVals);
-    } else {
-      valOpr = builder.newOperand(val, constraint);
-    }
-    st(ptrOpr, valOpr).predicate(pred, "b");
-    builder.launch(rewriter, loc, void_ty(ctx));
+  bool unconditional = isConstantTruePred(pred);
+  unsigned width = vec * elemBitwidth;
+  if (unconditional && !relaxedSharedStores) {
+    b.store(val, ptr, /*align=*/width / 8);
+    return;
   }
+  if (unconditional && width <= 64) {
+    b.store(b.bitcast(val, int_ty(width)), ptr, /*align=*/width / 8,
+            /*isVolatile=*/false, /*isNonTemporal=*/false,
+            /*isInvariantGroup=*/false, LLVM::AtomicOrdering::monotonic,
+            ctaId ? "cluster" : "block");
+    return;
+  }
+
+  // LLVM lowers a 128-bit atomic store to an exchange. Use a single
+  // vector PTX store to retain per-element atomicity and the access width.
+  PTXBuilder builder;
+  auto &st = builder.create("st")
+                 ->o("relaxed", relaxedSharedStores)
+                 .o(ctaId ? "cluster" : "cta", relaxedSharedStores)
+                 .o(ctaId ? "shared::cluster" : "shared::cta")
+                 .v(vec, /*predicate=*/vec > 1)
+                 .b(elemBitwidth);
+  auto *ptrOpr = builder.newAddrOperand(ptr, "r");
+  auto *inputs = builder.newListOperand();
+  std::string constraint = getConstraintForBitwidth(elemBitwidth);
+  for (Value element : unpackLLVector(loc, val, rewriter))
+    inputs->listAppend(builder.newOperand(element, constraint));
+  st(ptrOpr, vec == 1 ? inputs->listGet(0) : inputs)
+      .maybePredicate(unconditional ? Value() : pred);
+  builder.launch(rewriter, loc, void_ty(ctx));
 }
 
 Value TargetInfo::loadDShared(RewriterBase &rewriter, Location loc, Value ptr,

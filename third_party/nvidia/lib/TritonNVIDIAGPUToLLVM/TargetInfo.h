@@ -17,8 +17,7 @@ class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
   explicit TargetInfo(int computeCapability)
       : TargetInfo(computeCapability, /*ptxVersion=*/0) {}
-  TargetInfo(int computeCapability, int ptxVersion)
-      : targetFeatures(computeCapability), ptxVersion(ptxVersion) {}
+  TargetInfo(int computeCapability, int ptxVersion);
 
   bool supportMaximumMinimum() const override;
 
@@ -136,6 +135,7 @@ public:
 private:
   triton::nvidia_gpu::TargetFeatures targetFeatures;
   int ptxVersion;
+  bool relaxedSharedStores;
 };
 
 } // namespace mlir::triton::NVIDIA
