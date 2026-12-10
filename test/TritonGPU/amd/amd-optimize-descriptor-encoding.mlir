@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-optimize-descriptor-encoding | FileCheck %s
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file --tritonamdgpu-optimize-descriptor-encoding | FileCheck %s
 // Test that gather/scatter are assigned padded encodings
 
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>

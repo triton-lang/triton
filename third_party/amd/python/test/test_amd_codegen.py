@@ -5,6 +5,7 @@ import triton.language as tl
 from triton._C.libtriton import llvm
 from triton.backends.amd import compiler
 from triton.backends.compiler import GPUTarget
+from triton._internal_testing import CDNA5_ARCHS
 
 
 def test_fp_fusion():
@@ -69,7 +70,7 @@ define amdgpu_kernel void @alias_scope_kernel(ptr addrspace(1) %a, ptr addrspace
     assert "alias_scope_kernel:" in assembly
 
 
-@pytest.mark.parametrize("arch", ["gfx90a", "gfx942", "gfx950", "gfx1250", "gfx1250-strict"])
+@pytest.mark.parametrize("arch", ["gfx90a", "gfx942", "gfx950", *CDNA5_ARCHS])
 @pytest.mark.parametrize("enable_misched", [False, True])
 def test_mir_roundtrip(arch, enable_misched, tmp_path):
     triple = compiler.amd.get_target_triple(arch)
@@ -247,11 +248,12 @@ define amdgpu_kernel void @named_barrier_kernel() {
     assert "named_barrier_kernel:" in assembly
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("a_dtype,b_dtype,k_dim", [
     ("fp16", "fp16", 32),
     *[(a, b, k) for a in ["fp8e4nv", "fp8e5"] for b in ["fp8e4nv", "fp8e5"] for k in [64, 128]],
 ])
-def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
+def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim, arch):
     # AccelerateAMDMatmul must keep the f16 accumulator and select the
     # f16-accumulate wmma instead of widening the dot to f32.
     @triton.jit
@@ -272,8 +274,7 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
         "BLOCK_M": "constexpr", "BLOCK_N": "constexpr", "BLOCK_K": "constexpr", "NUM_K_ITERS": "constexpr"
     }
     constexprs = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": k_dim, "NUM_K_ITERS": 4}
-    k = triton.compile(src=triton.compiler.ASTSource(kernel, signature, constexprs),
-                       target=GPUTarget("hip", "gfx1250", 32))
+    k = triton.compile(src=triton.compiler.ASTSource(kernel, signature, constexprs), target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     if a_dtype == "fp16":
@@ -283,7 +284,9 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
         b_ty = "fp8" if b_dtype == "fp8e4nv" else "bf8"
         # NOTE: the wmma layout is transposed, which swaps A and B
         operands = b_ty + "_" + a_ty
-    assert f"v_wmma_f16_16x16x{k_dim}_{operands}" in amdgcn
+    # x128 fp8 wmma does not exist on gfx1250-strict, so it falls back to x64
+    instr_k = 64 if arch == "gfx1250-strict" and k_dim == 128 else k_dim
+    assert f"v_wmma_f16_16x16x{instr_k}_{operands}" in amdgcn
     assert "v_wmma_f32_" not in amdgcn
 
 

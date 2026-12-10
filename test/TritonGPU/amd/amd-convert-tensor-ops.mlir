@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-tensor-ops | FileCheck %s
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file --tritonamdgpu-convert-tensor-ops | FileCheck %s
 
 // Gather i32: indices arrive with the NVIDIA-oriented slice encoding (#nv_slice)
 // from the shared TritonToTritonGPU pass. The pass re-layouts them to AMD's TDM

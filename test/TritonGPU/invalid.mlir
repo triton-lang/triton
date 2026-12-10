@@ -1,4 +1,5 @@
 // RUN: triton-opt --split-input-file %s --verify-diagnostics
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt --split-input-file --verify-diagnostics
 
 // expected-error @+1 {{requires "ttg.num-warps" to be a positive power of two}}
 module attributes {"ttg.num-warps" = 0 : i32} {}

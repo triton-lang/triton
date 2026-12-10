@@ -4,6 +4,8 @@ import triton.language as tl
 import pytest
 import torch
 
+from triton._internal_testing import CDNA5_ARCHS
+
 
 def is_hip():
     try:
@@ -332,7 +334,7 @@ def test_dag_matches_llvm(tmp_path, monkeypatch):
 # Covers several architectures because the relevant instructions are spelled
 # differently across them, and both a barrier and an LDS-using kernel so the
 # ones that do exist at this stage (S_BARRIER*, DS_*) are actually present.
-@pytest.mark.parametrize("arch", ["gfx90a", "gfx942", "gfx950", "gfx1250"])
+@pytest.mark.parametrize("arch", ["gfx90a", "gfx942", "gfx950", *CDNA5_ARCHS])
 def test_no_waitcnt_before_machine_scheduler(arch, tmp_path, monkeypatch):
     import re
 
