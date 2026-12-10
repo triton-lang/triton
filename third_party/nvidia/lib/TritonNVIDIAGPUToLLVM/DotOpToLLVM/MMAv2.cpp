@@ -428,11 +428,25 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
 LogicalResult convertMMAWithType(
     DotOpInterface op, Value llvmA, Value llvmB, Value llvmC,
     const LLVMTypeConverter *typeConverter, ConversionPatternRewriter &rewriter,
-    TensorCoreType mmaType,
     std::optional<std::array<bool, 2>> signedBytes = std::nullopt) {
   auto aTy = cast<RankedTensorType>(op.getA().getType());
+  auto bTy = cast<RankedTensorType>(op.getB().getType());
   auto aElemTy = aTy.getElementType();
-  auto bElemTy = cast<RankedTensorType>(op.getB().getType()).getElementType();
+  auto bElemTy = bTy.getElementType();
+  int bitwidth = aElemTy.getIntOrFloatBitWidth();
+  int instrM = aElemTy.isF64() ? 8 : 16;
+  int64_t k = aTy.getShape().back();
+  int instrK = 256 / bitwidth;
+  // Some cases use smaller size tiles:
+  // 1. FPSan can produce K=16 i8 dots
+  // 2. bf16x3 FP32 dot can product K=8 bf16 dots
+  if ((signedBytes && k == 16) || (aElemTy.isBF16() && k == 8))
+    instrK = k;
+  std::array<int64_t, 3> shape{instrM, 8, instrK};
+  // Eight lane groups span M or N. Within each group, four lanes share K.
+  int elemsPerRegister = std::max(32 / bitwidth, 1);
+  NumRegisters numRegisters{instrM / 8, 1, instrK / (4 * elemsPerRegister)};
+
   std::array<NVVM::MMATypes, 2> ptxTypes = {getMmaPtxType(aElemTy),
                                             getMmaPtxType(bElemTy)};
   std::optional<NVVM::MMAIntOverflow> intOverflow;
@@ -441,34 +455,17 @@ LogicalResult convertMMAWithType(
   if (signedBytes)
     for (unsigned i = 0; i < 2; ++i)
       ptxTypes[i] = (*signedBytes)[i] ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8;
-  std::array<int64_t, 3> shape = {aElemTy.isF64() ? 8 : 16, 8,
-                                  256 / aElemTy.getIntOrFloatBitWidth()};
-  NumRegisters numRegisters = (mmaType == TensorCoreType::FP64_FP64_FP64_FP64)
-                                  ? NumRegisters{1, 1, 1}
-                                  : NumRegisters{2, 1, 2};
-
-  int64_t k = aTy.getShape().back();
-  // Some cases use smaller size tiles:
-  // 1. FPSan can produce K=16 i8 dots
-  // 2. bf16x3 FP32 dot can product K=8 bf16 dots
-  if ((signedBytes && k == 16) || (aElemTy.isBF16() && k == 8)) {
-    shape[2] = k;
-    numRegisters.k = 1;
-  }
+  Type operandTy = rewriter.getI32Type();
+  if (aElemTy.isF64())
+    operandTy = rewriter.getF64Type();
+  else if (aElemTy.isF16())
+    operandTy = vec_ty(rewriter.getF16Type(), 2);
 
   EmitMmaCallback emit = [&](int b, int m, int n, int k, unsigned numMmaRets,
                              unsigned colsPerThread, unsigned batchOffset,
                              const ValueTableV2 &ha, const ValueTableV2 &hb,
                              ArrayRef<Value> fc, Type resultTy, int /*repK*/) {
-    auto dTy = cast<RankedTensorType>(op.getD().getType());
-    bool isFp64MMA = dTy.getElementType().isF64();
     BaseOffset base{numRegisters.m * m, numRegisters.n * n, numRegisters.k * k};
-    Type operandTy = rewriter.getI32Type();
-    if (isFp64MMA)
-      operandTy = rewriter.getF64Type();
-    else if (mmaType == TensorCoreType::FP32_FP16_FP16_FP32 ||
-             mmaType == TensorCoreType::FP16_FP16_FP16_FP16)
-      operandTy = vec_ty(rewriter.getF16Type(), 2);
     auto [aOperands, bOperands, cOperands] =
         getMmaOperands(op.getLoc(), rewriter, b, base, numRegisters, numMmaRets,
                        colsPerThread, batchOffset, operandTy, ha, hb, fc);
@@ -495,7 +492,7 @@ LogicalResult convertMMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
         "unsupported MMA instruction for the given operand/result types");
 
   return convertMMAWithType(op, adaptor.getA(), adaptor.getB(), adaptor.getC(),
-                            typeConverter, rewriter, mmaType);
+                            typeConverter, rewriter);
 }
 
 namespace mlir::triton::NVIDIA::mmaV2 {
@@ -515,7 +512,6 @@ LogicalResult convertByteDot(DotOpInterface op, Value a, Value b, Value c,
                              const LLVMTypeConverter *typeConverter,
                              ConversionPatternRewriter &rewriter) {
   return convertMMAWithType(op, a, b, c, typeConverter, rewriter,
-                            TensorCoreType::INT32_INT8_INT8_INT32,
                             std::array<bool, 2>{aSigned, bSigned});
 }
 
