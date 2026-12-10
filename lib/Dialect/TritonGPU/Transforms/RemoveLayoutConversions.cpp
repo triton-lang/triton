@@ -814,9 +814,9 @@ void LayoutRematerialization::rewriteSlice(
         OpOperand &edge = op->getOpOperand(operandIdx);
         Value value = mapping.lookupOrDefault(edge.get());
         if (Attribute encoding = yieldConversions.lookup(&edge)) {
-          // If %x is rematerialized as %x_linear before the if, %x_linear
+          // If %x is rematerialized as %x_new before the if, %x_new
           // dominates both yields and can feed the else conversion. If
-          // %x_linear is defined inside then, convert the original %x in else.
+          // %x_new is defined inside then, convert the original %x in else.
           if (!domInfo.dominates(value, op))
             value = edge.get();
           auto type = cast<RankedTensorType>(value.getType());
