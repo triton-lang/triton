@@ -466,9 +466,9 @@ LogicalResult convertMMAWithType(
     else if (mmaType == TensorCoreType::FP32_FP16_FP16_FP32 ||
              mmaType == TensorCoreType::FP16_FP16_FP16_FP16)
       operandTy = vec_ty(rewriter.getF16Type(), 2);
-    auto [aOperands, bOperands, cOperands] = getMmaOperands(
-        op.getLoc(), rewriter, b, base, numRegisters, numMmaRets,
-        colsPerThread, batchOffset, operandTy, ha, hb, fc);
+    auto [aOperands, bOperands, cOperands] =
+        getMmaOperands(op.getLoc(), rewriter, b, base, numRegisters, numMmaRets,
+                       colsPerThread, batchOffset, operandTy, ha, hb, fc);
     return emitMma(op.getLoc(), rewriter, resultTy, aOperands, bOperands,
                    cOperands, shape, intOverflow, ptxTypes);
   };
