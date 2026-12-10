@@ -11,6 +11,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
+#include "triton/Dialect/TritonInstrument/Transforms/FpSanitizerUtils.h"
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
@@ -32,7 +33,9 @@ namespace ttng = mlir::triton::nvidia_gpu;
 #define GEN_PASS_DEF_TRITONINSTRUMENTFPSANITIZER
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h.inc"
 
-namespace {
+// External linkage (unlike the anonymous namespace below) so backend MMA
+// patterns can reuse these; see FpSanitizerUtils.h.
+namespace fpsan_detail {
 
 Type getIntTypeLike(Type ty);
 Region *getScratchScopeRegion(Operation *anchor);
@@ -120,7 +123,7 @@ std::pair<int64_t, int64_t> getMmaEmulationTileShape(PatternRewriter &rewriter,
 }
 
 Operation *createGlobalScratchBarrier(PatternRewriter &rewriter, Location loc,
-                                      bool sharedClusterState = false) {
+                                      bool sharedClusterState) {
   Operation *barrier = ttg::BarrierOp::create(rewriter, loc,
                                               ttg::AddrSpace::GlobalRead |
                                                   ttg::AddrSpace::GlobalWrite)
@@ -138,25 +141,7 @@ void createSynchronousCompletionArrive(PatternRewriter &rewriter, Location loc,
   ttng::ArriveBarrierOp::create(rewriter, loc, barrier, 1, pred);
 }
 
-enum class UnaryOpId : uint64_t {
-  Exp = 0,
-  Log,
-  Exp2,
-  Log2,
-  Cos,
-  Sin,
-  Sqrt,
-  Rsqrt,
-  Erf,
-  Floor,
-  Ceil,
-  PreciseSqrt,
-  Barrier,
-};
-
-constexpr uint64_t getUnaryOpId(UnaryOpId opId) {
-  return static_cast<uint64_t>(opId);
-}
+// UnaryOpId/getUnaryOpId live in FpSanitizerUtils.h.
 
 // ------------------------------------------------------------
 // Scratch memory management
@@ -1099,9 +1084,9 @@ static Value createPointerTensorStrided2D(PatternRewriter &rewriter,
   return ptrTensor;
 }
 
-static Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc,
-                                  Value base, RankedTensorType tensorTy,
-                                  int64_t stride0, int64_t stride1) {
+Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc, Value base,
+                           RankedTensorType tensorTy, int64_t stride0,
+                           int64_t stride1) {
   auto storageTy = getScratchStorageType(tensorTy);
   auto ptrTensor = createPointerTensorStrided2D(rewriter, loc, base, storageTy,
                                                 stride0, stride1);
@@ -1111,18 +1096,16 @@ static Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc,
   return stored;
 }
 
-static Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc,
-                                  Value base, RankedTensorType tensorTy,
-                                  int64_t stride1) {
+Value loadScratchStrided2D(PatternRewriter &rewriter, Location loc, Value base,
+                           RankedTensorType tensorTy, int64_t stride1) {
   return loadScratchStrided2D(rewriter, loc, base, tensorTy, /*stride0=*/1,
                               stride1);
 }
 
-static Operation *storeScratchStrided2D(PatternRewriter &rewriter, Location loc,
-                                        Value base, Value tensor,
-                                        RankedTensorType tensorTy,
-                                        int64_t stride0, int64_t stride1,
-                                        bool ignoreCTA = false) {
+Operation *storeScratchStrided2D(PatternRewriter &rewriter, Location loc,
+                                 Value base, Value tensor,
+                                 RankedTensorType tensorTy, int64_t stride0,
+                                 int64_t stride1, bool ignoreCTA) {
   auto storageTy = getScratchStorageType(tensorTy);
   auto ptrTensor = createPointerTensorStrided2D(rewriter, loc, base, storageTy,
                                                 stride0, stride1);
@@ -1424,22 +1407,6 @@ Value castDotScaledScaleToComputePayload(PatternRewriter &rewriter,
   return scaleI8ToComputePayload(
       rewriter, loc, embedToInt(rewriter, loc, scaleSlice), computeElem);
 }
-
-struct DotScaleConfig {
-  Value aScalePtr;
-  Value bScalePtr;
-  RankedTensorType aScaleTileTy;
-  RankedTensorType bScaleTileTy;
-  int64_t aScaleStride = 0;
-  int64_t bScaleStride = 0;
-  int64_t aKPackFactor = 1;
-  int64_t bKPackFactor = 1;
-  int64_t aScaleFactor = 0;
-  int64_t bScaleFactor = 0;
-  tt::ScaleDotElemType aElemType;
-  tt::ScaleDotElemType bElemType;
-  FloatType computeElem;
-};
 
 Value loadScaleSlice(PatternRewriter &rewriter, Location loc, bool isLhs,
                      const DotScaleConfig &scale, Value tileIdx, Value kI32) {
@@ -2088,6 +2055,42 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
                                tileM, tileN, accTileTy, accLayout, accElem,
                                useDInt, predInt, dStride, scale, dRowStride);
 }
+
+// Unscaled entry point for external callers; forwards with no DotScaleConfig.
+std::optional<scf::ForOp> runUnscaledMmaEmulationLoops(
+    PatternRewriter &rewriter, Location loc, Value aPtr, Value bPtr, Value dPtr,
+    int64_t m, int64_t n, int64_t k, int64_t tileM, int64_t tileN,
+    RankedTensorType aTileTy, RankedTensorType bTileTy,
+    RankedTensorType accTileTy, ttg::DistributedEncodingTrait accLayout,
+    IntegerType accElem, Value useDInt, Value predInt, int64_t aStride,
+    int64_t bStride, int64_t dStride, int64_t aRowStride, int64_t bRowStride,
+    int64_t dRowStride) {
+  return emitMmaEmulationLoops(
+      rewriter, loc, aPtr, bPtr, dPtr, m, n, k, tileM, tileN, aTileTy, bTileTy,
+      accTileTy, accLayout, accElem, useDInt, predInt, aStride, bStride,
+      dStride, /*scale=*/{}, aRowStride, bRowStride, dRowStride);
+}
+
+std::optional<scf::ForOp> runScaledMmaEmulationLoops(
+    PatternRewriter &rewriter, Location loc, Value aPtr, Value bPtr, Value dPtr,
+    int64_t m, int64_t n, int64_t k, int64_t tileM, int64_t tileN,
+    RankedTensorType aTileTy, RankedTensorType bTileTy,
+    RankedTensorType accTileTy, ttg::DistributedEncodingTrait accLayout,
+    IntegerType accElem, Value useDInt, Value predInt, int64_t aStride,
+    int64_t bStride, int64_t dStride, const DotScaleConfig &scale,
+    int64_t aRowStride, int64_t bRowStride, int64_t dRowStride) {
+  return emitMmaEmulationLoops(
+      rewriter, loc, aPtr, bPtr, dPtr, m, n, k, tileM, tileN, aTileTy, bTileTy,
+      accTileTy, accLayout, accElem, useDInt, predInt, aStride, bStride,
+      dStride, scale, aRowStride, bRowStride, dRowStride);
+}
+
+} // namespace fpsan_detail
+
+namespace {
+
+// Pattern structs below reference fpsan_detail's helpers unqualified.
+using namespace fpsan_detail;
 
 //----------------------------------------
 // Patterns
