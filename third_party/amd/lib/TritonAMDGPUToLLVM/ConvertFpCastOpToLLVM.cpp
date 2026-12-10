@@ -29,6 +29,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include <optional>
 #include <type_traits>
 
 using namespace mlir;
@@ -1169,6 +1170,7 @@ ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
   constexpr FpCvtFeature ScaledPk8Down = &TargetFeatures::supportsCvtPkScalePk8;
   constexpr FpCvtFeature PkFp32ToFp16 =
       &TargetFeatures::supportsCvtPkFp32ToFp16Bf16;
+  constexpr auto Exact = std::nullopt;
 
   // The order of the rules matters: for a given (src, dst, rounding) the first
   // rule whose feature is available on the target is used.

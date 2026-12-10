@@ -32,9 +32,14 @@ public:
   ContainerT::size_type size() const { return end() - begin(); }
 };
 
-// Unpacks tensors into per-thread values, converts batches of element
-// operands, and packs the result. The number of results returned by the
-// `convert` callback determines how many elements the batch consumes.
+// Base pattern for elementwise conversion. Unpacks individual
+// elements from a `!llvm.struct` via `llvm.extractvalue`, calls
+// `convert` on the element operands, and packs the results back into a
+// `!llvm.struct` using `llvm.insertvalue`.
+//
+// Also supports processing the inputs in a vectorized form by consuming and
+// producing multiple elements per batch. Each result returned by `convert`
+// consumes one input operand set.
 template <typename SourceOp>
 class ElementwiseOpConversionPattern : public ConvertOpToLLVMPattern<SourceOp> {
 public:
@@ -147,9 +152,7 @@ protected:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
 };
 
-// Base class for elementwise lowerings. ConcreteT::createDestOps receives
-// operands grouped by element and can convert one or more elements at a time,
-// returning one result per converted element.
+// Base pattern for elementwise conversion using `ConcreteT::createDestOps`.
 template <typename SourceOp, typename ConcreteT>
 class ElementwiseOpConversionBase
     : public ElementwiseOpConversionPattern<SourceOp> {

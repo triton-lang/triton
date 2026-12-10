@@ -340,7 +340,7 @@ private:
     constexpr auto PackedBf16 = &FpToFpOpConversion::supportsPackedBf16;
     constexpr auto PackedRtz = &FpToFpOpConversion::supportsPackedRtzStore;
     constexpr auto F64ToBf16 = &FpToFpOpConversion::supportsF64ToBf16;
-    using fptofp::Exact;
+    constexpr auto Exact = std::nullopt;
     using fptofp::perElement;
     using fptofp::rule;
     using enum RoundingMode;

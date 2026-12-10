@@ -25,23 +25,22 @@ struct Converter {
                                   MultipleOperandsRange operands) const;
 };
 
-// Exact conversions accept any rounding mode.
-inline constexpr auto Exact = std::nullopt;
-
 struct ConversionSignature {
   TypeID srcTy;
   TypeID dstTy;
+  // Exact conversions accept any rounding mode and leave this field empty.
   std::optional<RoundingMode> requiredRounding;
 
   bool matches(Type src, Type dst, std::optional<RoundingMode> mode) const;
 };
 
-// One backend implementation of a conversion and the conditions for using it.
+// Wrapper class to pack a converter with it's required conversion signature and
+// required target features.
 template <typename Target> struct Rule {
   using Feature = bool (Target::*)() const;
 
   ConversionSignature signature;
-  Feature feature;
+  Feature requiredFeature;
   size_t minContiguousElements;
   Converter converter;
 };
@@ -53,12 +52,13 @@ struct RuleOptions {
   ScalarCvtImpl finishOutput = nullptr;
 };
 
+// Convenience builder for a Rule.
 template <typename Src, typename Dst, typename Target>
 Rule<Target> rule(std::optional<RoundingMode> rounding,
-                  bool (Target::*feature)() const, size_t numElements,
+                  bool (Target::*requiredFeature)() const, size_t numElements,
                   CvtImpl convert, RuleOptions options = {}) {
   return {{TypeID::get<Src>(), TypeID::get<Dst>(), rounding},
-          feature,
+          requiredFeature,
           options.needsContiguousElements ? numElements : 0,
           {numElements, convert, options.prepareInput, options.finishOutput}};
 }
@@ -84,7 +84,7 @@ protected:
     for (const auto &rule : rules) {
       if (!rule.signature.matches(src, dst, rounding))
         continue;
-      if (rule.feature && !(target.*rule.feature)())
+      if (rule.requiredFeature && !(target.*rule.requiredFeature)())
         continue;
       if (contiguousElements < rule.minContiguousElements)
         continue;
@@ -109,7 +109,6 @@ SmallVector<Value> perElement(Location loc, ConversionPatternRewriter &rewriter,
 Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
                  Value value);
 
-// OCP E5M2 occupies the high byte of the corresponding FP16 encoding.
 SmallVector<Value> getFp16HighBytes(Location loc,
                                     ConversionPatternRewriter &rewriter,
                                     Value packedFp16);
