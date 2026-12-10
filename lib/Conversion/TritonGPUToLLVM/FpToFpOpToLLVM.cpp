@@ -39,10 +39,10 @@ bool ConversionSignature::matches(Type src, Type dst,
   llvm_unreachable("unknown Rounding");
 }
 
-Converter::Converter(size_t numElements, Convert convert,
+Converter::Converter(size_t numElements, CvtImpl convert,
                      ScalarCvtImpl prepareInput, ScalarCvtImpl finishOutput)
-    : numElements(numElements), convert(std::move(convert)),
-      prepareInput(prepareInput), finishOutput(finishOutput) {}
+    : numElements(numElements), convert(convert), prepareInput(prepareInput),
+      finishOutput(finishOutput) {}
 
 SmallVector<Value>
 Converter::convertBatch(Location loc, ConversionPatternRewriter &rewriter,

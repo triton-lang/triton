@@ -14,10 +14,7 @@ using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
 // input in order. Short batches are padded with undef.
 class Converter {
 public:
-  using Convert = std::function<SmallVector<Value>(
-      Location, ConversionPatternRewriter &, ArrayRef<Value>)>;
-
-  Converter(size_t numElements, Convert convert,
+  Converter(size_t numElements, CvtImpl convert,
             ScalarCvtImpl prepareInput = nullptr,
             ScalarCvtImpl finishOutput = nullptr);
 
@@ -27,7 +24,7 @@ public:
 
 private:
   size_t numElements;
-  Convert convert;
+  CvtImpl convert;
   // Optionally converts each input before the batch is padded.
   ScalarCvtImpl prepareInput;
   // Optionally converts each result after dropping padded elements.

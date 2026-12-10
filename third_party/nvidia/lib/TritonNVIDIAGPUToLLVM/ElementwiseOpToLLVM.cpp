@@ -239,9 +239,23 @@ static Value bf16ToFp16ForE5M2(Location loc,
                         RoundingMode::RTNE);
 }
 
-static Value fp32ToFp16Rtz(Location loc, ConversionPatternRewriter &rewriter,
-                           Value value) {
-  return convertFpTrunc(loc, rewriter, f16_ty, value, RoundingMode::RTZ);
+static SmallVector<Value> identityCast(Location, ConversionPatternRewriter &,
+                                       ArrayRef<Value> values) {
+  return {values.front()};
+}
+
+template <typename Dst>
+static Value extendTo(Location loc, ConversionPatternRewriter &rewriter,
+                      Value value) {
+  return LLVM::FPExtOp::create(rewriter, loc, Dst::get(rewriter.getContext()),
+                               value);
+}
+
+template <typename Dst, RoundingMode mode>
+static Value truncateTo(Location loc, ConversionPatternRewriter &rewriter,
+                        Value value) {
+  return convertFpTrunc(loc, rewriter, Dst::get(rewriter.getContext()), value,
+                        mode);
 }
 
 static SmallVector<Value>
@@ -284,54 +298,21 @@ public:
   FailureOr<fptofp::Converter>
   operator()(FpToFpOp op, Type srcElementType, Type dstElementType,
              std::optional<RoundingMode> roundingMode) const {
-    if (isa<Float16Type, BFloat16Type, Float32Type, Float64Type>(
-            srcElementType) &&
-        isa<Float16Type, BFloat16Type, Float32Type, Float64Type>(
-            dstElementType)) {
-      return fptofp::Converter{
-          1,
-          [srcElementType, dstElementType, roundingMode,
-           computeCapability = computeCapability](
-              Location loc, ConversionPatternRewriter &rewriter,
-              ArrayRef<Value> values) -> SmallVector<Value> {
-            Value value = values.front();
-            if (srcElementType == dstElementType)
-              return {value};
-            unsigned srcWidth = srcElementType.getIntOrFloatBitWidth();
-            unsigned dstWidth = dstElementType.getIntOrFloatBitWidth();
-            if (srcWidth < dstWidth)
-              return {
-                  LLVM::FPExtOp::create(rewriter, loc, dstElementType, value)};
-            // LLVM casts require different bit widths. Expose the intermediate
-            // so NVPTX can select a direct f16 <-> bf16 conversion.
-            if (srcWidth == dstWidth)
-              value = LLVM::FPExtOp::create(rewriter, loc, f32_ty, value);
-            RoundingMode rounding = roundingMode.value_or(RoundingMode::RTNE);
-            // PTX has no f64 -> bf16 conversion before SM90. Truncating toward
-            // zero through f32 gives the same result because every bf16 value
-            // is exact in f32. Rounding to nearest through f32 would round
-            // twice; NVPTX already expands that mode without double rounding.
-            if (computeCapability < 90 && srcElementType.isF64() &&
-                dstElementType.isBF16() && rounding == RoundingMode::RTZ)
-              value = convertFpTrunc(loc, rewriter, f32_ty, value, rounding);
-            return {
-                convertFpTrunc(loc, rewriter, dstElementType, value, rounding)};
-          }};
-    }
-
     if (computeCapability < 89 && (isa<Float8E4M3FNType>(srcElementType) ||
                                    isa<Float8E4M3FNType>(dstElementType))) {
       return op.emitError("Conversion from/to f8e4m3nv is only supported "
                           "on compute capability >= 89");
     }
-    auto converter = fptofp::selectRule(getFp8Rules(), *this, srcElementType,
-                                        dstElementType, roundingMode);
+    auto converter =
+        fptofp::selectRule(getConversionRules(), *this, srcElementType,
+                           dstElementType, roundingMode);
     if (failed(converter))
       return fptofp::emitUnsupportedConversion(op);
     return converter;
   }
 
 private:
+  bool supportsF64ToBf16() const { return computeCapability >= 90; }
   bool supportsPackedFp8() const { return computeCapability >= 89; }
   bool supportsPackedRtzStore() const { return computeCapability >= 90; }
   // PTX 9.2 supports both directions of the direct BF16 conversion.
@@ -339,17 +320,34 @@ private:
     return computeCapability >= 100 && ptxVersion >= 92;
   }
 
-  static ArrayRef<fptofp::Rule<SelectFpToFpConverter>> getFp8Rules() {
+  using Rule = fptofp::Rule<SelectFpToFpConverter>;
+
+  template <typename Src, typename Dst, fptofp::Rounding rounding>
+  static Rule truncRule(Rule::Feature feature,
+                        fptofp::ScalarCvtImpl prepareInput = nullptr) {
+    static_assert(rounding == fptofp::Rounding::RTNE ||
+                  rounding == fptofp::Rounding::RTZ);
+    constexpr auto mode = rounding == fptofp::Rounding::RTNE
+                              ? RoundingMode::RTNE
+                              : RoundingMode::RTZ;
+    return fptofp::rule<Src, Dst>(rounding, feature, 1,
+                                  fptofp::perElement<truncateTo<Dst, mode>>,
+                                  false, prepareInput);
+  }
+
+  static ArrayRef<Rule> getConversionRules() {
+    using F64 = Float64Type;
     using F32 = Float32Type;
     using F16 = Float16Type;
     using BF16 = BFloat16Type;
     using E4M3 = Float8E4M3FNType;
     using E5M2 = Float8E5M2Type;
-    using Rule = fptofp::Rule<SelectFpToFpConverter>;
     constexpr Rule::Feature Always = nullptr;
     constexpr auto Packed = &SelectFpToFpConverter::supportsPackedFp8;
     constexpr auto PackedBf16 = &SelectFpToFpConverter::supportsPackedBf16;
     constexpr auto PackedRtz = &SelectFpToFpConverter::supportsPackedRtzStore;
+    constexpr auto F64ToBf16 = &SelectFpToFpConverter::supportsF64ToBf16;
+    using fptofp::perElement;
     using fptofp::rule;
     using enum fptofp::Rounding;
 
@@ -361,9 +359,9 @@ private:
         rule<F32, E5M2>(RTNE, Packed, 2, makeNativeFp8Converter<F32, E5M2>()),
         rule<F32, E5M2>(RTNE, Always, 4, makeSoftwareE5M2Converter<true>()),
         rule<F32, E5M2>(RTZ, PackedRtz, 4, convertF16ToE5M2RtzPacked, false,
-                        fp32ToFp16Rtz),
+                        truncateTo<F16, RoundingMode::RTZ>),
         rule<F32, E5M2>(RTZ, Always, 4, makeE5M2F16Converter<false>(), false,
-                        fp32ToFp16Rtz),
+                        truncateTo<F16, RoundingMode::RTZ>),
         rule<BF16, E4M3>(RTNE, PackedBf16, 2,
                          makeNativeFp8Converter<BF16, E4M3>()),
         rule<BF16, E4M3>(RTNE, Packed, 2,
@@ -392,6 +390,38 @@ private:
                          convertNativeFp8ToBf16<E5M2, true>),
         rule<E5M2, BF16>(Exact, Packed, 2, convertNativeFp8ToBf16<E5M2, false>),
         rule<E5M2, BF16>(Exact, Always, 4, convertSoftwareE5M2ToBf16),
+
+        rule<F16, F16>(Exact, Always, 1, identityCast),
+        rule<BF16, BF16>(Exact, Always, 1, identityCast),
+        rule<F32, F32>(Exact, Always, 1, identityCast),
+        rule<F64, F64>(Exact, Always, 1, identityCast),
+
+        rule<F16, F32>(Exact, Always, 1, perElement<fptofp::fp16ToFp32>),
+        rule<BF16, F32>(Exact, Always, 1, perElement<extendTo<F32>>),
+        rule<F16, F64>(Exact, Always, 1, perElement<extendTo<F64>>),
+        rule<BF16, F64>(Exact, Always, 1, perElement<extendTo<F64>>),
+        rule<F32, F64>(Exact, Always, 1, perElement<extendTo<F64>>),
+
+        // LLVM casts require different bit widths. Expose the F32 intermediate
+        // so NVPTX can select a direct F16 <-> BF16 conversion.
+        truncRule<F16, BF16, RTNE>(Always, fptofp::fp16ToFp32),
+        truncRule<F16, BF16, RTZ>(Always, fptofp::fp16ToFp32),
+        truncRule<BF16, F16, RTNE>(Always, extendTo<F32>),
+        truncRule<BF16, F16, RTZ>(Always, extendTo<F32>),
+
+        truncRule<F32, F16, RTNE>(Always),
+        truncRule<F32, F16, RTZ>(Always),
+        truncRule<F32, BF16, RTNE>(Always),
+        truncRule<F32, BF16, RTZ>(Always),
+        truncRule<F64, F32, RTNE>(Always),
+        truncRule<F64, F32, RTZ>(Always),
+        truncRule<F64, F16, RTNE>(Always),
+        truncRule<F64, F16, RTZ>(Always),
+        truncRule<F64, BF16, RTNE>(Always),
+        truncRule<F64, BF16, RTZ>(F64ToBf16),
+        // Before SM90, RTZ can go through F32 because it represents every BF16
+        // value exactly. NVPTX expands RTNE without double rounding.
+        truncRule<F64, BF16, RTZ>(Always, truncateTo<F32, RoundingMode::RTZ>),
     };
     return rules;
   }
