@@ -1515,8 +1515,8 @@ bool LayoutRematerialization::hoistConvertIntoConditionals(
   if (yieldConversions.empty())
     return false;
 
-  // Convert terminal results after their conditional. Branch-local conversions
-  // are emitted when rewriting the yields, once the shared inputs are mapped.
+  // Rematerialize failed hoists right before the condtional, and hoist those
+  // that succeeded into the branch and then rewrite the slice.
   IRMapping mapping;
   for (Value v : terminals) {
     OpBuilder b(v.getContext());
