@@ -391,3 +391,42 @@ tt.func @split_join_folds_through_discardable_attr(%a: tensor<8x4xf32>, %b: tens
   %o:2 = tt.split %j {async_task_id = array<i32: 0>} : tensor<8x4x2xf32> -> tensor<8x4xf32>
   tt.return %o#0, %o#1 : tensor<8x4xf32>, tensor<8x4xf32>
 }
+
+// -----
+
+// An unused reduce or scan whose combiner prints must not be erased.
+// CHECK-LABEL: @dead_reduce_scan_with_print
+tt.func @dead_reduce_scan_with_print(%x: tensor<16xf32>) {
+  // CHECK: "tt.reduce"
+  // CHECK: tt.print "reduce"
+  // CHECK: "tt.scan"
+  // CHECK: tt.print "scan"
+  %r = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+  ^bb0(%a: f32, %b: f32):
+    tt.print "reduce" {hex = false, isSigned = array<i32: 0>} : %a : f32
+    %s = arith.addf %a, %b : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<16xf32>) -> f32
+  %c = "tt.scan"(%x) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%a: f32, %b: f32):
+    tt.print "scan" {hex = false, isSigned = array<i32: 0>} : %a : f32
+    %s = arith.addf %a, %b : f32
+    tt.scan.return %s : f32
+  }) : (tensor<16xf32>) -> tensor<16xf32>
+  tt.return
+}
+
+// -----
+
+// An unused reduce with a pure combiner is still erased.
+// CHECK-LABEL: @dead_reduce_pure
+tt.func @dead_reduce_pure(%x: tensor<16xf32>) {
+  // CHECK-NOT: tt.reduce
+  // CHECK: tt.return
+  %r = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+  ^bb0(%a: f32, %b: f32):
+    %s = arith.addf %a, %b : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<16xf32>) -> f32
+  tt.return
+}
