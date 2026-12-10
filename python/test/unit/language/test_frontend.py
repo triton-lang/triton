@@ -2197,6 +2197,29 @@ def test_dot_acc_dtype_mismatch():
         run_parser(kernel)
 
 
+@pytest.mark.parametrize("fmt,k,scale_dtype", [
+    ("e5m2", 16, tl.uint8),
+    ("e5m2", 32, tl.uint8),
+    ("e2m1", 32, tl.uint8),
+    ("e2m1", 16, tl.float8e4nv),
+])
+def test_dot_scaled_min_k(fmt, k, scale_dtype):
+
+    @triton.jit
+    def kernel(FMT: tl.constexpr, K: tl.constexpr, SCALE_DTYPE: tl.constexpr):
+        packed_k: tl.constexpr = K // 2 if FMT == "e2m1" else K
+        a = tl.full((16, packed_k), 0, tl.uint8)
+        b = tl.full((packed_k, 16), 0, tl.uint8)
+        scale = tl.full((16, 1), 1, SCALE_DTYPE)
+        tl.dot_scaled(a, scale, FMT, b, scale, FMT)
+
+    if k == 16 and scale_dtype == tl.uint8:
+        with pytest.raises(CompilationError, match="dot_scaled with E8M0 scales requires K >= 32, got K=16"):
+            run_parser(kernel, args=(fmt, k, scale_dtype))
+    else:
+        assert run_parser(kernel, args=(fmt, k, scale_dtype)).verify()
+
+
 # ===-----------------------------------------------------------------------===#
 # Loop-carried variable lowering
 # ===-----------------------------------------------------------------------===#
