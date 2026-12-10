@@ -31,8 +31,8 @@ void expandElementwiseResults(PatternRewriter &rewriter, Operation *op,
     inner->removeDiscardableAttr(hint.getName());
 
   SmallVector<Value> replacements;
-  for (auto [type, result] : llvm::zip_equal(op->getResultTypes(),
-                                             inner->getResults())) {
+  for (auto [type, result] :
+       llvm::zip_equal(op->getResultTypes(), inner->getResults())) {
     auto expanded = ExpandOp::create(rewriter, op->getLoc(), type, result);
     expanded->setDiscardableAttrs(hints);
     replacements.push_back(expanded.getResult());
