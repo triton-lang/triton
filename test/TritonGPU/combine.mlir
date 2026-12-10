@@ -4279,6 +4279,33 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [2, 2, 8], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
+#dot = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @hoist_into_cond_shared_operand
+  tt.func @hoist_into_cond_shared_operand(%arg0: i1, %lb: i32, %ub: i32, %st: i32) {
+    scf.for %i = %lb to %ub step %st : i32 {
+      %0 = "def"() : () -> tensor<16x16xi32, #blocked>
+      // CHECK: %[[IF:.+]] = scf.if
+      // CHECK-NOT: ttg.convert_layout
+      // CHECK: ttg.convert_layout %[[IF]]
+      %1 = scf.if %arg0 -> (tensor<16x16xi32, #blocked>) {
+        %3 = tt.reshape %0 : tensor<16x16xi32, #blocked> -> tensor<16x2x8xi32, #blocked1>
+        %4 = tt.reshape %3 : tensor<16x2x8xi32, #blocked1> -> tensor<16x16xi32, #blocked>
+        scf.yield %4 : tensor<16x16xi32, #blocked>
+      } else {
+        scf.yield %0 : tensor<16x16xi32, #blocked>
+      }
+      %2 = ttg.convert_layout %1 : tensor<16x16xi32, #blocked> -> tensor<16x16xi32, #dot>
+      "use"(%2) : (tensor<16x16xi32, #dot>) -> ()
+    }
+    tt.return
+  }
+}
+
+// -----
+
 // Test that we do not hoist a convert if the resulting convert would  be more
 // expensive than the original.
 

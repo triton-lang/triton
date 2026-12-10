@@ -1483,10 +1483,12 @@ bool LayoutRematerialization::hoistConvertIntoConditionals(
       continue;
     }
 
+    OpOperand *edge = succeeded(thenResult) ? &elseRes : &thenRes;
     // Only hoist into conditionals inside loops. The assumption is that an if
     // inside a loop executes fewer than the total number of loop iterations,
     // making this hoist profitable.
-    if (!isa<scf::ForOp>(ifOp->getParentOp())) {
+    if (!isa<scf::ForOp>(ifOp->getParentOp()) ||
+        newLayout.contains(edge->get())) {
       terminals.push_back(cast<OpResult>(v));
       continue;
     }
@@ -1497,11 +1499,7 @@ bool LayoutRematerialization::hoistConvertIntoConditionals(
     // The layout conversion can be rematerialized along one edge but not the
     // other. We can hoist the conversion into the other branch. Push this
     // into the subslice list for analysis.
-    if (succeeded(thenResult)) {
-      hoistAbove.emplace_back(v, &elseRes);
-    } else {
-      hoistAbove.emplace_back(v, &thenRes);
-    }
+    hoistAbove.emplace_back(v, edge);
   }
 
   // Exit early if there is nothing to do.
