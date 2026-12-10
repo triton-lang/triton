@@ -1505,8 +1505,6 @@ bool LayoutRematerialization::hoistConvertIntoConditionals(
     slice = std::move(newSlice);
     layout = std::move(newLayout);
     existingRemats = std::move(newExistingRemats);
-    // Hoist into the failed edge even if its operand also feeds the
-    // successful slice. Other uses keep their own rematerialized layout.
     yieldConversions[succeeded(thenResult) ? &elseRes : &thenRes] = rootLayout;
   }
 
