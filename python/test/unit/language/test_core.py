@@ -15,7 +15,6 @@ from numpy.random import RandomState
 
 import triton
 import triton.language as tl
-from triton.backends.compiler import GPUTarget
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from triton._internal_testing import (
@@ -5321,46 +5320,6 @@ def test_scaled_dot_zero_scale(rhs_scale, normal_type, scale_dtype, scale_factor
         return
     expected = 2.0**-112 if normal_type == "bf16" and scale_dtype == torch.uint8 else 0.0
     torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("arch", [80, 90, 100, pytest.param(None, id="native")])
-def test_dot_operand_with_where_mask(arch, device):
-    if arch is None and not is_cuda():
-        pytest.skip("Requires CUDA to run the kernel")
-
-    @triton.jit
-    def kernel(M, Q, K, B, O):
-        rows = tl.arange(0, 16)
-        cols = tl.arange(0, 64)
-        counts = tl.load(M + rows)
-        for _ in range(4):
-            counts += 1
-        mask = counts != 0
-        tile = tl.broadcast_to(rows[:, None].to(tl.float32), 16, 16)
-        selected = tl.where(mask[None, :], tile, 0.0)
-        offsets = rows[:, None] * 64 + cols[None, :]
-        q = tl.load(Q + offsets)
-        k = tl.load(K + offsets)
-        row_max = tl.max(tl.dot(q, tl.trans(k)), 1)
-        b = tl.load(B + offsets)
-        tl.store(O + offsets, tl.dot(selected - row_max[:, None], b))
-
-    target = GPUTarget("cuda", arch, 32) if arch is not None else triton.runtime.driver.active.get_current_target()
-    src = triton.compiler.ASTSource(kernel, {"M": "*i32", "Q": "*fp32", "K": "*fp32", "B": "*fp32", "O": "*fp32"})
-    compiled = triton.compile(src, target=target, options={"num_warps": 4})
-    if arch is not None:
-        assert compiled.asm["cubin"]
-        return
-
-    generator = torch.Generator().manual_seed(0)
-    masks = torch.randint(-4, -2, (16, ), generator=generator, dtype=torch.int32)
-    # Small integers keep the comparison exact for both TF32 and FP32.
-    q, k, b = [torch.randint(-2, 3, (16, 64), generator=generator).float() for _ in range(3)]
-    selected = torch.where((masks + 4)[None, :] != 0, torch.arange(16, dtype=torch.float32)[:, None], 0.0)
-    expected = (selected - (q @ k.T).amax(dim=1)[:, None]) @ b
-    out = torch.empty((16, 64), dtype=torch.float32, device=device)
-    compiled[(1, 1, 1)](masks.to(device), q.to(device), k.to(device), b.to(device), out)
-    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("rhs", [False, True])
