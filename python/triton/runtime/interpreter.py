@@ -1343,11 +1343,7 @@ def _patch_lang_core(lang, scope: _LangPatchScope):
         raise ValueError(f'fail to convert {self} to ir type')
 
     def _iter_range(self):
-        # The compiler normalizes negative constexpr steps before choosing the induction type.
-        step = tl.core._unwrap_if_constexpr(self.step)
-        if isinstance(step, int) and step < 0:
-            step = -step
-        start_ty, end_ty, step_ty = (interpreter_semantic.to_tensor(x).dtype for x in (self.start, self.end, step))
+        start_ty, end_ty, step_ty = (interpreter_semantic.to_tensor(x).dtype for x in (self.start, self.end, self.step))
         if not all(ty.is_int() for ty in (start_ty, end_ty, step_ty)):
             raise TypeError("For loop bounds and step must all be ints")
         promote = interpreter_semantic.integer_promote_impl
@@ -1621,10 +1617,6 @@ class _InterpreterComparison:
         return result
 
 
-def _interpreter_loop_iterator(fn):
-    return tl.range if fn is range else fn
-
-
 class ASTTransformer(ast.NodeTransformer):
 
     def visit_For(self, node):
@@ -1733,9 +1725,14 @@ class FunctionRewriter:
         return transformed_ast
 
     def _compile_and_exec(self, transformed_ast):
+
+        def _interpreter_loop_iterator(fn):
+            return tl.range if fn is range else fn
+
         compiled_code = compile(transformed_ast, filename=self.filename, mode='exec')
         local_namespace = {**self.kwargs}
         fn_globals = self.fn.__globals__
+        fn_globals.setdefault("_interpreter_loop_iterator", _interpreter_loop_iterator)
         for key, value in globals().items():
             if key not in fn_globals:
                 fn_globals[key] = value
