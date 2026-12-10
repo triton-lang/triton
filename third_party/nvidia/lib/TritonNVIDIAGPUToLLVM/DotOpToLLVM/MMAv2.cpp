@@ -8,7 +8,6 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
-#include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Intrinsics.h"
 
@@ -43,7 +42,7 @@ SmallVector<Value> loadC(Value tensor, Value llTensor, Location loc,
 
 ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
     const LLVMTypeConverter *typeConverter, Location loc,
-    ConversionPatternRewriter &rewriter, SmallVector<Value> elems, int batch,
+    ConversionPatternRewriter &rewriter, ArrayRef<Value> uniqueElems, int batch,
     int repOuter, int repK, RankedTensorType type,
     const NumRegisters &numRegisters) {
   auto ctx = rewriter.getContext();
@@ -58,11 +57,8 @@ ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
 
   auto reg = str_attr("register");
   auto srcLayout = triton::gpu::toLinearLayout(type);
-  auto removeBroadcast = actionRemoveBroadcastedRegs(srcLayout);
-  srcLayout = removeBroadcast.apply(srcLayout);
-  elems = removeBroadcast.apply(elems);
 
-  // Size the source groups using only the registers that remain.
+  // Size the source groups using only unique registers.
   auto elemsPerThread = triton::gpu::LinearEncodingTrait::basesPerDim(
       srcLayout, reg, /*skipBroadcast=*/true);
   auto order =
@@ -71,7 +67,7 @@ ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
   int kTileSize =
       std::min<int>(numRegisters.k, elemsPerThread[order[0]] / kWidth);
 
-  int size = elems.size();
+  int size = uniqueElems.size();
   // Reorder scalar entries in elems into MMA operand registers:
   //   element: scalar within a packed operand (32 bits, or 64 bits for fp64).
   //   k: packed operand position within a contiguous kWidth group.
@@ -106,34 +102,34 @@ ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
                          str_attr("kTiles"), str_attr("k"), str_attr("tile")})
           .reshapeIns({{reg, size}});
 
-  SmallVector<Value> mmaElems;
-  for (int i = 0; i < size; ++i)
-    mmaElems.push_back(elems[mapping.apply({{reg, i}})[0].second]);
+  SmallVector<Value> packed;
+  for (int i = 0; i < size; i += numElemsPerVec) {
+    SmallVector<Value> group;
+    for (int j = 0; j < numElemsPerVec; ++j)
+      group.push_back(uniqueElems[mapping.apply({{reg, i + j}})[0].second]);
+    Value vec = packLLVector(loc, group, rewriter);
+    packed.push_back(bitwidth == 64 ? vec : b.bitcast(vec, i32_ty));
+  }
 
-  // Restore only the repeated slots required by the native MMA operands.
-  dot = DotOperandEncodingAttr::get(ctx, dot.getOpIdx(), dot.getParent(),
-                                    numElemsPerVec);
-  elems =
-      broadcastAs(mmaElems, triton::gpu::toLinearLayout(type.getShape(), dot));
-
+  // Within each K group, the unique registers run along M (A) or N (B).
+  // A small tensor can map multiple instruction operands to the same register.
+  int kRegs =
+      std::min<int>(numRegisters.k, elemsPerThread[order[0]] / numElemsPerVec);
+  int regsPerTile = kRegs * outerSize;
+  assert(packed.size() == batch * repOuter * repK * regsPerTile);
   ValueTableV2 vals;
   int offset = 0;
-  auto packVec = [&](std::array<int, 3> dstIdx) {
-    Value vec = b.undef(vec_ty(eltTy, numElemsPerVec));
-    for (int i = 0; i < numElemsPerVec; ++i)
-      vec = b.insert_element(vec, b.bitcast(elems[offset + i], eltTy),
-                             b.i32_val(i));
-    vals[dstIdx] = bitwidth == 64 ? vec : b.bitcast(vec, i32_ty);
-    offset += numElemsPerVec;
-  };
-
   for (int batchIdx = 0; batchIdx < batch; ++batchIdx)
     for (int outer = 0; outer < repOuter; ++outer)
-      for (int k = 0; k < repK; ++k)
+      for (int k = 0; k < repK; ++k) {
         for (int vk = 0; vk < numRegisters.k; ++vk)
-          for (int vo = 0; vo < outerRegs; ++vo)
-            packVec(
-                {batchIdx, outer * outerRegs + vo, k * numRegisters.k + vk});
+          for (int vo = 0; vo < outerRegs; ++vo) {
+            int src = (vk % kRegs) * outerSize + vo % outerSize;
+            vals[{batchIdx, outer * outerRegs + vo, k * numRegisters.k + vk}] =
+                packed[offset + src];
+          }
+        offset += regsPerTile;
+      }
   return vals;
 }
 
@@ -276,16 +272,16 @@ static NVVM::MMATypes getMmaPtxType(Type type) {
 std::array<SmallVector<Value>, 2> mlir::triton::NVIDIA::mmaV2::getMmaInputs(
     Location loc, ConversionPatternRewriter &rewriter, int batch,
     const BaseOffset &base, const NumRegisters &numRegisters, Type operandTy,
-    ValueTableV2 &ha, ValueTableV2 &hb) {
+    const ValueTableV2 &ha, const ValueTableV2 &hb) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   std::array<SmallVector<Value>, 2> operands;
   for (int k = 0; k < numRegisters.k; ++k)
     for (int m = 0; m < numRegisters.m; ++m)
       operands[0].push_back(
-          b.bitcast(ha[{batch, base.m + m, base.k + k}], operandTy));
+          b.bitcast(ha.at({batch, base.m + m, base.k + k}), operandTy));
   for (int k = 0; k < numRegisters.k; ++k)
     operands[1].push_back(
-        b.bitcast(hb[{batch, base.n, base.k + k}], operandTy));
+        b.bitcast(hb.at({batch, base.n, base.k + k}), operandTy));
 
   return operands;
 }
@@ -296,8 +292,8 @@ static std::array<SmallVector<Value>, 3>
 getMmaOperands(Location loc, ConversionPatternRewriter &rewriter, int batch,
                const BaseOffset &base, const NumRegisters &numRegisters,
                unsigned numMmaRets, unsigned colsPerThread,
-               unsigned batchOffset, Type operandTy, ValueTableV2 &ha,
-               ValueTableV2 &hb, ArrayRef<Value> accumulators) {
+               unsigned batchOffset, Type operandTy, const ValueTableV2 &ha,
+               const ValueTableV2 &hb, ArrayRef<Value> accumulators) {
   auto [a, b] =
       getMmaInputs(loc, rewriter, batch, base, numRegisters, operandTy, ha, hb);
   int numCPackedElem = operandTy.isF64() ? 1 : 4 / numMmaRets;
@@ -330,7 +326,7 @@ static void declareConvergentMma(NVVM::MmaOp mma, ArrayRef<int64_t> shape,
 
 using EmitMmaCallback = std::function<Value(
     int b, int m, int n, int k, unsigned numMmaRets, unsigned colsPerThread,
-    unsigned batchOffset, ValueTableV2 &ha, ValueTableV2 &hb,
+    unsigned batchOffset, const ValueTableV2 &ha, const ValueTableV2 &hb,
     ArrayRef<Value> fc, Type resultTy, int repK)>;
 
 LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
@@ -370,18 +366,16 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
   assert(dotOpA.getRepOrder() == getOrderForDotOperand(dotOpA.getOpIdx(),
                                                        aShapePerCTA.size(),
                                                        /*kContig=*/true));
-  auto ha =
-      getMmaOperandTable(typeConverter, loc, rewriter,
-                         unpackTensorElements(loc, llvmA, rewriter, aTensorTy),
-                         repBatch, repM, repK, aTensorTy, numRegisters);
+  auto ha = getMmaOperandTable(typeConverter, loc, rewriter,
+                               unpackUniqueTensorElements(loc, llvmA, rewriter),
+                               repBatch, repM, repK, aTensorTy, numRegisters);
 
   assert(dotOpB.getRepOrder() == getOrderForDotOperand(dotOpB.getOpIdx(),
                                                        bShapePerCTA.size(),
                                                        /*kContig=*/true));
-  auto hb =
-      getMmaOperandTable(typeConverter, loc, rewriter,
-                         unpackTensorElements(loc, llvmB, rewriter, bTensorTy),
-                         repBatch, repN, repK, bTensorTy, numRegisters);
+  auto hb = getMmaOperandTable(typeConverter, loc, rewriter,
+                               unpackUniqueTensorElements(loc, llvmB, rewriter),
+                               repBatch, repN, repK, bTensorTy, numRegisters);
 
   Type resElemTy = dTensorTy.getElementType();
   unsigned numMmaRets = resElemTy.isF16() || resElemTy.isF64() ? 2 : 4;
@@ -453,20 +447,15 @@ LogicalResult convertMMAWithType(
                                   ? NumRegisters{1, 1, 1}
                                   : NumRegisters{2, 1, 2};
 
-  // A K=16 FPSan byte dot fits the shorter IMMA instruction exactly.
-  // The dot layout still contains both groups (the second is a broadcast).
-  // Unpack the standard layout, but pass only the first group to the
-  // instruction.
-  auto instRegisters = numRegisters;
   if (signedBytes &&
       cast<RankedTensorType>(op.getA().getType()).getShape().back() == 16) {
     shape[2] = 16;
-    instRegisters.k = 1;
+    numRegisters.k = 1;
   }
 
   EmitMmaCallback emit = [&](int b, int m, int n, int k, unsigned numMmaRets,
                              unsigned colsPerThread, unsigned batchOffset,
-                             ValueTableV2 &ha, ValueTableV2 &hb,
+                             const ValueTableV2 &ha, const ValueTableV2 &hb,
                              ArrayRef<Value> fc, Type resultTy, int /*repK*/) {
     auto dTy = cast<RankedTensorType>(op.getD().getType());
     bool isFp64MMA = dTy.getElementType().isF64();
@@ -478,7 +467,7 @@ LogicalResult convertMMAWithType(
              mmaType == TensorCoreType::FP16_FP16_FP16_FP16)
       operandTy = vec_ty(rewriter.getF16Type(), 2);
     auto [aOperands, bOperands, cOperands] = getMmaOperands(
-        op.getLoc(), rewriter, b, base, instRegisters, numMmaRets,
+        op.getLoc(), rewriter, b, base, numRegisters, numMmaRets,
         colsPerThread, batchOffset, operandTy, ha, hb, fc);
     return emitMma(op.getLoc(), rewriter, resultTy, aOperands, bOperands,
                    cOperands, shape, intOverflow, ptxTypes);
@@ -569,7 +558,8 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
   NumRegisters numRegisters = {2, 1, 2};
   EmitMmaCallback emit = [&](int b, int m, int n, int k, unsigned numMmaRets,
                              unsigned colsPerThread, unsigned batchOffset,
-                             ValueTableV2 &aTable, ValueTableV2 &bTable,
+                             const ValueTableV2 &aTable,
+                             const ValueTableV2 &bTable,
                              ArrayRef<Value> cValues, Type resultTy, int repK) {
     auto tb = TritonLLVMOpBuilder(op.getLoc(), rewriter);
     auto i32 = IntegerType::get(op->getContext(), 32);

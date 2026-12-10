@@ -2224,6 +2224,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     tt.return
   }
 
+  // CHECK-LABEL: matmul_i8_k16_tiles
+  tt.func @matmul_i8_k16_tiles(%a: tensor<32x16xi8, #dot_operand_a>,
+                               %b: tensor<16x16xi8, #dot_operand_b>,
+                               %c: tensor<32x16xi32, #mma>) {
+    // CHECK: %[[A0:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A1:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A2:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A3:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[B0:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[B1:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: nvvm.mma.sync A[%[[A0]], %[[A1]]] B[%[[B0]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A0]], %[[A1]]] B[%[[B1]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A2]], %[[A3]]] B[%[[B0]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A2]], %[[A3]]] B[%[[B1]]] {{.*}}k = 16>
+    %d = tti.dot_i8 %a, %b, %c, aSigned = true, bSigned = true : tensor<32x16xi8, #dot_operand_a> * tensor<16x16xi8, #dot_operand_b> -> tensor<32x16xi32, #mma>
+    tt.return
+  }
+
   // CHECK-LABEL: matmul_signed_i16_k16
   tt.func @matmul_signed_i16_k16(%a: tensor<16x16xi16, #dot_operand_a>,
                                  %b: tensor<16x8xi16, #dot_operand_b>,
