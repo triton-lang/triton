@@ -419,35 +419,41 @@ def test_cluster_barrier_in_warp_specialize(device, num_ctas):
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA")
-@pytest.mark.parametrize("relaxed", [False, True])
-def test_relaxed_shared_store_predicate(relaxed, device, monkeypatch):
-    monkeypatch.setenv("TRITON_NVIDIA_RELAXED_SHARED_STORES", "1" if relaxed else "0")
+@pytest.mark.parametrize("size", [256, 512])
+def test_shared_store_predicated_scan(size, device):
 
     @gluon.jit
-    def kernel(X, Y):
-        i = ttgl.arange(0, 512, layout=ttgl.BlockedLayout([4], [32], [4], [0]))
+    def kernel(X, Y, N: ttgl.constexpr):
+        i = ttgl.arange(0, N, layout=ttgl.BlockedLayout([4], [32], [4], [0]))
         ttgl.store(Y + i, ttgl.associative_scan(ttgl.load(X + i), 0, _combine))
 
-    x = torch.arange(512, device=device, dtype=torch.int32)
+    x = torch.arange(size, device=device, dtype=torch.int32)
     y = torch.empty_like(x)
-    compiled = kernel[(1, )](x, y, num_warps=4)
+    compiled = kernel[(1, )](x, y, size, num_warps=4)
     torch.testing.assert_close(y, x.cumsum(0, dtype=x.dtype))
-    op = "st.relaxed.cta.shared::cta.b32" if relaxed else "st.shared::cta.b32"
-    assert any(line.strip().startswith("@") and op in line for line in compiled.asm["ptx"].splitlines())
+    # The predicate selects one lane per warp. At size 256, two warps
+    # still write each segment total.
+    ptx = compiled.asm["ptx"]
+    if size == 512:
+        assert "st.relaxed" not in ptx
+    op = "st.relaxed.cta.shared::cta.b32" if size == 256 else "st.shared::cta.b32"
+    assert any(line.strip().startswith("@") and op in line for line in ptx.splitlines())
 
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires NVIDIA Hopper or newer")
 @pytest.mark.parametrize("num_ctas", [1, 2])
 @pytest.mark.parametrize("vec, bits", [(2, 32), (4, 32), (2, 64)])
-def test_relaxed_shared_store_width(num_ctas, vec, bits, device, monkeypatch):
+@pytest.mark.parametrize("redundant", [False, True])
+def test_shared_store_width(num_ctas, vec, bits, redundant, device):
     skip_if_unsupported_cluster_size(num_ctas)
-    monkeypatch.setenv("TRITON_NVIDIA_RELAXED_SHARED_STORES", "1")
 
     @gluon.jit
-    def kernel(X, Y, V: ttgl.constexpr, REMOTE: ttgl.constexpr):
+    def kernel(X, Y, V: ttgl.constexpr, REMOTE: ttgl.constexpr, REDUNDANT: ttgl.constexpr):
         src_cga: ttgl.constexpr = ((1, 0), ) if REMOTE else ()
         dst_cga: ttgl.constexpr = ((0, 1), ) if REMOTE else ()
-        src: ttgl.constexpr = ttgl.BlockedLayout([1, V], [4, 8], [4, 1], [1, 0], cga_layout=src_cga)
+        # In the redundant layout, multiple warps cover the same columns.
+        src: ttgl.constexpr = ttgl.BlockedLayout([1, V], [2, 16] if REDUNDANT else [4, 8],
+                                                 [1, 4] if REDUNDANT else [4, 1], [1, 0], cga_layout=src_cga)
         dst: ttgl.constexpr = ttgl.BlockedLayout([1, V], [4, 8], [4, 1], [1, 0], cga_layout=dst_cga)
         shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(V, 1, 8, [1, 0], cga_layout=dst_cga)
         i = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, src))[:, None]
@@ -461,15 +467,18 @@ def test_relaxed_shared_store_width(num_ctas, vec, bits, device, monkeypatch):
 
     x = torch.arange(64 * 64, device=device, dtype=torch.float32 if bits == 32 else torch.float64)
     y = torch.empty_like(x)
-    compiled = kernel[(1, )](x, y, vec, num_ctas == 2, num_ctas=num_ctas, num_warps=4)
+    compiled = kernel[(1, )](x, y, vec, num_ctas == 2, redundant, num_ctas=num_ctas, num_warps=4)
     torch.testing.assert_close(y, x, rtol=0, atol=0)
     scope = "cluster" if num_ctas == 2 else "cta"
     ptx = compiled.asm["ptx"]
     assert "exch.b128" not in ptx
-    if vec * bits == 128:
+    if not redundant:
+        assert "st.shared" in ptx
+        assert "st.relaxed" not in ptx
+    elif vec * bits == 128:
         op = f"st.relaxed.{scope}.shared::{scope}.v{vec}.b{bits}"
         assert op in compiled.asm["llir"]
-        assert ptx.count(op) == 64 * 64 // (num_ctas * 128 * vec)
+        assert op in ptx
     else:
         assert "store atomic i64" in compiled.asm["llir"]
         assert f"st.relaxed.{scope}.shared" in ptx

@@ -11,7 +11,6 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include "triton/Tools/LayoutUtils.h"
-#include "triton/Tools/Sys/GetEnv.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
@@ -179,12 +178,6 @@ static Value createReduxIdentity(TritonLLVMOpBuilder &b,
   }
   llvm_unreachable("invalid redux kind");
 }
-
-TargetInfo::TargetInfo(int computeCapability, int ptxVersion)
-    : targetFeatures(computeCapability), ptxVersion(ptxVersion),
-      relaxedSharedStores(
-          computeCapability >= 70 &&
-          tools::getBoolEnv("TRITON_NVIDIA_RELAXED_SHARED_STORES")) {}
 
 bool TargetInfo::supportMaximumMinimum() const {
   return targetFeatures.supportMaximumMinimum();
@@ -365,7 +358,8 @@ void TargetInfo::storeRelaxed(RewriterBase &rewriter, Location loc, Value ptr,
 }
 
 void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                              Value ctaId, Value val, Value pred) const {
+                              Value ctaId, Value val, Value pred,
+                              bool mayBeRedundant) const {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   MLIRContext *ctx = rewriter.getContext();
   auto ptrTy = cast<LLVM::LLVMPointerType>(ptr.getType());
@@ -373,7 +367,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
   if (!isa<VectorType>(val.getType())) {
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, {val}, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -391,7 +385,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       v = b.zext(int_ty(8), b.bitcast(v, int_ty(elemBitwidth)));
     }
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, vals, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -405,7 +399,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       }
     }
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, vals, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -426,7 +420,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       newVals.push_back(b.bitcast(v, i32_ty));
     }
     storeDShared(rewriter, loc, ptr, ctaId,
-                 packLLVector(loc, newVals, rewriter), pred);
+                 packLLVector(loc, newVals, rewriter), pred, mayBeRedundant);
     return;
   }
 
@@ -442,7 +436,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       storeDShared(
           rewriter, loc, newPtr, ctaId,
           packLLVector(loc, ArrayRef(vals).slice(i * maxVec, maxVec), rewriter),
-          pred);
+          pred, mayBeRedundant);
     }
     return;
   }
@@ -458,9 +452,10 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
     ptr = mapa(rewriter, loc, ptr, ctaId);
   }
 
+  bool relaxed = mayBeRedundant && getComputeCapability() >= 70;
   bool unconditional = isConstantTruePred(pred);
   unsigned width = vec * elemBitwidth;
-  if (unconditional && !relaxedSharedStores) {
+  if (unconditional && !relaxed) {
     b.store(val, ptr, /*align=*/width / 8);
     return;
   }
@@ -476,8 +471,8 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
   // vector PTX store to retain per-element atomicity and the access width.
   PTXBuilder builder;
   auto &st = builder.create("st")
-                 ->o("relaxed", relaxedSharedStores)
-                 .o(ctaId ? "cluster" : "cta", relaxedSharedStores)
+                 ->o("relaxed", relaxed)
+                 .o(ctaId ? "cluster" : "cta", relaxed)
                  .o(ctaId ? "shared::cluster" : "shared::cta")
                  .v(vec, /*predicate=*/vec > 1)
                  .b(elemBitwidth);

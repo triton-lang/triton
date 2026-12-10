@@ -17,7 +17,8 @@ class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
   explicit TargetInfo(int computeCapability)
       : TargetInfo(computeCapability, /*ptxVersion=*/0) {}
-  TargetInfo(int computeCapability, int ptxVersion);
+  TargetInfo(int computeCapability, int ptxVersion)
+      : targetFeatures(computeCapability), ptxVersion(ptxVersion) {}
 
   bool supportMaximumMinimum() const override;
 
@@ -47,7 +48,8 @@ public:
   void warpSync(Location loc, RewriterBase &rewriter) const override;
 
   void storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                    Value ctaId, Value val, Value pred) const override;
+                    Value ctaId, Value val, Value pred,
+                    bool mayBeRedundant = false) const override;
   Value loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
                     Value ctaId, Type elemTy, Value pred,
                     Operation *localLoadOp = nullptr) const override;
@@ -135,7 +137,6 @@ public:
 private:
   triton::nvidia_gpu::TargetFeatures targetFeatures;
   int ptxVersion;
-  bool relaxedSharedStores;
 };
 
 } // namespace mlir::triton::NVIDIA

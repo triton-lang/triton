@@ -446,7 +446,8 @@ SmallVector<Value> convertLayoutViaSharedMemory(
     Location loc, ConversionPatternRewriter &rewriter,
     const LinearLayout &srcLayout, const LinearLayout &dstLayout,
     ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
-    Operation *sourceOp, const TargetInfoBase &targetInfo, Value storePred) {
+    Operation *sourceOp, const TargetInfoBase &targetInfo, Value storePred,
+    unsigned fixedLaneMask) {
   auto *ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   if (!storePred)
@@ -462,7 +463,7 @@ SmallVector<Value> convertLayoutViaSharedMemory(
     }));
     auto outVals = convertLayoutViaSharedMemory(
         loc, rewriter, srcLayout, dstLayout, newInVals, llvmElemTyPtr, smemBase,
-        sourceOp, targetInfo, storePred);
+        sourceOp, targetInfo, storePred, fixedLaneMask);
     for (auto &v : outVals) {
       v = b.inttoptr(llvmElemTy, v);
     }
@@ -477,7 +478,7 @@ SmallVector<Value> convertLayoutViaSharedMemory(
         inVals, [&](Value v) { return b.zext(i8ElemTy, v).getResult(); }));
     auto outVals = convertLayoutViaSharedMemory(
         loc, rewriter, srcLayout, dstLayout, newInVals, i8ElemTy, smemBase,
-        sourceOp, targetInfo, storePred);
+        sourceOp, targetInfo, storePred, fixedLaneMask);
     for (auto &v : outVals) {
       v = b.trunc(llvmElemTy, v, LLVM::IntegerOverflowFlags::nuw);
     }
@@ -525,6 +526,7 @@ SmallVector<Value> convertLayoutViaSharedMemory(
       {{kOffset, loadCvt.getTotalOutDimSize() / nBlock}, {kBlock, nBlock}});
 
   auto tileSize = storeCvt.getInDimSize(kReg);
+  bool mayBeRedundant = mayHaveRedundantWriters(storeCvt, fixedLaneMask);
 
   assert(permutedInVals.size() == tileSize * nReps);
   SmallVector<Value> outVals;
@@ -554,7 +556,7 @@ SmallVector<Value> convertLayoutViaSharedMemory(
               /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
               /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
               warpId, rewriter, targetInfo, /*maybeMaxVecElems=*/{},
-              makeSharedStoreEmitter(targetInfo, storePred));
+              makeSharedStoreEmitter(targetInfo, storePred, mayBeRedundant));
     emitBarrier();
     // Load
     auto tileOutVals = lowerLdSt(
