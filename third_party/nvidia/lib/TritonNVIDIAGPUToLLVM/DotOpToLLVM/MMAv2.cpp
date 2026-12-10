@@ -111,25 +111,20 @@ ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
     packed.push_back(bitwidth == 64 ? vec : b.bitcast(vec, i32_ty));
   }
 
-  // Within each K group, the unique registers run along M (A) or N (B).
-  // A small tensor can map multiple instruction operands to the same register.
-  int kRegs =
-      std::min<int>(numRegisters.k, elemsPerThread[order[0]] / numElemsPerVec);
-  int regsPerTile = kRegs * outerSize;
-  assert(packed.size() == batch * repOuter * repK * regsPerTile);
+  assert(packed.size() == batch * repOuter * repK * numRegisters.k * outerSize);
   ValueTableV2 vals;
   int offset = 0;
   for (int batchIdx = 0; batchIdx < batch; ++batchIdx)
     for (int outer = 0; outer < repOuter; ++outer)
-      for (int k = 0; k < repK; ++k) {
-        for (int vk = 0; vk < numRegisters.k; ++vk)
-          for (int vo = 0; vo < outerRegs; ++vo) {
-            int src = (vk % kRegs) * outerSize + vo % outerSize;
+      for (int k = 0; k < repK; ++k)
+        for (int vk = 0; vk < numRegisters.k; ++vk) {
+          // For M=8, m16n8 needs two A row registers but only one is unique.
+          // The modulo supplies that register to both slots in this K group.
+          for (int vo = 0; vo < outerRegs; ++vo)
             vals[{batchIdx, outer * outerRegs + vo, k * numRegisters.k + vk}] =
-                packed[offset + src];
-          }
-        offset += regsPerTile;
-      }
+                packed[offset + vo % outerSize];
+          offset += outerSize;
+        }
   return vals;
 }
 
@@ -346,6 +341,10 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
   auto bShapePerCTA = triton::gpu::getShapePerCTA(bTensorTy);
 
   int bitwidth = getIntOrFloatOrPtrBitWidth(aTensorTy.getElementType());
+  int kPerInstr = 4 * numRegisters.k * std::max(32 / bitwidth, 1);
+  if (aShapePerCTA.back() < kPerInstr)
+    return op.emitOpError(
+        "K tile is too small for the selected MMA instruction");
   auto dotOpA = cast<DotOperandEncodingAttr>(aTensorTy.getEncoding());
   int kWidth = dotOpA.getKWidth();
   auto repA =

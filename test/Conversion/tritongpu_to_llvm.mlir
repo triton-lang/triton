@@ -1721,17 +1721,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // CHECK-LABEL: convert_dot_fp8
-  tt.func @convert_dot_fp8(%A: tensor<16x16xf8E5M2, #blocked0>, %B: tensor<16x16xf8E5M2, #blocked0>) {
-    %AA = ttg.local_alloc %A : (tensor<16x16xf8E5M2, #blocked0>) -> !ttg.memdesc<16x16xf8E5M2, #shared0, #smem>
-    %BB = ttg.local_alloc %B : (tensor<16x16xf8E5M2, #blocked0>) -> !ttg.memdesc<16x16xf8E5M2, #shared0, #smem>
+  tt.func @convert_dot_fp8(%A: tensor<8x32xf8E5M2, #blocked0>, %B: tensor<32x16xf8E5M2, #blocked0>) {
+    %AA = ttg.local_alloc %A : (tensor<8x32xf8E5M2, #blocked0>) -> !ttg.memdesc<8x32xf8E5M2, #shared0, #smem>
+    %BB = ttg.local_alloc %B : (tensor<32x16xf8E5M2, #blocked0>) -> !ttg.memdesc<32x16xf8E5M2, #shared0, #smem>
     // CHECK: nvvm.ldmatrix %{{.*}}, num = 2, layout = <row>, shape = <m = 8, n = 8>, element_type = <b16> : (!llvm.ptr<3>) -> !llvm.struct<(i32, i32)>
     // CHECK-NOT: nvvm.ldmatrix
-    %AA_DOT = ttg.local_load %AA : !ttg.memdesc<16x16xf8E5M2, #shared0, #smem> -> tensor<16x16xf8E5M2, #dot_operand_a>
-    %BB_DOT = ttg.local_load %BB : !ttg.memdesc<16x16xf8E5M2, #shared0, #smem> -> tensor<16x16xf8E5M2, #dot_operand_b>
-    %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf32, #mma0>
+    %AA_DOT = ttg.local_load %AA : !ttg.memdesc<8x32xf8E5M2, #shared0, #smem> -> tensor<8x32xf8E5M2, #dot_operand_a>
+    %BB_DOT = ttg.local_load %BB : !ttg.memdesc<32x16xf8E5M2, #shared0, #smem> -> tensor<32x16xf8E5M2, #dot_operand_b>
+    %cst0 = arith.constant dense<0.000000e+00> : tensor<8x16xf32, #mma0>
 
     // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = e5m2{{.*}}multiplicand_b_ptx_type = e5m2 : (i32, i32, f32)
-    %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<16x16xf8E5M2, #dot_operand_a> * tensor<16x16xf8E5M2, #dot_operand_b> -> tensor<16x16xf32, #mma0>
+    %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<8x32xf8E5M2, #dot_operand_a> * tensor<32x16xf8E5M2, #dot_operand_b> -> tensor<8x16xf32, #mma0>
 
     tt.return
   }

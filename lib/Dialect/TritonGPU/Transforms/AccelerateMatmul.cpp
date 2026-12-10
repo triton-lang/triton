@@ -889,6 +889,10 @@ public:
       return rewriter.notifyMatchFailure(
           dotOp, "SM120 native FP4xFP4 requires K-packed operands");
     }
+    // Both m16n8k32 FP8 and m16n8k64 packed FP4 consume 32 bytes along K.
+    if (dotOp.getA().getType().getShape().back() < 32)
+      return rewriter.notifyMatchFailure(dotOp,
+                                         "K tile is too small for scaled MMA");
 
     auto scaleElemType = dotOp.getAScale().getType().getElementType();
     if (scaleElemType != dotOp.getBScale().getType().getElementType()) {
