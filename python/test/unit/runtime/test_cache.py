@@ -1489,18 +1489,18 @@ def test_async_compile_finalize_failure_ignore_errors():
 
 
 def test_async_compile_concurrent_result_finalizes_once():
-        # Regression test for #12996 (same defect class as the re-invocation
-        # clause): two threads resolving the same FutureKernel concurrently
-        # must finalize it exactly once. Runs on CPU: no kernel is compiled,
-        # the futures stand in for real compilations.
-        calls = {"finalize": 0}
-        entered = threading.Event()
-        go = threading.Event()
+    # Regression test for #12996 (same defect class as the re-invocation
+    # clause): two threads resolving the same FutureKernel concurrently
+    # must finalize it exactly once. Runs on CPU: no kernel is compiled,
+    # the futures stand in for real compilations.
+    calls = {"finalize": 0}
+    entered = threading.Event()
+    go = threading.Event()
 
     def slow_finalize(_kernel):
-                calls["finalize"] += 1
-                entered.set()
-                # Wait until the test has given the second resolver time to
+        calls["finalize"] += 1
+        entered.set()
+        # Wait until the test has given the second resolver time to
         # reach result() as well, so a missing lock shows up as a
         # second finalize.
         assert go.wait(timeout=10)
@@ -1508,18 +1508,18 @@ def test_async_compile_concurrent_result_finalizes_once():
     results = []
 
     def resolve(fk):
-                results.append(fk.result())
+        results.append(fk.result())
 
     with (
-                    ThreadPoolExecutor(max_workers=1) as pool,
+            ThreadPoolExecutor(max_workers=1) as pool,
             triton.AsyncCompileMode(pool, ignore_errors=False) as mode,
-            ):
-                        fk = mode.submit("k", lambda: "compiled_obj", slow_finalize, lambda fk: None)
-                        t1 = threading.Thread(target=resolve, args=(fk, ))
-                        t2 = threading.Thread(target=resolve, args=(fk, ))
-                        t1.start()
-                        t2.start()
-                        # The first finalize has started; give the second thread time
+    ):
+        fk = mode.submit("k", lambda: "compiled_obj", slow_finalize, lambda fk: None)
+        t1 = threading.Thread(target=resolve, args=(fk, ))
+        t2 = threading.Thread(target=resolve, args=(fk, ))
+        t1.start()
+        t2.start()
+        # The first finalize has started; give the second thread time
         # to enter result() too before letting finalize proceed.
         assert entered.wait(timeout=10)
         time.sleep(0.5)
@@ -1534,53 +1534,53 @@ def test_async_compile_concurrent_result_finalizes_once():
 
 
 def test_async_compile_exit_drains_all_futures_ignore_errors():
-        # Regression test for #12996: with ignore_errors=True, exiting the
-        # mode must drain a failing future that was never read, swallow the
-        # error, and still run cleanup. Runs on CPU: no kernel is compiled.
-        cleaned = []
+    # Regression test for #12996: with ignore_errors=True, exiting the
+    # mode must drain a failing future that was never read, swallow the
+    # error, and still run cleanup. Runs on CPU: no kernel is compiled.
+    cleaned = []
 
     def compile_k():
-                raise RuntimeError("compile failure")
+        raise RuntimeError("compile failure")
 
     with (
-                    ThreadPoolExecutor(max_workers=1) as pool,
+            ThreadPoolExecutor(max_workers=1) as pool,
             triton.AsyncCompileMode(pool, ignore_errors=True) as mode,
-            ):
-                        mode.submit(
-                                        "k",
-                                        compile_k,
-                                        lambda k: None,
-                                        lambda fk: cleaned.append("k"),
-                        )
-                        # The future is never read inside the block: __exit__ drains it.
+    ):
+        mode.submit(
+            "k",
+            compile_k,
+            lambda k: None,
+            lambda fk: cleaned.append("k"),
+        )
+        # The future is never read inside the block: __exit__ drains it.
 
     assert cleaned == ["k"]
 
 
 def test_async_compile_exit_body_error_wins_over_drain_error():
-        # Regression test for #12996: when the with body raises and a drain
-        # also fails, the body's exception propagates and every future is
-        # still cleaned up. Runs on CPU: no kernel is compiled.
-        cleaned = []
+    # Regression test for #12996: when the with body raises and a drain
+    # also fails, the body's exception propagates and every future is
+    # still cleaned up. Runs on CPU: no kernel is compiled.
+    cleaned = []
 
     def compile_k():
-                raise RuntimeError("compile failure")
+        raise RuntimeError("compile failure")
 
     class BodyError(Exception):
-                pass
+        pass
 
     with (
-                    ThreadPoolExecutor(max_workers=1) as pool,
+            ThreadPoolExecutor(max_workers=1) as pool,
             pytest.raises(BodyError, match="body failed"),
             triton.AsyncCompileMode(pool, ignore_errors=False) as mode,
-            ):
-                        mode.submit(
-                                        "k",
-                                        compile_k,
-                                        lambda k: None,
-                                        lambda fk: cleaned.append("k"),
-                        )
-                        raise BodyError("body failed")
+    ):
+        mode.submit(
+            "k",
+            compile_k,
+            lambda k: None,
+            lambda fk: cleaned.append("k"),
+        )
+        raise BodyError("body failed")
 
     assert cleaned == ["k"]
 
