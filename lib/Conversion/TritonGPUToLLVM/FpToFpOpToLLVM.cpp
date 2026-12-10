@@ -3,23 +3,11 @@
 
 namespace mlir::triton::gpu::fptofp {
 
-bool matchesRounding(Rounding accepted, std::optional<RoundingMode> rounding) {
-  switch (accepted) {
-  case Rounding::RTNE:
-    return rounding == RoundingMode::RTNE;
-  case Rounding::RTZ:
-    return rounding == RoundingMode::RTZ;
-  case Rounding::Exact:
-    return true;
-  }
-  llvm_unreachable("unknown Rounding");
-}
-
 // Whether every finite value of `srcTy` is exactly representable in `dstTy`,
 // so the conversion never rounds. Unlike APFloat::isRepresentableBy, this
 // accounts for source normals that land in the destination's subnormal range
 // (e.g. f8E5M2FNUZ -> f16).
-bool isExactConversion(Type srcTy, Type dstTy) {
+static bool isExactConversion(Type srcTy, Type dstTy) {
   const llvm::fltSemantics &src = cast<FloatType>(srcTy).getFloatSemantics();
   const llvm::fltSemantics &dst = cast<FloatType>(dstTy).getFloatSemantics();
   // Exponent of the smallest subnormal.
@@ -34,18 +22,53 @@ bool isExactConversion(Type srcTy, Type dstTy) {
          minUlpExponent(src) >= minUlpExponent(dst);
 }
 
-Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
-                 Value value) {
-  return LLVM::FPExtOp::create(rewriter, loc, f32_ty, value);
+bool ConversionSignature::matches(Type src, Type dst,
+                                  std::optional<RoundingMode> mode) const {
+  if (src.getTypeID() != srcTy || dst.getTypeID() != dstTy)
+    return false;
+  switch (rounding) {
+  case Rounding::RTNE:
+    return mode == RoundingMode::RTNE;
+  case Rounding::RTZ:
+    return mode == RoundingMode::RTZ;
+  case Rounding::Exact:
+    assert(isExactConversion(src, dst) &&
+           "rule accepting any rounding mode must be an exact conversion");
+    return true;
+  }
+  llvm_unreachable("unknown Rounding");
 }
 
-InFlightDiagnostic emitUnsupportedConversion(FpToFpOp op) {
-  auto diag = op.emitError("Unsupported conversion from ");
-  diag << getElementTypeOrSelf(op.getSrc()) << " to "
-       << getElementTypeOrSelf(op.getResult());
-  if (auto rounding = op.getRounding())
-    diag << " with rounding mode " << stringifyRoundingMode(*rounding);
-  return diag;
+Converter::Converter(size_t numElements, Convert convert,
+                     ScalarCvtImpl prepareInput, ScalarCvtImpl finishOutput)
+    : numElements(numElements), convert(std::move(convert)),
+      prepareInput(prepareInput), finishOutput(finishOutput) {}
+
+SmallVector<Value>
+Converter::convertBatch(Location loc, ConversionPatternRewriter &rewriter,
+                        MultipleOperandsRange operands) const {
+  size_t numInputs = std::min(numElements, operands.size());
+  assert(numInputs > 0 && "expected a nonempty conversion batch");
+  SmallVector<Value> inputs;
+  inputs.reserve(numElements);
+  for (size_t i = 0; i < numInputs; ++i) {
+    Value input = operands[i][0];
+    if (prepareInput)
+      input = prepareInput(loc, rewriter, input);
+    inputs.push_back(input);
+  }
+  if (numInputs < numElements) {
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    inputs.resize(numElements, b.undef(inputs.front().getType()));
+  }
+
+  SmallVector<Value> outputs = convert(loc, rewriter, inputs);
+  assert(outputs.size() == inputs.size());
+  outputs.resize(numInputs);
+  if (finishOutput)
+    for (Value &output : outputs)
+      output = finishOutput(loc, rewriter, output);
+  return outputs;
 }
 
 OpConversion::OpConversion(LLVMTypeConverter &typeConverter,
@@ -54,34 +77,6 @@ OpConversion::OpConversion(LLVMTypeConverter &typeConverter,
                            PatternBenefit benefit)
     : ElementwiseOpConversionPattern(typeConverter, axisInfoAnalysis, benefit),
       selectConverter(std::move(selectConverter)) {}
-
-static SmallVector<Value> convertBatch(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       MultipleOperandsRange operands,
-                                       const Converter &converter) {
-  size_t numInputs = std::min(converter.numElements, operands.size());
-  assert(numInputs > 0 && "expected a nonempty conversion batch");
-  SmallVector<Value> inputs;
-  inputs.reserve(converter.numElements);
-  for (size_t i = 0; i < numInputs; ++i) {
-    Value input = operands[i][0];
-    if (converter.prepareInput)
-      input = converter.prepareInput(loc, rewriter, input);
-    inputs.push_back(input);
-  }
-  if (numInputs < converter.numElements) {
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
-    inputs.resize(converter.numElements, b.undef(inputs.front().getType()));
-  }
-
-  SmallVector<Value> outputs = converter.convert(loc, rewriter, inputs);
-  assert(outputs.size() == inputs.size());
-  outputs.resize(numInputs);
-  if (converter.finishOutput)
-    for (Value &output : outputs)
-      output = converter.finishOutput(loc, rewriter, output);
-  return outputs;
-}
 
 LogicalResult
 OpConversion::matchAndRewrite(FpToFpOp op, OpAdaptor adaptor,
@@ -102,8 +97,22 @@ OpConversion::matchAndRewrite(FpToFpOp op, OpAdaptor adaptor,
   return rewriteElements(
       op, adaptor, rewriter,
       [&](Type, MultipleOperandsRange operands, Location loc) {
-        return convertBatch(loc, rewriter, operands, *converter);
+        return converter->convertBatch(loc, rewriter, operands);
       });
+}
+
+Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
+                 Value value) {
+  return LLVM::FPExtOp::create(rewriter, loc, f32_ty, value);
+}
+
+InFlightDiagnostic emitUnsupportedConversion(FpToFpOp op) {
+  auto diag = op.emitError("Unsupported conversion from ");
+  diag << getElementTypeOrSelf(op.getSrc()) << " to "
+       << getElementTypeOrSelf(op.getResult());
+  if (auto rounding = op.getRounding())
+    diag << " with rounding mode " << stringifyRoundingMode(*rounding);
+  return diag;
 }
 
 SmallVector<Value> getFp16HighBytes(Location loc,

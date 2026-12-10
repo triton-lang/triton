@@ -33,8 +33,8 @@ public:
 };
 
 // Unpacks tensors into per-thread values, converts batches of element
-// operands, and packs the result. The batch size is set by the number of
-// results returned from each call.
+// operands, and packs the result. The number of results returned by the
+// `convert` callback determines how many elements the batch consumes.
 template <typename SourceOp>
 class ElementwiseOpConversionPattern : public ConvertOpToLLVMPattern<SourceOp> {
 public:
@@ -147,8 +147,9 @@ protected:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
 };
 
-// ConcreteT::createDestOps receives the remaining operand sets and returns one
-// result per set consumed. A vectorized lowering can consume several at once.
+// Base class for elementwise lowerings. ConcreteT::createDestOps receives
+// operands grouped by element and can convert one or more elements at a time,
+// returning one result per converted element.
 template <typename SourceOp, typename ConcreteT>
 class ElementwiseOpConversionBase
     : public ElementwiseOpConversionPattern<SourceOp> {

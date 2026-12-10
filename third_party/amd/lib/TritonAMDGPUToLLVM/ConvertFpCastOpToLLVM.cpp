@@ -613,9 +613,6 @@ SmallVector<Value> fp8E4M3FnuzToBf16(Location loc,
 constexpr CvtImpl fp8E5M2FnuzToBf16 =
     chain<perElement<fp8E5M2FnuzToFp16>, perElement<fp16ToBf16Rtz>>;
 
-template <CvtImpl ToFp16>
-constexpr CvtImpl fp8ToFp32ViaFp16 = chain<ToFp16, perElement<fp16ToFp32>>;
-
 //===----------------------------------------------------------------------===//
 // Fp32 -> Fp16/Bf16 downcasts
 //===----------------------------------------------------------------------===//
@@ -1209,23 +1206,25 @@ ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
 
       // Fp8 -> Fp32
       rule<Fp8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Fp8Fnuz>),
-      rule<Fp8Fnuz, F32>(Exact, Always, 4,
-                         fp8ToFp32ViaFp16<perElement<fp8E4M3FnuzToFp16>>),
+      rule<Fp8Fnuz, F32>(Exact, Always, 4, perElement<fp8E4M3FnuzToFp16>, false,
+                         nullptr, fp16ToFp32),
       rule<Fp8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Fp8Op>),
       rule<Fp8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Fp8Op>),
       rule<Fp8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Fp8>),
-      rule<Fp8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<fp8E4M3FnToFp16>),
+      rule<Fp8, F32>(Exact, Always, 4, fp8E4M3FnToFp16, false, nullptr,
+                     fp16ToFp32),
       rule<Bf8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Bf8Fnuz>),
-      rule<Bf8Fnuz, F32>(Exact, Always, 4,
-                         fp8ToFp32ViaFp16<perElement<fp8E5M2FnuzToFp16>>),
+      rule<Bf8Fnuz, F32>(Exact, Always, 4, perElement<fp8E5M2FnuzToFp16>, false,
+                         nullptr, fp16ToFp32),
       rule<Bf8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Bf8Op>),
       rule<Bf8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Bf8Op>),
       rule<Bf8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Bf8>),
-      rule<Bf8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<fp8E5M2ToFp16>),
+      rule<Bf8, F32>(Exact, Always, 4, fp8E5M2ToFp16, false, nullptr,
+                     fp16ToFp32),
 
       // Fp16/Bf16 -> Fp32
       rule<F16, F32>(Exact, Always, 4, perElement<extToFp32<F16>>),

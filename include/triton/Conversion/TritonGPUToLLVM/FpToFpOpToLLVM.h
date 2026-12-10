@@ -6,49 +6,52 @@
 
 namespace mlir::triton::gpu::fptofp {
 
-struct Converter {
+using ScalarCvtImpl = Value (*)(Location, ConversionPatternRewriter &, Value);
+using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
+                                       ArrayRef<Value>);
+
+// The convert callback takes numElements inputs and returns one result per
+// input in order. Short batches are padded with undef.
+class Converter {
+public:
   using Convert = std::function<SmallVector<Value>(
       Location, ConversionPatternRewriter &, ArrayRef<Value>)>;
-  using ConvertElement =
-      std::function<Value(Location, ConversionPatternRewriter &, Value)>;
 
+  Converter(size_t numElements, Convert convert,
+            ScalarCvtImpl prepareInput = nullptr,
+            ScalarCvtImpl finishOutput = nullptr);
+
+  SmallVector<Value> convertBatch(Location loc,
+                                  ConversionPatternRewriter &rewriter,
+                                  MultipleOperandsRange operands) const;
+
+private:
   size_t numElements;
   Convert convert;
-  // If present, converts live inputs before padding the resulting type.
-  ConvertElement prepareInput = {};
-  // If present, converts only the outputs corresponding to live inputs.
-  ConvertElement finishOutput = {};
+  // Optionally converts each input before the batch is padded.
+  ScalarCvtImpl prepareInput;
+  // Optionally converts each result after dropping padded elements.
+  ScalarCvtImpl finishOutput;
 };
 
 enum class Rounding { RTNE, RTZ, Exact };
 
-using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
-                                       ArrayRef<Value>);
-using ScalarCvtImpl = Value (*)(Location, ConversionPatternRewriter &, Value);
-
-template <ScalarCvtImpl Convert>
-SmallVector<Value> perElement(Location loc, ConversionPatternRewriter &rewriter,
-                              ArrayRef<Value> values) {
-  return llvm::map_to_vector(
-      values, [&](Value value) { return Convert(loc, rewriter, value); });
-}
-
-template <CvtImpl First, CvtImpl Second>
-SmallVector<Value> chain(Location loc, ConversionPatternRewriter &rewriter,
-                         ArrayRef<Value> values) {
-  return Second(loc, rewriter, First(loc, rewriter, values));
-}
-
-template <typename Target> struct Rule {
-  using Feature = bool (Target::*)() const;
-
+struct ConversionSignature {
   TypeID srcTy;
   TypeID dstTy;
   Rounding rounding;
+
+  bool matches(Type src, Type dst, std::optional<RoundingMode> mode) const;
+};
+
+// One backend implementation of a conversion and the conditions for using it.
+template <typename Target> struct Rule {
+  using Feature = bool (Target::*)() const;
+
+  ConversionSignature signature;
   Feature feature;
   size_t numElements;
   CvtImpl convert;
-  // A profitability gate. Packs smaller than numElements are padded.
   bool needsContiguousElements;
   ScalarCvtImpl prepareInput;
   ScalarCvtImpl finishOutput;
@@ -60,9 +63,7 @@ Rule<Target> rule(Rounding rounding, bool (Target::*feature)() const,
                   bool needsContiguousElements = false,
                   ScalarCvtImpl prepareInput = nullptr,
                   ScalarCvtImpl finishOutput = nullptr) {
-  return {TypeID::get<Src>(),
-          TypeID::get<Dst>(),
-          rounding,
+  return {{TypeID::get<Src>(), TypeID::get<Dst>(), rounding},
           feature,
           numElements,
           convert,
@@ -71,9 +72,6 @@ Rule<Target> rule(Rounding rounding, bool (Target::*feature)() const,
           finishOutput};
 }
 
-bool matchesRounding(Rounding accepted, std::optional<RoundingMode> rounding);
-bool isExactConversion(Type srcTy, Type dstTy);
-
 // Earlier rules take priority over later rules.
 template <typename Target>
 FailureOr<Converter> selectRule(ArrayRef<Rule<Target>> rules,
@@ -81,25 +79,17 @@ FailureOr<Converter> selectRule(ArrayRef<Rule<Target>> rules,
                                 std::optional<RoundingMode> rounding,
                                 size_t contiguousElements = 1) {
   for (const auto &rule : rules) {
-    if (rule.srcTy != srcTy.getTypeID() || rule.dstTy != dstTy.getTypeID() ||
-        !matchesRounding(rule.rounding, rounding))
+    if (!rule.signature.matches(srcTy, dstTy, rounding))
       continue;
     if (rule.feature && !(target.*rule.feature)())
       continue;
     if (rule.needsContiguousElements && contiguousElements < rule.numElements)
       continue;
-    assert(
-        (rule.rounding != Rounding::Exact || isExactConversion(srcTy, dstTy)) &&
-        "rule accepting any rounding mode must be an exact conversion");
     return Converter{rule.numElements, rule.convert, rule.prepareInput,
                      rule.finishOutput};
   }
   return failure();
 }
-
-Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
-                 Value value);
-InFlightDiagnostic emitUnsupportedConversion(FpToFpOp op);
 
 class OpConversion : public ElementwiseOpConversionPattern<FpToFpOp> {
 public:
@@ -117,6 +107,25 @@ public:
 private:
   SelectConverter selectConverter;
 };
+
+InFlightDiagnostic emitUnsupportedConversion(FpToFpOp op);
+
+// Helpers for implementing conversion rules.
+template <ScalarCvtImpl Convert>
+SmallVector<Value> perElement(Location loc, ConversionPatternRewriter &rewriter,
+                              ArrayRef<Value> values) {
+  return llvm::map_to_vector(
+      values, [&](Value value) { return Convert(loc, rewriter, value); });
+}
+
+template <CvtImpl First, CvtImpl Second>
+SmallVector<Value> chain(Location loc, ConversionPatternRewriter &rewriter,
+                         ArrayRef<Value> values) {
+  return Second(loc, rewriter, First(loc, rewriter, values));
+}
+
+Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
+                 Value value);
 
 // OCP E5M2 occupies the high byte of the corresponding FP16 encoding.
 SmallVector<Value> getFp16HighBytes(Location loc,
