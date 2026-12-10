@@ -15,6 +15,8 @@ from triton.experimental.gluon import language as gl
 
 from triton._internal_testing import is_hip, run_in_process
 from triton.experimental.gsan import create_mem_pool
+from triton.experimental.gsan._testing import shadow_granularity as get_shadow_granularity, shadow_cell_address
+from triton.experimental.gsan._testing_utils import shadow_cell_from_address
 
 # AMD GSan reports trap and abort the process; skip the large core dump. Set
 # session-wide because HSA may initialize while a forkserver child imports tests.
@@ -22,6 +24,14 @@ if is_hip():
     os.environ.setdefault("HSA_DISABLE_COREDUMP_ON_EXCEPTION", "1")
 
 THREADS_PER_WARP = gl.constexpr(32)
+# Pointer-based direct global-to-LDS copies on AMD.
+amd_global_load_to_shared = gl.amd.cdna5.async_copy.global_to_shared
+
+
+def _assert_buffer_ops(compiled, *ops) -> None:
+    ttgir = compiled.asm["ttgir"]
+    for op in ops:
+        assert f"amdg.{op} " in ttgir, f"expected amdg.{op} in TTGIR:\n{ttgir}"
 
 
 def _assert_no_gsan_runtime_output(capfd) -> None:
@@ -35,6 +45,51 @@ def _write_blocks_kernel(ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
     tl.store(ptr + offsets, 1, mask=mask)
+
+
+def _shadow_cells_for_tensor(tensor: torch.Tensor):
+    assert tensor.ndim >= 1
+    if tensor.ndim > 1:
+        return [_shadow_cells_for_tensor(tensor[i]) for i in range(tensor.shape[0])]
+
+    device_idx = tensor.device.index
+    row = []
+    for i in range(tensor.shape[0]):
+        real_ptr = tensor[i].data_ptr()
+        granularity = get_shadow_granularity(real_ptr)
+        row.append(
+            tuple((shadow_cell_address(real_ptr + byte_offset),
+                   shadow_cell_from_address(real_ptr + byte_offset, device_index=device_idx))
+                  for byte_offset in range(0, tensor.element_size(), granularity)))
+    return row
+
+
+def _assert_shadow_mask(before, after, changed_mask: torch.Tensor, *, access_kind: str) -> None:
+    assert access_kind in {"read", "write"}
+    assert len(before) == changed_mask.shape[0]
+    assert len(before[0]) == changed_mask.shape[1]
+
+    # Logical elements can share a coarse shadow cell. A change to any of them
+    # updates the cell seen through all of those elements, including masked ones.
+    changed_cells = {
+        address
+        for row_idx, col_idx in changed_mask.nonzero().tolist()
+        for address, _ in before[row_idx][col_idx]
+    }
+    for row_idx in range(changed_mask.shape[0]):
+        for col_idx in range(changed_mask.shape[1]):
+            for (address, before_cell), (after_address, after_cell) in zip(before[row_idx][col_idx],
+                                                                           after[row_idx][col_idx]):
+                assert address == after_address
+                if address in changed_cells:
+                    assert after_cell != before_cell
+                    if access_kind == "read":
+                        assert after_cell.write_clock == before_cell.write_clock
+                    else:
+                        assert after_cell.write_clock != before_cell.write_clock
+                        assert after_cell.write_clock.epoch != 0
+                else:
+                    assert after_cell == before_cell
 
 
 # Default TRITON_TEST_PROCESS_TIMEOUT on HIP for runs expected to complete and
