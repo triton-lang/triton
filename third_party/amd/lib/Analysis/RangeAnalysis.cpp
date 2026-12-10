@@ -384,8 +384,6 @@ TritonIntegerRangeAnalysis::getTotalLoopTripCount(LoopLikeOpInterface loop) {
   for (LoopLikeOpInterface enclosing : loops) {
     int64_t tripCount =
         maybeGetTripCount(enclosing).value_or(kDefaultMaxTripCount + 1);
-    // Saturate on overflow: callers treat anything above kDefaultMaxTripCount
-    // as too large, while a wrapped-around product could look small.
     if (llvm::MulOverflow(total, tripCount, total))
       total = std::numeric_limits<int64_t>::max();
   }
