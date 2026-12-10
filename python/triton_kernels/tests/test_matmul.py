@@ -355,6 +355,9 @@ def _test_op(m, n, k, split_k, do_gather, do_scatter, inner_expt_opt, do_gamma, 
             swiglu_opts, c_hbm_swizzling, device, opt_flags_scope):
     if is_compile_warmup() and inner_expt_opt is not None and 0 in (m, n, k):
         pytest.skip("zero-sized inner-expert kernels do not preserve FakeTensor specialization")
+    # TODO: Enable after PyTorch support for gfx1251 is ready.
+    if triton.runtime.driver.active.get_current_target().arch == "gfx1251":
+        pytest.skip("PyTorch does not support gfx1251 yet")
     a_dtype = DType(act_dtype_str)
     b_dtype = DType(weight_dtype_str)
     c_dtype = DType(output_dtype_str or act_dtype_str)

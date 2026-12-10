@@ -1354,6 +1354,9 @@ def matmul(a, b, bias, a_ragged_metadata: RaggedTensorMetadata | None = None,
 @pytest.mark.parametrize("num_warps", [4, 8])
 def test_matmul(m, n, k, block_m, block_n, block_k, dtype_a, dtype_b, do_gather, do_scatter, do_bias,
                 SCALE_PRESHUFFLING, swiglu_opts, num_buffers, schedule, pingpong, num_warps):
+    # TODO: Enable after PyTorch support for gfx1251 is ready.
+    if triton.runtime.driver.active.get_current_target().arch == "gfx1251":
+        pytest.skip("PyTorch does not support gfx1251 yet")
     if SCALE_PRESHUFFLING and (block_m < 128 or block_n < 128 or block_k < 128):
         pytest.skip("Skipping block sizes too small for preshuffling")
 

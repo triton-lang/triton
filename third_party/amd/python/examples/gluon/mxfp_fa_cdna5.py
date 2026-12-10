@@ -3234,7 +3234,10 @@ def test_block_scaled_attn_fwd(q_type, kv_type, batch, seqlen_q, seqlen_k, num_q
             assert len(v_permlane_instrs) > 0 and all(
                 instr.startswith("v_permlane16_swap") for instr in v_permlane_instrs)
         # check there is no v_readfirstlane
-        assert all(not re.match(r'v_readfirstlane', instr) for instr in instrs)
+        # TODO: On gfx1251, LLVM pairs the 64-bit address math of adjacent TDM loads into v_pk_add_nc_u64
+        # (llvm/llvm-project#203682) and reads the result back into SGPRs with v_readfirstlane.
+        if kernel.metadata.arch != "gfx1251":
+            assert all(not re.match(r'v_readfirstlane', instr) for instr in instrs)
 
 
 @pytest.mark.parametrize("q_type,kv_type,batch,seqlen_q,seqlen_k,num_q_heads,num_k_heads,head_sz,pipelined,pingpong",
@@ -3312,7 +3315,10 @@ def test_global_scaled_attn_fwd(q_type, kv_type, batch, seqlen_q, seqlen_k, num_
             assert len(v_permlane_instrs) > 0 and all(
                 instr.startswith("v_permlane16_swap") for instr in v_permlane_instrs)
         # check there is no v_readfirstlane
-        assert all(not re.match(r'v_readfirstlane', instr) for instr in instrs)
+        # TODO: On gfx1251, LLVM pairs the 64-bit address math of adjacent TDM loads into v_pk_add_nc_u64
+        # and reads the result back into SGPRs with v_readfirstlane.
+        if kernel.metadata.arch != "gfx1251":
+            assert all(not re.match(r'v_readfirstlane', instr) for instr in instrs)
 
 
 def run_attention(q_type, kv_type, batch, seqlen_q, seqlen_k, num_q_heads, num_k_heads, head_sz, scale_type,
