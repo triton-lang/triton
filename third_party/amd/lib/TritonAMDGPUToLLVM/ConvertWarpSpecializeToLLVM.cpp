@@ -3,7 +3,7 @@
 #include "TritonAMDGPUToLLVM/TypeConverter.h"
 #include "Utility.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
-#include "mlir/Conversion/Passes.h"
+#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -148,14 +148,17 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   LLVM::CondBrOp::create(b, b.getLoc(), isDefault, entry, switchLoop);
 
   WarpSpecializeCallbacks callbacks;
-  callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b) {
+  callbacks.createAllBarrier = [](TritonLLVMIRRewriter &b, unsigned) {
     Location loc = b.getLoc();
     ROCDL::BarrierOp::create(b, loc);
   };
 
+  callbacks.reallocRegisters = [](TritonLLVMIRRewriter &, WarpSpecializeOp,
+                                  RegisterReallocPhase, unsigned) {};
+
   return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, wid,
                                    defaultNumWarps, totalNumWarpsAttr.getInt(),
-                                   targetInfo, callbacks);
+                                   targetInfo, callbacks, 0);
 }
 
 //===----------------------------------------------------------------------===//

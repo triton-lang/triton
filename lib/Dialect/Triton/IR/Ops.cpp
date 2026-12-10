@@ -1,6 +1,7 @@
 #include <array>
 #include <sstream>
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -691,6 +692,10 @@ LogicalResult verifyCallbackBody(Operation *owner, Region &body,
   if (!visited.insert(&body).second)
     return success();
   WalkResult result = body.walk([&](Operation *op) -> WalkResult {
+    // Shared-memory allocation also records scratch used by callees on tt.call.
+    if (op->hasAttr("allocation.size"))
+      return op->emitOpError("requires shared memory scratch in a ")
+             << owner->getName().getStringRef() << " callback";
     if (auto call = dyn_cast<CallOp>(op)) {
       // A threaded function pass can be rewriting the callee concurrently.
       if (op->getContext()->isMultithreadingEnabled())
@@ -1234,16 +1239,21 @@ OpFoldResult FpToFpOp::fold(FoldAdaptor adaptor) {
 }
 
 LogicalResult FpToFpOp::verify() {
-  auto dstType = getType();
-  auto srcType = getSrc().getType();
-  if (auto dstTensorType = dyn_cast<RankedTensorType>(dstType))
-    dstType = dstTensorType.getElementType();
-  if (auto srcTensorType = dyn_cast<RankedTensorType>(srcType))
-    srcType = srcTensorType.getElementType();
-  if ((dstType.getIntOrFloatBitWidth() < srcType.getIntOrFloatBitWidth()) &&
-      (!getRounding().has_value())) {
+  unsigned srcWidth = getElementTypeOrSelf(getSrc()).getIntOrFloatBitWidth();
+  unsigned dstWidth = getElementTypeOrSelf(getType()).getIntOrFloatBitWidth();
+  if (dstWidth < srcWidth && !getRounding())
     return emitError("Rounding mode is required for FP downcast");
-  }
+  if (dstWidth > srcWidth && getRounding())
+    return emitError("Rounding mode is not allowed for FP upcast");
+  return success();
+}
+
+LogicalResult FpSanHomomorphicCastOp::verify() {
+  unsigned srcWidth =
+      getElementTypeOrSelf(getInput().getType()).getIntOrFloatBitWidth();
+  unsigned dstWidth = getElementTypeOrSelf(getType()).getIntOrFloatBitWidth();
+  if (dstWidth > srcWidth)
+    return emitOpError("destination must not be wider than input");
   return success();
 }
 
@@ -1918,17 +1928,21 @@ LogicalResult verifyDescriptorLoadStoreOp(Operation *op,
            << tensor.getElementType();
   }
 
+  // The tensor must have the block's shape, except that rank-reducing accesses
+  // may drop leading unit dimensions of the block.
   ArrayRef<int64_t> blockShape = block.getShape();
   ArrayRef<int64_t> tensorShape = tensor.getShape();
-  unsigned blockNumels = product(blockShape);
-  unsigned tensorNumels = product(tensorShape);
-  if (blockNumels != tensorNumels) {
-    return op->emitOpError("descriptor block and tensor must have the same "
-                           "number of elements, but got descriptor block "
-                           "with ")
-           << blockNumels << " elements tensor with " << tensorNumels
-           << " elements";
+  ArrayRef<int64_t> keptBlockShape = blockShape;
+  if (blockShape.size() > tensorShape.size()) {
+    size_t numDropped = blockShape.size() - tensorShape.size();
+    if (llvm::all_of(blockShape.take_front(numDropped),
+                     [](int64_t size) { return size == 1; }))
+      keptBlockShape = blockShape.drop_front(numDropped);
   }
+  if (keptBlockShape != tensorShape)
+    return op->emitOpError("descriptor block shape [")
+           << blockShape << "] and tensor shape [" << tensorShape
+           << "] must match up to leading unit dimensions of the block";
   return success();
 }
 

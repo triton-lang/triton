@@ -203,11 +203,68 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %c_pred = arith.constant true
     %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <64x64xf16, #shared>
 
+    // Non-speculative prefetches clamp each coordinate. Speculative prefetches
+    // do not clamp.
+    // CHECK-NOT: llvm.intr.umin{{.*}}i64
+    // CHECK: llvm.intr.umin{{.*}} : (i32, i32) -> i32
+    // CHECK: llvm.intr.umin{{.*}} : (i32, i32) -> i32
+    // CHECK-NOT: llvm.intr.umin{{.*}}i64
     // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
     amdg.tdm_prefetch %0[%c_offset, %c_offset], %c_pred, speculative = false : !tt.tensordesc<64x64xf16, #shared>
 
+    // CHECK-NOT: llvm.intr.umin
     // CHECK: rocdl.global.prefetch %{{.*}}, 8 : !llvm.ptr<1>
     amdg.tdm_prefetch %0[%c_offset, %c_offset], %c_pred, speculative = true : !tt.tensordesc<64x64xf16, #shared>
+    tt.return
+  }
+}
+
+// -----
+
+
+#shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0], [0, 0]]}>
+#shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 0], [1, 0]]}>
+#shared3 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 0], [0, 0]]}>
+#shared4 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1], [0, 2]]}>
+#shared5 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#issue1 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [0, 0], [0, 0], [0, 0]], warp = [[4, 0], [8, 0]], block = [[32, 0], [16, 0]]}>
+#issue2 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [0, 0], [0, 0], [0, 0]], warp = [[4, 0], [8, 0]], block = [[16, 0], [32, 0]]}>
+#issue3 = #ttg.linear<{register = [], lane = [[1, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[2, 0], [4, 0]], block = [[8, 0], [16, 0]]}>
+#issue4 = #ttg.linear<{register = [], lane = [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], warp = [[0, 0], [0, 0]], block = [[1, 0], [2, 0]]}>
+#issue5 = #ttg.linear<{register = [], lane = [[1, 0], [2, 0], [4, 0], [0, 0], [0, 0]], warp = [[8, 0], [16, 0]], block = [[0, 1], [32, 0]]}>
+module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_prefetch_cga
+  tt.func public @tdm_prefetch_cga(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    %c_shape = arith.constant 1024 : i32
+    %c_stride0 = arith.constant 1024 : i64
+    %c_stride1 = arith.constant 1 : i64
+    %c0 = arith.constant 0 : i32
+    %true = arith.constant true
+    %desc1 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <64x128xf16, #shared1>
+    %desc2 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <64x128xf16, #shared2>
+    %desc3 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <32x128xf16, #shared3>
+    %desc4 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <4x128xf16, #shared3>
+    %desc5 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <64x64xf16, #shared4>
+    %desc6 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <64x256xf16, #shared4>
+    // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
+    %off1 = amdg.tdm_prefetch %desc1[%c0, %c0], %true, speculative = false returnOffsets : !tt.tensordesc<64x128xf16, #shared1> -> tensor<64x1xi64, #issue1>
+    // With the peer bit first, the CTA order is the same as for four peers.
+    // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
+    %off2 = amdg.tdm_prefetch %desc2[%c0, %c0], %true, speculative = false returnOffsets : !tt.tensordesc<64x128xf16, #shared2> -> tensor<64x1xi64, #issue2>
+    // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
+    %off3 = amdg.tdm_prefetch %desc3[%c0, %c0], %true, speculative = false returnOffsets : !tt.tensordesc<32x128xf16, #shared3> -> tensor<32x1xi64, #issue3>
+    // Warps that repeat the four lines prefetch the last element of the tensor.
+    // CHECK: llvm.select %{{.*}}, %{{.*}}, %{{.*}} : i1, i64
+    // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
+    %off4 = amdg.tdm_prefetch %desc4[%c0, %c0], %true, speculative = false returnOffsets : !tt.tensordesc<4x128xf16, #shared3> -> tensor<4x1xi64, #issue4>
+    // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
+    %off5 = amdg.tdm_prefetch %desc5[%c0, %c0], %true, speculative = false returnOffsets : !tt.tensordesc<64x64xf16, #shared4> -> tensor<64x1xi64, #issue2>
+    // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
+    %off6 = amdg.tdm_prefetch %desc6[%c0, %c0], %true, speculative = false returnOffsets : !tt.tensordesc<64x256xf16, #shared4> -> tensor<64x2xi64, #issue5>
+    %desc7 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <64x64xf16, #shared5>
+    // CHECK: rocdl.global.prefetch %{{.*}}, 9 : !llvm.ptr<1>
+    %off7 = amdg.tdm_prefetch %desc7[%c0, %c0], %true, speculative = false returnOffsets : !tt.tensordesc<64x64xf16, #shared5> -> tensor<64x1xi64, #issue2>
+    // CHECK-NOT: rocdl.global.prefetch
     tt.return
   }
 }
@@ -219,6 +276,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   tt.func public @tdm_wait_inst() {
     // CHECK: rocdl.s.wait.tensorcnt 0
     %3 = amdg.async_tdm_intrinsic_wait  {count = 0 : i32}
+    tt.return
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 4, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_wait_token_block_arg
+  tt.func public @tdm_wait_token_block_arg(%lb: i32, %ub: i32) {
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<16x16xf16, #shared, #smem, mutable>
+    // CHECK: rocdl.s.wait.tensorcnt 0
+    // CHECK-NOT: unrealized_conversion_cast
+    %w = amdg.async_tdm_intrinsic_wait {count = 0 : i32}
+    %v0 = ttg.local_load %alloc token %w : !ttg.memdesc<16x16xf16, #shared, #smem, mutable> -> tensor<16x16xf16, #blocked>
+    cf.br ^bb1(%w : !ttg.async.token)
+  ^bb1(%t: !ttg.async.token):
+    %v = ttg.local_load %alloc token %t : !ttg.memdesc<16x16xf16, #shared, #smem, mutable> -> tensor<16x16xf16, #blocked>
+    %c = arith.cmpi slt, %lb, %ub : i32
+    cf.cond_br %c, ^bb1(%t : !ttg.async.token), ^bb2
+  ^bb2:
+    // CHECK: llvm.return
     tt.return
   }
 }
@@ -474,6 +555,57 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// Select the single pipeline buffer before a rank-reducing partial load.
+#padded_desc = #ttg.padded_shared<[64:+8] {order = [1, 0], shape = [1, 64]}>
+#padded_alloc = #ttg.padded_shared<[64:+8] {order = [0], shape = [128]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_partial_selected_buffer
+  tt.func @tdm_load_partial_selected_buffer(%desc: !tt.tensordesc<1x64xf16, #padded_desc>) {
+    %c0 = arith.constant 0 : i32
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<1x128xf16, #padded_alloc, #smem, mutable>
+    %dst = ttg.memdesc_index %alloc[%c0] : !ttg.memdesc<1x128xf16, #padded_alloc, #smem, mutable> -> !ttg.memdesc<128xf16, #padded_alloc, #smem, mutable>
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+    %token = amdg.async_tdm_copy_global_to_local %desc into %dst : !tt.tensordesc<1x64xf16, #padded_desc> -> !ttg.memdesc<128xf16, #padded_alloc, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+// Selecting a buffer removes the non-unit pipeline dimension from the operand.
+// Buffer 1 starts after 64 elements plus 8 padding elements, or 144 bytes.
+#padded = #ttg.padded_shared<[64:+8] {order = [0], shape = [64]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_selected_pipeline_buffer
+  tt.func @tdm_load_selected_pipeline_buffer(%desc: !tt.tensordesc<64xf16, #padded>) {
+    // CHECK-DAG: %[[INTERVAL:.*]] = llvm.mlir.constant(6 : i32)
+    // CHECK-DAG: %[[PADDING:.*]] = llvm.mlir.constant(3 : i32)
+    // CHECK-DAG: %[[WIDTH:.*]] = llvm.mlir.constant(64 : i32)
+    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+    // CHECK-DAG: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
+    // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
+    // CHECK: %[[OFFSET:.*]] = llvm.mul %[[ONE]], %[[WIDTH]] : i32
+    // CHECK: %[[CHUNKS:.*]] = llvm.lshr %[[OFFSET]], %[[INTERVAL]] : i32
+    // CHECK: %[[PAD:.*]] = llvm.shl %[[CHUNKS]], %[[PADDING]] : i32
+    // CHECK: %[[PADS:.*]] = llvm.add %[[PAD]], %[[ZERO]] : i32
+    // CHECK: %[[PADDED:.*]] = llvm.add %[[OFFSET]], %[[PADS]] : i32
+    // CHECK: %[[BUFFER:.*]] = llvm.getelementptr %[[SMEM]][%[[PADDED]]] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    %c1 = arith.constant 1 : i32
+    %alloc = ttg.local_alloc : () -> !ttg.memdesc<2x64xf16, #padded, #smem, mutable>
+    %dst = ttg.memdesc_index %alloc[%c1] : !ttg.memdesc<2x64xf16, #padded, #smem, mutable> -> !ttg.memdesc<64xf16, #padded, #smem, mutable>
+    // CHECK: %[[BASE:.*]] = llvm.getelementptr %[[BUFFER]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: %[[WARP:.*]] = llvm.getelementptr %[[BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: llvm.ptrtoint %[[WARP]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+    %token = amdg.async_tdm_copy_global_to_local %desc into %dst : !tt.tensordesc<64xf16, #padded> -> !ttg.memdesc<64xf16, #padded, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 // Multi-chunk gather: 16 row indices lower to two TDM instructions.  Chunk 1's
 // LDS address is chunk 0 + a compile-time-constant byte delta (8 rows * 64 cols
 // * 2 bytes = 1024), and chunk 1 updates the group0 descriptor produced for
@@ -528,6 +660,223 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %row_indices: tensor<16xi32, #slice>
   ) {
     amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<16xi32, #slice>, !ttg.memdesc<16x64xf16, #shared, #smem, mutable> -> !tt.tensordesc<16x64xf16, #shared>
+    tt.return
+  }
+}
+
+// -----
+
+// Row-partitioned gather: 2 partitions x 2 groups give 8-row pieces, so the 32
+// i16 indices issue 4 instructions of 8 rows instead of 2 of 16.
+#blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#slice = #ttg.slice<{dim = 1, parent = #blocked}>
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_gather_partitioned_rows
+  // CHECK-COUNT-4: "llvm.amdgcn.tensor.load.to.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
+  tt.func public @tdm_gather_partitioned_rows(
+    %tensorDesc: !tt.tensordesc<32x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<32x64xf16, #partitioned, #smem, mutable>,
+    %row_indices: tensor<32xi16, #slice>
+  ) {
+    amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<32xi16, #slice>, !ttg.memdesc<32x64xf16, #partitioned, #smem, mutable> -> !tt.tensordesc<32x64xf16, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
+// Rows split across warps: each warp gathers one 8-row piece with a single
+// instruction, selecting its partition base from the warp id.
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#slice = #ttg.slice<{dim = 1, parent = #blocked}>
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_gather_partitioned_rows_split
+  // CHECK-DAG: %[[C3:.*]] = llvm.mlir.constant(3 : i32) : i32
+  // CHECK-DAG: %[[C8:.*]] = llvm.mlir.constant(8 : i32) : i32
+  // CHECK: rocdl.wave.id
+  // The partition is bit 3 of the warp's first row.
+  // CHECK: %[[PBIT:.*]] = llvm.and %{{.*}}, %[[C8]] : i32
+  // CHECK: llvm.lshr %[[PBIT]], %[[C3]] : i32
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
+  tt.func public @tdm_gather_partitioned_rows_split(
+    %tensorDesc: !tt.tensordesc<32x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<32x64xf16, #partitioned, #smem, mutable>,
+    %row_indices: tensor<32xi16, #slice>
+  ) {
+    amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<32xi16, #slice>, !ttg.memdesc<32x64xf16, #partitioned, #smem, mutable> -> !tt.tensordesc<32x64xf16, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
+// Row-partitioned scatter: 8-row pieces cap the 32 i16 indices at 4
+// instructions, each reading from its partition's base.
+#blocked = #ttg.blocked<{sizePerThread = [32, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#slice = #ttg.slice<{dim = 1, parent = #blocked}>
+#inner = #ttg.padded_shared<[64:+8] {order = [1, 0], shape = [8, 64]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_scatter_partitioned_rows
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK-COUNT-4: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
+  tt.func public @tdm_scatter_partitioned_rows(
+    %tensorDesc: !tt.tensordesc<32x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<32x64xf16, #partitioned, #smem, mutable>,
+    %row_indices: tensor<32xi16, #slice>
+  ) {
+    amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<32xi16, #slice>, !ttg.memdesc<32x64xf16, #partitioned, #smem, mutable> -> !tt.tensordesc<32x64xf16, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
+// Row-partitioned TDM store: each warp's 16-row tile lies in one 64-row piece,
+// so one instruction per warp reads from its partition's base.
+#inner = #ttg.padded_shared<[256:+16] {order = [1, 0], shape = [64, 256]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_store_partitioned_rows
+  // tile_dim0 is widened to 256 + 16 = 272 (encoded as 272 << 16, i.e. 17825792), and the tensor width is
+  // capped at the tile width so the padding is dropped as out of bounds.
+  // CHECK-DAG: llvm.mlir.constant(17825792 : i32) : i32
+  // CHECK-DAG: %[[W:.*]] = llvm.mlir.constant(256 : i32) : i32
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK: %[[LT:.*]] = llvm.icmp "ult" %[[D:.*]], %[[W]] : i32
+  // CHECK: llvm.select %[[LT]], %[[D]], %[[W]] : i1, i32
+  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
+  tt.func public @tdm_store_partitioned_rows(
+    %tensorDesc: !tt.tensordesc<128x256xi8, #partitioned>,
+    %memDesc: !ttg.memdesc<128x256xi8, #partitioned, #smem, mutable>
+  ) {
+    amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc: !ttg.memdesc<128x256xi8, #partitioned, #smem, mutable> -> !tt.tensordesc<128x256xi8, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
+// Column-partitioned TDM store: each of the 4 warps reads one 32-column piece.
+#inner = #ttg.padded_shared<[32:+8] {order = [1, 0], shape = [64, 32]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 1, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_store_partitioned_cols
+  // tile_dim0 = 32 + 8 = 40 (40 << 16), width capped at the 32-column piece.
+  // CHECK-DAG: llvm.mlir.constant(2621440 : i32) : i32
+  // CHECK-DAG: %[[W:.*]] = llvm.mlir.constant(32 : i32) : i32
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK: %[[LT:.*]] = llvm.icmp "ult" %[[D:.*]], %[[W]] : i32
+  // CHECK: llvm.select %[[LT]], %[[D]], %[[W]] : i1, i32
+  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
+  tt.func public @tdm_store_partitioned_cols(
+    %tensorDesc: !tt.tensordesc<64x128xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<64x128xf16, #partitioned, #smem, mutable>
+  ) {
+    amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc: !ttg.memdesc<64x128xf16, #partitioned, #smem, mutable> -> !tt.tensordesc<64x128xf16, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
+// Row-partitioned TDM store with 8 pieces and 4 warps: 2 instructions per warp.
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_store_partitioned_multi_instr
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
+  tt.func public @tdm_store_partitioned_multi_instr(
+    %tensorDesc: !tt.tensordesc<64x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<64x64xf16, #partitioned, #smem, mutable>
+  ) {
+    amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc: !ttg.memdesc<64x64xf16, #partitioned, #smem, mutable> -> !tt.tensordesc<64x64xf16, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
+// Row-partitioned TDM copies with the rows split across 2 CTAs: each CTA holds
+// 128 rows = 8 pieces, so 4 warps need 2 instructions per warp.
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_partitioned_multi_instr_cta_rows
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.load.to.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
+  tt.func public @tdm_load_partitioned_multi_instr_cta_rows(
+    %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable>
+  ) {
+    %0 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<256x64xf16, #partitioned> -> !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: tdm_store_partitioned_multi_instr_cta_rows
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
+  tt.func public @tdm_store_partitioned_multi_instr_cta_rows(
+    %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable>
+  ) {
+    amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc: !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable> -> !tt.tensordesc<256x64xf16, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
+// Same copies with the columns split across 2 CTAs: each CTA holds 256x32 =
+// 8 pieces of 32 rows, so 4 warps need 2 instructions per warp.
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1]]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_partitioned_multi_instr_cta_cols
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.load.to.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
+  tt.func public @tdm_load_partitioned_multi_instr_cta_cols(
+    %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable>
+  ) {
+    %0 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<256x64xf16, #partitioned> -> !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: tdm_store_partitioned_multi_instr_cta_cols
+  // CHECK: llvm.extractelement %{{.*}}[%{{.*}} : i32] : vector<2x!llvm.ptr<3>>
+  // CHECK-COUNT-2: "llvm.amdgcn.tensor.store.from.lds"
+  // CHECK-NOT: "llvm.amdgcn.tensor.store.from.lds"
+  tt.func public @tdm_store_partitioned_multi_instr_cta_cols(
+    %tensorDesc: !tt.tensordesc<256x64xf16, #partitioned>,
+    %memDesc: !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable>
+  ) {
+    amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc: !ttg.memdesc<256x64xf16, #partitioned, #smem, mutable> -> !tt.tensordesc<256x64xf16, #partitioned>
     tt.return
   }
 }
@@ -648,6 +997,34 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, "ttg.thr
 
 // -----
 
+// A load may fill the start of a larger destination. The warps split the
+// block's 64 rows, so each warp writes 16 full rows starting 16 * 64 = 1024
+// elements after the previous one.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_partial_block
+  tt.func public @tdm_load_partial_block(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}) {
+    %c_shape = arith.constant 256 : i32
+    %c_stride0 = arith.constant 64 : i64
+    %c_stride1 = arith.constant 1 : i64
+    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <bf16>, <64x64xbf16, #shared>
+    // CHECK-DAG: %[[WARP_SHIFT:.*]] = llvm.mlir.constant(10 : i32) : i32
+    // CHECK-DAG: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
+    %1 = ttg.local_alloc : () -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
+    // CHECK: %[[WARP_OFFSET:.*]] = llvm.shl %{{.*}}, %[[WARP_SHIFT]] : i32
+    // CHECK: %[[OFFSET:.*]] = llvm.or disjoint %[[WARP_OFFSET]], %{{.*}} : i32
+    // CHECK: %[[XOR:.*]] = llvm.xor %{{.*}}, %[[OFFSET]] : i32
+    // CHECK: %[[LOAD_WARP:.*]] = llvm.getelementptr %[[SMEM]][%[[XOR]]] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, bf16
+    // CHECK: llvm.ptrtoint %[[LOAD_WARP]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+    %2 = amdg.async_tdm_copy_global_to_local %0 into %1 : !tt.tensordesc<64x64xbf16, #shared> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 // Multi-chunk gather with an mbarrier. Warps 1..3 hold redundant indices:
 // chunk 0 gives them a NULL descriptor and no barrier, while the last chunk
 // keeps the user's pred, turns them into NOPs, and carries the barrier.
@@ -680,6 +1057,133 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %bar: !ttg.memdesc<1xi64, #bar, #smem, mutable>
   ) {
     %0 = amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc, barrier = %bar : tensor<16xi32, #slice>, !ttg.memdesc<16x64xf16, #shared, #smem, mutable>, !ttg.memdesc<1xi64, #bar, #smem, mutable> -> !tt.tensordesc<16x64xf16, #shared>
+    tt.return
+  }
+}
+
+// -----
+
+// TDM pads the per-warp offsets it adds to the base of a row subview of a
+// padded layout, so the base pads the subview offset separately: for
+// [64:+4], offset + ((offset >> 6) << 2).
+#padded_desc = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [128, 64]}>
+#padded_alloc = #ttg.padded_shared<[64:+4] {order = [1, 0], shape = [256, 64]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_store_padded_row_subview
+  tt.func public @tdm_load_store_padded_row_subview(%arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
+    %c_shape = arith.constant 256 : i32
+    %c_stride0 = arith.constant 64 : i64
+    %c_stride1 = arith.constant 1 : i64
+    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <f16>, <128x64xf16, #padded_desc>
+    // CHECK: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
+    // CHECK-DAG: %[[INTERVAL:.*]] = llvm.mlir.constant(6 : i32) : i32
+    // CHECK-DAG: %[[PADDING:.*]] = llvm.mlir.constant(2 : i32) : i32
+    %1 = ttg.local_alloc : () -> !ttg.memdesc<256x64xf16, #padded_alloc, #smem, mutable>
+    %2 = ttg.memdesc_subslice %1[128, 0] : !ttg.memdesc<256x64xf16, #padded_alloc, #smem, mutable> -> !ttg.memdesc<128x64xf16, #padded_alloc, #smem, mutable, 256x64>
+    // CHECK: %[[LOAD_CHUNKS:.*]] = llvm.lshr %[[LOAD_OFFSET:.*]], %[[INTERVAL]] : i32
+    // CHECK: %[[LOAD_PAD:.*]] = llvm.shl %[[LOAD_CHUNKS]], %[[PADDING]] : i32
+    // CHECK: %[[LOAD_PADS:.*]] = llvm.add %[[LOAD_PAD]], %{{.*}} : i32
+    // CHECK: %[[LOAD_PADDED:.*]] = llvm.add %[[LOAD_OFFSET]], %[[LOAD_PADS]] : i32
+    // CHECK: %[[LOAD_BASE:.*]] = llvm.getelementptr %[[SMEM]][%[[LOAD_PADDED]]] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: %[[LOAD_WARP:.*]] = llvm.getelementptr %[[LOAD_BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: llvm.ptrtoint %[[LOAD_WARP]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+    %3 = amdg.async_tdm_copy_global_to_local %0 into %2 : !tt.tensordesc<128x64xf16, #padded_desc> -> !ttg.memdesc<128x64xf16, #padded_alloc, #smem, mutable, 256x64>
+    // CHECK: %[[STORE_CHUNKS:.*]] = llvm.lshr %[[STORE_OFFSET:.*]], %[[INTERVAL]] : i32
+    // CHECK: %[[STORE_PAD:.*]] = llvm.shl %[[STORE_CHUNKS]], %[[PADDING]] : i32
+    // CHECK: %[[STORE_PADS:.*]] = llvm.add %[[STORE_PAD]], %{{.*}} : i32
+    // CHECK: %[[STORE_PADDED:.*]] = llvm.add %[[STORE_OFFSET]], %[[STORE_PADS]] : i32
+    // CHECK: %[[STORE_BASE:.*]] = llvm.getelementptr %[[SMEM]][%[[STORE_PADDED]]] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: %[[STORE_WARP:.*]] = llvm.getelementptr %[[STORE_BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: llvm.ptrtoint %[[STORE_WARP]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+    %4 = amdg.async_tdm_copy_local_to_global %0 from %2 : !ttg.memdesc<128x64xf16, #padded_alloc, #smem, mutable, 256x64> -> !tt.tensordesc<128x64xf16, #padded_desc>
+    tt.return
+  }
+}
+
+// -----
+
+// Gather and scatter address a row subview from its base, i.e. the allocation
+// base advanced by the subview offset.
+#blocked = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#slice = #ttg.slice<{dim = 1, parent = #blocked}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_gather_scatter_row_subview
+  tt.func public @tdm_gather_scatter_row_subview(
+    %tensorDesc: !tt.tensordesc<16x64xf16, #shared>,
+    %row_indices: tensor<16xi32, #slice>
+  ) {
+    // CHECK: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
+    %0 = ttg.local_alloc : () -> !ttg.memdesc<32x64xf16, #shared, #smem, mutable>
+    %1 = ttg.memdesc_subslice %0[16, 0] : !ttg.memdesc<32x64xf16, #shared, #smem, mutable> -> !ttg.memdesc<16x64xf16, #shared, #smem, mutable, 32x64>
+    // CHECK: %[[GATHER_BASE:.*]] = llvm.getelementptr %[[SMEM]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: %[[GATHER_ROWS:.*]] = llvm.getelementptr %[[GATHER_BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: llvm.ptrtoint %[[GATHER_ROWS]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+    %2 = amdg.async_tdm_gather %tensorDesc[%row_indices] to %1 : tensor<16xi32, #slice>, !ttg.memdesc<16x64xf16, #shared, #smem, mutable, 32x64> -> !tt.tensordesc<16x64xf16, #shared>
+    // CHECK: %[[SCATTER_BASE:.*]] = llvm.getelementptr %[[SMEM]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: %[[SCATTER_ROWS:.*]] = llvm.getelementptr %[[SCATTER_BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, f16
+    // CHECK: llvm.ptrtoint %[[SCATTER_ROWS]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+    amdg.async_tdm_scatter %tensorDesc[%row_indices] from %1 : tensor<16xi32, #slice>, !ttg.memdesc<16x64xf16, #shared, #smem, mutable, 32x64> -> !tt.tensordesc<16x64xf16, #shared>
+    tt.return
+  }
+}
+
+// -----
+
+// A row subview keeps the dense layout of its shape, so TDM addresses it from
+// the subview base: the per-warp LDS address must be derived from the base
+// advanced by the subview offset, not from the start of the allocation.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_store_row_subview
+  tt.func public @tdm_load_store_row_subview(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32}) {
+    %c_shape = arith.constant 256 : i32
+    %c_stride0 = arith.constant 64 : i64
+    %c_stride1 = arith.constant 1 : i64
+    %0 = tt.make_tensor_descriptor %arg0, [%c_shape, %c_shape], [%c_stride0, %c_stride1] : <bf16>, <128x64xbf16, #shared>
+    // CHECK: %[[SMEM:.*]] = llvm.mlir.addressof @global_smem
+    %1 = ttg.local_alloc : () -> !ttg.memdesc<256x64xbf16, #shared, #smem, mutable>
+    %2 = ttg.memdesc_subslice %1[128, 0] : !ttg.memdesc<256x64xbf16, #shared, #smem, mutable> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable, 256x64>
+    // CHECK: %[[LOAD_BASE:.*]] = llvm.getelementptr %[[SMEM]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, bf16
+    // CHECK: %[[LOAD_WARP:.*]] = llvm.getelementptr %[[LOAD_BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, bf16
+    // CHECK: llvm.ptrtoint %[[LOAD_WARP]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"
+    %3 = amdg.async_tdm_copy_global_to_local %0 into %2 : !tt.tensordesc<128x64xbf16, #shared> -> !ttg.memdesc<128x64xbf16, #shared, #smem, mutable, 256x64>
+    // CHECK: %[[STORE_BASE:.*]] = llvm.getelementptr %[[SMEM]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, bf16
+    // CHECK: %[[STORE_WARP:.*]] = llvm.getelementptr %[[STORE_BASE]][%{{.*}}] : (!llvm.ptr<3>, i32) -> !llvm.ptr<3>, bf16
+    // CHECK: llvm.ptrtoint %[[STORE_WARP]] : !llvm.ptr<3> to i32
+    // CHECK: "llvm.amdgcn.tensor.store.from.lds"
+    %4 = amdg.async_tdm_copy_local_to_global %0 from %2 : !ttg.memdesc<128x64xbf16, #shared, #smem, mutable, 256x64> -> !tt.tensordesc<128x64xbf16, #shared>
+    tt.return
+  }
+}
+
+// -----
+
+// TDM loads into one piece of a partitioned buffer (a subslice along partitionDim) are verified against the inner
+// layout and lowered as single-base copies: one instruction each, with or without warp_used_hint, fused or not.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #shared}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: tdm_load_one_piece_of_partitioned
+  tt.func public @tdm_load_one_piece_of_partitioned(%desc: !tt.tensordesc<1x64x256xui8, #shared>) {
+    %lds = ttg.local_alloc : () -> !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable>
+    %p0 = ttg.memdesc_subslice %lds[0, 0, 0] : !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    %p1 = ttg.memdesc_subslice %lds[1, 0, 0] : !ttg.memdesc<2x64x256xi8, #partitioned, #smem, mutable> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    // CHECK-COUNT-3: llvm.amdgcn.tensor.load.to.lds
+    // CHECK-NOT: llvm.amdgcn.tensor.load.to.lds
+    // CHECK: llvm.return
+    %0 = amdg.async_tdm_copy_global_to_local %desc into %p1 : !tt.tensordesc<1x64x256xui8, #shared> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    %1 = amdg.async_tdm_copy_global_to_local %desc into %p0 {warp_used_hint = 1 : i32} : !tt.tensordesc<1x64x256xui8, #shared> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
+    %2 = amdg.async_tdm_fused_copy_global_to_local %desc, %desc into %p0, %p1 {warp_used_hints = array<i32: 1, 2>} : !tt.tensordesc<1x64x256xui8, #shared>, !tt.tensordesc<1x64x256xui8, #shared> -> !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>, !ttg.memdesc<1x64x256xi8, #partitioned, #smem, mutable, 2x64x256>
     tt.return
   }
 }

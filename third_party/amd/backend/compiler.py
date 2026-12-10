@@ -309,10 +309,10 @@ def is_async_copy_enabled(base_arch):
     return (base_arch in ["gfx950", "gfx1250"]) if knobs.amd.use_async_copy is None else knobs.amd.use_async_copy
 
 
-def is_coexec_scheduler_enabled(arch):
+def is_coexec_scheduler_enabled(base_arch):
     if knobs.amd.use_coexec_scheduler is not None:
         return knobs.amd.use_coexec_scheduler
-    return arch == "gfx1250"
+    return base_arch == "gfx1250"
 
 
 def is_expert_scheduling_enabled(base_arch):
@@ -477,6 +477,11 @@ class HIPBackend(BaseBackend):
         return f"hip:{options.arch}"
 
     def parse_options(self, opts) -> Any:
+        # The GSan allocator supports HIP, but the device runtime and
+        # instrumentation enablement are WIP.
+        if is_enabled(opts, "gsan"):
+            raise ValueError("GSan instrumentation support on the AMD backend is WIP")
+
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if is_enabled(opts, "consan"):
             opts["debug"] = True
@@ -526,28 +531,14 @@ class HIPBackend(BaseBackend):
         amd.load_dialects(ctx)
         instrument(ctx, point="load-dialects")
 
-    # is_within_2gb() needs to check for a torch subobject and this var tracks torch
-    # availability state: None - not tested, True - torch is present. Anything else -
-    # no torch available. First call to is_within_2gb() checks torch availability
-    # and caches it.
-    _torch_available: None | bool = None
-
     @staticmethod
     def is_within_2gb(arg):
-        if HIPBackend._torch_available is None:
-            try:
-                import torch
-                HIPBackend._torch_available = True
-            except ImportError:
-                HIPBackend._torch_available = False
-        elif HIPBackend._torch_available:
-            import torch
-
-        MAX_INT_32 = 2**31 - 1
         if hasattr(arg, "ptr_range"):
-            return arg.ptr_range() <= MAX_INT_32
-        if HIPBackend._torch_available and isinstance(arg, torch.Tensor) and hasattr(arg, "untyped_storage"):
-            return arg.untyped_storage().size() <= MAX_INT_32
+            return arg.ptr_range() <= amd.DEFAULT_BUFFER_SIZE_BYTES
+        # Recognize torch.Tensor subclasses without importing torch during compilation.
+        is_torch_tensor = any(cls.__module__ == "torch" and cls.__qualname__ == "Tensor" for cls in type(arg).__mro__)
+        if is_torch_tensor and hasattr(arg, "untyped_storage"):
+            return arg.untyped_storage().size() <= amd.DEFAULT_BUFFER_SIZE_BYTES
         return False
 
     @staticmethod
@@ -621,7 +612,6 @@ class HIPBackend(BaseBackend):
         if is_in_thread_transpose_enabled(options.arch):
             amd.passes.ttgpuir.add_in_thread_transpose(pm)
             passes.ttgpuir.add_remove_layout_conversions(pm)
-        amd.passes.ttgpuir.add_move_up_prologue_loads(pm)
         if use_block_pingpong and options.num_stages > 1:
             amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
@@ -792,7 +782,7 @@ class HIPBackend(BaseBackend):
         if options.waves_per_eu != 0:
             kernel_fn.add_fn_attr("amdgpu-waves-per-eu", f"{options.waves_per_eu},{options.waves_per_eu}")
 
-        if is_coexec_scheduler_enabled(options.arch) and options.num_warps <= 4:
+        if is_coexec_scheduler_enabled(options.base_arch) and options.num_warps <= 4:
             kernel_fn.add_fn_attr("amdgpu-sched-strategy", "coexec")
 
         denormal_mode = "preserve-sign" if options.allow_flush_denorm else "ieee"
@@ -813,13 +803,34 @@ class HIPBackend(BaseBackend):
         # from memory.
         amd.set_all_fn_arg_inreg(kernel_fn)
 
+        # Builtin device libraries are compiled for a generic target, so give
+        # them the kernel's final target settings. User-provided attributes are
+        # applied to the kernel after linking, so honor their override here.
+        target_cpu = kernel_fn.get_fn_attr('target-cpu') or ''
+        target_features = kernel_fn.get_fn_attr('target-features') or ''
+        for name, value in options.llvm_fn_attrs:
+            if name == 'target-cpu':
+                target_cpu = value
+            elif name == 'target-features':
+                target_features = value
+        # An absent or empty per-function CPU uses the target-machine default.
+        target_cpu = target_cpu or options.arch
+
         if knobs.compilation.enable_asan:
-            paths = [get_amd_bitcode_path(name) for name in ("asanrtl", "ocml", "ockl")]
-            llvm.link_extern_libs(llvm_mod, paths)
-        elif options.extern_libs:
-            paths = [path for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
-            if len(paths) > 0:
-                llvm.link_extern_libs(llvm_mod, paths)
+            llvm.link_extern_libs(llvm_mod, [get_amd_bitcode_path("asanrtl")])
+            libraries = [(name, get_amd_bitcode_path(name)) for name in ("ocml", "ockl")]
+        else:
+            libraries = [(name, path) for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
+        bundled_libdir = Path(__file__).parent / 'lib'
+        for name, path in libraries:
+            # Only retarget the ocml/ockl bitcode that ships with Triton as it
+            # is built for a generic target, so it is safe to stamp the kernel's
+            # target-cpu/target-features onto it. Libraries from anywhere else
+            # are linked as-is, keeping their own target attributes.
+            if name in ('ocml', 'ockl') and Path(path).resolve() == (bundled_libdir / f'{name}.bc').resolve():
+                llvm.link_extern_libs(llvm_mod, [path], target_cpu=target_cpu, target_features=target_features)
+            else:
+                llvm.link_extern_libs(llvm_mod, [path])
 
         if is_expert_scheduling_enabled(options.base_arch):
             # LLVM reads this attribute per function. Apply it after linking so
@@ -851,7 +862,9 @@ class HIPBackend(BaseBackend):
 
         # Opt-in MFMA scheduler, see the schedule_hint option (validated in parse_options).
         if options.schedule_hint == "mfma-schedule" and options.arch in ("gfx942", "gfx950"):
-            amd.add_mfma_schedule_pass(kernel_fn, options.arch)
+            amd.add_mfma_mem_schedule_pass(kernel_fn, options.arch)
+        if options.arch == "gfx950":
+            amd.add_mfma_valu_schedule_pass(kernel_fn)
 
         # Get some metadata
         metadata["num_warps"] = total_warps_num

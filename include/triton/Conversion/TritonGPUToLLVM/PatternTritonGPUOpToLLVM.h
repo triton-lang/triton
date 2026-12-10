@@ -8,7 +8,6 @@
 using namespace mlir;
 using namespace mlir::triton;
 
-using ::mlir::triton::gpu::BlockedEncodingAttr;
 LogicalResult convertFMADot(triton::DotOp op, triton::DotOp::Adaptor adaptor,
                             const LLVMTypeConverter *typeConverter,
                             ConversionPatternRewriter &rewriter);
@@ -106,8 +105,17 @@ void populateInstrumentationToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                            RewritePatternSet &patterns,
                                            const TargetInfoBase &targetInfo);
 
+// Optional target operation for copying bit 31 from one i32 into another.
+using FpSanCopySign = Value (*)(ConversionPatternRewriter &, Location, Value,
+                                Value);
+struct FpSanLoweringOptions {
+  FpSanCopySign copySign = nullptr;
+  bool packNarrowPayloads = false;
+};
+
 void populateFpSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
-                                 RewritePatternSet &patterns);
+                                 RewritePatternSet &patterns,
+                                 FpSanLoweringOptions options = {});
 
 void populateGSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                 RewritePatternSet &patterns,

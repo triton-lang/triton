@@ -115,6 +115,14 @@ def _scan_layouts():
     # Exceed the totals budget while lanes select independent warp segments.
     grouped = linear([[4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [0, 16]],
                      [[2, 0], [0, 1], [0, 2], [0, 4], [0, 8]] + lane_padding, [[1, 0], [0, 0]], [], [128, 32])
+    # Two values per segment require an exclusive carry. Warp bits interleave the segments.
+    grouped_carries = linear([[1, 0], [4, 0], [8, 0], [16, 0], [64, 0]], [[0, 1 << bit] for bit in range(lane_bits)],
+                             [[2, 0], [32, 0]], [], [128, THREADS_PER_WARP])
+    # Interleave a segment bit with column bits in the lanes. On 32-lane warps
+    # the low column bit stays in registers, giving each thread adjacent scans.
+    bases = [[0, 1], [0, 2], [8, 0], [0, 4], [0, 8], [0, 16]]
+    grouped_interleaved = linear([[1, 0], [4, 0], [16, 0], [64, 0], [128, 0]] + bases[:-lane_bits], bases[-lane_bits:],
+                                 [[2, 0], [32, 0]], [], [256, 32])
 
     sliced = ttgl.SliceLayout(1, ttgl.BlockedLayout([1, 2, 2], [4, 1, THREADS_PER_WARP // 4], [2, 1, 2], [2, 0, 1]))
     mma_v2 = ttgl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[2, 2], instr_shape=[16, 8])
@@ -132,6 +140,7 @@ def _scan_layouts():
         "warp_transpose": transpose,
         "thread_only": thread_only,
         "grouped_totals": grouped,
+        "grouped_carries": grouped_carries,
         "slice": sliced,
         "mma_v2": mma_v2,
         "mma_v3": mma_v3,
@@ -144,9 +153,41 @@ def _scan_layouts():
         for name, layout in layouts.items()
         if _is_layout_applicable(layout)
     ]
+    if is_hopper_or_newer():
+        # CTA bits can split contiguous segments, interleave elements, or replicate a scan.
+        cta_major = linear([[1, 0], [2, 0], [0, 16]], [[4, 0], [8, 0], [0, 1], [0, 2], [0, 4]], [[0, 8], [0, 0]],
+                           [[16, 0]], [32, 32])
+        cta_minor = linear([[8, 0], [0, 4], [0, 8]], [[2, 0], [4, 0], [0, 1], [0, 2], [16, 0]], [[0, 0], [0, 0]],
+                           [[0, 16], [1, 0]], [32, 32])
+        cta_replicated = linear([[0, 1], [0, 8], [16, 0]], [[0, 2], [1, 0], [2, 0], [4, 0], [8, 0]], [[0, 4], [0, 0]],
+                                [[0, 0], [0, 16]], [32, 32])
+        # Each lane receives a full sequence of totals in registers. CTA ranks differ from scan order.
+        cta_registers = linear([[2, 0], [8, 0], [16, 0], [32, 0]], [[0, 1 << i] for i in range(5)], [[0, 0], [0, 0]],
+                               [[4, 0], [1, 0]], [64, 32])
+        # A fixed register receives carries from segments selected by both warp and CTA.
+        cta_warp = linear([[2, 0], [8, 0]], [[0, 1 << i] for i in range(5)], [[4, 0], [0, 0]], [[1, 0]], [16, 32])
+        cases += [
+            pytest.param(cta_warp, *cta_warp.shape, 0, torch.int32, id="cta_warp_carries"),
+            pytest.param(cta_major, *cta_major.shape, 0, torch.int8, id="cta_major"),
+            pytest.param(cta_minor, *cta_minor.shape, 0, torch.int32, id="cta_minor"),
+            pytest.param(cta_replicated, *cta_replicated.shape, 1, torch.bool, id="cta_replicated"),
+            pytest.param(cta_registers, *cta_registers.shape, 0, torch.int32, id="cta_registers"),
+        ]
+    cases += [
+        pytest.param(ttgl.BlockedLayout([1, 1], [1, THREADS_PER_WARP], [4, 1], [1, 0]), 4, n, 1, torch.int32,
+                     id=f"shuffle_bounds_{n}") for n in (4, THREADS_PER_WARP // 2, THREADS_PER_WARP)
+    ]
     return cases + [
+        pytest.param(ttgl.BlockedLayout([1, 1], [4, THREADS_PER_WARP // 4], [4, 1], [1, 0]), 4, THREADS_PER_WARP // 4,
+                     1, torch.int32, id="shuffle_bounds_independent_scans"),
         pytest.param(ordinary, 32, 32, 1, torch.int32, id="permuted_owners_axis1"),
         pytest.param(transpose, 32, 32, 0, torch.int8, id="mixed_width"),
+        # Two i64 fields fit in one shared-memory access. Exercise both one
+        # and two independent scans per thread with a noncommutative combine.
+        pytest.param(grouped_carries, *grouped_carries.shape, 0, torch.int64, id="grouped_one_scan"),
+        pytest.param(grouped, *grouped.shape, 0, torch.int64, id="grouped_two_scans"),
+        # i16 and i64 require separate packs for the same segment.
+        pytest.param(grouped_interleaved, *grouped_interleaved.shape, 0, torch.int16, id="grouped_interleaved"),
         pytest.param(scattered_registers, 64, 32, 0, torch.bool, id="boolean_interwarp_carries"),
     ]
 
@@ -206,6 +247,8 @@ def _scan_tuple_combine(a1, b1, a2, b2):
 @pytest.mark.parametrize("layout, M, N, axis, dtype", _scan_layouts())
 @pytest.mark.parametrize("reverse", [False, True])
 def test_scan_distributed_layouts(layout, M, N, axis, dtype, reverse, device):
+    num_ctas = 2**len(getattr(layout, "block_bases", []))
+    skip_if_unsupported_cluster_size(num_ctas)
 
     @gluon.jit
     def kernel(A, B, OutA, OutB, M: ttgl.constexpr, N: ttgl.constexpr, layout: ttgl.constexpr, axis: ttgl.constexpr,
@@ -238,9 +281,31 @@ def test_scan_distributed_layouts(layout, M, N, axis, dtype, reverse, device):
                               cur).copy_(expected_b.select(axis, prev) * a.select(axis, cur) + b.select(axis, cur))
     a, b = a.to(device), b.to(device)
     out_a, out_b = torch.empty_like(a), torch.empty_like(b)
-    kernel[(1, )](a, b, out_a, out_b, M, N, layout, axis, reverse, num_warps=4)
+    kernel[(1, )](a, b, out_a, out_b, M, N, layout, axis, reverse, num_warps=4, num_ctas=num_ctas)
     torch.testing.assert_close(out_a.cpu(), expected_a, rtol=0, atol=0)
     torch.testing.assert_close(out_b.cpu(), expected_b, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="requires CTA clusters")
+def test_grouped_scan_replicated_cta_scratch(device):
+    skip_if_unsupported_cluster_size(2)
+
+    @gluon.jit
+    def kernel(X, Y, M: ttgl.constexpr, N: ttgl.constexpr):
+        src: ttgl.constexpr = ttgl.BlockedLayout([2, 1], [1, 32], [4, 1], [1, 0], [[0, 0]])
+        dst: ttgl.constexpr = ttgl.BlockedLayout([2, 1], [1, 32], [4, 1], [1, 0], [[0, 1]])
+        rows = ttgl.arange(0, M, layout=ttgl.SliceLayout(1, src))
+        cols = ttgl.arange(0, N, layout=ttgl.SliceLayout(0, src))
+        offsets = rows[:, None] * N + cols[None, :]
+        values = ttgl.load(X + offsets)
+        result = ttgl.associative_scan(values, 0, _combine)
+        # Each CTA stores different columns, so both must have populated their scratch.
+        ttgl.store(Y + ttgl.convert_layout(offsets, dst), ttgl.convert_layout(result, dst))
+
+    x = torch.randint(1, 10, (512, 64), dtype=torch.int32, device=device)
+    y = torch.empty_like(x)
+    kernel[(1, )](x, y, *x.shape, num_warps=4, num_ctas=2)
+    torch.testing.assert_close(y, torch.cumsum(x, dim=0, dtype=x.dtype), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("op", ["cumsum", "cumprod"])
@@ -923,6 +988,14 @@ def _funky_reduce_layouts():
             warp_bases=[[16, 0], [32, 0]],
             block_bases=[],
             shape=[64, 8],
+        ),
+        # Only warps hold dim 1, with their bases out of order
+        ttgl.DistributedLinearLayout(
+            reg_bases=[],
+            lane_bases=[[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]] + ([[0, 0]] * (ilog2(THREADS_PER_WARP) - 5)),
+            warp_bases=[[0, 2], [0, 1]],
+            block_bases=[],
+            shape=[32, 4],
         ),
         # Funky layout where warp bases do *not* fit in the lane bases
         ttgl.DistributedLinearLayout(
@@ -1929,12 +2002,11 @@ _ld_st_shared_layouts = _filter_layouts([
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires CUDA")
-def test_local_load_transposed_nvmma_zero_swizzle(device):
-    rows = 128
-    cols = 16
+@pytest.mark.parametrize("rows, cols, swizzle", [(128, 16, 0), (512, 64, 32)])
+def test_local_load_transposed_nvmma(rows, cols, swizzle, device):
     src_layout = ttgl.BlockedLayout([1, 1], [32, 1], [4, 1], [1, 0])
     dst_layout = ttgl.BlockedLayout([1, 16], [1, 32], [1, 4], [1, 0])
-    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=0, transposed=False, element_bitwidth=8, rank=2)
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=swizzle, transposed=False, element_bitwidth=8, rank=2)
 
     @gluon.jit
     def kernel(x_ptr, y_ptr, rows: ttgl.constexpr, cols: ttgl.constexpr, src_layout: ttgl.constexpr,

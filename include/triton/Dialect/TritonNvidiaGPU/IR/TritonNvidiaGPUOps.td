@@ -78,6 +78,16 @@ def TTNG_PackedArithOp : TTNG_Op<"packed_arith", [Pure]> {
   let hasVerifier = 1;
 }
 
+def TTNG_FenceAsyncGlobalOp : TTNG_Op<"fence_async_global"> {
+  let summary = "Order generic and async proxy accesses to global memory";
+  let assemblyFormat = "attr-dict";
+  let extraClassDeclaration = [{
+    static bool isSupported(int computeCapability) {
+      return computeCapability >= 90;
+    }
+  }];
+}
+
 def TTNG_FenceAsyncSharedOp : TTNG_Op<"fence_async_shared"> {
   let arguments = (ins BoolAttr:$bCluster);
 
@@ -369,10 +379,14 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
 
   let description = [{
     Blocks the program progress until the mbarrier object in `alloc` completes
-    its current phase.
+    the requested phase.
 
     This lowers a waitloop using PTX instruction
     mbarrier.try_wait.parity.shared::cta.b64.
+
+    `phase` is the phase/parity value to wait for. `phaseType` selects either
+    the barrier's primary phase or its conditional phase. In particular, the latter
+    is used by TMA report-validity operations.
 
     Accepts an optional list of memory dependencies. If present, it is assumed
     that any of the dependencies may be accessed until the barrier completes.
@@ -385,28 +399,65 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
     Arg<TTG_MemDescType, "", BarrierSharedReadWrite>:$alloc,
     I32:$phase,
     Optional<I1>:$pred,
+    DefaultValuedAttr<TTNG_MBarrierPhaseTypeAttr,
+                      "::mlir::triton::nvidia_gpu::MBarrierPhaseType::PRIMARY">:$phaseType,
     Variadic<TTG_MemDescType>:$deps
   );
 
   let builders = [
     OpBuilder<(ins "Value":$alloc, "Value":$phase),
     [{
-    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr), /*deps=*/{});
+    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr),
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, /*deps=*/{});
     }]>,
     OpBuilder<(ins "Value":$alloc, "Value":$phase, "Value":$pred),
     [{
-    build($_builder, $_state, alloc, phase, pred, /*deps=*/{});
+    build($_builder, $_state, alloc, phase, pred,
+          /*phaseType=*/MBarrierPhaseType::PRIMARY,
+          /*deps=*/{});
     }]>,
     OpBuilder<(ins "Value":$alloc, "Value":$phase, "ValueRange":$deps),
     [{
-    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr), deps);
+    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr),
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, deps);
     }]>,
   ];
 
   let assemblyFormat = [{
-    $alloc `,` $phase (`,` $pred^)? (`deps` $deps^)?
+    $alloc `,` $phase (`,` $pred^)? (`,` $phaseType^)? (`deps` $deps^)?
     attr-dict `:` qualified(type($alloc)) (`,` type($deps)^)?
   }];
+}
+
+def TTNG_BarrierTestWaitReportOp : TTNG_Op<"barrier_test_wait_report", [
+    DeclareOpInterfaceMethods<MBarrierOpInterface, ["getBarrier"]>,
+    DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
+  let summary = "test primary mbarrier completion and retrieve its report";
+
+  let description = [{
+    Performs a single non-blocking test of the requested primary mbarrier phase
+    and returns both its completion predicate and report predicate as scalar
+    `i1` values.
+
+    This operation is supported only when `ttg.num-ctas` is 1. Its predicate
+    must be uniform among the participating threads. Completion is reduced
+    across the execution region and is true only when every participating
+    thread observes completion. The report predicate is zero unless completion
+    is true. Participating warps must execute convergently.
+  }];
+
+  let arguments = (ins
+    Arg<TTG_MemDescType, "", BarrierSharedReadWrite>:$alloc,
+    I32:$phase,
+    Optional<I1>:$pred
+  );
+  let results = (outs I1:$waitComplete, I1:$reportPredicate);
+
+  let assemblyFormat = [{
+    $alloc `,` $phase (`,` $pred^)? attr-dict `:` qualified(type($alloc))
+    `->` `(` type($waitComplete) `,` type($reportPredicate) `)`
+  }];
+  let hasVerifier = 1;
 }
 
 def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
@@ -420,9 +471,8 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     the specified count.
 
     The compiler-owned `per_warp` flag selects an arrival from each of the
-    execution region's warps. The compiler may set this flag before final count
-    scaling. Before lowering, the count must be divisible by the warp count;
-    it remains the total decrement per source CTA and target barrier. Membar
+    execution region's warps. The count is the total decrement per source CTA
+    and target barrier and must be divisible by the warp count. Membar
     inserts the required warp synchronization before each warp contributes its
     equal share to every routed target.
 
@@ -520,6 +570,110 @@ def TTNG_AsyncSharedStoreOp : TTNG_Op<"async_shared_store", [
 }
 
 
+// Leave effects opaque, as in NVVM: a read-only op with no results is erased.
+def TTNG_PrefetchBulkOp : TTNG_Op<"prefetch_bulk", [
+    SameOperandsShape, SameOperandsEncoding]> {
+  let summary = "prefetch global-memory ranges into L2";
+  let description = [{
+    For each enabled logical element, issues an asynchronous hint to prefetch
+    numBytes bytes starting at ptr into the GPU's L2 cache. Each source address
+    must be aligned to 16 bytes and each unsigned byte count must be a multiple
+    of 16. Scalar operands specify one range for the program.
+  }];
+  let arguments = (ins TT_PtrLike:$ptr, TT_I32Like:$numBytes, TT_BoolLike:$pred);
+  let assemblyFormat = [{
+    $ptr `,` $numBytes `,` $pred attr-dict `:` type($ptr) `,`
+    type($numBytes) `,` type($pred)
+  }];
+  let hasVerifier = 1;
+}
+
+def TTNG_AsyncBulkCopyGlobalToLocalOp : TTNG_Op<"async_bulk_copy_global_to_local", [
+    DeclareOpInterfaceMethods<MBarrierOpInterface>,
+    DeclareOpInterfaceMethods<PredicatedOpInterface>, AsyncLoadOpInterface]> {
+  let summary = "copy a linear global-memory range to shared memory asynchronously";
+  let description = [{
+    Copies numBytes bytes in total, guarded by the scalar predicate, using
+    cp.async.bulk with mbarrier completion. The total is divided equally among
+    the distinct CTA tiles of the destination; replicated CTAs do not increase
+    the total. Each per-CTA count must be a positive multiple of 16 and fit in
+    the contiguous destination view. With multiple CTAs, including replicated
+    layouts, the copy must fill the entire destination view. Partial copies
+    are supported only with one CTA. Source and destination addresses must be
+    16-byte aligned.
+
+    Source tiles are packed in increasing CTA-id order, omitting broadcast
+    bits, with a stride of numBytes / numTiles.
+    This is a raw physical byte copy: a swizzled destination is supported, but
+    the source must already have the desired physical ordering. With multicast,
+    only the representative CTA issues a copy to the destination replicas.
+    The CGA layout may partition, replicate, or combine both; it need not be
+    the identity layout. Each CTA must have its own completion barrier.
+
+    The destination effect conservatively covers the entire view. Completion
+    decrements each barrier's transaction count by numBytes / numTiles; users
+    must wait on the barrier before consuming or reusing the memory.
+  }];
+  let arguments = (ins
+    Arg<TTG_MemDescType, "", AsyncSharedWrite>:$dst,
+    Arg<TT_Ptr, "", [MemRead<GlobalMemory>]>:$src,
+    I32Attr:$numBytes,
+    Arg<TTG_MemDescType, "", BarrierSharedWrite>:$barrier,
+    I1:$pred,
+    UnitAttr:$multicast
+  );
+  let assemblyFormat = [{
+    $src `,` $dst `,` $numBytes `,` $barrier `,` $pred attr-dict `:`
+    type($src) `,` qualified(type($dst)) `,` qualified(type($barrier))
+  }];
+  let hasVerifier = 1;
+  let hasCanonicalizeMethod = 1;
+  let extraClassDeclaration = [{
+    Value getResult() { return getDst(); }
+    int64_t getNumBytesPerCTA();
+    static bool isSupported(int computeCapability) {
+      return computeCapability >= 90;
+    }
+  }];
+}
+
+def TTNG_AsyncBulkCopyLocalToGlobalOp : TTNG_Op<"async_bulk_copy_local_to_global", [
+    DeclareOpInterfaceMethods<PredicatedOpInterface>, AsyncStoreOpInterface]> {
+  let summary = "copy a linear shared-memory range to global memory asynchronously";
+  let description = [{
+    Copies numBytes bytes in total, guarded by the scalar predicate, using
+    cp.async.bulk with bulk async-group completion. The size and physical
+    layout requirements match async_bulk_copy_global_to_local. Source tiles
+    are packed into global memory in increasing CTA-id order, omitting
+    broadcast bits. Only the representative of each replicated tile issues
+    the store. This is a raw physical byte copy without unswizzling.
+
+    Each executed store commits one group to the same queue as TMA stores.
+    A false predicate neither copies nor commits a group. Wait using
+    async_tma_store_wait before reusing shared memory or accessing the global
+    destination; global visibility requires a wait without read_only.
+    The source effect conservatively covers the entire view.
+  }];
+  let arguments = (ins
+    Arg<TT_Ptr, "", [MemWrite<GlobalMemory>]>:$dst,
+    Arg<TTG_MemDescType, "", AsyncSharedRead>:$src,
+    I32Attr:$numBytes,
+    I1:$pred
+  );
+  let assemblyFormat = [{
+    $dst `,` $src `,` $numBytes `,` $pred attr-dict `:`
+    type($dst) `,` qualified(type($src))
+  }];
+  let hasVerifier = 1;
+  let hasCanonicalizeMethod = 1;
+  let extraClassDeclaration = [{
+    int64_t getNumBytesPerCTA();
+    static bool isSupported(int computeCapability) {
+      return computeCapability >= 90;
+    }
+  }];
+}
+
 def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local", [
     AttrSizedOperandSegments, DeclareOpInterfaceMethods<MBarrierOpInterface>,
     DeclareOpInterfaceMethods<PredicatedOpInterface>, TMALoadLikeOpInterface]> {
@@ -554,6 +708,20 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
         - General rule: number of offsets = coord.size() - 2
       - See: https://docs.nvidia.com/cuda/parallel-thread-execution/#tensor-im2col-mode
 
+    `reportValidity` selects an optional TMA validity-reporting mechanism and
+    does not support two-CTA TMA mode. The conditonal phase in the provided barrier is
+    flipped when the loaded data is deemed to be valid - when a bit pattern encoding an
+    invalid value does not match none of sampled elements in the loaded data.
+    The supported modes inspect:
+    - `per_16B_fp32`: one sampled FP32 element per aligned 16-byte chunk,
+      matching the `-0` bit pattern `0x80000000`.
+    - `per_16B_fp16`: one sampled FP16 element per aligned 16-byte chunk,
+      matching the `-0` bit pattern `0x8000`.
+    - `per_16B_fp8`: one sampled FP8 element per aligned 16-byte chunk,
+      matching `0x80`.
+    - `per_16B_fp4`: one sampled FP4 element per aligned 16-byte chunk,
+      matching `0x8`.
+    - `per_elem_1B`: every byte, matching `0xff`.
   }];
 
   let hasVerifier = 1;
@@ -566,7 +734,8 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
     I1:$pred,
     UnitAttr:$multicast,
     OptionalAttr<AnyAttr>:$cachePolicy,
-    DefaultValuedAttr<BoolAttr, "false">:$isVolatile
+    DefaultValuedAttr<BoolAttr, "false">:$isVolatile,
+    DefaultValuedAttr<TT_ReportValidityAttr, "triton::ReportValidity::NONE">:$reportValidity
   );
 
   let builders = [
@@ -575,17 +744,19 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
                    "Value":$result, "Value":$pred,
                    CArg<"bool", "false">:$multicast,
                    CArg<"Attribute", "{}">:$cachePolicy,
-                   CArg<"bool", "false">:$isVolatile), [{
+                   CArg<"bool", "false">:$isVolatile,
+                   CArg<"triton::ReportValidity", "triton::ReportValidity::NONE">:$reportValidity), [{
       multicast &= ::mlir::triton::nvidia_gpu::hasCGABroadcast(
                                    ::mlir::cast<::mlir::triton::gpu::MemDescType>(
                                        result.getType()));
       build($_builder, $_state, desc, coord, /*offsets=*/ValueRange{}, barrier,
-            result, pred, multicast, cachePolicy, isVolatile);
+            result, pred, multicast, cachePolicy, isVolatile, reportValidity);
     }]>
   ];
 
   let assemblyFormat = [{
     $desc `[` $coord `]` (`offsets` `=` `[` $offsets^ `]`)? $result `,` $barrier `,` $pred
+    oilist(`reportValidity` `=` $reportValidity)
     attr-dict `:` qualified(type($desc)) `,` qualified(type($barrier)) `->` qualified(type($result))
   }];
 
@@ -627,7 +798,7 @@ def TTNG_AsyncTMACopyLocalToGlobalOp : TTNG_Op<"async_tma_copy_local_to_global",
   let hasVerifier = 1;
 }
 
-def TTNG_AsyncTMAReduceOp : TTNG_Op<"async_tma_reduce", [TMAStoreLikeOpInterface]> {
+def TTNG_AsyncTMAReduceOp : TTNG_Op<"async_tma_reduce", [AtomicOpInterface, TMAStoreLikeOpInterface]> {
   let summary = "reduce result in gmem based on a TMA descriptor";
 
   let description = [{
@@ -649,6 +820,10 @@ def TTNG_AsyncTMAReduceOp : TTNG_Op<"async_tma_reduce", [TMAStoreLikeOpInterface
     attr-dict `:` qualified(type($desc)) `,` qualified(type($src))
   }];
   let extraClassDeclaration = [{
+    ::mlir::Value getPtr() { return getDesc(); }
+    ::mlir::triton::MemSemantic getMemSemantic() {
+      return ::mlir::triton::MemSemantic::RELAXED;
+    }
     static bool isSupportedReduceKind(::mlir::triton::DescriptorReduceKind kind,
                                       ::mlir::Type elementType);
   }];
@@ -736,16 +911,25 @@ def TTNG_AsyncTMAScatterOp : TTNG_Op<"async_tma_scatter", [
   let hasVerifier = 1;
 }
 
-def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [MemWaitOpTrait]> {
-  let summary = "wait for pending TMA store operations.";
-  let arguments = (ins I32Attr:$pendings, UnitAttr:$read_only);
+def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [MemWaitOpInterface]> {
+  let summary = "wait for pending bulk and TMA store operations.";
+  let arguments = (ins I32Attr:$pendings, UnitAttr:$read_only, Variadic<TTG_MemDescType>:$deps);
   let description = [{
     Wait for the associated store operations to complete. When `read_only` is
     set, only wait until their reads from shared memory have completed. This is
-    needed before shared memory can be written to again.
+    needed before shared memory can be written to again. Optional dependencies
+    keep the source buffers live through this wait.
   }];
 
-  let assemblyFormat = "attr-dict";
+  let builders = [
+    OpBuilder<(ins "uint32_t":$pendings, "bool":$readOnly), [{
+      build($_builder, $_state, pendings, readOnly, ValueRange{});
+    }]>
+  ];
+  let assemblyFormat = "attr-dict (`deps` $deps^ `:` type($deps))?";
+  let extraClassDeclaration = [{
+    bool getMayCompleteGlobalWrites() { return !getReadOnly(); }
+  }];
 }
 
 def TTNG_TCGen5MMAOp : TTNG_Op<"tc_gen5_mma", [
@@ -906,9 +1090,14 @@ def TTNG_TCGen5CommitOp : TTNG_Op<"tc_gen5_commit", [AttrSizedOperandSegments,
 
   let description = [{
     The `ttng.tc_gen5_commit` is an asynchronous operation that makes the
-    mbarrier object track the completion of all prior asynchronous tcgen5
-    operations. Upon completion of all asynchronous operations, the mbarrier
+    mbarrier object track the completion of prior asynchronous tcgen5
+    operations. Upon completion of the asynchronous operations, the mbarrier
     arrive operation is performed on the mbarrier with a count of 1.
+
+    By default, this operation tracks completion of all prior asynchronous
+    tcgen5 operations. On Rubin, `early_a_release` modifies the operation
+    to track only the completion of the A operand read from shared memory for
+    a tcgen5 MMA operation.
 
     If `descs` are provided, the commit will be multicast across the CTA cluster
     based on the shared layouts of those descriptors. This should be used when
@@ -934,7 +1123,8 @@ def TTNG_TCGen5CommitOp : TTNG_Op<"tc_gen5_commit", [AttrSizedOperandSegments,
   let arguments = (ins
     Arg<TTG_MemDescType, "", BarrierSharedWrite>:$barrier,
     Optional<I1>:$pred,
-    Variadic<TTG_MemDescType>:$descs
+    Variadic<TTG_MemDescType>:$descs,
+    UnitAttr:$early_a_release
   );
 
   let assemblyFormat = [{

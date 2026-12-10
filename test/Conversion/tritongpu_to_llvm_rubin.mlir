@@ -1,5 +1,4 @@
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-optimize-mbarrier-arrivals --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=94' -cse | FileCheck %s
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-optimize-mbarrier-arrivals --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=93' -cse | FileCheck %s
+// RUN: triton-opt %s -split-input-file --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=94' -cse | FileCheck %s
 
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 8}>
 #shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 8}>
@@ -709,5 +708,53 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       %b: tensor<2x256xf32, #blocked>) -> tensor<2x256xf32, #blocked> {
     %0 = ttng.packed_arith add %a, %b : (tensor<2x256xf32, #blocked>, tensor<2x256xf32, #blocked>) -> tensor<2x256xf32, #blocked>
     tt.return %0 : tensor<2x256xf32, #blocked>
+  }
+}
+
+// -----
+
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:107", "ttng.two-ctas" = true} {
+  // CHECK-LABEL: @early_a_release
+  tt.func @early_a_release(%early: !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>, %full: !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>) {
+    // CHECK: tcgen05.commit.cta_group::2.mbarrier::arrive::one.sync_restrict::shared::read::mma::a.shared::cluster.multicast::cluster.b64
+    ttng.tc_gen5_commit %early {early_a_release} : !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+    // CHECK: tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64
+    ttng.tc_gen5_commit %full : !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#packed_exp2 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:107", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @packed_exp2_f16
+  // Packing is deferred to the LLVM NVPTX vectorizer.
+  // CHECK-COUNT-2: llvm.intr.exp2{{.*}} : (f16) -> f16
+  tt.func private @packed_exp2_f16(%arg0: tensor<256xf16, #packed_exp2>) -> tensor<256xf16, #packed_exp2> {
+    %0 = math.exp2 %arg0 : tensor<256xf16, #packed_exp2>
+    tt.return %0 : tensor<256xf16, #packed_exp2>
+  }
+
+  // CHECK-LABEL: @packed_exp2_bf16
+  // CHECK-COUNT-2: llvm.intr.exp2{{.*}} : (bf16) -> bf16
+  tt.func private @packed_exp2_bf16(%arg0: tensor<256xbf16, #packed_exp2>) -> tensor<256xbf16, #packed_exp2> {
+    %0 = math.exp2 %arg0 : tensor<256xbf16, #packed_exp2>
+    tt.return %0 : tensor<256xbf16, #packed_exp2>
+  }
+}
+
+// -----
+
+#packed_exp2_tail = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:107", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @packed_exp2_f16_tail
+  // A scalar tail does not need to duplicate a value to fill a packed op.
+  // CHECK-COUNT-1: llvm.intr.exp2{{.*}} : (f16) -> f16
+  // CHECK-NOT: llvm.intr.exp2
+  tt.func private @packed_exp2_f16_tail(%arg0: tensor<128xf16, #packed_exp2_tail>) -> tensor<128xf16, #packed_exp2_tail> {
+    %0 = math.exp2 %arg0 : tensor<128xf16, #packed_exp2_tail>
+    tt.return %0 : tensor<128xf16, #packed_exp2_tail>
   }
 }

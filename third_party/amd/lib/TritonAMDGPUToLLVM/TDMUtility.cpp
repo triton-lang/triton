@@ -1,4 +1,5 @@
 #include "TDMUtility.h"
+#include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
@@ -199,7 +200,8 @@ struct GatherScatterLayoutAnalysis {
 };
 
 GatherScatterLayoutAnalysis
-analyzeGatherScatterLayout(RankedTensorType indicesType) {
+analyzeGatherScatterLayout(RankedTensorType indicesType,
+                           const triton::LinearLayout &sharedLayout) {
   assert(indicesType.getEncoding());
 
   bool use32BitIndices =
@@ -220,7 +222,19 @@ analyzeGatherScatterLayout(RankedTensorType indicesType) {
   size_t contigIndiceCount = indexLL.getNumConsecutiveInOut();
   maxIndicesPerInstr = std::min(maxIndicesPerInstr, contigIndiceCount);
 
-  auto kRegister = StringAttr::get(indicesType.getContext(), "register");
+  // An instruction writes one contiguous LDS span, so it must stay inside one
+  // piece of a row-partitioned layout: the first partition basis is the
+  // piece height.
+  auto *ctx = indicesType.getContext();
+  auto kPartition = StringAttr::get(ctx, "partition");
+  if (sharedLayout.hasInDim(kPartition)) {
+    auto kDim0 = StringAttr::get(ctx, "dim0");
+    size_t pieceRows = sharedLayout.getBasis(kPartition, 0, kDim0);
+    assert(pieceRows > 0 && "gather/scatter only supports row partitioning");
+    maxIndicesPerInstr = std::min(maxIndicesPerInstr, pieceRows);
+  }
+
+  auto kRegister = StringAttr::get(ctx, "register");
   size_t effectiveRegCount = indexLL.getInDimSize(kRegister);
   size_t numInstructions =
       effectiveRegCount == 0
@@ -805,13 +819,14 @@ SmallVector<Value> createTDMDescriptor(RewriterBase &rewriter, Location loc,
 // a hint, basis defaults to {0..log2K-1}.
 void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        const LLVMTypeConverter *typeConverter, Type elementType,
-                       SmallVector<int64_t> shapePerCTA, int numWarps,
+                       SmallVector<int64_t> blockShape, int numWarps,
                        unsigned padInterval, unsigned padAmount,
                        MutableArrayRef<Value> groups, SmallVector<Value> offset,
                        ArrayRef<Value> dstPtrs, Value pred, Value multicastMask,
                        Value barrierPtr,
                        const triton::LinearLayout &sharedLayout, Value ctaId,
                        bool isStore, ArrayRef<unsigned> warpsPerCTA,
+                       ArrayRef<unsigned> instrsPerCTA, unsigned instrIdx,
                        std::optional<uint32_t> warpUsedHint, bool isPureForm) {
   size_t numDims = offset.size();
   assert(numDims >= 1 && numDims <= 5 && "TDM supports 1D to 5D tensors.");
@@ -827,17 +842,18 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
   Type sharedPtrTy = ptr_ty(ctx, 3);
 
   // Tile dimensions are owned by this filler (computed below from
-  // shapePerCTA / warpsPerCTA), so the decoder skips them.
+  // blockShape / warpsPerCTA), so the decoder skips them.
   auto [_, tensorShape, tensorStride] =
       decodeTDMDescriptorFull(rewriter, loc, groups, numDims);
 
   // Per-warp tile shape; smaller-K hints scale this up so CTA coverage holds.
   SmallVector<int64_t> tileShape(numDims);
   for (size_t i = 0; i < numDims; ++i)
-    tileShape[i] = shapePerCTA[i] / static_cast<int64_t>(warpsPerCTA[i]);
+    tileShape[i] = blockShape[i] / static_cast<int64_t>(warpsPerCTA[i]);
 
   auto kMessage = str_attr("message");
   auto kWarp = str_attr("warp");
+  auto kInstr = str_attr("instr");
   auto kBlock = str_attr("block");
   auto kOffset = str_attr("offset");
   auto kPartition = str_attr("partition");
@@ -848,7 +864,7 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        .getLinearLayout();
 
   auto tdmLayout = triton::gpu::getTDMLinearLayout(
-      shapePerCTA, warpsPerCTA, cgaLayout, numWarps, warpUsedHint);
+      blockShape, warpsPerCTA, instrsPerCTA, cgaLayout, numWarps, warpUsedHint);
 
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
 
@@ -861,9 +877,12 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
       warpIdShifted = b.xor_(warpId, b.i32_val(i0));
   }
 
-  auto warpOffset = applyLinearLayout(
-      loc, rewriter, tdmLayout,
-      {{kMessage, b.i32_val(0)}, {kWarp, warpIdShifted}, {kBlock, ctaId}});
+  SmallVector<std::pair<StringAttr, Value>> tdmCoords = {
+      {kMessage, b.i32_val(0)},
+      {kWarp, warpIdShifted},
+      {kInstr, b.i32_val(instrIdx)},
+      {kBlock, ctaId}};
+  auto warpOffset = applyLinearLayout(loc, rewriter, tdmLayout, tdmCoords);
 
   // Extract per-dimension offsets and update input offsets
   SmallVector<Value> globalOffset(numDims);
@@ -879,9 +898,7 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
   }
 
   auto tdmToShared = tdmLayout.invertAndCompose(sharedLayout);
-  auto sharedOffsets = applyLinearLayout(
-      loc, rewriter, tdmToShared,
-      {{kMessage, b.i32_val(0)}, {kWarp, warpIdShifted}, {kBlock, ctaId}});
+  auto sharedOffsets = applyLinearLayout(loc, rewriter, tdmToShared, tdmCoords);
 
   // Extract the offset and partition index from the result
   Value dstOffset = b.i32_val(0);
@@ -1214,42 +1231,6 @@ static void fillGatherScatterChunk(RewriterBase &rewriter, Location loc,
 
 namespace {
 
-// Compute how many elements each partition buffer advances between consecutive
-// TDM instruction slices, accounting for padding if present.
-//
-// For a partitioned layout that splits one piece into multiple TDM
-// instructions, each instruction writes a "slice" of data into each partition
-// buffer.  We need to know the padded size of that slice so the next
-// instruction can offset its LDS pointer correctly.
-int64_t computePerPartitionSliceStride(
-    ArrayRef<int64_t> blockShape, unsigned partitionDim,
-    int64_t sliceExtentPerPartition, unsigned numPartitions,
-    triton::gpu::PartitionedSharedEncodingAttr partitionedEnc) {
-  if (auto paddedEnc = triton::gpu::getPaddedEncoding(partitionedEnc)) {
-    SmallVector<int64_t> perPartitionShape(blockShape.begin(),
-                                           blockShape.end());
-    perPartitionShape[partitionDim] = sliceExtentPerPartition;
-
-    int64_t stride = paddedEnc.getPaddedSize(perPartitionShape);
-    // getPaddedSize subtracts trailing padding, but that padding still occupies
-    // space between slices, so add it back.
-    int64_t unpaddedSize = product(perPartitionShape);
-    for (auto [interval, padding] :
-         llvm::zip_equal(paddedEnc.getIntervals(), paddedEnc.getPaddings())) {
-      if (unpaddedSize % interval == 0)
-        stride += padding;
-    }
-    return stride;
-  }
-  // No padding: product of all dims except partitionDim, times slice extent.
-  int64_t stride = sliceExtentPerPartition;
-  for (size_t d = 0; d < blockShape.size(); ++d) {
-    if (static_cast<unsigned>(d) != partitionDim)
-      stride *= blockShape[d];
-  }
-  return stride;
-}
-
 // Emit the raw TDM intrinsic call from already-filled descriptor groups.
 // Pads the group operands to the fixed 4 x <4xi32> + 1 x <8xi32> ABI, appends
 // the aux-bits operand, and selects the load/store intrinsic name.  Both the
@@ -1279,11 +1260,11 @@ void emitTDMIntrinsic(RewriterBase &rewriter, Location loc,
                       ArrayRef<Value> desc, size_t numDims, Type elementType,
                       SmallVector<int64_t> effectiveBlockShape, int numWarps,
                       unsigned padInterval, unsigned padAmount,
-                      SmallVector<Value> globalOffset,
-                      ArrayRef<Value> instrDstPtrs, Value pred,
-                      Value multicastMask, Value barrier,
-                      const triton::LinearLayout &instrSharedLayout,
-                      Value ctaId, bool isLoad, ArrayRef<unsigned> warpsPerCTA,
+                      SmallVector<Value> globalOffset, ArrayRef<Value> dstPtrs,
+                      Value pred, Value multicastMask, Value barrier,
+                      const triton::LinearLayout &sharedLayout, Value ctaId,
+                      bool isLoad, ArrayRef<unsigned> warpsPerCTA,
+                      ArrayRef<unsigned> instrsPerCTA, unsigned instrIdx,
                       int32_t auxBits,
                       std::optional<uint32_t> warpUsedHint = std::nullopt,
                       bool isPureForm = false) {
@@ -1291,9 +1272,9 @@ void emitTDMIntrinsic(RewriterBase &rewriter, Location loc,
                                desc.begin() + (numDims > 2 ? 4 : 2));
   fillTDMDescriptor(rewriter, loc, typeConverter, elementType,
                     effectiveBlockShape, numWarps, padInterval, padAmount,
-                    groups, globalOffset, instrDstPtrs, pred, multicastMask,
-                    barrier, instrSharedLayout, ctaId, !isLoad, warpsPerCTA,
-                    warpUsedHint, isPureForm);
+                    groups, globalOffset, dstPtrs, pred, multicastMask, barrier,
+                    sharedLayout, ctaId, !isLoad, warpsPerCTA, instrsPerCTA,
+                    instrIdx, warpUsedHint, isPureForm);
 
   emitTDMRawIntrinsic(rewriter, loc, groups, isLoad, auxBits);
 }
@@ -1303,7 +1284,7 @@ void emitTDMIntrinsic(RewriterBase &rewriter, Location loc,
 // Emit TDM load/store, potentially split into multiple instructions for
 // partitioned shared memory.
 //
-// When partitionInfo is set, the warp distribution is adjusted so each wave's
+// For a partitioned encoding, the warp distribution is adjusted so each wave's
 // tile fits within a single LDS partition.  If there aren't enough warps to
 // cover all logical pieces in one instruction, the operation is split into
 // multiple sequential TDM instructions, each handling a contiguous slice of
@@ -1318,11 +1299,8 @@ void emitTDMLoadStore(RewriterBase &rewriter, Location loc,
                       const triton::LinearLayout &sharedLayout,
                       Attribute encoding, Value ctaId, int32_t auxBits,
                       std::optional<uint32_t> warpUsedHint, bool isPureForm) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
   size_t numDims = blockShape.size();
   assert(numDims <= 5);
-
-  auto partitionedEnc = dyn_cast<PartitionedSharedEncodingAttr>(encoding);
 
   // With a hint, derive the descriptor distribution from K = popcount(hint)
   // instead of numWarps; verifier guarantees single-instruction emission
@@ -1335,92 +1313,44 @@ void emitTDMLoadStore(RewriterBase &rewriter, Location loc,
          "verifier should guarantee single-instruction emission for the "
          "hinted path");
 
-  // Fast path: single instruction covers the entire block.
-  if (numTDMInstructions == 1) {
-    emitTDMIntrinsic(rewriter, loc, typeConverter, desc, numDims, elementType,
-                     to_vector(blockShape), numWarps, padInterval, padAmount,
-                     to_vector(offset), dstPtrs, pred, multicastMask,
-                     barrierPtr, sharedLayout, ctaId, isLoad, warpsPerCTA,
-                     auxBits, warpUsedHint, isPureForm);
-    return;
+  // The instructions tile the block along partitionDim.
+  SmallVector<unsigned> instrsPerCTA(numDims, 1);
+  if (numTDMInstructions > 1) {
+    unsigned partitionDim =
+        cast<PartitionedSharedEncodingAttr>(encoding).getPartitionDim();
+    instrsPerCTA[partitionDim] = numTDMInstructions;
   }
-
-  // --- Multi-instruction path ---
-  //
-  // The tensor is split into `numTDMInstructions` slices along partitionDim.
-  // Each slice covers `warpsAlongPartition` pieces (one piece per warp along
-  // that dim).  Each piece has `pieceSize` elements along partitionDim.
-  //
-  // For each slice we:
-  //   1. Advance the global offset along partitionDim
-  //   2. Advance each partition's LDS pointer by the padded stride
-  //   3. Build a LinearLayout for the slice (fewer groups)
-  //   4. Emit one TDM intrinsic
-  unsigned partitionDim = partitionedEnc.getPartitionDim();
-  unsigned numLogicalPieces = partitionedEnc.getNumLogicalPieces();
-  int64_t pieceSize = blockShape[partitionDim] / numLogicalPieces;
-  unsigned warpsAlongPartition = warpsPerCTA[partitionDim];
-  int64_t sliceExtent = static_cast<int64_t>(warpsAlongPartition) * pieceSize;
-
-  unsigned numPartitions = partitionedEnc.getNumPartitions();
-  unsigned numGroupsInSlice = warpsAlongPartition / numPartitions;
-
-  // Build the shared layout for one slice.
-  SmallVector<int64_t> sliceShape(blockShape.begin(), blockShape.end());
-  sliceShape[partitionDim] = sliceExtent;
-  auto *ctx = partitionedEnc.getContext();
-  auto sliceEncoding = triton::gpu::PartitionedSharedEncodingAttr::get(
-      ctx, numPartitions, numGroupsInSlice, partitionedEnc.getPartitionDim(),
-      partitionedEnc.getPartitionLayout());
-  triton::LinearLayout sliceLayout =
-      triton::gpu::toLinearLayoutIgnoringPadding(sliceShape, sliceEncoding);
-
-  // Per-partition LDS stride between slices (accounts for padding).
-  int64_t elementsPerSlice = computePerPartitionSliceStride(
-      blockShape, partitionDim, sliceExtent / numPartitions, numPartitions,
-      partitionedEnc);
+  SmallVector<int64_t> instrBlockShape(numDims);
+  for (size_t i = 0; i < numDims; ++i)
+    instrBlockShape[i] = blockShape[i] / instrsPerCTA[i];
 
   for (unsigned instrIdx = 0; instrIdx < numTDMInstructions; ++instrIdx) {
-    SmallVector<Value> globalOffset(offset.begin(), offset.end());
-    globalOffset[partitionDim] =
-        b.add(globalOffset[partitionDim], b.i32_val(instrIdx * sliceExtent));
-
-    SmallVector<int64_t> effectiveBlockShape(blockShape.begin(),
-                                             blockShape.end());
-    effectiveBlockShape[partitionDim] = sliceExtent;
-
     // Only the last instruction signals the barrier.
-    Value barrier = (instrIdx == numTDMInstructions - 1) ? barrierPtr : Value();
-
-    // Advance each partition buffer's pointer by the padded slice stride.
-    SmallVector<Value> instrDstPtrs;
-    Value elemOffset = b.i32_val(instrIdx * elementsPerSlice);
-    for (size_t i = 0; i < dstPtrs.size(); ++i) {
-      instrDstPtrs.push_back(b.gep(ptr_ty(rewriter.getContext(), 3),
-                                   elementType, dstPtrs[i], elemOffset));
-    }
-
+    Value barrier = instrIdx + 1 == numTDMInstructions ? barrierPtr : Value();
     emitTDMIntrinsic(rewriter, loc, typeConverter, desc, numDims, elementType,
-                     effectiveBlockShape, numWarps, padInterval, padAmount,
-                     globalOffset, instrDstPtrs, pred, multicastMask, barrier,
-                     sliceLayout, ctaId, isLoad, warpsPerCTA, auxBits,
-                     warpUsedHint, isPureForm);
+                     instrBlockShape, numWarps, padInterval, padAmount,
+                     to_vector(offset), dstPtrs, pred, multicastMask, barrier,
+                     sharedLayout, ctaId, isLoad, warpsPerCTA, instrsPerCTA,
+                     instrIdx, auxBits, warpUsedHint, isPureForm);
   }
 }
 
-size_t getTDMGatherScatterIntrinsicCount(RankedTensorType indicesType) {
-  return analyzeGatherScatterLayout(indicesType).numInstructions;
+size_t getTDMGatherScatterIntrinsicCount(RankedTensorType indicesType,
+                                         triton::gpu::MemDescType smemTy) {
+  return analyzeGatherScatterLayout(
+             indicesType, triton::gpu::toLinearLayoutIgnoringPadding(smemTy))
+      .numInstructions;
 }
 
-LogicalResult
-emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
-                     const LLVMTypeConverter *typeConverter,
-                     ArrayRef<Value> desc, ArrayRef<int64_t> blockShape,
-                     unsigned padInterval, unsigned padAmount, Value ldsPtr,
-                     Value multicastMask, Type elementType, Value barrierPtr,
-                     const triton::LinearLayout &cgaLayout, Value ctaId,
-                     ArrayRef<Value> rowIndices, bool isGather, int numWarps,
-                     RankedTensorType indicesType, int32_t auxBits) {
+LogicalResult emitTDMGatherScatter(
+    RewriterBase &rewriter, Location loc,
+    const LLVMTypeConverter *typeConverter, ArrayRef<Value> desc,
+    ArrayRef<int64_t> blockShape, unsigned padInterval, unsigned padAmount,
+    ArrayRef<Value> ldsPtrs, Value multicastMask, Type elementType,
+    Value barrierPtr, const triton::LinearLayout &sharedLayout,
+    const triton::LinearLayout &cgaLayout, Value ctaId,
+    ArrayRef<Value> rowIndices, bool isGather, int numWarps,
+    RankedTensorType indicesType, int32_t auxBits) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   assert(!rowIndices.empty() && "Gather/scatter requires row indices");
@@ -1431,7 +1361,7 @@ emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
   bool use32BitIndices =
       indicesType.getElementType().getIntOrFloatBitWidth() == 32;
 
-  auto analysis = analyzeGatherScatterLayout(indicesType);
+  auto analysis = analyzeGatherScatterLayout(indicesType, sharedLayout);
   auto &indexLL = analysis.indexLL;
   size_t maxIndicesPerInstr = analysis.maxIndicesPerInstr;
 
@@ -1479,6 +1409,24 @@ emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
                                              {kBlock, b.i32_val(0)}})[0]
                               .second;
 
+  // Map an LDS tile row to its (offset, partition) in shared memory, as
+  // emitTDMIntrinsic does for TDM load/store.
+  auto kDim0 = rewriter.getStringAttr("dim0");
+  auto kDim1 = rewriter.getStringAttr("dim1");
+  auto kOffset = rewriter.getStringAttr("offset");
+  auto kPartition = rewriter.getStringAttr("partition");
+  auto rowToShared = sharedLayout.pseudoinvert();
+  Value chunk0Offset = b.i32_val(0);
+  Value chunk0Partition = b.i32_val(0);
+  for (auto &[name, val] :
+       applyLinearLayout(loc, rewriter, rowToShared,
+                         {{kDim0, chunk0RowOffset}, {kDim1, b.i32_val(0)}})) {
+    if (name == kOffset)
+      chunk0Offset = val;
+    else if (name == kPartition)
+      chunk0Partition = val;
+  }
+
   size_t numIndicesPerWarp = effectiveRowIndices.size();
 
   // Get the descriptor groups (gather/scatter uses 2D format — desc has 2
@@ -1492,12 +1440,41 @@ emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
   Value group3Zero = LLVM::ZeroOp::create(rewriter, loc, v4i32Ty);
 
   Type sharedPtrTy = ptr_ty(rewriter.getContext(), 3);
-  Value chunk0LdsAddr;
 
   // The lds-trick scales each chunk's element-offset delta to bytes; the
   // gather/scatter verifier guarantees >=1-byte elements, so this never
   // truncates to 0.
   unsigned elemBytes = elementType.getIntOrFloatBitWidth() / 8;
+
+  bool hasPadding = padInterval > 0 && padAmount > 0;
+  if (hasPadding) {
+    Value iVal = b.i32_val(log2(padInterval));
+    Value pVal = b.i32_val(log2(padAmount));
+    Value padOffset = b.shl(i32_ty, b.ashr(chunk0Offset, iVal), pVal);
+    chunk0Offset = b.add(chunk0Offset, padOffset);
+  }
+
+  // chunk 0's LDS address in partition buffer chunk0Partition ^ partXor,
+  // built once per buffer.
+  llvm::SmallDenseMap<int32_t, Value> chunk0LdsAddrs;
+  auto getChunk0LdsAddr = [&](int32_t partXor) -> Value {
+    if (Value addr = chunk0LdsAddrs.lookup(partXor))
+      return addr;
+    Value base = ldsPtrs[0];
+    if (ldsPtrs.size() > 1) {
+      auto vecTy = VectorType::get({static_cast<int64_t>(ldsPtrs.size())},
+                                   ldsPtrs[0].getType());
+      Value basesVec = b.undef(vecTy);
+      for (size_t i = 0; i < ldsPtrs.size(); ++i)
+        basesVec = b.insert_element(basesVec, ldsPtrs[i], b.i32_val(i));
+      base = b.extract_element(basesVec,
+                               b.xor_(chunk0Partition, b.i32_val(partXor)));
+    }
+    Value addr =
+        b.ptrtoint(i32_ty, b.gep(sharedPtrTy, elementType, base, chunk0Offset));
+    chunk0LdsAddrs[partXor] = addr;
+    return addr;
+  };
 
   // Build the chunk-invariant base once; the loop below only re-stamps the
   // per-chunk lds_addr and indices.
@@ -1525,45 +1502,43 @@ emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
     Value g2 = group2Zero;
     Value g3 = group3Zero;
 
-    // Per-chunk lds_addr (g0[1]): chunk 0 does the full per-warp computation;
-    // chunks 1..N-1 are chunk0_addr + a compile-time-constant byte delta, so
-    // the backend emits `s_add_co_i32 sX, chunk0_addr, <imm>` per chunk instead
-    // of a separate per-chunk LDS-address SGPR.
-    Value ldsAddr;
-    if (instrIdx == 0) {
-      Value ldsOffset = b.mul(chunk0RowOffset, b.i32_val(blockShape[1]));
-      if (padInterval > 0 && padAmount > 0) {
-        Value iVal = b.i32_val(log2(padInterval));
-        Value pVal = b.i32_val(log2(padAmount));
-        Value padOffset = b.shl(i32_ty, b.ashr(ldsOffset, iVal), pVal);
-        ldsOffset = b.add(ldsOffset, padOffset);
-      }
-      ldsAddr = b.ptrtoint(i32_ty,
-                           b.gep(sharedPtrTy, elementType, ldsPtr, ldsOffset));
-      chunk0LdsAddr = ldsAddr;
-    } else {
-      // chunk i's register-offset delta from chunk 0, evaluated at warp 0.
-      // applyLinearLayout is linear in `register`, so the per-warp term cancels
-      // (LL(register=0) == 0) and the delta is a compile-time constant.  Adding
-      // it to chunk0's address (rather than XOR-ing, as applyLinearLayout
-      // would) is exact because the index layout is a permutation matrix
-      // (distributed / LinearEncodingAttr invariant): register and warp own
-      // disjoint output bits, so XOR == integer add for these layouts.
-      int64_t rowDelta = indexLL
-                             .apply({{kRegister, (int32_t)startIdx},
-                                     {kLane, 0},
-                                     {kWarp, 0},
-                                     {kBlock, 0}})[0]
-                             .second;
-      int64_t elemDelta = rowDelta * blockShape[1];
-      if (padInterval > 0 && padAmount > 0) {
-        // padInterval divides the innermost block dim (enforced by the
-        // verifier) and elemDelta is a multiple of it, so pad() distributes:
-        // pad(a+delta) == pad(a) + pad(delta).
-        elemDelta += (elemDelta / padInterval) * padAmount;
-      }
-      ldsAddr = b.add(chunk0LdsAddr, b.i32_val(elemDelta * (int64_t)elemBytes));
+    // Per-chunk lds_addr (g0[1]): chunk0_addr in the chunk's partition buffer
+    // + a compile-time-constant byte delta, so the backend emits
+    // `s_add_co_i32 sX, chunk0_addr, <imm>` per chunk instead of a separate
+    // per-chunk LDS-address SGPR.
+    //
+    // chunk i's register-offset delta from chunk 0, evaluated at warp 0.
+    // applyLinearLayout is linear in `register`, so the per-warp term cancels
+    // (LL(register=0) == 0) and the delta is a compile-time constant.  Adding
+    // it to chunk0's address (rather than XOR-ing, as applyLinearLayout
+    // would) is exact because the index layout is a permutation matrix
+    // (distributed / LinearEncodingAttr invariant): register and warp own
+    // disjoint output bits, so XOR == integer add for these layouts.  The
+    // unswizzled shared layout keeps those row bits disjoint in the offset.
+    int64_t rowDelta = indexLL
+                           .apply({{kRegister, (int32_t)startIdx},
+                                   {kLane, 0},
+                                   {kWarp, 0},
+                                   {kBlock, 0}})[0]
+                           .second;
+    int64_t elemDelta = 0;
+    int32_t partDelta = 0;
+    for (auto [name, val] :
+         rowToShared.apply({{kDim0, (int32_t)rowDelta}, {kDim1, 0}})) {
+      if (name == kOffset)
+        elemDelta = val;
+      else if (name == kPartition)
+        partDelta = val;
     }
+    if (hasPadding) {
+      // padInterval divides the innermost block dim (enforced by the
+      // verifier) and elemDelta is a multiple of it, so pad() distributes:
+      // pad(a+delta) == pad(a) + pad(delta).
+      elemDelta += (elemDelta / padInterval) * padAmount;
+    }
+    Value ldsAddr = getChunk0LdsAddr(partDelta);
+    if (elemDelta != 0)
+      ldsAddr = b.add(ldsAddr, b.i32_val(elemDelta * (int64_t)elemBytes));
 
     fillGatherScatterChunk(rewriter, loc, g0, g1, g2, g3, ldsAddr, batchIndices,
                            use32BitIndices);
@@ -1593,25 +1568,20 @@ emitTDMGatherScatter(RewriterBase &rewriter, Location loc,
   return success();
 }
 
-SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
-                                   ArrayRef<Value> desc,
-                                   ArrayRef<int64_t> blockShape, int numLanes,
-                                   int numWarps, int numCTAs,
-                                   ArrayRef<Value> offset, Value pred,
-                                   Type elementType, Value laneId, Value warpId,
-                                   Value ctaId, bool isSpeculative) {
+SmallVector<Value>
+emitTDMPrefetch(RewriterBase &rewriter, Location loc, ArrayRef<Value> desc,
+                ArrayRef<int64_t> prefetchShape, Attribute issueEncoding,
+                ArrayRef<Value> offset, Value pred, Type elementType,
+                Value laneId, Value warpId, Value ctaId, bool isSpeculative) {
   // TDM prefetch uses the same syntax as a regular load. Each lane can prefetch
   // a different address; hardware aligns to a 256-byte boundary and makes that
-  // 256-byte region available in L2. We distribute the nD tile (blockShape)
-  // across CTAs, warps, and lanes so the whole tile is covered by prefetches.
-  // Speculative prefetches may go out-of-bounds; non-speculative prefetches
-  // need bounds checks. We currently only guard based on the whole tensor
-  // extent, so some prefetched chunks might never be used if masking trims
-  // inner dimensions. To add inner-dimension bounds checks we would need to
-  // expose the CTA offsets from the tensor descriptor, which is currently
-  // directly applied to the base pointer.
+  // 256-byte region available in L2. We distribute the nD tile across CTAs,
+  // warps, and lanes so the whole tile is covered by prefetches.
+  // Speculative prefetches may go out of bounds: hardware drops a prefetch
+  // whose translation is not cached. Non-speculative prefetches walk the page
+  // table, so each coordinate is clamped to its dimension, as TDM loads.
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  int numDims = blockShape.size();
+  int numDims = prefetchShape.size();
   Type globalPtrTy = ptr_ty(loc.getContext(), 1);
 
   // Decode TDM descriptor to get the base pointer, shape, and strides.
@@ -1632,28 +1602,17 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
   Value tileOffset = dot64(offset, tensorStride);
   auto tilePtr = b.gep(globalPtrTy, elementType, basePtr, tileOffset);
 
-  // Calculate the total tensor size for bounds checking.
-  Value linearTensorSize =
-      b.mul(b.zext(i64_ty, tensorShape[0]), tensorStride[0]);
+  SmallVector<Value> lastIndex;
+  for (Value dim : tensorShape)
+    lastIndex.push_back(b.sub(dim, b.i32_val(1)));
 
-  // Calculate maximum allowed offset from tilePtr before going out of bounds
+  // Offset of the last element from tilePtr; rows may be padded.
   Value maxInBoundsLocalOffset =
-      b.sub(b.sub(linearTensorSize, tileOffset), b.i64_val(1));
+      b.sub(dot64(lastIndex, tensorStride), tileOffset);
 
-  // Prefetches 256 bytes into L2
-  const int bytesPerPrefetch = 256;
-  int elemPerPrefetch =
-      (bytesPerPrefetch * 8) / elementType.getIntOrFloatBitWidth();
+  int elemPerPrefetch = triton::amdgpu::getTDMPrefetchWidthInElem(elementType);
 
-  // Scale the block shape by the number of elements per prefetch
-  SmallVector<int64_t> scaledBlockShape(blockShape.begin(), blockShape.end());
-  scaledBlockShape.back() =
-      ceil<int64_t>(scaledBlockShape.back(), elemPerPrefetch);
-
-  // Use the default blocked encoding to unroll the TDM tile
-  auto blockedEnc = triton::gpu::getDefaultBlockedEncoding(
-      loc.getContext(), scaledBlockShape, numWarps, numLanes, numCTAs);
-  auto ll = triton::gpu::toLinearLayout(scaledBlockShape, blockedEnc);
+  auto ll = triton::gpu::toLinearLayout(prefetchShape, issueEncoding);
 
   auto kRegister = rewriter.getStringAttr("register");
   auto kLane = rewriter.getStringAttr("lane");
@@ -1674,6 +1633,20 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
   const int hintValue = cacheScope | static_cast<int>(!isSpeculative);
   IntegerAttr hint = rewriter.getI32IntegerAttr(hintValue);
 
+  auto freeMasks = ll.getFreeVariableMasks();
+  assert(freeMasks.lookup(kRegister) == 0 &&
+         "TDM prefetch issue layout does not repeat registers");
+  // Warps and CTAs that repeat lines of another warp or CTA are inactive, like
+  // a false pred.
+  Value active = pred;
+  for (auto [dim, id] : {std::pair(kWarp, warpId), std::pair(kBlock, ctaId)}) {
+    int32_t mask = freeMasks.lookup(dim);
+    if (mask == 0)
+      continue;
+    Value ownsLines = b.icmp_eq(b.and_(id, b.i32_val(mask)), b.i32_val(0));
+    active = b.and_(active, ownsLines);
+  }
+
   // Iterate over each register and emit a prefetch intrinsic
   SmallVector<Value> offsets(ll.getInDimSize(kRegister));
   for (int reg = 0; reg < ll.getInDimSize(kRegister); reg++) {
@@ -1692,24 +1665,33 @@ SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
     // computed indices
     Value localOffset = dot64(indices, scaledStride);
 
-    // Mask the prefetch if the offset is out of bounds
-    Value inBounds = b.icmp_sle(localOffset, maxInBoundsLocalOffset);
-    // Only predicate based in inBounds for non-speculative prefetches.
-    Value combinedPred = isSpeculative ? pred : b.and_(pred, inBounds);
+    // Non-speculative prefetches clamp each coordinate to its dimension.
+    Value addrOffset = localOffset;
+    if (!isSpeculative) {
+      SmallVector<Value> coords;
+      for (int d = 0; d < numDims; ++d) {
+        Value local = indices[d];
+        if (d == numDims - 1)
+          local = b.mul(local, b.i32_val(elemPerPrefetch));
+        Value coord = b.add(offset[d], local);
+        // Unsigned min also clamps negative coordinates.
+        coords.push_back(b.umin(coord, lastIndex[d]));
+      }
+      addrOffset = b.sub(dot64(coords, tensorStride), tileOffset);
+    }
 
     // Predicate and emit prefetch
-    // For OOB/pred we clamp the address to the last valid address
+    // For inactive threads we clamp the address to the last valid address
     Value clampedLocalOffset =
-        b.select(combinedPred, localOffset, maxInBoundsLocalOffset);
+        b.select(active, addrOffset, maxInBoundsLocalOffset);
     Value prefetchPtr =
         b.gep(globalPtrTy, elementType, tilePtr, clampedLocalOffset);
 
     ROCDL::GlobalPrefetchOp::create(rewriter, loc, prefetchPtr, hint, {}, {},
                                     {});
 
-    // We return the offsets for unit testing
-    offsets[reg] =
-        b.select(combinedPred, b.add(localOffset, tileOffset), b.i64_val(0));
+    // For unit testing, return the prefetched offset from basePtr.
+    offsets[reg] = b.add(clampedLocalOffset, tileOffset);
   }
   return offsets;
 }
@@ -1735,11 +1717,12 @@ fillFusedTDMDescriptorMember(RewriterBase &rewriter, Location loc,
 
   SmallVector<Value, 4> filled(m.desc.begin(), m.desc.end());
   SmallVector<Value> offsets(m.copyOffsets.begin(), m.copyOffsets.end());
+  SmallVector<unsigned> instrsPerCTA(m.shapePerCTA.size(), 1);
   fillTDMDescriptor(rewriter, loc, typeConverter, m.elementType, m.shapePerCTA,
                     numWarps, m.padInterval, m.padAmount, filled, offsets,
                     m.dstPtrs, m.pred, m.multicastMask, /*barrierPtr=*/Value(),
                     m.sharedLayout, ctaId, /*isStore=*/false, warpsPerCTA,
-                    hint);
+                    instrsPerCTA, /*instrIdx=*/0, hint);
   return filled;
 }
 

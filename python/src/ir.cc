@@ -12,11 +12,15 @@
 #include <nanobind/stl/vector.h>
 #include <optional>
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/Transforms/InlinerInterfaceImpl.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -32,7 +36,6 @@
 #include "mlir/Target/LLVMIR/Dialect/LLVMIR/LLVMToLLVMIRTranslation.h"
 #include "mlir/Transforms/LocationSnapshot.h"
 
-#include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
@@ -170,6 +173,29 @@ OpPrintingFlags getOpPrintingFlags() {
   return printingFlags;
 }
 
+// Owns a top-level ModuleOp returned to Python and erases it when the Python
+// object is destroyed. Holds a reference to the Python MLIRContext object,
+// which is released after the module has been erased.
+struct OwningModuleOp : public ModuleOp {
+  OwningModuleOp(ModuleOp mod, py::object context)
+      : ModuleOp(mod), context(std::move(context)) {}
+  OwningModuleOp(OwningModuleOp &&other) noexcept
+      : ModuleOp(other), context(std::move(other.context)) {
+    static_cast<ModuleOp &>(other) = ModuleOp();
+  }
+  OwningModuleOp(const OwningModuleOp &) = delete;
+  OwningModuleOp &operator=(const OwningModuleOp &) = delete;
+  OwningModuleOp &operator=(OwningModuleOp &&) = delete;
+  ~OwningModuleOp() {
+    if (getOperation() && !getOperation()->getBlock()) {
+      getOperation()->erase();
+    }
+  }
+
+private:
+  py::object context;
+};
+
 py::list getTensorDescMetadata(ModuleOp &mod) {
   TritonSourceMgrDiagnosticHandler handler =
       setupTritonDiagnosticHandler(mod.getContext());
@@ -246,6 +272,15 @@ py::list getTensorDescMetadata(ModuleOp &mod) {
 void init_triton_ir(py::module_ &m) {
   using ret = py::rv_policy;
   using namespace nanobind::literals;
+
+  py::enum_<ReportValidity>(m, "REPORT_VALIDITY")
+      .value("NONE", ReportValidity::NONE)
+      .value("PER_16B_FP32", ReportValidity::PER_16B_FP32)
+      .value("PER_16B_FP16", ReportValidity::PER_16B_FP16)
+      .value("PER_16B_FP8", ReportValidity::PER_16B_FP8)
+      .value("PER_16B_FP4", ReportValidity::PER_16B_FP4)
+      .value("PER_ELEM_1B", ReportValidity::PER_ELEM_1B)
+      .export_values();
 
   py::enum_<PaddingOption>(m, "PADDING_OPTION")
       .value("PAD_ZERO", PaddingOption::PAD_ZERO)
@@ -448,11 +483,20 @@ void init_triton_ir(py::module_ &m) {
                definingOp->setAttr(name, attr);
              } else {
                auto arg = mlir::cast<BlockArgument>(self);
-               int id = arg.getArgNumber();
-               std::string attrName = name + "_arg" + std::to_string(id);
                Block *owner = arg.getOwner();
-               if (owner->isEntryBlock() &&
-                   !isa<FuncOp>(owner->getParentOp())) {
+               if (isa<FuncOp>(owner->getParentOp())) {
+                 // Arguments have no defining operation to carry the hint.
+                 // Place it at the block start so it also dominates uses
+                 // emitted before the hint, as for hints on operation results.
+                 OpBuilder builder(owner, owner->begin());
+                 auto annotate =
+                     AnnotateOp::create(builder, self.getLoc(), self);
+                 self.replaceAllUsesExcept(annotate.getResult(), annotate);
+                 self = annotate.getResult();
+                 annotate->setAttr(name, attr);
+               } else if (owner->isEntryBlock()) {
+                 int id = arg.getArgNumber();
+                 std::string attrName = name + "_arg" + std::to_string(id);
                  owner->getParentOp()->setAttr(attrName, attr);
                }
              }
@@ -711,8 +755,7 @@ void init_triton_ir(py::module_ &m) {
              return py::str(s.c_str(), s.size());
            });
 
-  // dynamic_attr is used to transfer ownership of the MLIR context to the
-  // module
+  // dynamic_attr is used to attach attributes such as module.context in Python
   py::class_<ModuleOp, OpState>(m, "module", py::dynamic_attr())
       .def("dump", &ModuleOp::dump)
       .def("str",
@@ -803,6 +846,8 @@ void init_triton_ir(py::module_ &m) {
              self.walk(fn);
            });
 
+  py::class_<OwningModuleOp, ModuleOp>(m, "_owning_module", py::dynamic_attr());
+
   m.def("make_attr", [](const std::vector<int> &values, MLIRContext &context) {
     return mlir::cast<Attribute>(DenseIntElementsAttr::get(
         RankedTensorType::get({static_cast<int64_t>(values.size())},
@@ -818,7 +863,7 @@ void init_triton_ir(py::module_ &m) {
             parseSourceFile<ModuleOp>(inputFilename, &context);
         if (!module)
           throw std::runtime_error("Parse MLIR file failed.");
-        return module->clone();
+        return OwningModuleOp(module.release(), py::find(&context));
       },
       ret::move);
 
@@ -916,8 +961,9 @@ void init_triton_ir(py::module_ &m) {
            })
       // getters
       .def("create_module",
-           [](TritonOpBuilder &self) -> ModuleOp {
-             return self.create<ModuleOp>();
+           [](TritonOpBuilder &self) -> OwningModuleOp {
+             return OwningModuleOp(self.create<ModuleOp>(),
+                                   py::find(self.getContext()));
            })
       // insertion block/point
       .def("set_insertion_point_to_start",
@@ -1024,16 +1070,19 @@ void init_triton_ir(py::module_ &m) {
              return Value(self.create<arith::ConstantIntOp>(
                  self.getBuilder().getI64Type(), v));
            })
+      // fp16 and bf16 constants take a double so that the Python float is
+      // rounded once, to the target type, rather than through fp32 first.
       .def("get_bf16",
-           [](TritonOpBuilder &self, float v) -> Value {
+           [](TritonOpBuilder &self, double v) -> Value {
              auto type = self.getBuilder().getBF16Type();
              return self.create<arith::ConstantOp>(
                  self.getBuilder().getFloatAttr(type, v));
            })
       .def("get_fp16",
-           [](TritonOpBuilder &self, float v) -> Value {
+           [](TritonOpBuilder &self, double v) -> Value {
+             auto type = self.getBuilder().getF16Type();
              return self.create<arith::ConstantOp>(
-                 self.getBuilder().getF16FloatAttr(v));
+                 self.getBuilder().getFloatAttr(type, v));
            })
       .def("get_fp32",
            [](TritonOpBuilder &self, float v) -> Value {
@@ -1382,6 +1431,10 @@ void init_triton_ir(py::module_ &m) {
       .def("create_mul",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
              return self.create<arith::MulIOp>(lhs, rhs);
+           })
+      .def("create_clmul",
+           [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
+             return self.create<triton::ClMulOp>(lhs, rhs);
            })
       .def("create_umulhi",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
@@ -1851,9 +1904,22 @@ void init_triton_ir(py::module_ &m) {
            [](TritonOpBuilder &self, Value &val) -> Value {
              return self.create<math::AbsIOp>(val);
            })
-      .def("create_reduce",
-           [](TritonOpBuilder &self, std::vector<Value> operands, int axis)
-               -> OpState { return self.create<ReduceOp>(operands, axis); })
+      .def(
+          "create_reduce",
+          [](TritonOpBuilder &self, std::vector<Value> operands, int axis,
+             const std::string &inThreadReduction) -> OpState {
+            auto mode = symbolizeInThreadReduction(inThreadReduction);
+            if (!mode)
+              throw py::value_error(
+                  "in_thread_reduction must be 'tree' or 'sequential'");
+            auto policy =
+                *mode == InThreadReduction::TREE
+                    ? InThreadReductionAttr{}
+                    : InThreadReductionAttr::get(self.getContext(), *mode);
+            return self.create<ReduceOp>(operands, axis, policy);
+          },
+          py::arg("operands"), py::arg("axis"),
+          py::arg("in_thread_reduction") = "tree")
       .def("create_reduce_ret",
            [](TritonOpBuilder &self, py::args args) -> OpState {
              llvm::SmallVector<Value> return_values;
@@ -1961,6 +2027,18 @@ void init_triton_ir(py::module_ &m) {
       .def("create_barrier",
            [](TritonOpBuilder &self) {
              self.create<triton::gpu::BarrierOp>(triton::gpu::AddrSpace::All);
+           })
+      .def("create_fpsan_barrier",
+           [](TritonOpBuilder &self, Value &input) -> Value {
+             return self.create<FpSanBarrierOp>(input.getType(), input);
+           })
+      .def("create_fpsan_compact_exp2",
+           [](TritonOpBuilder &self, Value &input) -> Value {
+             return self.create<FpSanCompactExp2Op>(input.getType(), input);
+           })
+      .def("create_fpsan_homomorphic_cast",
+           [](TritonOpBuilder &self, Value &input, Type &dstType) -> Value {
+             return self.create<FpSanHomomorphicCastOp>(dstType, input);
            })
       // Make a tensor descriptor
       .def("create_make_tensor_descriptor",

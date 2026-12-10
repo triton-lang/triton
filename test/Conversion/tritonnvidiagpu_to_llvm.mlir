@@ -1,9 +1,10 @@
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm=compute-capability=90 --initialize-ws-cluster-barriers=compute-capability=90 -reconcile-unrealized-casts | FileCheck %s
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=85' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=85' --initialize-ws-cluster-barriers='compute-capability=90 ptx-version=85' -reconcile-unrealized-casts | FileCheck --check-prefix=PTX85 %s
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=86' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=86' --initialize-ws-cluster-barriers='compute-capability=90 ptx-version=86' -reconcile-unrealized-casts | FileCheck --check-prefix=PTX86 %s
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=107 ptx-version=94' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=94' --initialize-ws-cluster-barriers='compute-capability=107 ptx-version=94' -reconcile-unrealized-casts | FileCheck --check-prefix=RUBIN %s
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm=compute-capability=90 --initialize-ws-cluster-barriers=compute-capability=90 --canonicalize-llvm-ir -reconcile-unrealized-casts | FileCheck --check-prefix=CLUSTER-MASK %s
-// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=86' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=86' --initialize-ws-cluster-barriers='compute-capability=100 ptx-version=86' --canonicalize-llvm-ir -reconcile-unrealized-casts | FileCheck --check-prefix=CANONICALIZE-SM100 %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm=compute-capability=90 --initialize-ws-cluster-barriers=compute-capability=90 -reconcile-unrealized-casts | FileCheck %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=85' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=85' --initialize-ws-cluster-barriers='compute-capability=90 ptx-version=85' -reconcile-unrealized-casts | FileCheck --check-prefix=PTX85 %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=86' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=86' --initialize-ws-cluster-barriers='compute-capability=90 ptx-version=86' -reconcile-unrealized-casts | FileCheck --check-prefix=PTX86 %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=93' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=93' --initialize-ws-cluster-barriers='compute-capability=90 ptx-version=93' -reconcile-unrealized-casts | FileCheck --check-prefix=PTX93 %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=107 ptx-version=94' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=94' --initialize-ws-cluster-barriers='compute-capability=107 ptx-version=94' -reconcile-unrealized-casts | FileCheck --check-prefix=RUBIN %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=90' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm=compute-capability=90 --initialize-ws-cluster-barriers=compute-capability=90 --canonicalize-llvm-ir -reconcile-unrealized-casts | FileCheck --check-prefix=CLUSTER-MASK %s
+// RUN: triton-opt %s -split-input-file --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=95' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=95' --initialize-ws-cluster-barriers='compute-capability=100 ptx-version=95' --canonicalize-llvm-ir -reconcile-unrealized-casts | FileCheck --check-prefix=CANONICALIZE-SM100 %s
 // RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv=compute-capability=90 --test-print-buffer-region -verify-diagnostics=only-expected -o /dev/null
 // RUN: split-file %s %t
 // RUN: triton-opt %t/async-shared-store.mlir --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_90 -mattr=+ptx83 | FileCheck %s --check-prefix=ASYNC-STORE-PTX
@@ -14,7 +15,25 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: init_barrier
   tt.func @init_barrier(%alloc: !ttg.memdesc<1xi64, #shared0, #smem>) {
     // CHECK: "@$0 mbarrier.init.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
+    // PTX86: "@$0 mbarrier.init.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
+    // PTX93: "@$0 mbarrier.init.layout::v1.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
+    // RUBIN: "@$0 mbarrier.init.layout::v1.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
     ttng.init_barrier %alloc, 1 : !ttg.memdesc<1xi64, #shared0, #smem>
+    tt.return
+  }
+}
+
+// -----
+
+#shared0 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // RUBIN-LABEL: conditional_barrier_wait
+  // PTX93-LABEL: conditional_barrier_wait
+  tt.func @conditional_barrier_wait(%alloc: !ttg.memdesc<1xi64, #shared0, #smem>, %phase: i32, %pred: i1) {
+    // PTX93: mbarrier.try_wait.parity.phase_type::conditional.shared::cta.b64
+    // RUBIN: mbarrier.try_wait.parity.phase_type::conditional.shared::cta.b64
+    ttng.wait_barrier %alloc, %phase, %pred, conditional : !ttg.memdesc<1xi64, #shared0, #smem>
     tt.return
   }
 }
@@ -199,6 +218,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK: return
   tt.func @tma_copy_global_to_local(%tma: !tt.tensordesc<128x128xf32, #shared1>, %alloc: !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>, %x: i32, %barrier: !ttg.memdesc<1xi64, #shared0, #smem>, %pred: i1) {
     ttng.async_tma_copy_global_to_local %tma[%x, %x] %alloc, %barrier, %pred : !tt.tensordesc<128x128xf32, #shared1>, !ttg.memdesc<1xi64, #shared0, #smem> -> !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>
+    tt.return
+  }
+
+  // RUBIN-LABEL: tma_copy_global_to_local_report_validity
+  // RUBIN: .mbarrier::complete_tx::bytes.mbarrier::report::validity::per_16bytes::80000000
+  // RUBIN: .mbarrier::complete_tx::bytes.mbarrier::report::validity::per_16bytes::8000
+  // RUBIN: .mbarrier::complete_tx::bytes.mbarrier::report::validity::per_16bytes::80
+  // RUBIN: .mbarrier::complete_tx::bytes.mbarrier::report::validity::per_16bytes::8
+  // RUBIN: .mbarrier::complete_tx::bytes.mbarrier::report::validity::per_element::ff
+  tt.func @tma_copy_global_to_local_report_validity(%tma: !tt.tensordesc<128x128xf32, #shared1>, %alloc: !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>, %x: i32, %barrier: !ttg.memdesc<1xi64, #shared0, #smem>, %pred: i1) {
+    ttng.async_tma_copy_global_to_local %tma[%x, %x] %alloc, %barrier, %pred reportValidity = per_16B_fp32 : !tt.tensordesc<128x128xf32, #shared1>, !ttg.memdesc<1xi64, #shared0, #smem> -> !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %tma[%x, %x] %alloc, %barrier, %pred reportValidity = per_16B_fp16 : !tt.tensordesc<128x128xf32, #shared1>, !ttg.memdesc<1xi64, #shared0, #smem> -> !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %tma[%x, %x] %alloc, %barrier, %pred reportValidity = per_16B_fp8 : !tt.tensordesc<128x128xf32, #shared1>, !ttg.memdesc<1xi64, #shared0, #smem> -> !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %tma[%x, %x] %alloc, %barrier, %pred reportValidity = per_16B_fp4 : !tt.tensordesc<128x128xf32, #shared1>, !ttg.memdesc<1xi64, #shared0, #smem> -> !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>
+    ttng.async_tma_copy_global_to_local %tma[%x, %x] %alloc, %barrier, %pred reportValidity = per_elem_1B : !tt.tensordesc<128x128xf32, #shared1>, !ttg.memdesc<1xi64, #shared0, #smem> -> !ttg.memdesc<128x128xf32, #shared1, #smem, mutable>
     tt.return
   }
 }
@@ -624,18 +658,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %c256_i32 = arith.constant 256 : i32
     %c1_i32 = arith.constant 1 : i32
     %c0_i32 = arith.constant 0 : i32
+    // The box size of 256 is encoded as 0xff in the high byte of word 13.
+    // CHECK: llvm.mlir.constant(-16777216 : i32)
     // CHECK: st.shared::cta.b32
     // CHECK: bar.warp.sync
     // CHECK: llvm.cond_br
     // CHECK: nvvm.tensormap.replace field = global_address{{.*}} : !llvm.ptr<3>, i64
-    // CHECK-NOT: nvvm.tensormap.replace field = rank
-    // CHECK: nvvm.tensormap.replace field = box_dim[0]
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: nvvm.tensormap.replace field = global_dim[0]
-    // CHECK: nvvm.tensormap.replace field = element_stride[0]
-    // CHECK: nvvm.tensormap.replace field = elemtype
-    // CHECK-NOT: nvvm.tensormap.replace field = interleave_layout
-    // CHECK: nvvm.tensormap.replace field = swizzle_mode
-    // CHECK-NOT: nvvm.tensormap.replace field = fill_mode
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [ $0 + 0 ], [ $1 + 0 ], 0x80;
     ttng.tensormap_create %arg1, %arg0, [%c256_i32], [%arg2], [], [%c1_i32] {elem_type = 3 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32) -> ()
     tt.return
@@ -645,32 +676,61 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 // -----
 
 // CHECK-LABEL: device_tensormap_create2d
+// RUBIN-LABEL: device_tensormap_create2d
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @device_tensormap_create2d(%arg0: !tt.ptr<i16> {tt.divisibility = 16 : i32}, %arg1: !tt.ptr<i8> {tt.divisibility = 16 : i32}, %arg2: i32 {tt.divisibility = 16 : i32}) {
     %c256_i32 = arith.constant 256 : i32
     %c1_i32 = arith.constant 1 : i32
     %c0_i32 = arith.constant 0 : i32
     %c1024_i64 = arith.constant 1024 : i64
+    // The fallback initializes all words to zero and then sets the rank.
+    // RUBIN-NOT: llvm.select
+    // RUBIN: st.shared::cta.b32
+    // RUBIN: nvvm.tensormap.replace field = rank
     // CHECK: st.shared::cta.b32
     // CHECK: bar.warp.sync
     // CHECK: llvm.cond_br {{.*}}, ^{{bb[0-9]+}}, ^[[COPY:bb[0-9]+]]
     // CHECK: nvvm.tensormap.replace field = global_address{{.*}} : !llvm.ptr<3>, i64
-    // CHECK: nvvm.tensormap.replace field = rank
-    // CHECK: nvvm.tensormap.replace field = box_dim[0]
-    // CHECK: nvvm.tensormap.replace field = box_dim[1]
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: nvvm.tensormap.replace field = global_dim[0]
-    // CHECK: nvvm.tensormap.replace field = global_dim[1]
-    // CHECK: nvvm.tensormap.replace field = global_stride[0]{{.*}} : !llvm.ptr<3>, i64
-    // CHECK: nvvm.tensormap.replace field = element_stride[0]
-    // CHECK: nvvm.tensormap.replace field = element_stride[1]
-    // CHECK: nvvm.tensormap.replace field = elemtype
-    // CHECK: nvvm.tensormap.replace field = interleave_layout
-    // CHECK: nvvm.tensormap.replace field = swizzle_mode
-    // CHECK: nvvm.tensormap.replace field = fill_mode
+    // CHECK-NEXT: nvvm.tensormap.replace field = global_dim[1]
+    // CHECK-NOT: nvvm.tensormap.replace
     // CHECK: ^[[COPY]]:
     // CHECK: bar.warp.sync
     // CHECK: tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.gpu.sync.aligned [ $0 + 0 ], [ $1 + 0 ], 0x80;
     ttng.tensormap_create %arg1, %arg0, [%c256_i32, %c256_i32], [%arg2, %arg2], [%c1024_i64], [%c1_i32, %c1_i32] {elem_type = 3 : i32, fill_mode = 1 : i32, interleave_layout = 1 : i32, swizzle_mode = 2 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i16>, i32, i32, i32, i32, i64, i32, i32) -> ()
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CANONICALIZE-SM100-LABEL: llvm.func @device_tensormap_alloc_class(
+  // CANONICALIZE-SM100-SAME: %[[ROWS:[^:]+]]: i32, %[[STRIDE:[^:]+]]: i64
+  tt.func public @device_tensormap_alloc_class(%src: !tt.ptr<i8>, %desc: !tt.ptr<i8>, %rows: i32, %stride: i64) {
+    %c1 = arith.constant 1 : i32
+    %c16 = arith.constant 16 : i32
+    // For UINT8 with 16 columns, the last element starts at byte
+    // (rows - 1) * stride + 15. Blackwell uses the large allocation class when
+    // this offset reaches 128 KiB - 1 and the tensor is nonempty.
+    // CANONICALIZE-SM100-DAG: %[[LIMIT:.*]] = llvm.mlir.constant(131071 : i64)
+    // CANONICALIZE-SM100-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+    // CANONICALIZE-SM100-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
+    // CANONICALIZE-SM100: st.shared::cta.b32
+    // CANONICALIZE-SM100: bar.warp.sync
+    // CANONICALIZE-SM100: nvvm.tensormap.replace field = global_address
+    // CANONICALIZE-SM100: %[[ROWS_NONZERO:.*]] = llvm.icmp "ne" %[[ROWS]], %[[ZERO]] : i32
+    // CANONICALIZE-SM100: %[[NONEMPTY:.*]] = llvm.and %{{.*}}, %[[ROWS_NONZERO]] : i1
+    // CANONICALIZE-SM100: %[[LAST_ROW:.*]] = llvm.sub %[[ROWS]], %[[ONE]] : i32
+    // CANONICALIZE-SM100: %[[LAST_ROW64:.*]] = llvm.zext %[[LAST_ROW]] : i32 to i64
+    // CANONICALIZE-SM100: %[[CAPPED_STRIDE:.*]] = llvm.intr.umin(%[[STRIDE]], %[[LIMIT]]) : (i64, i64) -> i64
+    // CANONICALIZE-SM100: %[[ROW_OFFSET:.*]] = llvm.mul %[[LAST_ROW64]], %[[CAPPED_STRIDE]] : i64
+    // CANONICALIZE-SM100: %[[LAST_BYTE:.*]] = llvm.add %{{.*}}, %[[ROW_OFFSET]] : i64
+    // CANONICALIZE-SM100: %[[LARGE:.*]] = llvm.icmp "uge" %[[LAST_BYTE]], %[[LIMIT]] : i64
+    // CANONICALIZE-SM100: %[[USE_LARGE:.*]] = llvm.and %[[NONEMPTY]], %[[LARGE]] : i1
+    // CANONICALIZE-SM100: "@$1 tensormap.replace.tile.alloc_large.shared::cta.b1024{{.*}}"{{.*}} %[[USE_LARGE]]
+    ttng.tensormap_create %desc, %src, [%c16, %c1], [%c16, %rows], [%stride], [%c1, %c1] {elem_type = 0 : i32, fill_mode = 0 : i32, interleave_layout = 0 : i32, swizzle_mode = 0 : i32, allocation.offset = 0 : i32} : (!tt.ptr<i8>, !tt.ptr<i8>, i32, i32, i32, i32, i64, i32, i32) -> ()
     tt.return
   }
 }
@@ -1058,15 +1118,15 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 5 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK: module attributes {
-  // CHECK-DAG: ttg.shared = 72 : i32
-  // CHECK-DAG: ttg.ws_cluster_barrier_count = 2 : i32
+  // CHECK-DAG: ttg.shared = 104 : i32
+  // CHECK-DAG: ttg.ws_cluster_barrier_count = 3 : i32
   // CHECK-LABEL: @cluster_barrier_inside_warp_specialize_reuses_slots
-  // CHECK-COUNT-4: mbarrier.init.shared::cta.b64
+  // CHECK-COUNT-6: mbarrier.init.shared::cta.b64
   // CHECK-COUNT-1: fence.mbarrier_init.release.cluster
   // CHECK-COUNT-1: nvvm.cluster.arrive.relaxed
   // CHECK-COUNT-3: mbarrier.arrive.release.cluster.shared::cluster.b64
   tt.func @cluster_barrier_inside_warp_specialize_reuses_slots() {
-    ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+    ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4, 8>}
     default {
       ttng.cluster_barrier
       ttng.cluster_barrier
@@ -1074,8 +1134,25 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     }
     partition0() num_warps(4) {
       ttng.cluster_barrier
+      tt.call @sync() : () -> ()
+      ttg.warp_return
+    }
+    partition1() num_warps(4) {
+      tt.call @sync() : () -> ()
       ttg.warp_return
     } : () -> ()
+    tt.return
+  }
+
+  // Both workers call the same function, which indexes the calling role's slots.
+  // CHECK-LABEL: llvm.func internal @sync
+  // CHECK: llvm.mlir.addressof @global_smem
+  // CHECK: %[[ID:.*]] = nvg.warp_group_barrier_id
+  // CHECK: %[[ROLE:.*]] = llvm.intr.usub.sat(%[[ID]]
+  // CHECK: llvm.getelementptr {{.*}}[%[[ROLE]]]
+  // CHECK: mbarrier.arrive.release.cluster.shared::cluster
+  tt.func private @sync() attributes {noinline = true} {
+    ttng.cluster_barrier
     tt.return
   }
 }

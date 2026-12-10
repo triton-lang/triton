@@ -1,3 +1,4 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Support/DebugStringHelper.h"
@@ -66,23 +67,16 @@ LogicalResult InlineAsmOp::verify() {
   return verifyInlineAsmOperands(*this, getPure());
 }
 
-static LogicalResult verifyThreadDomain(Operation *op,
-                                        ThreadDomainAttr domain) {
-  auto module = op->getParentOfType<ModuleOp>();
-  uint32_t laneMask = TritonGPUDialect::getThreadsPerWarp(module) - 1;
-  uint32_t warpMask = lookupNumWarps(op) - 1;
-  uint32_t blockMask = lookupNumCTAs(op) - 1;
-  if (!domain.hasMasksWithin(laneMask, warpMask, blockMask))
-    return op->emitOpError(
-        "thread domain exceeds the enclosing execution domain");
+LogicalResult ThreadPredicateOp::verify() {
+  auto domain = getDomain();
+  uint32_t warpMask = lookupNumWarps(*this) - 1;
+  uint32_t blockMask = lookupNumCTAs(*this) - 1;
+  if ((domain.getWarp() & ~warpMask) || (domain.getBlock() & ~blockMask))
+    return emitOpError("thread domain exceeds the enclosing execution domain");
   return success();
 }
 
-LogicalResult ThreadPredicateOp::verify() {
-  return verifyThreadDomain(*this, getDomain());
-}
-
-void ThreadScopeOp::getSuccessorRegions(
+void WarpScopeOp::getSuccessorRegions(
     RegionBranchPoint src, SmallVectorImpl<RegionSuccessor> &successors) {
   if (src.isParent())
     successors.emplace_back(&getBody());
@@ -90,34 +84,21 @@ void ThreadScopeOp::getSuccessorRegions(
     successors.emplace_back(getOperation());
 }
 
-ValueRange ThreadScopeOp::getSuccessorInputs(RegionSuccessor successor) {
+ValueRange WarpScopeOp::getSuccessorInputs(RegionSuccessor successor) {
   return successor.isOperation() ? ValueRange(getResults())
                                  : ValueRange(getBody().getArguments());
 }
 
 LogicalResult ThreadHandoffOp::verify() {
   auto source = getSource();
-  auto destination = getDestination();
-  if (failed(verifyThreadDomain(*this, source)) ||
-      failed(verifyThreadDomain(*this, destination)))
-    return failure();
-  if (!destination.hasMasksWithin(source.getLane(), source.getWarp(),
-                                  source.getBlock()))
-    return emitOpError("destination must widen the source thread domain");
-  if (source != destination && source.hasSameWarpAndBlock(destination) &&
-      destination.getLane())
-    return emitOpError("lane handoff requires every destination warp lane");
-  if (source.getWarp() != destination.getWarp() &&
-      (destination.getLane() || destination.getWarp()))
-    return emitOpError(
-        "cross-warp handoff requires the full destination domain");
-  if (source.getBlock() != destination.getBlock()) {
-    if (!destination.isFull())
-      return emitOpError(
-          "cross-CTA handoff requires the full destination domain");
-    if (source.getBlock() != lookupNumCTAs(*this) - 1)
-      return emitOpError("cross-CTA handoff requires CTA zero as its source");
-  }
+  if (source.isFull())
+    return emitOpError("handoff requires a restricted source domain");
+  uint32_t warpMask = lookupNumWarps(*this) - 1;
+  if (source.getWarp() != warpMask)
+    return emitOpError("handoff requires warp zero as its source");
+  uint32_t blockMask = lookupNumCTAs(*this) - 1;
+  if (source.getBlock() && source.getBlock() != blockMask)
+    return emitOpError("cross-CTA handoff requires CTA zero as its source");
   return success();
 }
 
@@ -536,7 +517,9 @@ void Fp4ToFpOp::build(OpBuilder &builder, OperationState &state,
 
 OpFoldResult MemDescTransOp::fold(FoldAdaptor adaptor) {
   // transpose(x, order=[0, 1, ...]) -> x
-  if (isIota(getOrder())) {
+  // The result layout only needs to be equivalent to the source layout, so
+  // fold only when the types are identical.
+  if (isIota(getOrder()) && getSrc().getType() == getType()) {
     return getSrc();
   }
 
@@ -871,6 +854,17 @@ LogicalResult MemDescReinterpretOp::verify() {
   return success();
 }
 
+std::optional<LocalLoadStore> LocalLoadStore::create(Operation *op) {
+  if (auto load = dyn_cast<LocalLoadOp>(op))
+    return LocalLoadStore{load.getSrc().getType(), load.getType(), false};
+  if (auto store = dyn_cast<LocalStoreOp>(op))
+    return LocalLoadStore{store.getDst().getType(), store.getSrc().getType(),
+                          true};
+  if (auto alloc = dyn_cast<LocalAllocOp>(op); alloc && alloc.getSrc())
+    return LocalLoadStore{alloc.getType(), alloc.getSrc().getType(), true};
+  return std::nullopt;
+}
+
 // LocalAllocOp
 void LocalAllocOp::getEffects(
     SmallVectorImpl<SideEffects::EffectInstance<MemoryEffects::Effect>>
@@ -928,6 +922,16 @@ LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
            << srcTy.getShape() << "] must match ["
            << "destination shape " << dstTy.getShape() << "]";
   }
+  return success();
+}
+
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role) {
+  auto memDesc = dyn_cast<MemDescType>(type);
+  if (memDesc && isa<SharedMemorySpaceAttr>(memDesc.getMemorySpace()) &&
+      lookupNumCTAs(op) > 1 && getSharedSubviewMasks(memDesc).block)
+    return op->emitOpError()
+           << role << " subview may have an origin in another CTA";
   return success();
 }
 
@@ -1176,8 +1180,27 @@ LogicalResult LocalAtomicScatterRMWOp::verify() {
 
 // AsyncCopyGlobalToLocalOp
 LogicalResult AsyncCopyGlobalToLocalOp::verify() {
-  if (!getResult().getType().getMutableMemory())
+  auto srcTy = getSrc().getType();
+  auto dstTy = getResult().getType();
+  if (!isa<SharedMemorySpaceAttr>(dstTy.getMemorySpace()))
+    return emitOpError("destination must be in shared memory");
+  if (!dstTy.getMutableMemory())
     return emitOpError("Cannot store into immutable memory");
+  if (srcTy.getShape() != dstTy.getShape())
+    return emitOpError("source and destination shapes must match");
+  if (failed(verifySharedMemoryRank(*this, srcTy, dstTy, "source")))
+    return failure();
+  if (failed(verifyLocalSharedSubview(*this, dstTy, "destination")))
+    return failure();
+  // Gluon may still be inferring the source layout.
+  if (lookupNumCTAs(*this) > 1 &&
+      isa_and_present<DistributedEncodingTrait>(srcTy.getEncoding())) {
+    auto cvt = toLinearLayout(srcTy).invertAndCompose(
+        toLinearLayoutIgnoringPadding(dstTy));
+    if (!cvt.isTrivialOver(StringAttr::get(getContext(), "block")))
+      return emitOpError(
+          "source and destination layouts must allow a CTA-local copy");
+  }
   return success();
 }
 
@@ -1755,6 +1778,20 @@ ParseResult BarrierOp::parse(OpAsmParser &parser, OperationState &result) {
 LogicalResult BarrierOp::verify() {
   if (isWarp() && getAddrSpace() != AddrSpace::Local)
     return emitOpError("warp scope supports only the local address space");
+  return success();
+}
+
+LogicalResult WarpIdOp::canonicalize(WarpIdOp op, PatternRewriter &rewriter) {
+  if (maybeLookupNumWarps(op) != 1)
+    return failure();
+  auto func = op->getParentOfType<FunctionOpInterface>();
+  if (!func)
+    return failure();
+  Operation *zero = func->getDialect()->materializeConstant(
+      rewriter, rewriter.getI32IntegerAttr(0), op.getType(), op.getLoc());
+  if (!zero)
+    return failure();
+  rewriter.replaceOp(op, zero->getResults());
   return success();
 }
 

@@ -102,11 +102,8 @@ unsigned getAtomicResultScratchSize(Value result) {
 }
 
 unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
-  if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op)) {
-    if (handoff.getSource().hasSameWarpAndBlock(handoff.getDestination()))
-      return 0;
+  if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
     return gpu::getSharedMemorySize(handoff.getType());
-  }
   if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
     return ReduceOpHelper(reduceOp).getScratchSizeInBytes();
   }
@@ -155,22 +152,13 @@ unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
   if (auto ws = dyn_cast<gpu::WarpSpecializeOp>(op)) {
     return ws.getCaptureSize();
   }
-  if (auto func = dyn_cast<FunctionOpInterface>(op)) {
-    // The default dispatcher stores one command byte per worker warp.
-    unsigned numWorkers = 0;
-    func.walk([&](gpu::WarpSpecializeOp ws) {
-      numWorkers = std::max(numWorkers, ws.getTotalPartitionWarps());
-    });
-    return numWorkers;
-  }
   return 0;
 }
 
 std::optional<uint16_t> getResultScratchBroadcastMask(Operation *op) {
   if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
-    return handoff.getSource().getBlock() &
-           ~handoff.getDestination().getBlock();
-  if (!isa<AtomicOpInterface, AtomicPollOp, gpu::LocalAtomicScatterRMWOp>(op))
+    return handoff.getSource().getBlock();
+  if (!isa<AtomicOpInterface, gpu::LocalAtomicScatterRMWOp>(op))
     return std::nullopt;
   if (op->getNumResults() == 0)
     return std::nullopt;
@@ -187,8 +175,7 @@ bool hasCrossCTAScratch(Operation *op) {
   if (gpu::lookupNumCTAs(op) == 1)
     return false;
   if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
-    return handoff.getSource().getBlock() !=
-           handoff.getDestination().getBlock();
+    return handoff.getSource().getBlock() != 0;
   if (auto cvt = dyn_cast<gpu::ConvertLayoutOp>(op)) {
     auto block = StringAttr::get(op->getContext(), "block");
     return !isCvtDimSync(gpu::toLinearLayout(cvt.getSrc().getType()),
@@ -196,6 +183,11 @@ bool hasCrossCTAScratch(Operation *op) {
   }
   if (auto reduce = dyn_cast<ReduceOp>(op))
     return !ReduceOpHelper(reduce).isReduceWithinCTA();
+  if (auto scan = dyn_cast<ScanOp>(op)) {
+    auto ty = scan.getInputTypes().front();
+    return gpu::getCTASplitNum(ty.getEncoding(),
+                               ty.getShape())[scan.getAxis()] > 1;
+  }
   if (auto histogram = dyn_cast<HistogramOp>(op)) {
     auto block = StringAttr::get(op->getContext(), "block");
     auto layout = gpu::toLinearLayout(histogram.getSrc().getType());
@@ -326,11 +318,17 @@ private:
                                                           captureAlign);
       return;
     }
-    unsigned bytes = scratchSizeGetter(op);
-    if (isa<FunctionOpInterface>(op)) {
-      maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, bytes);
+    if (auto func = dyn_cast<FunctionOpInterface>(op)) {
+      unsigned numWarpIndices = 0;
+      // Warp specialization communicates states over shared memory to each
+      // warp. Add space for an i8 for each warpgroup warp.
+      func.walk([&](gpu::WarpSpecializeOp op) {
+        numWarpIndices = std::max(numWarpIndices, op.getTotalPartitionWarps());
+      });
+      maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, numWarpIndices);
       return;
     }
+    unsigned bytes = scratchSizeGetter(op);
     maybeAddScratchBuffer<BufferT::BufferKind::Scratch>(op, bytes,
                                                         scratchAlignment);
   }
@@ -344,9 +342,6 @@ private:
         for (auto alloc : info.getAllocs()) {
           if (allocation->valueBuffer.contains(alloc))
             allocation->addAlias(value, alloc);
-          else if (auto argument = dyn_cast<BlockArgument>(alloc);
-                   argument && argument.getOwner()->getParentOp() == operation)
-            allocation->argumentAliases[value].insert(argument.getArgNumber());
         }
       }
     }

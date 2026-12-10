@@ -1,11 +1,13 @@
 from __future__ import annotations  # remove after python 3.11
 import builtins
+import itertools
 import warnings
 
 from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
 import numbers
 
 from triton.runtime import driver
+from triton._instrumentation import is_enabled
 from triton._utils import validate_fp6_box
 
 from .._C.libtriton import ir
@@ -214,15 +216,21 @@ class TritonSemantic(Generic[TensorTy]):
         args = (a, b, c)
         # Combine the tensor and scalar types separately so every scalar is
         # compared with the actual tensor kind, independently of operand order.
-        tensor_dtype = scalar_dtype = None
+        tensor_dtypes = []
+        scalar_dtype = None
         for arg in args:
             if isinstance(arg, numbers.Number):
                 arg_dtype = self.to_tensor_type(arg)
                 scalar_dtype = arg_dtype if scalar_dtype is None else self.computation_type_impl(
                     scalar_dtype, True, arg_dtype, True, False)
             else:
-                tensor_dtype = arg.dtype if tensor_dtype is None else self.computation_type_impl(
-                    tensor_dtype, False, arg.dtype, False, False)
+                tensor_dtypes.append(arg.dtype)
+        # Promotion is not associative, so consider every original tensor pair.
+        tensor_dtype = tensor_dtypes[0] if len(tensor_dtypes) == 1 else None
+        for lhs, rhs in itertools.combinations(tensor_dtypes, 2):
+            pair_dtype = self.computation_type_impl(lhs, False, rhs, False, False)
+            tensor_dtype = pair_dtype if tensor_dtype is None else self.computation_type_impl(
+                tensor_dtype, False, pair_dtype, False, False)
         if tensor_dtype is None:
             dtype = scalar_dtype
         elif scalar_dtype is None:
@@ -1005,6 +1013,23 @@ class TritonSemantic(Generic[TensorTy]):
             else:
                 raise ValueError(f"Eviction policy {eviction_policy} not supported")
         return eviction
+
+    def _str_to_report_validity(self, report_validity, dtype):
+        if report_validity == "none":
+            return ir.REPORT_VALIDITY.NONE
+        if report_validity == "full":
+            return ir.REPORT_VALIDITY.PER_ELEM_1B
+        if report_validity != "auto":
+            raise ValueError(f'Unsupported report_validity {report_validity!r}; expected "none", "auto", or "full"')
+        if dtype == tl.float4e2m1x2:
+            return ir.REPORT_VALIDITY.PER_16B_FP4
+        if dtype.is_fp8() and dtype != tl.float8e8m0fnu:
+            return ir.REPORT_VALIDITY.PER_16B_FP8
+        if dtype.is_fp16() or dtype.is_bf16():
+            return ir.REPORT_VALIDITY.PER_16B_FP16
+        if dtype.is_fp32():
+            return ir.REPORT_VALIDITY.PER_16B_FP32
+        raise ValueError(f'report_validity="auto" does not support descriptor dtype {dtype}')
 
     def _str_to_padding_option(self, padding_option):
         padding = None  # default
@@ -1931,6 +1956,42 @@ class TritonSemantic(Generic[TensorTy]):
 
     def debug_barrier(self) -> TensorTy:
         return self.make_tensor(self.builder.create_barrier(), tl.void)
+
+    def fpsan_barrier(self, input: TensorTy) -> TensorTy:
+        if not input.dtype.is_floating():
+            raise ValueError(f"fpsan.barrier requires a floating-point input, got {input.dtype}")
+        if not is_enabled(self.builder.options, "fpsan"):
+            return input
+        return self.make_tensor(self.builder.create_fpsan_barrier(input.handle), input.type)
+
+    def fpsan_compact_exp2(self, input: TensorTy) -> TensorTy:
+        if not input.dtype.is_fp32():
+            raise ValueError(f"fpsan.compact_exp2 requires an FP32 input, got {input.dtype}")
+        if is_enabled(self.builder.options, "fpsan"):
+            handle = self.builder.create_fpsan_compact_exp2(input.handle)
+        else:
+            handle = self.builder.create_exp2(input.handle)
+        return self.make_tensor(handle, input.type)
+
+    def fpsan_homomorphic_cast(self, input: TensorTy, dst_ty: tl.dtype,
+                               fp_downcast_rounding: Optional[str] = None) -> TensorTy:
+        dst_ty = dst_ty.scalar
+        if not input.dtype.is_floating() or not dst_ty.is_floating():
+            raise ValueError("fpsan.homomorphic_cast requires floating-point input and destination types")
+        src_width = input.dtype.primitive_bitwidth
+        dst_width = dst_ty.primitive_bitwidth
+        if dst_width > src_width:
+            raise ValueError("fpsan.homomorphic_cast destination must not be wider than input")
+        if input.dtype == dst_ty:
+            return input
+        self._str_to_rounding_mode(fp_downcast_rounding)
+        if fp_downcast_rounding is not None and dst_width == src_width:
+            raise ValueError("fp_downcast_rounding should be set only for truncating fp conversions")
+        if not is_enabled(self.builder.options, "fpsan"):
+            return self.cast(input, dst_ty, fp_downcast_rounding)
+        result_ty = input.type.with_element_ty(dst_ty)
+        handle = self.builder.create_fpsan_homomorphic_cast(input.handle, result_ty.to_ir(self.builder))
+        return self.make_tensor(handle, result_ty)
 
     def grid_dependency_wait(self) -> None:
         self.builder.create_grid_dependency_wait()

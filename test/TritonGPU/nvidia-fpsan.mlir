@@ -172,16 +172,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#tmem64 = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, ttg.tensor_memory_size = 0 : i32, "ttg.total-num-warps" = 1 : i32} {
   // CHECK-LABEL: @tcgen05_mma
   tt.func public @tcgen05_mma() {
     // CHECK: ttg.global_scratch_alloc
     // CHECK: ttg.barrier global_read|global_write
     // CHECK-NEXT: scf.for
-    // CHECK: tti.experimental_local_gather
-    // CHECK: tti.experimental_local_gather
-    // CHECK-COUNT-32: tti.dot_i8
+    // CHECK: tti.experimental_local_load_tile
+    // CHECK: tti.experimental_local_load_tile
+    // One low, two cross, and one high byte product per K iteration.
+    // CHECK-COUNT-4: tti.dot_i8
     // CHECK-NOT: tti.dot_i8
+    // CHECK: scf.yield {{.*}} : tensor<64x64xi32, {{.*}}>, tensor<64x64xi32, {{.*}}>, tensor<64x64xi32,
+    // CHECK: arith.shli
+    // CHECK: arith.shli
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
     // CHECK: ttng.arrive_barrier
@@ -194,6 +199,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     ttng.tc_gen5_mma %a, %b, %d, %true, %true, %bar[%true] {is_async} : !ttg.memdesc<128x128xf16, #shared, #smem, mutable>, !ttg.memdesc<128x128xf16, #shared, #smem, mutable>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     tt.return
   }
+  // With two K groups and no reuse across M tiles, avoid three live
+  // accumulators while encoding raw operands.
+  // CHECK-LABEL: @tcgen05_short_k
+  // CHECK: tti.dot_i16
+  // CHECK-NOT: tti.dot_i8
+  // CHECK: tt.return
+  tt.func public @tcgen05_short_k() {
+    %true = arith.constant true
+    %false = arith.constant false
+    %a = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    %b = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16, #shared, #smem, mutable>
+    %d = ttng.tmem_alloc : () -> !ttg.memdesc<64x64xf32, #tmem64, #ttng.tensor_memory, mutable>
+    ttng.tc_gen5_mma %a, %b, %d, %false, %true : !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf16, #shared, #smem, mutable>, !ttg.memdesc<64x64xf32, #tmem64, #ttng.tensor_memory, mutable>
+    tt.return
+  }
 }
 
 // -----
@@ -201,8 +221,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #smem = #ttg.shared_memory
-#tmem_a = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
-#tmem_d = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#tmem_a = #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1>
+#tmem_d = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, ttg.tensor_memory_size = 0 : i32, "ttg.total-num-warps" = 1 : i32} {
   // CHECK-LABEL: @tcgen05_mma_tmem_a_shared_b
   tt.func public @tcgen05_mma_tmem_a_shared_b() {
@@ -211,15 +231,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NOT: ttg.global_scratch_alloc
     // CHECK: ttg.barrier global_read|global_write
     // CHECK: tt.load
-    // CHECK: tti.experimental_local_gather
-    // CHECK: tti.dot_i8
+    // B fits in one tile, so load the descriptor directly.
+    // CHECK: ttg.local_load {{.*}} -> tensor<32x64xf16, #ttg.dot_op
+    // CHECK: tti.dot_i16
     // CHECK-NOT: ttng.tc_gen5_mma
     %true = arith.constant true
-    %a = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf16, #tmem_a, #ttng.tensor_memory, mutable>
-    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
-    %d = ttng.tmem_alloc {tensor_memory_col_offset = 128 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>
+    %a = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #tmem_a, #ttng.tensor_memory, mutable>
+    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x64xf16, #shared, #smem, mutable>
+    %d = ttng.tmem_alloc {tensor_memory_col_offset = 128 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x64xf32, #tmem_d, #ttng.tensor_memory, mutable>
     %bar = ttg.local_alloc {allocation.offset = 8192 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
-    ttng.tc_gen5_mma %a, %b, %d, %true, %true, %bar[%true] {is_async} : !ttg.memdesc<128x128xf16, #tmem_a, #ttng.tensor_memory, mutable>, !ttg.memdesc<128x128xf16, #shared, #smem, mutable>, !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    ttng.tc_gen5_mma %a, %b, %d, %true, %true, %bar[%true] {is_async} : !ttg.memdesc<128x32xf16, #tmem_a, #ttng.tensor_memory, mutable>, !ttg.memdesc<32x64xf16, #shared, #smem, mutable>, !ttg.memdesc<128x64xf32, #tmem_d, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     tt.return
   }
 }
@@ -265,10 +286,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NOT: ttg.global_scratch_alloc
     // CHECK: ttg.barrier global_read|global_write
     // CHECK-NEXT: scf.for
-    // CHECK: tti.experimental_local_gather {{.*}}#ttg.dot_op<{{.*}}opIdx = 0{{.*}}kWidth = 2
-    // CHECK: tti.experimental_local_gather {{.*}}#ttg.dot_op<{{.*}}opIdx = 1{{.*}}kWidth = 2
-    // CHECK-COUNT-32: tti.dot_i8
-    // CHECK-NOT: tti.dot_i8
+    // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 0{{.*}}kWidth = 2
+    // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 1{{.*}}kWidth = 2
+    // CHECK: tti.dot_i16
+    // CHECK-NOT: tti.dot_i16
     // CHECK: ttg.barrier global_read|global_write
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
@@ -500,8 +521,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK: ttg.global_scratch_alloc {{.*}}shared_cluster_state
     // CHECK: ttng.cluster_barrier
     // CHECK-NEXT: scf.for
-    // CHECK: tti.experimental_local_gather
-    // CHECK: tti.experimental_local_gather
+    // CHECK: tti.experimental_local_load_tile
+    // CHECK: tti.experimental_local_load_tile
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
     // CHECK-NEXT: ttng.cluster_barrier
@@ -603,8 +624,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NOT: ttg.global_scratch_alloc
     // CHECK: ttng.cluster_barrier
     // CHECK-NEXT: scf.for
-    // CHECK: tti.experimental_local_gather {{.*}}#ttg.dot_op<{{.*}}opIdx = 0{{.*}}kWidth = 2
-    // CHECK: tti.experimental_local_gather {{.*}}#ttg.dot_op<{{.*}}opIdx = 1{{.*}}kWidth = 2
+    // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 0{{.*}}kWidth = 2
+    // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 1{{.*}}kWidth = 2
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write
     // CHECK-NEXT: ttng.cluster_barrier
@@ -618,6 +639,58 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %b_scale = ttng.tmem_alloc : () -> !ttg.memdesc<128x8xf8E4M3FN, #tmem_scale_b, #ttng.tensor_memory, mutable>
     %bar = ttg.local_alloc {allocation.offset = 8192 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     ttng.tc_gen5_mma_scaled %a, %b, %d, %a_scale, %b_scale, %true, %true lhs = e2m1 rhs = e2m1, %bar[%true] {is_async, two_ctas} : !ttg.memdesc<256x256xi8, #shared_a, #smem, mutable>, !ttg.memdesc<256x128xi8, #shared_b, #smem, mutable>, !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<256x8xf8E4M3FN, #tmem_scale_a, #ttng.tensor_memory, mutable>, !ttg.memdesc<128x8xf8E4M3FN, #tmem_scale_b, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!tile = !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory, mutable>
+!barrier = !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!desc = !tt.tensordesc<128x128xf16, #shared>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @embed_after_tma_completion
+  tt.func public @embed_after_tma_completion(%src: !desc) {
+    %true = arith.constant true
+    %false = arith.constant false
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %a = ttg.local_alloc : () -> !tile
+    %b = ttg.local_alloc : () -> !tile
+    %d = ttng.tmem_alloc : () -> !acc
+    %bar = ttg.local_alloc : () -> !barrier
+    ttng.init_barrier %bar, 1 : !barrier
+    ttng.barrier_expect %bar, 32768, %true : !barrier
+    ttng.async_tma_copy_global_to_local %src[%zero, %zero] %a, %bar, %true : !desc, !barrier -> !tile
+    ttng.wait_barrier %bar, %zero : !barrier
+    // CHECK: ttng.wait_barrier
+    // CHECK: ttg.local_load
+    // CHECK: tti.experimental_fpsan_embed
+    // CHECK: ttg.local_store
+    ttng.inval_barrier %bar : !barrier
+
+    // The first wait after the second copy only observes the previous phase.
+    // Reading or overwriting B there would race the pending transfer.
+    %reused = ttg.local_alloc : () -> !barrier
+    ttng.init_barrier %reused, 2 : !barrier
+    ttng.arrive_barrier %reused, 2, %true : !barrier
+    ttng.wait_barrier %reused, %zero : !barrier
+    ttng.barrier_expect %reused, 32768, %true : !barrier
+    ttng.async_tma_copy_global_to_local %src[%zero, %zero] %b, %reused, %true : !desc, !barrier -> !tile
+    // CHECK: ttng.async_tma_copy_global_to_local
+    // CHECK-NEXT: ttng.wait_barrier
+    // CHECK-NEXT: ttng.arrive_barrier
+    // CHECK-NEXT: ttng.wait_barrier
+    ttng.wait_barrier %reused, %zero : !barrier
+    // Keep phase one open until the wait on phase zero has finished.
+    ttng.arrive_barrier %reused, 1, %true : !barrier
+    ttng.wait_barrier %reused, %one : !barrier
+    ttng.inval_barrier %reused : !barrier
+    ttng.tc_gen5_mma %a, %b, %d, %false, %true : !tile, !tile, !acc
     tt.return
   }
 }

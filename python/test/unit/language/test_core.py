@@ -19,6 +19,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 from triton._internal_testing import (
     assert_no_collectives_in_ptx_loop,
+    count_ptx_loop_instructions,
     integral_dtypes,
     int_dtypes,
     str_to_triton_dtype,
@@ -227,8 +228,8 @@ def _binary_op_dtype_override(a: str, b: str) -> Optional[np.dtype]:
 
 
 def _test_binary(dtype_x, dtype_y, expr, numpy_expr=None, mode_x='real', mode_y='real', device='cuda', num_ctas=1,
-                 x_low=None, x_high=None, y_low=None, y_high=None, filter_y=None, test_broadcast=True,
-                 test_scalar=True):
+                 x_low=None, x_high=None, y_low=None, y_high=None, filter_y=None, test_broadcast=True, test_scalar=True,
+                 check_exact=False):
     check_type_supported(dtype_x, device)  # early return if dtype_x is not supported
     check_type_supported(dtype_y, device)
     SIZE = 128
@@ -308,7 +309,10 @@ def _test_binary(dtype_x, dtype_y, expr, numpy_expr=None, mode_x='real', mode_y=
         kernel_fn[(1, )](z_tri, x_tri, y_tri, SIZE=SIZE, num_warps=4, num_ctas=num_ctas)
         if not is_compile_warmup():
             err_msg = f"{expr}, {kernel_fn.__name__}"
-            np.testing.assert_allclose(z_ref, to_numpy(z_tri), err_msg=err_msg, atol=7e-3, rtol=0.01)
+            if check_exact:
+                np.testing.assert_array_equal(z_ref, to_numpy(z_tri), err_msg=err_msg)
+            else:
+                np.testing.assert_allclose(z_ref, to_numpy(z_tri), err_msg=err_msg, atol=7e-3, rtol=0.01)
 
     def get_scalar(x, dtype, low, high, filter):
         # If dtype is int, don't choose a huge number for the scalar
@@ -960,6 +964,13 @@ def test_squeeze_unsqueeze_negative_dim(device):
         t = tl.squeeze(tl.expand_dims(offset1, 0), -2)
         tl.static_assert(t.shape == [N])
 
+        # Test unsqueeze on rank-0 scalar
+        scalar = tl.load(dummy)
+        t_scalar0 = tl.unsqueeze(scalar, 0)
+        tl.static_assert(t_scalar0.shape == [1])
+        t_scalar_neg1 = tl.unsqueeze(scalar, -1)
+        tl.static_assert(t_scalar_neg1.shape == [1])
+
     N = 32
     dummy_tensor = torch.empty((), device=device)
     kernel[(1, )](dummy_tensor, N)
@@ -1131,7 +1142,7 @@ def test_neg_preserves_signed_zero(device):
                          [(dtype_x, expr, x)
                           for dtype_x in ["float32", "float64"]
                           for expr in ['exp', 'log', 'cos', 'sin', 'exp2', 'log2', 'sqrt', 'rsqrt', 'floor', 'ceil']
-                          for x in ['x', '3.0']])
+                          for x in ['x', '3.0']] + [(dtype_x, 'exp2', 'x') for dtype_x in ['float16', 'bfloat16']])
 def test_math_op(dtype_x, expr, x, device):
     np_expr = f"1.0 / np.sqrt({x})" if expr == "rsqrt" else f"np.{expr}({x})"
     _test_unary(dtype_x, f'tl.{expr}({x})', np_expr, device=device)
@@ -1549,10 +1560,13 @@ def test_abs(dtype_x, device):
 
 
 @pytest.mark.interpreter
-@pytest.mark.parametrize("in_dtype", [tl.float8e4b15, tl.float8e4nv, tl.float8e5, tl.float8e4b8, tl.float8e5b16])
+@pytest.mark.parametrize("in_dtype",
+                         [tl.float8e4b15, tl.float8e4nv, tl.float8e5, tl.float8e4b8, tl.float8e5b16, tl.float8e8m0fnu])
 def test_abs_fp8(in_dtype, device):
-    if is_hip():
-        pytest.skip('test_abs_fp8 not supported on HIP.')
+    if is_interpreter() and in_dtype == tl.float8e8m0fnu:
+        pytest.skip("float8e8m0fnu not supported in the interpreter")
+    elif is_hip() and in_dtype == tl.float8e4b15:
+        pytest.skip('float8e4b15 not supported on HIP.')
     elif is_cuda():
         cc = torch.cuda.get_device_capability()
         if in_dtype == tl.float8e4b15 and cc >= (9, 0):
@@ -1570,18 +1584,16 @@ def test_abs_fp8(in_dtype, device):
         tl.store(Z + off, z)
 
     f8_tensor = torch.tensor(range(-128, 128), dtype=torch.int8, device=device)
-    # f32_to_f8 doesn't handle nan, so we make sure f8_tensor doesn't contain any nan
-    all_exp_ones = (f8_tensor & 0b01111100) == 128 - 2**in_dtype.fp_mantissa_width
-    f8_tensor[all_exp_ones] = 0
     f8 = triton.reinterpret(f8_tensor, in_dtype)
     n_elements = f8_tensor.numel()
     out_f8 = torch.empty_like(f8_tensor)
     abs_kernel[(1, )](f8, triton.reinterpret(out_f8, in_dtype), n_elements)
 
-    f32_tensor = convert_float_to_float32(f8_tensor, in_dtype)
-    expect = f32_tensor.abs()
-    actual_f8 = convert_float_to_float32(out_f8, in_dtype)
-    torch.testing.assert_close(actual_f8, expect, equal_nan=True)
+    expected = f8_tensor if in_dtype == tl.float8e8m0fnu else f8_tensor & 0x7f
+    if in_dtype in (tl.float8e4b8, tl.float8e5b16):
+        # The FNUZ encoding for NaN is 0x80 (-128 as int8).
+        expected[f8_tensor == -128] = -128
+    torch.testing.assert_close(out_f8, expected)
 
 
 # ----------------
@@ -1979,7 +1991,8 @@ def test_atomic_poll_no_timeout_uses_no_shared_memory(device):
 
 @pytest.mark.interpreter
 @pytest.mark.parametrize("initial_value, expected", [(1, True), (0, False)])
-def test_atomic_poll_timeout(initial_value, expected, device):
+@pytest.mark.parametrize("num_warps", [1, 4])
+def test_atomic_poll_timeout(initial_value, expected, num_warps, device):
 
     @triton.jit
     def kernel(flag, out, timeout_ns):
@@ -1988,7 +2001,7 @@ def test_atomic_poll_timeout(initial_value, expected, device):
 
     flag = torch.full((1, ), initial_value, dtype=torch.int32, device=device)
     out = torch.empty(1, dtype=torch.bool, device=device)
-    compiled = kernel[(1, )](flag, out, 0, num_warps=4)
+    compiled = kernel[(1, )](flag, out, 0, num_warps=num_warps)
 
     assert out.item() == expected
     if is_cuda():
@@ -1997,10 +2010,14 @@ def test_atomic_poll_timeout(initial_value, expected, device):
         fence_sem = "acq_rel" if torch.cuda.get_device_capability()[0] < 9 else "acquire"
         assert ptx.count(f"fence.{fence_sem}.gpu;") == 1
         assert ptx.count("%globaltimer") == 2
+        assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") == 2
+        assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires CUDA")
-def test_atomic_poll_waits_for_remote_cta(device):
+@pytest.mark.parametrize("num_warps, num_ctas", [(4, 1), (1, 2)])
+def test_atomic_poll_waits_for_remote_cta(num_warps, num_ctas, device):
+    skip_if_unsupported_cluster_size(num_ctas)
 
     @triton.jit
     def kernel(flag, payload, out):
@@ -2014,7 +2031,7 @@ def test_atomic_poll_waits_for_remote_cta(device):
     flag = torch.zeros(1, dtype=torch.int32, device=device)
     payload = torch.zeros_like(flag)
     out = torch.zeros_like(flag)
-    kernel[(2, )](flag, payload, out, num_warps=4)
+    kernel[(2, )](flag, payload, out, num_warps=num_warps, num_ctas=num_ctas)
 
     assert flag.item() == 1
     assert out.item() == 42
@@ -2988,6 +3005,75 @@ def test_load_store_same_ptr(device):
         assert torch.all(x == 2)
 
 
+def _clmul_reference(x, y):
+    # Carry-less multiplication follows the same promotion rules as XOR.
+    dtype = np.bitwise_xor(x, y).dtype
+    bits = 1 if dtype == np.bool_ else np.iinfo(dtype).bits
+    x, y = np.broadcast_arrays(np.asarray(x, dtype=object), np.asarray(y, dtype=object))
+    result = np.zeros(x.shape, dtype=object)
+    for bit in range(bits):
+        result ^= ((y >> bit) & 1) * (x << bit)
+    unsigned = np.dtype("bool" if bits == 1 else f"uint{bits}")
+    return np.asarray(result & ((1 << bits) - 1), dtype=unsigned).view(dtype)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype_x, dtype_y", [
+    pytest.param(dtype_x, dtype_y, marks=pytest.mark.disable_warmup if 'float' in dtype_x + dtype_y else ())
+    for dtype_x in dtypes_with_bfloat16
+    for dtype_y in dtypes_with_bfloat16
+] + [('bool', 'bool')])
+@pytest.mark.parametrize("num_ctas", num_ctas_list)
+@pytest.mark.enable_warmup(min_capability=8, priority=1)
+def test_clmul(dtype_x, dtype_y, num_ctas, device):
+    expr = 'tl.clmul(x, y)'
+    if 'float' in dtype_x + dtype_y:
+        with pytest.raises(triton.TritonError, match='clmul requires integer operands'):
+            _test_binary(dtype_x, dtype_y, expr, numpy_expr='np.array([])', device=device, num_ctas=num_ctas)
+        return
+    numpy_expr = '_clmul_reference(x, y)'
+    dtype = _binary_op_dtype_override(dtype_x, dtype_y)
+    if dtype is not None:
+        dtype = np.dtype(dtype).name
+        numpy_expr = f'_clmul_reference(x.astype(np.{dtype}), y.astype(np.{dtype}))'
+    _test_binary(dtype_x, dtype_y, expr, numpy_expr, device=device, num_ctas=num_ctas, check_exact=True)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype_str", ["bool", *integral_dtypes])
+def test_clmul_edge_cases(dtype_str, device):
+
+    @triton.jit
+    def kernel(X, Y, Z, N: tl.constexpr):
+        rows = tl.arange(0, N)
+        cols = tl.arange(0, N)
+        x = tl.load(X + rows)[:, None]
+        y = tl.load(Y + cols)[None, :]
+        tl.store(Z + rows[:, None] * N + cols[None, :], tl.clmul(x, y))
+
+    dtype = np.dtype(dtype_str)
+    bits = 1 if dtype_str == "bool" else dtype.itemsize * 8
+    mask = (1 << bits) - 1
+    unsigned = np.dtype("bool" if bits == 1 else f"uint{bits}")
+    edges = [0, 1, 2 & mask, 3 & mask, mask, mask >> 1, 1 << (bits - 1), mask ^ (mask >> 1)]
+    rng = RandomState(17)
+    random = np.frombuffer(rng.bytes(8 * dtype.itemsize), dtype=unsigned)
+    values = np.concatenate((np.array(edges, dtype=unsigned), random))
+    x = values.view(dtype)
+    y = np.roll(values, 3).view(dtype)
+    n = len(x)
+    expected = _clmul_reference(values[:, None], np.roll(values, 3)[None, :]).view(dtype)
+
+    x_tri = to_triton(x, device=device)
+    y_tri = to_triton(y, device=device)
+    z_tri = to_triton(np.empty((n, n), dtype=dtype), device=device)
+    compiled = kernel[(1, )](x_tri, y_tri, z_tri, n)
+    np.testing.assert_array_equal(to_numpy(z_tri), expected)
+    if not is_interpreter() and bits > 1:
+        # LLVM may vectorize elementwise intrinsics, particularly on AMD.
+        assert re.search(rf"@llvm\.clmul\.(?:v\d+)?i{bits}\(", compiled.asm["llir"])
+
+
 @pytest.mark.interpreter
 @pytest.mark.parametrize("dtype_str", ['int32', 'uint32', 'int64', 'uint64'])
 def test_umulhi(dtype_str, device):
@@ -3444,6 +3530,34 @@ def get_reduced_dtype(dtype_str, op):
 
 def get_reduce_input(dtype_str, shape):
     return numpy_random(shape, dtype_str=dtype_str)
+
+
+@pytest.mark.parametrize("scan", [False, True])
+def test_fp8_selection_reduction(scan, device):
+    check_cuda_or_hip(device)
+
+    @triton.jit
+    def combine(a, ai, b, bi):
+        # Force scans to exercise conditional combine execution.
+        tl.device_assert(ai >= 0)
+        return tl.where(a.to(tl.float16) < b.to(tl.float16), a, b), ai + bi
+
+    @triton.jit(debug=True)
+    def kernel(X, Out, SCAN: tl.constexpr):
+        offsets = tl.arange(0, 128)
+        x = tl.load(X + offsets)
+        result, total = tl.associative_scan((x, offsets), 0, combine) if SCAN else tl.reduce((x, offsets), 0, combine)
+        tl.static_assert(result.dtype == x.dtype and total.dtype == tl.int32)
+        tl.store(Out + offsets, result)
+        tl.store(Out + 128 + offsets, total)
+
+    x = torch.tensor([2, 4, 1, 3] * 32, dtype=torch.float8_e5m2, device=device)
+    expected = x.float().cummin(0).values if scan else x.float().min().expand(128)
+    indices = torch.arange(128, device=device, dtype=torch.float32)
+    expected = torch.stack((expected, indices.cumsum(0) if scan else indices.sum().expand(128)))
+    actual = torch.empty_like(expected)
+    kernel[(1, )](x, actual, scan)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
 @pytest.mark.interpreter
@@ -4835,10 +4949,10 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
         if is_tcgen5 and capability[1] not in (3, 7):
             assert re.search(r'tcgen05.mma.cta_group::1.kind::i8', ptx)
         elif capability[0] == 7 and capability[1] == 5:  # Turing
-            assert 'mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32' in ptx
+            assert 'mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32' in ptx
         else:
             assert 'wgmma.mma_async.sync.aligned' in ptx or\
-                'mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32' in ptx
+                'mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32' in ptx
     elif in_dtype == "float8e5" and out_dtype == tl.float32:
         if capability[0] == 9 and M >= 64 and N >= 8:
             assert 'wgmma.mma_async.sync.aligned.m64n128k32.f32.e5m2.e5m2' in ptx
@@ -5467,6 +5581,25 @@ def test_full(dtype_str, shape, device):
     out_dynamic = torch.zeros((128), dtype=dtype, device=device)
     kernel_dynamic_patched[(1, )](out_dynamic, 2, getattr(triton.language, dtype_str))
     assert torch.all(out_dynamic == 2)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("value, dtype_str, expected", [
+    (0xFF, "int8", -1),
+    (0x8000, "int16", -32768),
+    (0xFFFFFFFF, "int32", -1),
+    (0x1FF, "uint8", 0xFF),
+])
+def test_full_int_constant_out_of_range(value, dtype_str, expected, device):
+    # An integer constant keeps its low bits, as arith.constant does.
+
+    @triton.jit
+    def kernel(out, VALUE: tl.constexpr, DTYPE: tl.constexpr):
+        tl.store(out + tl.arange(0, 4), tl.full([4], VALUE, DTYPE))
+
+    out = torch.zeros(4, dtype=getattr(torch, dtype_str), device=device)
+    kernel[(1, )](out, value, getattr(tl, dtype_str))
+    assert torch.all(out == expected)
 
 
 @pytest.mark.parametrize("value", [1e-8, 3e-7, -2.5e-7, 1.5e-6, 1e-40, 0.1, 3.14159265])
@@ -6744,8 +6877,6 @@ def test_for_iv(lo, hi, iv, device):
             acc += i
         tl.store(Out, acc)
 
-    lo = 2**35
-    hi = 2**35 + 20
     out = to_triton(np.zeros((1, ), dtype=np.int64), device=device)
     kernel[(1, )](out, lo, hi, iv)
     assert out[0] == sum(range(lo, hi, iv))
@@ -7605,7 +7736,7 @@ def test_propagate_nan(dtype, propagate_nan, func, device):
 
 
 @pytest.mark.interpreter
-@pytest.mark.parametrize("dtype", integral_dtypes + ['bool', 'bfloat16', 'float16', 'float32'])
+@pytest.mark.parametrize("dtype", dtypes_with_bfloat16 + ['bool'])
 @pytest.mark.parametrize("scalar_bounds", [False, True])
 @pytest.mark.parametrize("propagate_nan", ['NONE', 'ALL'])
 def test_clamp(dtype, scalar_bounds, propagate_nan, device):
@@ -7659,7 +7790,7 @@ def test_clamp(dtype, scalar_bounds, propagate_nan, device):
 # Test for symmetric clamp(x, -limit, limit), as it may go through optimized
 # codegen in the backends
 @pytest.mark.interpreter
-@pytest.mark.parametrize("dtype", ['bfloat16', 'float16', 'float32'])
+@pytest.mark.parametrize("dtype", float_dtypes_with_bfloat16)
 def test_clamp_symmetric(dtype, device):
     check_type_supported(dtype, device)
 
@@ -8653,9 +8784,11 @@ def test_thread_regions_scalar_consumers(width, atomic, dtype, device, fresh_kno
     expected = a + 1 if width == 1 else a.expand(width)
     torch.testing.assert_close(b, expected)
     if width <= 32:
+        ptx = compiled.asm["ptx"]
         assert compiled.metadata.shared == 0
-        assert "bar.sync" not in compiled.asm["ptx"]
-        assert ("shfl.sync" in compiled.asm["ptx"]) == (width == 32)
+        assert "bar.sync" not in ptx
+        assert re.search(r"@%p\d+\s+ld(?:\.relaxed\.gpu)?\.global\.", ptx)
+        assert "shfl.sync.idx" in ptx
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA thread region lowering")
@@ -8778,7 +8911,9 @@ def test_thread_regions_poll_acquire(result_width, num_ctas, device, fresh_knobs
     compiled = kernel[(2, )](flag, payload, out, result_width, num_warps=4, num_ctas=num_ctas)
     if num_ctas == 1:
         assert (compiled.metadata.shared > 0) == (result_width > 32)
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") > 0
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)
     torch.testing.assert_close(out[:128], torch.arange(128, device=device, dtype=torch.int32) + 17)
     if result_width:
         torch.testing.assert_close(out[128:], torch.arange(result_width, device=device, dtype=torch.int32) + 7)
@@ -8788,7 +8923,8 @@ def test_thread_regions_poll_acquire(result_width, num_ctas, device, fresh_knobs
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA thread region lowering")
 @pytest.mark.parametrize("abort", [False, True])
-def test_thread_regions_conditional_poll(abort, device, fresh_knobs):
+@pytest.mark.parametrize("num_warps", [1, 4])
+def test_thread_regions_conditional_poll(abort, num_warps, device, fresh_knobs):
     fresh_knobs.compilation.instrumentation_mode = ""
 
     @triton.jit
@@ -8812,7 +8948,9 @@ def test_thread_regions_conditional_poll(abort, device, fresh_knobs):
 
     flags = torch.zeros(2, dtype=torch.int32, device=device)
     out = torch.empty(2, dtype=torch.int32, device=device)
-    compiled = kernel[(2, )](flags, out, abort, num_warps=4)
+    compiled = kernel[(2, )](flags, out, abort, num_warps=num_warps)
     assert out.tolist() == ([0, 1] if abort else [7, 0])
     assert compiled.metadata.shared == 0
-    assert_no_collectives_in_ptx_loop(compiled.asm["ptx"])
+    ptx = compiled.asm["ptx"]
+    assert count_ptx_loop_instructions(ptx, "shfl.sync.idx") > 0
+    assert_no_collectives_in_ptx_loop(ptx, allow_shuffle=True)

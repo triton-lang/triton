@@ -1,8 +1,11 @@
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/RegionUtils.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
@@ -14,6 +17,7 @@
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/ADT/bit.h"
 #include <cassert>
 #include <functional>
 
@@ -78,6 +82,13 @@ bool canUseI8MmaTile(int64_t m, int64_t n, int numWarps) {
          (m / kI8MmaM) * (n / kI8MmaN) >= numWarps;
 }
 
+bool supportsI8K(int64_t k, bool scaled, Operation *op) {
+  // Block scales are expanded in K=32 groups. Keep clustered descriptors on
+  // the existing path, where the K extent per CTA can differ from logical K.
+  return k % kI8MmaK == 0 ||
+         (k == 16 && !scaled && ttg::lookupNumCTAs(op) == 1);
+}
+
 std::pair<int64_t, int64_t> getMmaEmulationTileShape(PatternRewriter &rewriter,
                                                      Operation *op, int64_t m,
                                                      int64_t n, int64_t k,
@@ -86,7 +97,9 @@ std::pair<int64_t, int64_t> getMmaEmulationTileShape(PatternRewriter &rewriter,
                                       std::min<int64_t>(kTileN, n)};
   int64_t numWarps =
       ttg::lookupNumWarps(rewriter.getInsertionBlock()->getParent());
-  if (!supportsI8DotDecomposition(rewriter, accElem) || (k % kI8MmaK) != 0)
+  bool scaled = isa<tt::DotScaledOp, ttng::TCGen5MMAScaledOp>(op);
+  if (!supportsI8DotDecomposition(rewriter, accElem) ||
+      !supportsI8K(k, scaled, op))
     return tile;
 
   int64_t registerBudget = std::min(ttng::getContextualMaxNReg(op), 32);
@@ -138,6 +151,7 @@ enum class UnaryOpId : uint64_t {
   Floor,
   Ceil,
   PreciseSqrt,
+  Barrier,
 };
 
 constexpr uint64_t getUnaryOpId(UnaryOpId opId) {
@@ -184,6 +198,8 @@ struct MmaOperandSource {
   RankedTensorType tileType;
   int64_t rowStride;
   int64_t stride;
+  Type probabilityFormat{};
+  bool preEmbedded = false;
 
   bool isShared() const { return static_cast<bool>(sharedMemdesc); }
 };
@@ -725,13 +741,6 @@ Value castScalarIntToIntLike(PatternRewriter &rewriter, Location loc,
   return scalar;
 }
 
-uint64_t getLowBitsMask(unsigned bitWidth) {
-  assert(bitWidth > 0 && bitWidth <= 64);
-  if (bitWidth == 64)
-    return ~uint64_t{0};
-  return (uint64_t{1} << bitWidth) - 1;
-}
-
 uint64_t invOddU64(uint64_t a) {
   assert((a & 1) == 1);
   uint64_t x = 2 - a;
@@ -775,6 +784,24 @@ Value fpsanUnaryTagged(PatternRewriter &rewriter, Location loc, Value input,
   uint64_t opIdHash = murmur64Mixer(getUnaryOpId(opId));
   auto opIdVal = getIntConstantLike(rewriter, loc, inI.getType(),
                                     static_cast<int64_t>(opIdHash));
+  if (opId == UnaryOpId::Barrier) {
+    // Unlike the other unary tags, a barrier must not commute with payload
+    // truncation. Each xor-right-shift mixes high bits into low bits; odd
+    // multipliers and xor-right-shifts keep the full-width mapping bijective.
+    Value mixed = arith::XOrIOp::create(rewriter, loc, inI, opIdVal);
+    Value shift = getUIntConstantLike(rewriter, loc, inI.getType(),
+                                      getIntBitwidth(inI.getType()) / 2);
+    for (uint64_t multiplier : {0xff51afd7ed558ccdULL, 0xc4ceb9fe1a85ec53ULL}) {
+      Value high = arith::ShRUIOp::create(rewriter, loc, mixed, shift);
+      mixed = arith::XOrIOp::create(rewriter, loc, mixed, high);
+      mixed = arith::MulIOp::create(
+          rewriter, loc, mixed,
+          getUIntConstantLike(rewriter, loc, inI.getType(), multiplier));
+    }
+    Value high = arith::ShRUIOp::create(rewriter, loc, mixed, shift);
+    mixed = arith::XOrIOp::create(rewriter, loc, mixed, high);
+    return unembedToFloat(rewriter, loc, mixed, input.getType());
+  }
   auto multiplier =
       getU32ConstantLike(rewriter, loc, inI.getType(), kUnaryTagMultiplier);
   auto mixedIn = arith::MulIOp::create(rewriter, loc, inI, multiplier);
@@ -784,22 +811,25 @@ Value fpsanUnaryTagged(PatternRewriter &rewriter, Location loc, Value input,
 }
 
 Value fpsanIntInv(PatternRewriter &rewriter, Location loc, Value u) {
-  auto one = getU32ConstantLike(rewriter, loc, u.getType(), 1u);
-  auto two = getU32ConstantLike(rewriter, loc, u.getType(), 2u);
-  auto evenMask = getIntConstantLike(rewriter, loc, u.getType(), -2);
+  // For u = 2^k * t with t odd, return 2^k * inv(t). Setting the high bit
+  // before counting trailing zeros keeps both shifts in range for u = 0.
+  unsigned width = getIntBitwidth(u.getType());
+  Value highBit = getUIntConstantLike(rewriter, loc, u.getType(),
+                                      uint64_t{1} << (width - 1));
+  Value nonzero = arith::OrIOp::create(rewriter, loc, u, highBit);
+  Value k = math::CountTrailingZerosOp::create(rewriter, loc, nonzero);
+  Value t = arith::ShRUIOp::create(rewriter, loc, u, k);
 
-  Value a = arith::OrIOp::create(rewriter, loc, u, one);
-  Value x = arith::SubIOp::create(rewriter, loc, two, a);
-  for (unsigned correctBits = 2; correctBits < getIntBitwidth(u.getType());
-       correctBits *= 2) {
-    Value ax = arith::MulIOp::create(rewriter, loc, a, x);
-    Value factor = arith::SubIOp::create(rewriter, loc, two, ax);
+  // Every odd t is its own inverse modulo 8. Starting Newton iteration at t
+  // also keeps x = 0 throughout when u = 0.
+  Value two = getUIntConstantLike(rewriter, loc, u.getType(), 2);
+  Value x = t;
+  for (unsigned correctBits = 3; correctBits < width; correctBits *= 2) {
+    Value tx = arith::MulIOp::create(rewriter, loc, t, x);
+    Value factor = arith::SubIOp::create(rewriter, loc, two, tx);
     x = arith::MulIOp::create(rewriter, loc, x, factor);
   }
-
-  Value evenPart = arith::AndIOp::create(rewriter, loc, x, evenMask);
-  Value originalParity = arith::AndIOp::create(rewriter, loc, u, one);
-  return arith::OrIOp::create(rewriter, loc, evenPart, originalParity);
+  return arith::ShLIOp::create(rewriter, loc, x, k);
 }
 
 Value fpsanFDiv(PatternRewriter &rewriter, Location loc, Value num, Value den) {
@@ -829,52 +859,69 @@ Value fpsanSRem(PatternRewriter &rewriter, Location loc, Value num, Value den) {
   return unembedToFloat(rewriter, loc, resI, num.getType());
 }
 
-// A fixed-base modular exponential in payload space.  For payload width N, set
-// k = ceil(N/4) and c = 1 + 2^k.  Then c^x mod 2^N has the exact closed form
-// below because all terms from the fourth binomial term onward vanish. This
-// preserves exp2(a + b) = exp2(a) * exp2(b) without a per-element
-// exponentiation loop. If N <= 8, then this has the maximal possible period
-// of 2^(N-2); if N > 8, then this has a large but non-maximal period of
-// 2^(N-k) = 2^floor(3N/4) instead.
+// Interpolate base^(u/stride) at multiples u of stride, where base = 3^stride.
+// The kth binomial term is delta^k / k! times u(u-stride)...(u-(k-1)*stride)
+// for delta = (base-1)/stride. Generate its coefficients on the host.
+SmallVector<uint64_t, 8> getExp2Coefficients(uint64_t base, unsigned stride,
+                                             unsigned degree) {
+  // delta is divisible by 4, enough to cancel the powers of two in each
+  // divisor k <= 7 before taking the modular inverse of its odd part.
+  uint64_t delta = (base - 1) / stride;
+  assert(degree <= 7 && delta % 4 == 0);
+  SmallVector<uint64_t, 8> coeffs{1};
+  for (unsigned k = 1; k <= degree; ++k) {
+    int twos = llvm::countr_zero(k);
+    coeffs.push_back(coeffs.back() * (delta >> twos) * invOddU64(k >> twos));
+  }
+  // Expand the Newton basis into powers of u for Horner evaluation.
+  for (unsigned k = degree; k > 0; --k) {
+    uint64_t node = (k - 1) * stride;
+    for (unsigned i = k; i <= degree; ++i)
+      coeffs[i - 1] -= node * coeffs[i];
+  }
+  return coeffs;
+}
+
+// Use 3^x modulo 2^w at every width. Its period is 2^(w-2), maximal
+// for an odd base, and truncating the payload commutes with exponentiation.
 Value fpsanExp2FromInt(PatternRewriter &rewriter, Location loc, Value xI,
                        Type floatTy) {
   unsigned bitWidth = getIntBitwidth(xI.getType());
-  unsigned shift = (bitWidth + 3) / 4;
-  auto one = getIntConstantLike(rewriter, loc, xI.getType(), 1);
-  auto shiftBase = getIntConstantLike(rewriter, loc, xI.getType(), shift);
-  auto shiftBase2 = getIntConstantLike(rewriter, loc, xI.getType(), 2 * shift);
+  assert(bitWidth >= 4 && bitWidth <= 64);
+  auto constant = [&](uint64_t value) {
+    return getUIntConstantLike(rewriter, loc, xI.getType(), value);
+  };
 
-  Value xMinusOne = arith::SubIOp::create(rewriter, loc, xI, one);
-  Value choose2Twice = arith::MulIOp::create(rewriter, loc, xI, xMinusOne);
-  Value choose2 = arith::ShRUIOp::create(rewriter, loc, choose2Twice, one);
+  // Split off the low s bits r. For stride = 2^s, base = 3^stride is
+  // 1 mod 2^(s+2) since each squaring after 3^2 = 9 adds one trailing
+  // zero to base-1. The kth binomial term vanishes when k*(s+2) >= w.
+  // Taking s = 2 for FP32 and s = 6 for FP64 limits the degree to seven.
+  unsigned lowBits = bitWidth > 32 ? 6 : 2;
+  unsigned stride = 1u << lowBits;
+  SmallVector<uint64_t, 7> powers{3};
+  for (unsigned i = 0; i < lowBits; ++i)
+    powers.push_back(powers.back() * powers.back());
 
-  Value term1 = arith::ShLIOp::create(rewriter, loc, xI, shiftBase);
-  Value term2 = arith::ShLIOp::create(rewriter, loc, choose2, shiftBase2);
-  Value result = arith::AddIOp::create(rewriter, loc, one, term1);
-  result = arith::AddIOp::create(rewriter, loc, result, term2);
+  // u = x-r modulo the period. Evaluate directly in u to avoid shifting it.
+  uint64_t period = uint64_t{1} << (bitWidth - 2);
+  Value u = arith::AndIOp::create(rewriter, loc, xI, constant(period - stride));
+  unsigned degree = (bitWidth - 1) / (lowBits + 2);
+  auto coeffs = getExp2Coefficients(powers.back(), stride, degree);
+  Value result = constant(coeffs.pop_back_val());
+  for (uint64_t c : llvm::reverse(coeffs)) {
+    result = arith::MulIOp::create(rewriter, loc, result, u);
+    result = arith::AddIOp::create(rewriter, loc, result, constant(c));
+  }
 
-  unsigned choose3Bits = bitWidth - 3 * shift;
-  uint64_t choose3InputMask = (uint64_t{1} << (choose3Bits + 1)) - 1;
-  auto choose3Mask =
-      getIntConstantLike(rewriter, loc, xI.getType(), choose3InputMask);
-  auto two = getIntConstantLike(rewriter, loc, xI.getType(), 2);
-  auto six = getIntConstantLike(rewriter, loc, xI.getType(), 6);
-  auto shiftBase3 = getIntConstantLike(rewriter, loc, xI.getType(), 3 * shift);
-
-  // Only the low choose3Bits bits of C(x, 3) survive the final shift. C(x, 3)
-  // modulo 2^choose3Bits has period 2^(choose3Bits + 1), so reducing x first
-  // keeps the products small.
-  Value xLow = arith::AndIOp::create(rewriter, loc, xI, choose3Mask);
-  Value xLowMinusOne = arith::SubIOp::create(rewriter, loc, xLow, one);
-  Value xLowMinusTwo = arith::SubIOp::create(rewriter, loc, xLow, two);
-  Value choose3Numerator =
-      arith::MulIOp::create(rewriter, loc, xLow, xLowMinusOne);
-  choose3Numerator =
-      arith::MulIOp::create(rewriter, loc, choose3Numerator, xLowMinusTwo);
-  Value choose3 = arith::DivUIOp::create(rewriter, loc, choose3Numerator, six);
-
-  Value term3 = arith::ShLIOp::create(rewriter, loc, choose3, shiftBase3);
-  result = arith::AddIOp::create(rewriter, loc, result, term3);
+  // Multiply by 3^r, one set bit at a time.
+  for (unsigned i = 0; i < lowBits; ++i) {
+    Value bit = arith::AndIOp::create(rewriter, loc, xI, constant(1u << i));
+    Value set = arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::ne,
+                                      bit, constant(0));
+    Value next =
+        arith::MulIOp::create(rewriter, loc, result, constant(powers[i]));
+    result = arith::SelectOp::create(rewriter, loc, set, next, result);
+  }
   return unembedToFloat(rewriter, loc, result, floatTy);
 }
 
@@ -898,83 +945,69 @@ Value fpsanExp(PatternRewriter &rewriter, Location loc, Value input) {
   return fpsanExp2FromInt(rewriter, loc, scaledI, input.getType());
 }
 
-struct FpSanCosSin {
-  Value cos;
-  Value sin;
-};
+// Let C(x) + i S(x) = z^x for z = (-3 + 4i)/5 and t = z + 1/z - 2 = -16/5.
+// By Pascal's identity the sums below satisfy f(x+1) - 2f(x) + f(x-1) = t f(x)
+// with the same values at 0 and 1 as the real and imaginary parts of z^x.
+//   C(x) = sum_k t^k (binom(x+k, 2k) + binom(x+k-1, 2k)) / 2
+//   S(x) = (4/5) sum_k t^k binom(x+k, 2k+1)
+// The kth terms vanish modulo 2^w for 4k-1 >= w and 4k+2 >= w respectively.
+// Factoring the binomials gives C(x) = P(x^2) and S(x) = x Q(x^2) in the
+// Newton basis at consecutive squares starting at 0 for P and 1 for Q.
+SmallVector<uint64_t, 17> getTrigCoefficients(int bitWidth, bool isSin) {
+  assert(bitWidth > 0 && bitWidth <= 64);
+  int degree = isSin ? (bitWidth - 3) / 4 : bitWidth / 4;
+  int firstNode = isSin ? 1 : 0;
 
-FpSanCosSin fpsanCosSinPayload(PatternRewriter &rewriter, Location loc,
-                               Value xI) {
-  Type intTy = xI.getType();
-  unsigned bitWidth = getIntBitwidth(intTy);
-  uint64_t mask = getLowBitsMask(bitWidth);
-  uint64_t rcp5 = invOddU64(5) & mask;
-  uint64_t aValue = (uint64_t{0} - ((uint64_t{3} * rcp5) & mask)) & mask;
-  uint64_t bValue = (uint64_t{4} * rcp5) & mask;
+  // The Newton coefficients are t^k/(2k)! for P and (4/5)t^k/(2k+1)! for Q.
+  // Each step multiplies by -16/(5n(n-1)). Track powers of two separately
+  // so we only invert odd denominators.
+  uint64_t odd = isSin ? invOddU64(5) : 1;
+  int shift = isSin ? 2 : 0;
+  SmallVector<uint64_t, 17> coeffs{odd << shift};
+  for (int k = 1; k <= degree; ++k) {
+    int n = 2 * k + firstNode;
+    unsigned denominator = 5 * n * (n - 1);
+    int twos = llvm::countr_zero(denominator);
+    odd *= uint64_t{0} - invOddU64(denominator >> twos);
+    shift += 4 - twos;
+    coeffs.push_back(odd << shift);
+  }
 
-  auto zero = getUIntConstantLike(rewriter, loc, intTy, 0);
-  auto one = getUIntConstantLike(rewriter, loc, intTy, 1);
-  auto two = getUIntConstantLike(rewriter, loc, intTy, 2);
-  auto a = getUIntConstantLike(rewriter, loc, intTy, aValue);
-  auto b = getUIntConstantLike(rewriter, loc, intTy, bValue);
+  // Expand the nested factors (x^2 - j^2) into powers of x^2 on the host.
+  for (int k = degree - 1; k >= 0; --k) {
+    int j = k + firstNode;
+    for (int i = k; i < degree; ++i)
+      coeffs[i] -= j * j * coeffs[i + 1];
+  }
+  return coeffs;
+}
 
-  auto lower =
-      arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
-  auto upper = arith::ConstantOp::create(rewriter, loc,
-                                         rewriter.getI32IntegerAttr(bitWidth));
-  auto step =
-      arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(1));
-  auto topBit = arith::ConstantOp::create(
-      rewriter, loc, rewriter.getI32IntegerAttr(bitWidth - 1));
-  SmallVector<Value> initArgs{one, zero};
-  auto loop = scf::ForOp::create(rewriter, loc, lower, upper, step, initArgs);
-  rewriter.setInsertionPointToStart(loop.getBody());
-
-  Value bit = loop.getInductionVar();
-  Value c = loop.getRegionIterArgs()[0];
-  Value s = loop.getRegionIterArgs()[1];
-  Value cc = arith::MulIOp::create(rewriter, loc, c, c);
-  Value ss = arith::MulIOp::create(rewriter, loc, s, s);
-  Value cDouble = arith::SubIOp::create(rewriter, loc, cc, ss);
-  Value cs = arith::MulIOp::create(rewriter, loc, c, s);
-  Value sDouble = arith::MulIOp::create(rewriter, loc, two, cs);
-
-  Value ac = arith::MulIOp::create(rewriter, loc, a, cDouble);
-  Value bs = arith::MulIOp::create(rewriter, loc, b, sDouble);
-  Value cInc = arith::SubIOp::create(rewriter, loc, ac, bs);
-  Value as = arith::MulIOp::create(rewriter, loc, a, sDouble);
-  Value bc = arith::MulIOp::create(rewriter, loc, b, cDouble);
-  Value sInc = arith::AddIOp::create(rewriter, loc, as, bc);
-
-  Value bitIndex =
-      arith::SubIOp::create(rewriter, loc, rewriter.getI32Type(), topBit, bit);
-  Value shift = castScalarIntToIntLike(rewriter, loc, bitIndex, intTy);
-  Value bitMask = arith::ShLIOp::create(rewriter, loc, one, shift);
-  auto masked = arith::AndIOp::create(rewriter, loc, xI, bitMask);
-  auto isZero = arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::eq,
-                                      masked, zero);
-  c = arith::SelectOp::create(rewriter, loc, isZero, cDouble, cInc);
-  s = arith::SelectOp::create(rewriter, loc, isZero, sDouble, sInc);
-  scf::YieldOp::create(rewriter, loc, ValueRange{c, s});
-  rewriter.setInsertionPointAfter(loop);
-
-  return {loop.getResult(0), loop.getResult(1)};
+Value fpsanTrig(PatternRewriter &rewriter, Location loc, Value input,
+                bool isSin) {
+  if (!isFloatLike(input.getType()))
+    return Value();
+  Value x = embedToInt(rewriter, loc, input);
+  Value x2 = arith::MulIOp::create(rewriter, loc, x, x);
+  auto coeffs = getTrigCoefficients(getIntBitwidth(x.getType()), isSin);
+  auto constant = [&](uint64_t c) {
+    return getUIntConstantLike(rewriter, loc, x.getType(), c);
+  };
+  Value result = constant(coeffs.pop_back_val());
+  for (uint64_t c : llvm::reverse(coeffs)) {
+    result = arith::MulIOp::create(rewriter, loc, result, x2);
+    result = arith::AddIOp::create(rewriter, loc, result, constant(c));
+  }
+  if (isSin)
+    result = arith::MulIOp::create(rewriter, loc, result, x);
+  return unembedToFloat(rewriter, loc, result, input.getType());
 }
 
 Value fpsanCos(PatternRewriter &rewriter, Location loc, Value input) {
-  if (!isFloatLike(input.getType()))
-    return Value();
-  auto cosSin =
-      fpsanCosSinPayload(rewriter, loc, embedToInt(rewriter, loc, input));
-  return unembedToFloat(rewriter, loc, cosSin.cos, input.getType());
+  return fpsanTrig(rewriter, loc, input, /*isSin=*/false);
 }
 
 Value fpsanSin(PatternRewriter &rewriter, Location loc, Value input) {
-  if (!isFloatLike(input.getType()))
-    return Value();
-  auto cosSin =
-      fpsanCosSinPayload(rewriter, loc, embedToInt(rewriter, loc, input));
-  return unembedToFloat(rewriter, loc, cosSin.sin, input.getType());
+  return fpsanTrig(rewriter, loc, input, /*isSin=*/true);
 }
 
 bool hasNumericOperands(ValueRange operands) {
@@ -1144,12 +1177,96 @@ Value createAsyncToken(PatternRewriter &rewriter, Location loc,
   return ttg::AsyncCommitGroupOp::create(rewriter, loc, deps).getResult();
 }
 
+struct CompactExp2Pattern : OpRewritePattern<tt::FpSanCompactExp2Op> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(tt::FpSanCompactExp2Op op,
+                                PatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    Value x = embedToInt(rw, loc, op.getInput());
+    // (1 + 2^25)^x = 1 + (x << 25) modulo 2^32.
+    Value high = arith::ShLIOp::create(
+        rw, loc, x, getIntConstantLike(rw, loc, x.getType(), 25));
+    Value power = arith::AddIOp::create(
+        rw, loc, high, getIntConstantLike(rw, loc, x.getType(), 1));
+    rw.replaceOp(op, unembedToFloat(rw, loc, power, op.getType()));
+    return success();
+  }
+};
+
+// 0 encodes a masked weight. 128..255 encode the 128 compact powers.
+// Keep other inputs in a disjoint range so a perturbation that leaves the
+// family is observable even when it preserves the top seven bits.
+Value packProbability(PatternRewriter &rw, Location loc, Value payload) {
+  auto ty = cast<RankedTensorType>(payload.getType());
+  auto constant = [&](uint32_t n) {
+    return getUIntConstantLike(rw, loc, ty, n);
+  };
+  Value low = arith::AndIOp::create(rw, loc, payload, constant((1u << 25) - 1));
+  Value compact = arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::eq, low,
+                                        constant(1));
+  Value power = arith::ShRUIOp::create(rw, loc, payload, constant(25));
+  Value encoded = arith::OrIOp::create(rw, loc, power, constant(128));
+  Value hash = arith::RemUIOp::create(rw, loc, payload, constant(127));
+  Value other = arith::AddIOp::create(rw, loc, hash, constant(1));
+  Value zero = arith::CmpIOp::create(rw, loc, arith::CmpIPredicate::eq, payload,
+                                     constant(0));
+  other = arith::SelectOp::create(rw, loc, zero, constant(0), other);
+  Value code = arith::SelectOp::create(rw, loc, compact, encoded, other);
+  return arith::TruncIOp::create(rw, loc, ty.clone(rw.getI8Type()), code);
+}
+
+Value expandProbability(PatternRewriter &rw, Location loc, Value byte,
+                        Type format) {
+  auto ty = cast<RankedTensorType>(byte.getType()).clone(rw.getI32Type());
+  Value code = arith::ExtUIOp::create(rw, loc, ty, byte);
+  Value live =
+      arith::ShRUIOp::create(rw, loc, code, getIntConstantLike(rw, loc, ty, 7));
+  Value exponent =
+      arith::ShLIOp::create(rw, loc, code, getIntConstantLike(rw, loc, ty, 25));
+  Value payload = arith::OrIOp::create(rw, loc, exponent, live);
+  // An odd format marker commutes with rescaling and preserves all 128
+  // powers of the compact exponential.
+  int tag = isa<Float8E5M2Type>(format) ? 0x71b39a53 : 0x5b7a9d23;
+  return arith::MulIOp::create(rw, loc, payload,
+                               getIntConstantLike(rw, loc, ty, tag));
+}
+
+struct ProbabilityCastPattern
+    : OpRewritePattern<ExperimentalFPSanProbabilityCastOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(ExperimentalFPSanProbabilityCastOp op,
+                                PatternRewriter &rw) const override {
+    auto loc = op.getLoc();
+    Value payload = embedToInt(rw, loc, op.getSrc());
+    Type format = op.getSrc().getType().getElementType();
+    payload = format.isF32() ? packProbability(rw, loc, payload)
+                             : expandProbability(rw, loc, payload, format);
+    rw.replaceOp(op, unembedToFloat(rw, loc, payload, op.getType()));
+    return success();
+  }
+};
+
+LogicalResult setProbabilityFormats(Operation *op, Type a, Type b, Type d,
+                                    MmaOperandSource &lhs,
+                                    MmaOperandSource &rhs) {
+  if (op->hasAttr("tti.fpsan_probability_a"))
+    lhs.probabilityFormat = a;
+  if (op->hasAttr("tti.fpsan_probability_b"))
+    rhs.probabilityFormat = b;
+  for (Type format : {lhs.probabilityFormat, rhs.probabilityFormat})
+    if (format &&
+        (!isa<Float8E4M3FNType, Float8E5M2Type>(format) || !d.isF32()))
+      return op->emitOpError(
+          "expected FP8 probability operand and FP32 accumulator");
+  return success();
+}
+
 Value loadMmaOperand(PatternRewriter &rewriter, Location loc,
                      const MmaOperandSource &source, RankedTensorType resultTy,
                      bool isLhs, Value tileOffset, Value kOffset) {
+  Value rowOffset = isLhs ? tileOffset : kOffset;
+  Value colOffset = isLhs ? kOffset : tileOffset;
   if (!source.isShared()) {
-    Value rowOffset = isLhs ? tileOffset : kOffset;
-    Value colOffset = isLhs ? kOffset : tileOffset;
     Value rowStride = arith::ConstantOp::create(
         rewriter, loc, rewriter.getI32IntegerAttr(source.rowStride));
     Value stride = arith::ConstantOp::create(
@@ -1164,25 +1281,19 @@ Value loadMmaOperand(PatternRewriter &rewriter, Location loc,
   }
 
   Value shared = source.sharedMemdesc;
-  unsigned tileAxis = isLhs ? 0 : 1;
-  unsigned kAxis = 1 - tileAxis;
-  ArrayRef<int64_t> loadShape = resultTy.getShape();
-  auto indicesTy = resultTy.clone(rewriter.getI32Type());
-  auto kTy = getSlicedTensorType(resultTy, {static_cast<int>(kAxis)},
-                                 rewriter.getI32Type());
-  Value indices =
-      tt::MakeRangeOp::create(rewriter, loc, kTy, 0, loadShape[kAxis]);
-  Value kSplat = tt::SplatOp::create(rewriter, loc, kTy, kOffset);
-  indices = arith::AddIOp::create(rewriter, loc, indices, kSplat);
-  indices = reshapeAndBroadcast(rewriter, loc, indices,
-                                {static_cast<int>(kAxis)}, indicesTy);
-  Value zero =
-      arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(0));
-  SmallVector<Value> offsets(2, zero);
-  offsets[tileAxis] = tileOffset;
-  return ExperimentalLocalGatherOp::create(rewriter, loc, resultTy, shared,
-                                           indices, offsets,
-                                           rewriter.getI32IntegerAttr(kAxis));
+  auto shape = resultTy.getShape();
+  if (cast<ttg::MemDescType>(shared.getType()).getShape() == shape)
+    return ttg::LocalLoadOp::create(rewriter, loc, resultTy, shared);
+
+  auto tileIndex = [&](Value offset, int64_t extent) -> Value {
+    Value size = arith::ConstantOp::create(rewriter, loc,
+                                           rewriter.getI32IntegerAttr(extent));
+    return arith::DivUIOp::create(rewriter, loc, offset, size);
+  };
+  return ExperimentalLocalLoadTileOp::create(
+      rewriter, loc, resultTy, shared,
+      ValueRange{tileIndex(rowOffset, shape[0]),
+                 tileIndex(colOffset, shape[1])});
 }
 
 Value unpackPackedFp4Slice(PatternRewriter &rewriter, Location loc,
@@ -1350,34 +1461,52 @@ Value loadScaleSlice(PatternRewriter &rewriter, Location loc, bool isLhs,
   return loadScratchStrided2D(rewriter, loc, slicePtr, tileTy, loadStride);
 }
 
-Value emulateDotStep(PatternRewriter &rewriter, Location loc, Value aSlice,
-                     Value bSlice, Value aScaleSlice, Value bScaleSlice,
-                     int64_t m, int64_t n,
-                     ttg::DistributedEncodingTrait accLayout,
-                     IntegerType accElem, const DotScaleConfig &scale = {}) {
+Value getMmaOperandPayload(PatternRewriter &rw, Location loc, Value raw,
+                           const MmaOperandSource &source, bool isLhs,
+                           const DotScaleConfig &scale) {
+  if (source.preEmbedded && isFloatLike(raw.getType()))
+    raw = tt::BitcastOp::create(rw, loc, getIntTypeLike(raw.getType()), raw);
+  if (source.probabilityFormat)
+    return expandProbability(rw, loc, embedToInt(rw, loc, raw),
+                             source.probabilityFormat);
+  if (scale.computeElem && source.preEmbedded) {
+    auto elem = IntegerType::get(rw.getContext(),
+                                 scale.computeElem.getIntOrFloatBitWidth());
+    return castFloatPayloadToType(rw, loc, raw,
+                                  getTypeWithElement(raw.getType(), elem));
+  }
+  if (scale.computeElem)
+    return castDotScaledOperandToComputePayload(
+        rw, loc, raw, isLhs ? scale.aElemType : scale.bElemType,
+        scale.computeElem);
+  return embedToInt(rw, loc, raw);
+}
+
+// Keep the usual interpretation of the block scale. Multiply a tagged
+// weight in its expanded ring so the scale preserves its exponent bits.
+Value getMmaScalePayload(PatternRewriter &rw, Location loc, Value raw,
+                         const DotScaleConfig &scale, Type elem) {
+  Value payload =
+      castDotScaledScaleToComputePayload(rw, loc, raw, scale.computeElem);
+  return castFloatPayloadToType(rw, loc, payload,
+                                getTypeWithElement(payload.getType(), elem));
+}
+
+Value emulateDotStep(PatternRewriter &rewriter, Location loc, Value aI,
+                     Value bI, Value aScaleSlice, Value bScaleSlice, int64_t m,
+                     int64_t n, ttg::DistributedEncodingTrait accLayout,
+                     IntegerType accElem, const DotScaleConfig &scale) {
   OpBuilder::InsertionGuard guard(rewriter);
   auto fullTy = RankedTensorType::get({m, n}, accElem, accLayout);
-
-  Value aI;
-  Value bI;
-  if (scale.computeElem) {
-    aI = castDotScaledOperandToComputePayload(
-        rewriter, loc, aSlice, scale.aElemType, scale.computeElem);
-    bI = castDotScaledOperandToComputePayload(
-        rewriter, loc, bSlice, scale.bElemType, scale.computeElem);
-    if (aScaleSlice) {
-      auto aScaleI = castDotScaledScaleToComputePayload(
-          rewriter, loc, aScaleSlice, scale.computeElem);
-      aI = arith::MulIOp::create(rewriter, loc, aI, aScaleI);
-    }
-    if (bScaleSlice) {
-      auto bScaleI = castDotScaledScaleToComputePayload(
-          rewriter, loc, bScaleSlice, scale.computeElem);
-      bI = arith::MulIOp::create(rewriter, loc, bI, bScaleI);
-    }
-  } else {
-    aI = embedToInt(rewriter, loc, aSlice);
-    bI = embedToInt(rewriter, loc, bSlice);
+  if (aScaleSlice) {
+    Value factor = getMmaScalePayload(rewriter, loc, aScaleSlice, scale,
+                                      getElementTypeOrSelf(aI));
+    aI = arith::MulIOp::create(rewriter, loc, aI, factor);
+  }
+  if (bScaleSlice) {
+    Value factor = getMmaScalePayload(rewriter, loc, bScaleSlice, scale,
+                                      getElementTypeOrSelf(bI));
+    bI = arith::MulIOp::create(rewriter, loc, bI, factor);
   }
   aI = castFloatPayloadToType(rewriter, loc, aI,
                               getTypeWithElement(aI.getType(), accElem));
@@ -1416,13 +1545,13 @@ Value unpackPackedFp4Tensor(PatternRewriter &rewriter, Location loc,
   return ttg::ConvertLayoutOp::create(rewriter, loc, logicalTy, logical);
 }
 
-Value loadOperandK32(PatternRewriter &rewriter, Location loc, bool isLhs,
-                     const MmaOperandSource &source, Value tileIdx, Value kI32,
-                     ttg::NvidiaMmaEncodingAttr mmaLayout,
-                     int64_t packFactor = 1) {
+Value loadOperandChunk(PatternRewriter &rewriter, Location loc, bool isLhs,
+                       const MmaOperandSource &source, Value tileIdx,
+                       Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout,
+                       int64_t packFactor, int64_t chunkK) {
   SmallVector<int64_t> logicalShape{
-      isLhs ? source.tileType.getShape()[0] : kI8MmaK,
-      isLhs ? kI8MmaK : source.tileType.getShape()[1]};
+      isLhs ? source.tileType.getShape()[0] : chunkK,
+      isLhs ? chunkK : source.tileType.getShape()[1]};
   SmallVector<int64_t> rawShape = logicalShape;
   rawShape[isLhs ? 1 : 0] /= packFactor;
   auto dotLayout = ttg::DotOperandEncodingAttr::get(
@@ -1476,6 +1605,13 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
   auto compactLoadTy = RankedTensorType::get(
       compactShape, scaleTileTy.getElementType(), compactLoadLayout);
 
+  // A single K group can be loaded directly in its final operand layout.
+  bool broadcastGroup =
+      groups == 1 &&
+      ttg::lookupNumCTAs(rewriter.getInsertionBlock()->getParentOp()) == 1;
+  if (broadcastGroup)
+    compactLoadTy = compactLoadTy.cloneWithEncoding(targetTy.getEncoding());
+
   Value tilePtr =
       tt::AddPtrOp::create(rewriter, loc, ptr.getType(), ptr, tileIdx);
   Value factor = arith::ConstantOp::create(
@@ -1489,8 +1625,11 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
   Value compact = loadScratchStrided2D(rewriter, loc, groupPtr, compactLoadTy,
                                        /*stride0=*/isLhs ? 1 : scaleStride,
                                        /*stride1=*/isLhs ? scaleStride : 1);
-  compact = castDotScaledScaleToComputePayload(rewriter, loc, compact,
-                                               scale.computeElem);
+  compact = getMmaScalePayload(rewriter, loc, compact, scale,
+                               targetTy.getElementType());
+
+  if (broadcastGroup)
+    return tt::BroadcastOp::create(rewriter, loc, targetTy, compact);
 
   auto expandedShape = compactShape;
   expandedShape.insert(expandedShape.begin() + expandAxis, 1);
@@ -1506,23 +1645,37 @@ Value loadScaledScaleK32(PatternRewriter &rewriter, Location loc, bool isLhs,
   return reshaped;
 }
 
-Value loadScaledOperandK32(PatternRewriter &rewriter, Location loc, bool isLhs,
-                           const MmaOperandSource &source,
-                           const DotScaleConfig &scale, Value tileIdx,
-                           Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout) {
+Value loadOperandPayloadChunk(PatternRewriter &rewriter, Location loc,
+                              bool isLhs, const MmaOperandSource &source,
+                              const DotScaleConfig &scale, Value tileIdx,
+                              Value kI32, ttg::NvidiaMmaEncodingAttr mmaLayout,
+                              int64_t chunkK) {
   int64_t packFactor = isLhs ? scale.aKPackFactor : scale.bKPackFactor;
-  tt::ScaleDotElemType elemType = isLhs ? scale.aElemType : scale.bElemType;
-  Value chunk = loadOperandK32(rewriter, loc, isLhs, source, tileIdx, kI32,
-                               mmaLayout, packFactor);
+  Value chunk = loadOperandChunk(rewriter, loc, isLhs, source, tileIdx, kI32,
+                                 mmaLayout, packFactor, chunkK);
 
-  Value payload = castDotScaledOperandToComputePayload(
-      rewriter, loc, chunk, elemType, scale.computeElem);
+  Value payload =
+      getMmaOperandPayload(rewriter, loc, chunk, source, isLhs, scale);
   auto payloadTy = cast<RankedTensorType>(payload.getType());
   Value scalePayload =
       loadScaledScaleK32(rewriter, loc, isLhs, scale, tileIdx, kI32, payloadTy);
   if (scalePayload)
     payload = arith::MulIOp::create(rewriter, loc, payload, scalePayload);
   return payload;
+}
+
+Value extractLimb(PatternRewriter &rewriter, Location loc, Value payload,
+                  ttg::DotOperandEncodingAttr layout, int64_t limb) {
+  auto payloadTy = cast<RankedTensorType>(payload.getType());
+  auto limbTy = payloadTy.clone(rewriter.getI8Type());
+  auto dotLimbTy = limbTy.cloneWithEncoding(layout);
+  Value shifted = payload;
+  if (limb != 0) {
+    Value shift = getIntConstantLike(rewriter, loc, payloadTy, 8 * limb);
+    shifted = arith::ShRUIOp::create(rewriter, loc, shifted, shift);
+  }
+  Value truncated = arith::TruncIOp::create(rewriter, loc, limbTy, shifted);
+  return ttg::ConvertLayoutOp::create(rewriter, loc, dotLimbTy, truncated);
 }
 
 Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
@@ -1536,7 +1689,8 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   auto aShape = aPayloadTy.getShape();
   auto bShape = bPayloadTy.getShape();
   auto workShape = workMmaTy.getShape();
-  assert(aShape[1] == bShape[0] && (aShape[1] % kI8MmaK) == 0);
+  assert(aShape[1] == bShape[0] &&
+         (aShape[1] == 16 || (aShape[1] % kI8MmaK) == 0));
   assert(aShape[0] == workShape[0] && bShape[1] == workShape[1]);
   auto aElem = cast<IntegerType>(aPayloadTy.getElementType());
   auto bElem = cast<IntegerType>(bPayloadTy.getElementType());
@@ -1558,6 +1712,18 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   bPayload = ttg::ConvertLayoutOp::create(rewriter, loc, bMmaTy, bPayload);
   auto workElem = cast<IntegerType>(workMmaTy.getElementType());
   assert(workElem == (accElem.getWidth() == 64 ? accElem : i32Ty));
+
+  // A one-byte dot with an i32 accumulator is already a native IMMA.
+  // There are no higher diagonals to reconstruct, so fragment splitting
+  // only creates redundant reshapes and layout conversions.
+  if (aLimbs == 1 && bLimbs == 1 && accElem.getWidth() == 32)
+    return DotI8Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
+                           initialAccumulator, true, true);
+
+  if (aLimbs == 2 && bLimbs == 2 && accElem.getWidth() == 32 &&
+      ttg::lookupNumCTAs(rewriter.getInsertionBlock()->getParentOp()) == 1)
+    return DotI16Op::create(rewriter, loc, workMmaTy, aPayload, bPayload,
+                            initialAccumulator);
 
   // Peel register repetitions outside each native IMMA fragment from the
   // largest stride down, then reassemble them in the inverse order.
@@ -1614,20 +1780,6 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
     return tt::ReshapeOp::create(rewriter, loc, fullShape, transposed);
   };
 
-  auto extractLimb = [&](Value payload, ttg::DotOperandEncodingAttr layout,
-                         int64_t limb) -> Value {
-    auto payloadTy = cast<RankedTensorType>(payload.getType());
-    auto limbTy = payloadTy.clone(i8Ty);
-    auto dotLimbTy = limbTy.cloneWithEncoding(layout);
-    Value shifted = payload;
-    if (limb != 0) {
-      Value shift = getIntConstantLike(rewriter, loc, payloadTy, 8 * limb);
-      shifted = arith::ShRUIOp::create(rewriter, loc, shifted, shift);
-    }
-    Value truncated = arith::TruncIOp::create(rewriter, loc, limbTy, shifted);
-    return ttg::ConvertLayoutOp::create(rewriter, loc, dotLimbTy, truncated);
-  };
-
   auto emitFragments = [&](auto &&self, Value a, Value b, Value accumulator,
                            unsigned splitIdx) -> Value {
     if (splitIdx < fragmentSplits.size()) {
@@ -1659,8 +1811,8 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
       int64_t lastALimb = std::min(diagonal, aLimbs - 1);
       for (int64_t aLimb = firstALimb; aLimb <= lastALimb; ++aLimb) {
         int64_t bLimb = diagonal - aLimb;
-        Value aLimbValue = extractLimb(a, aDotLayout, aLimb);
-        Value bLimbValue = extractLimb(b, bDotLayout, bLimb);
+        Value aLimbValue = extractLimb(rewriter, loc, a, aDotLayout, aLimb);
+        Value bLimbValue = extractLimb(rewriter, loc, b, bDotLayout, bLimb);
         diagonalSum = DotI8Op::create(rewriter, loc, accMmaTy, aLimbValue,
                                       bLimbValue, diagonalSum,
                                       aLimb == aLimbs - 1, bLimb == bLimbs - 1);
@@ -1691,6 +1843,77 @@ Value emitI8DotDecomposition(PatternRewriter &rewriter, Location loc,
   Value product =
       emitFragments(emitFragments, aPayload, bPayload, initialAccumulator, 0);
   return ttg::ConvertLayoutOp::create(rewriter, loc, workMmaTy, product);
+}
+
+// Accumulate each byte diagonal independently across K. Wrapping i32
+// addition commutes with left shifts, so the final reconstruction is exact.
+Value emitByteLoop(PatternRewriter &rw, Location loc, const MmaOperandSource &a,
+                   const MmaOperandSource &b, const DotScaleConfig &scale,
+                   Value mIdx, Value nIdx, int64_t k,
+                   ttg::NvidiaMmaEncodingAttr layout, IntegerType accElem,
+                   Value acc, bool reuseB) {
+  auto accTy = cast<RankedTensorType>(acc.getType());
+  int64_t threads =
+      32 * ttg::lookupNumWarps(rw.getInsertionBlock()->getParent());
+  int64_t registers = llvm::divideCeil(accTy.getNumElements(), threads);
+  bool i16Dot =
+      accElem.getWidth() == 32 &&
+      ttg::lookupNumCTAs(rw.getInsertionBlock()->getParentOp()) == 1 &&
+      !scale.computeElem && !a.probabilityFormat && !b.probabilityFormat &&
+      a.tileType.getElementType().getIntOrFloatBitWidth() == 16 &&
+      b.tileType.getElementType().getIntOrFloatBitWidth() == 16;
+  // Mixing raw inputs while holding three accumulators increases register
+  // pressure. For just two K groups, use this path when the M loop reuses B
+  // or both inputs are already encoded.
+  bool shortDot =
+      k == 2 * kI8MmaK && !reuseB && !(a.preEmbedded && b.preEmbedded);
+  bool accumulateDiagonals = i16Dot && k >= 64 && registers <= 32 && !shortDot;
+  // Larger register tiles combine two K groups in a single dot instead.
+  int64_t chunkK =
+      i16Dot && registers > 32 && k % 64 == 0 ? 64 : std::min(k, kI8MmaK);
+  auto constant = [&](int v) {
+    return arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(v));
+  };
+  Value zero = constant(0), upper = constant(k), step = constant(chunkK);
+  SmallVector<Value> init{acc};
+  if (accumulateDiagonals) {
+    auto zeros = getIntConstantLike(rw, loc, accTy, 0);
+    init.append({zeros, zeros});
+  }
+  auto inner = scf::ForOp::create(rw, loc, zero, upper, step, init);
+  rw.setInsertionPointToStart(inner.getBody());
+  Value idx = inner.getInductionVar();
+  Value lhs = loadOperandPayloadChunk(rw, loc, true, a, scale, mIdx, idx,
+                                      layout, chunkK);
+  Value rhs = loadOperandPayloadChunk(rw, loc, false, b, scale, nIdx, idx,
+                                      layout, chunkK);
+  if (accumulateDiagonals) {
+    auto bytes = [&](Value x, unsigned opIdx) -> std::pair<Value, Value> {
+      auto dot = ttg::DotOperandEncodingAttr::get(rw.getContext(), opIdx,
+                                                  layout, rw.getI8Type());
+      return {extractLimb(rw, loc, x, dot, 0), extractLimb(rw, loc, x, dot, 1)};
+    };
+    auto [al, ah] = bytes(lhs, 0);
+    auto [bl, bh] = bytes(rhs, 1);
+    auto args = inner.getRegionIterArgs();
+    Value lo = DotI8Op::create(rw, loc, accTy, al, bl, args[0], false, false);
+    Value mid = DotI8Op::create(rw, loc, accTy, ah, bl, args[1], true, false);
+    mid = DotI8Op::create(rw, loc, accTy, al, bh, mid, false, true);
+    Value hi = DotI8Op::create(rw, loc, accTy, ah, bh, args[2], true, true);
+    scf::YieldOp::create(rw, loc, ValueRange{lo, mid, hi});
+  } else {
+    Value next = emitI8DotDecomposition(rw, loc, lhs, rhs, accElem,
+                                        inner.getRegionIterArgs()[0]);
+    scf::YieldOp::create(rw, loc, next);
+  }
+  rw.setInsertionPointAfter(inner);
+  Value result = inner.getResult(0);
+  for (unsigned i = 1; i < inner.getNumResults(); ++i) {
+    Value part = arith::ShLIOp::create(
+        rw, loc, inner.getResult(i), getIntConstantLike(rw, loc, accTy, 8 * i));
+    result = arith::AddIOp::create(rw, loc, result, part);
+  }
+  return result;
 }
 
 std::optional<scf::ForOp> emitMmaEmulationLoops(
@@ -1743,7 +1966,9 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
                                              (scaleFactor % kI8MmaK) == 0));
   };
   bool canUseI8Decomposition =
-      (k % kI8MmaK) == 0 && supportsI8DotDecomposition(rewriter, accElem) &&
+      supportsI8K(k, static_cast<bool>(scale.computeElem),
+                  rewriter.getInsertionBlock()->getParentOp()) &&
+      supportsI8DotDecomposition(rewriter, accElem) &&
       isScaleK32Aligned(scale.aScalePtr, scale.aScaleFactor) &&
       isScaleK32Aligned(scale.bScalePtr, scale.bScaleFactor) &&
       canUseI8MmaTile(tileM, tileN, numWarps);
@@ -1770,35 +1995,8 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
   Value accInit = arith::MulIOp::create(rewriter, loc, accTileI, useDMask);
 
   if (canUseI8Decomposition) {
-    Value kUpper =
-        arith::ConstantOp::create(rewriter, loc, rewriter.getI32IntegerAttr(k));
-    Value kStep = arith::ConstantOp::create(
-        rewriter, loc, rewriter.getI32IntegerAttr(kI8MmaK));
-    auto kLoop =
-        scf::ForOp::create(rewriter, loc, zero, kUpper, kStep, accInit);
-    rewriter.setInsertionPointToStart(kLoop.getBody());
-    Value kIdx = kLoop.getInductionVar();
-    Value kI32 = arith::IndexCastOp::create(rewriter, loc, i32Ty, kIdx);
-    Value aChunk;
-    Value bChunk;
-    if (scale.computeElem) {
-      aChunk = loadScaledOperandK32(rewriter, loc, /*isLhs=*/true, aSource,
-                                    scale, mIdxI32, kI32, mmaLayout);
-      bChunk = loadScaledOperandK32(rewriter, loc, /*isLhs=*/false, bSource,
-                                    scale, nIdxI32, kI32, mmaLayout);
-    } else {
-      aChunk = loadOperandK32(rewriter, loc, /*isLhs=*/true, aSource, mIdxI32,
-                              kI32, mmaLayout);
-      bChunk = loadOperandK32(rewriter, loc, /*isLhs=*/false, bSource, nIdxI32,
-                              kI32, mmaLayout);
-    }
-    Value next =
-        emitI8DotDecomposition(rewriter, loc, embedToInt(rewriter, loc, aChunk),
-                               embedToInt(rewriter, loc, bChunk), accElem,
-                               kLoop.getRegionIterArgs()[0]);
-    scf::YieldOp::create(rewriter, loc, next);
-    rewriter.setInsertionPointAfter(kLoop);
-    sum = kLoop.getResult(0);
+    sum = emitByteLoop(rewriter, loc, aSource, bSource, scale, mIdxI32, nIdxI32,
+                       k, mmaLayout, accElem, accInit, /*reuseB=*/m > tileM);
   } else {
     auto aSliceTy = RankedTensorType::get(
         {tileM, 1}, aSource.tileType.getElementType(), accLayout);
@@ -1844,9 +2042,13 @@ std::optional<scf::ForOp> emitMmaEmulationLoops(
       bScaleSlice =
           loadScaleSlice(rewriter, loc, /*isLhs=*/false, scale, nIdxI32, kI32);
     }
+    Value aPayload =
+        getMmaOperandPayload(rewriter, loc, aSlice, aSource, true, scale);
+    Value bPayload =
+        getMmaOperandPayload(rewriter, loc, bSlice, bSource, false, scale);
     Value partial =
-        emulateDotStep(rewriter, loc, aSlice, bSlice, aScaleSlice, bScaleSlice,
-                       tileM, tileN, accLayout, accElem, scale);
+        emulateDotStep(rewriter, loc, aPayload, bPayload, aScaleSlice,
+                       bScaleSlice, tileM, tileN, accLayout, accElem, scale);
     Value acc = kLoop.getRegionIterArgs()[0];
     Value next = arith::AddIOp::create(rewriter, loc, acc, partial);
     scf::YieldOp::create(rewriter, loc, next);
@@ -1904,6 +2106,51 @@ struct BinaryFloatToIntPattern : public OpRewritePattern<OpF> {
     auto resI = OpI::create(rewriter, loc, lhsI, rhsI);
     auto resF = unembedToFloat(rewriter, loc, resI, op.getType());
     rewriter.replaceOp(op, resF);
+    return success();
+  }
+};
+
+// Keep the accumulator in payload space across the entire reduction. Otherwise
+// each combine unembeds its result only for the next combine to embed it again.
+struct PayloadReducePattern : OpRewritePattern<tt::ReduceOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(tt::ReduceOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getNumOperands() != 1 || !isFloatLike(op.getOperand(0).getType()))
+      return failure();
+    Block &body = op.getCombineOp().front();
+    auto unembed = body.getTerminator()
+                       ->getOperand(0)
+                       .getDefiningOp<ExperimentalFPSanUnembedOp>();
+    if (!unembed ||
+        unembed.getVal().getType() !=
+            getIntTypeLike(body.getArgument(0).getType()) ||
+        !llvm::all_of(body.getArguments(), [](BlockArgument arg) {
+          return llvm::all_of(arg.getUsers(), [](Operation *user) {
+            auto embed = dyn_cast<ExperimentalFPSanEmbedOp>(user);
+            return embed &&
+                   embed.getType() == getIntTypeLike(embed.getVal().getType());
+          });
+        }))
+      return failure();
+
+    auto loc = op.getLoc();
+    Value input = embedToInt(rewriter, loc, op.getOperand(0));
+    auto reduce =
+        tt::ReduceOp::create(rewriter, loc, ValueRange{input}, op.getAxis());
+    reduce->setDiscardableAttrs(op->getDiscardableAttrDictionary());
+    rewriter.inlineRegionBefore(op.getCombineOp(), reduce.getCombineOp(),
+                                reduce.getCombineOp().end());
+    for (BlockArgument arg : body.getArguments()) {
+      arg.setType(getIntTypeLike(arg.getType()));
+      for (Operation *user : llvm::make_early_inc_range(arg.getUsers()))
+        rewriter.replaceOp(user, arg);
+    }
+    rewriter.modifyOpInPlace(body.getTerminator(), [&] {
+      body.getTerminator()->setOperand(0, unembed.getVal());
+    });
+    rewriter.replaceOp(op, unembedToFloat(rewriter, loc, reduce->getResult(0),
+                                          op->getResult(0).getType()));
     return success();
   }
 };
@@ -2125,6 +2372,22 @@ struct FpToFpPattern : public OpRewritePattern<tt::FpToFpOp> {
                                        getIntTypeLike(op.getType()));
     auto outF = unembedToFloat(rewriter, loc, outI, op.getType());
     rewriter.replaceOp(op, outF);
+    return success();
+  }
+};
+
+struct FpSanHomomorphicCastPattern
+    : public OpRewritePattern<tt::FpSanHomomorphicCastOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tt::FpSanHomomorphicCastOp op,
+                                PatternRewriter &rewriter) const override {
+    auto loc = op.getLoc();
+    Value payload = embedToInt(rewriter, loc, op.getInput());
+    payload = castSignedIntValueToType(rewriter, loc, payload,
+                                       getIntTypeLike(op.getType()));
+    rewriter.replaceOp(op,
+                       unembedToFloat(rewriter, loc, payload, op.getType()));
     return success();
   }
 };
@@ -2842,12 +3105,351 @@ struct WarpGroupDotPattern : public OpRewritePattern<ttng::WarpGroupDotOp> {
   }
 };
 
+// An immutable single-use shared operand can carry payloads directly. Mix
+// each element once on the producer side, before tiles and warps replicate it.
+void embedSharedOperand(PatternRewriter &rewriter, MmaOperandSource &source) {
+  if (!source.isShared() || !source.sharedMemdesc.hasOneUse())
+    return;
+  auto alloc = source.sharedMemdesc.getDefiningOp<ttg::LocalAllocOp>();
+  if (!alloc || !alloc.getSrc() || !isFloatLike(alloc.getSrc().getType()))
+    return;
+  auto ty = alloc.getType();
+  if (ty.getMutableMemory())
+    return;
+  OpBuilder::InsertionGuard guard(rewriter);
+  rewriter.setInsertionPoint(alloc);
+  Value payload = embedToInt(rewriter, alloc.getLoc(), alloc.getSrc());
+  auto elem = getElementTypeOrSelf(payload.getType());
+  auto payloadTy =
+      ttg::MemDescType::get(ty.getShape(), elem, ty.getEncoding(),
+                            ty.getMemorySpace(), false, ty.getAllocShape());
+  source.sharedMemdesc = ttg::LocalAllocOp::create(
+      rewriter, alloc.getLoc(), payloadTy, payload, alloc.getAlignmentAttr());
+  source.tileType = source.tileType.clone(elem);
+  source.preEmbedded = true;
+}
+
+// A wait on a reused barrier may complete an earlier transfer. Only overwrite
+// the tile for a fresh barrier with one arrival covering this entire copy.
+static bool waitsForWholeTile(ttng::AsyncTMACopyGlobalToLocalOp copy,
+                              ttng::WaitBarrierOp wait) {
+  Value barrier = copy.getBarrier();
+  auto alloc = barrier.getDefiningOp<ttg::LocalAllocOp>();
+  auto expect = dyn_cast_or_null<ttng::BarrierExpectOp>(copy->getPrevNode());
+  if (!alloc || alloc.getSrc() || alloc->getBlock() != copy->getBlock() ||
+      !expect || expect.getAlloc() != barrier || expect.getPerWarp() ||
+      expect.getFromCTA() || !matchPattern(expect.getPred(), m_One()) ||
+      wait.getAlloc() != barrier || wait.getPred() ||
+      !matchPattern(wait.getPhase(), m_Zero()))
+    return false;
+  auto init = dyn_cast_or_null<ttng::InitBarrierOp>(expect->getPrevNode());
+  auto ty = copy.getResult().getType();
+  if (!init || init.getAlloc() != barrier || init.getCount() != 1 ||
+      expect.getSize() * 8LL !=
+          product(ty.getShape()) * ty.getElementTypeBitWidth())
+    return false;
+  return llvm::all_of(barrier.getUsers(), [&](Operation *user) {
+    return user == init || user == expect || user == copy || user == wait ||
+           isa<ttng::InvalBarrierOp, ttg::LocalDeallocOp>(user);
+  });
+}
+
+static bool isPlainFloatingMma(ttng::TCGen5MMAOp mma) {
+  return mma && getFpSanMmaKind(mma) == FpSanMmaKind::Floating &&
+         !mma->hasAttr("tti.fpsan_probability_a") &&
+         !mma->hasAttr("tti.fpsan_probability_b") &&
+         !mma->getParentOfType<ttg::WarpSpecializeOp>();
+}
+
+// A descriptor load followed immediately by its wait has a point at which
+// the entire tile is ready. If only emulated MMAs can observe the data, mix
+// each element there, once, in the original buffer (including a loop-invariant
+// Q tile). Transposing the descriptor commutes with this pointwise transform.
+static void embedTmaOperand(PatternRewriter &rw,
+                            ttng::AsyncTMACopyGlobalToLocalOp copy,
+                            DenseSet<Value> &embedded) {
+  auto alloc = copy.getResult().getDefiningOp<ttg::LocalAllocOp>();
+  auto wait = dyn_cast_or_null<ttng::WaitBarrierOp>(copy->getNextNode());
+  if (!alloc || alloc.getSrc() || alloc->getBlock() != copy->getBlock() ||
+      !wait || !waitsForWholeTile(copy, wait) ||
+      !matchPattern(copy.getPred(), m_One()) || copy.getMulticast() ||
+      ttg::lookupNumCTAs(copy) != 1 ||
+      copy->getParentOfType<ttg::WarpSpecializeOp>())
+    return;
+  auto ty = alloc.getType();
+  auto elem = dyn_cast<FloatType>(ty.getElementType());
+  auto enc = dyn_cast<ttg::NVMMASharedEncodingAttr>(ty.getEncoding());
+  if (ty.getRank() != 2 || !elem || elem.getWidth() != 16 || !enc)
+    return;
+
+  // Reject any other writer, escaping descriptor or user that can read
+  // ordinary floats. In particular a second TMA cannot refill this buffer.
+  SmallVector<Value> pending{alloc.getResult()};
+  SmallVector<Value> readers;
+  while (!pending.empty()) {
+    Value v = pending.pop_back_val();
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (user == copy.getOperation() || isa<ttg::LocalDeallocOp>(user))
+        continue;
+      if (auto trans = dyn_cast<ttg::MemDescTransOp>(user)) {
+        pending.push_back(trans.getResult());
+        continue;
+      }
+      auto mma = dyn_cast<ttng::TCGen5MMAOp>(user);
+      if (!isPlainFloatingMma(mma) || (mma.getA() != v && mma.getB() != v))
+        return;
+      auto *top = wait->getBlock()->findAncestorOpInBlock(*mma);
+      if (!top || !wait->isBeforeInBlock(top))
+        return;
+      readers.push_back(v);
+    }
+  }
+  if (readers.empty())
+    return;
+
+  OpBuilder::InsertionGuard guard(rw);
+  rw.setInsertionPointAfter(wait);
+  auto loc = copy.getLoc();
+  auto shape = ty.getShape();
+  unsigned fast = enc.getTransposed() ? 0 : 1;
+  SmallVector<unsigned> order{fast, 1 - fast}, vec{1, 1};
+  vec[fast] = std::min<int64_t>(128 / elem.getWidth(), shape[fast]);
+  auto layout = ttg::BlockedEncodingAttr::get(
+      rw.getContext(), shape, vec, order,
+      ttg::lookupNumWarps(wait->getParentRegion()),
+      ttg::lookupThreadsPerWarp(rw), ttg::getCGALayout(enc));
+  auto regTy = RankedTensorType::get(shape, elem, layout);
+  Value raw = ttg::LocalLoadOp::create(rw, loc, regTy, alloc.getResult());
+  Value bits = tt::BitcastOp::create(rw, loc, regTy, embedToInt(rw, loc, raw));
+  ttg::LocalStoreOp::create(rw, loc, bits, alloc.getResult());
+  embedded.insert(readers.begin(), readers.end());
+}
+
+// For a private pipeline buffer, move the pointwise mix to the producer.
+// Synchronous loads/stores put the same payload bits in the same stage slots.
+// Leave all commit groups (including empty ones) and waits in order so the
+// group counts remain correct for copies of any other operand.
+static void embedPipelineOperand(PatternRewriter &rw, ttg::LocalAllocOp alloc,
+                                 DenseSet<Value> &embedded) {
+  auto ty = alloc.getType();
+  auto enc = dyn_cast<ttg::NVMMASharedEncodingAttr>(ty.getEncoding());
+  if (ty.getRank() != 3 || alloc.getSrc() || !enc ||
+      (!ty.getElementType().isF16() && !ty.getElementType().isBF16()) ||
+      ttg::lookupNumCTAs(alloc) != 1 ||
+      alloc->getParentOfType<ttg::WarpSpecializeOp>())
+    return;
+  SmallVector<ttg::AsyncCopyGlobalToLocalOp> copies;
+  SmallVector<Value> readers;
+  // Pipelining may also carry a descriptor solely as a wait dependency.
+  auto waitsOnly = [](Value v) {
+    return llvm::all_of(v.getUses(), [](OpOperand &use) {
+      auto wait = dyn_cast<ttng::WaitBarrierOp>(use.getOwner());
+      return wait && wait.getAlloc() != use.get();
+    });
+  };
+  for (Operation *user : alloc.getResult().getUsers()) {
+    if (isa<ttg::LocalDeallocOp>(user))
+      continue;
+    auto view = dyn_cast<ttg::MemDescIndexOp>(user);
+    if (!view)
+      return;
+    for (OpOperand &use : view.getResult().getUses()) {
+      auto *owner = use.getOwner();
+      if (owner->getParentOfType<ttg::WarpSpecializeOp>())
+        return;
+      if (auto copy = dyn_cast<ttg::AsyncCopyGlobalToLocalOp>(owner)) {
+        if (copy.getIsVolatile() ||
+            (copy.getOther() && !isZeroFillConst(copy.getOther())) ||
+            !llvm::all_of(copy.getToken().getUsers(), [](Operation *op) {
+              return isa<ttg::AsyncCommitGroupOp>(op);
+            }))
+          return;
+        copies.push_back(copy);
+      } else if (auto mma = dyn_cast<ttng::TCGen5MMAOp>(owner)) {
+        if (!isPlainFloatingMma(mma) ||
+            (mma.getA() != view.getResult() && mma.getB() != view.getResult()))
+          return;
+        readers.push_back(view.getResult());
+      } else if (auto loop = dyn_cast<scf::ForOp>(owner)) {
+        unsigned i = use.getOperandNumber() - loop.getNumControlOperands();
+        if (!waitsOnly(loop.getRegionIterArg(i)) ||
+            !waitsOnly(loop.getResult(i)))
+          return;
+      } else if (auto yield = dyn_cast<scf::YieldOp>(owner)) {
+        auto loop = dyn_cast<scf::ForOp>(yield->getParentOp());
+        unsigned i = use.getOperandNumber();
+        if (!loop || !waitsOnly(loop.getRegionIterArg(i)) ||
+            !waitsOnly(loop.getResult(i)))
+          return;
+      } else if (!isa<ttng::WaitBarrierOp>(owner))
+        return;
+    }
+  }
+  // Keep cp.async for a single consumer. Moving the mix to a synchronous
+  // producer is worthwhile when emulated MMAs reuse the staged operand.
+  if (copies.empty() || readers.size() < 2)
+    return;
+  OpBuilder::InsertionGuard guard(rw);
+  for (auto copy : copies) {
+    rw.setInsertionPoint(copy);
+    auto loc = copy.getLoc();
+    auto rawTy =
+        cast<RankedTensorType>(tt::getPointeeType(copy.getSrc().getType()));
+    Value other = copy.getOther();
+    // A masked cp.async zero-fills the destination.
+    if (copy.getMask() && !other)
+      other = arith::ConstantOp::create(rw, loc, rw.getZeroAttr(rawTy));
+    Value raw =
+        tt::LoadOp::create(rw, loc, rawTy, copy.getSrc(), copy.getMask(), other,
+                           copy.getCachePolicyAttr(), copy.getIsVolatile());
+    Value bits =
+        tt::BitcastOp::create(rw, loc, rawTy, embedToInt(rw, loc, raw));
+    ttg::LocalStoreOp::create(rw, loc, bits, copy.getResult());
+    while (!copy.getToken().use_empty()) {
+      auto &use = *copy.getToken().use_begin();
+      Operation *commit = use.getOwner();
+      rw.modifyOpInPlace(commit,
+                         [&] { commit->eraseOperand(use.getOperandNumber()); });
+    }
+    rw.eraseOp(copy);
+  }
+  embedded.insert(readers.begin(), readers.end());
+}
+
+// A peeled iteration duplicates the byte products of a narrow i16 tile.
+// Otherwise allow up to half the register budget for the accumulator.
+static bool shouldPromoteAccumulator(ttng::TCGen5MMAOp op, bool peeled,
+                                     int warps) {
+  auto a = op.getA().getType(), b = op.getB().getType();
+  auto shape = op.getD().getType().getShape();
+  int64_t registers = llvm::divideCeil(product(shape), 32LL * warps);
+  if (peeled && a.getElementTypeBitWidth() == 16 &&
+      b.getElementTypeBitWidth() == 16 && registers <= 64)
+    return false;
+  return registers <= ttng::getContextualMaxNReg(op) / 2 &&
+         supportsI8K(a.getShape()[1], false, op) &&
+         canUseI8MmaTile(shape[0], shape[1], warps);
+}
+
+// Recognize a private accumulator by its uses in execution order:
+// initialization, optional peeled MMA, loop update, final load.
+static void promoteMmaAccumulator(PatternRewriter &rw, ttng::TCGen5MMAOp op,
+                                  const DenseSet<Value> &embedded) {
+  auto loop = dyn_cast<scf::ForOp>(op->getParentOp());
+  auto alloc = op.getD().getDefiningOp<ttng::TMEMAllocOp>();
+  if (!loop || !alloc || alloc.getToken() || ttg::lookupNumCTAs(op) != 1)
+    return;
+  auto aTy = op.getA().getType(), bTy = op.getB().getType();
+  auto dTy = op.getD().getType();
+  if (!isa<ttg::SharedMemorySpaceAttr>(aTy.getMemorySpace()) ||
+      !dTy.getElementType().isF32())
+    return;
+  auto canUpdate = [](ttng::TCGen5MMAOp mma) {
+    return isPlainFloatingMma(mma) && !mma.getAccDep() && mma->use_empty() &&
+           matchPattern(mma.getPred(), m_One());
+  };
+  if (!canUpdate(op))
+    return;
+
+  ttng::TMEMStoreOp init;
+  ttng::TCGen5MMAOp prologue;
+  ttng::TMEMLoadOp load;
+  for (Operation *user : op.getD().getUsers()) {
+    if (user == op.getOperation())
+      continue;
+    if (user->getBlock() != loop->getBlock())
+      return;
+    if (auto store = dyn_cast<ttng::TMEMStoreOp>(user); store && !init)
+      init = store;
+    else if (auto read = dyn_cast<ttng::TMEMLoadOp>(user); read && !load)
+      load = read;
+    else if (auto first = dyn_cast<ttng::TCGen5MMAOp>(user); first && !prologue)
+      prologue = first;
+    else
+      return;
+  }
+  if (!init || !load || !init->isBeforeInBlock(loop) ||
+      !loop->isBeforeInBlock(load) || !matchPattern(init.getPred(), m_One()) ||
+      init.getDep() || init.getToken() || load.getDep() || load.getToken() ||
+      load.getRed())
+    return;
+  if (prologue &&
+      (!init->isBeforeInBlock(prologue) || !prologue->isBeforeInBlock(loop) ||
+       !canUpdate(prologue) || prologue.getA().getType() != aTy ||
+       prologue.getB().getType() != bTy))
+    return;
+  int warps = ttg::lookupNumWarps(op->getParentRegion());
+  if (!shouldPromoteAccumulator(op, bool(prologue), warps))
+    return;
+  int64_t m = dTy.getShape()[0], n = dTy.getShape()[1], k = aTy.getShape()[1];
+  auto loc = op.getLoc();
+  auto layout = ttg::NvidiaMmaEncodingAttr::get(
+      rw.getContext(), 2, 0, ttg::getMmaV2WarpsPerCTA({m, n}, warps),
+      ttg::getCGALayout(dTy.getEncoding()),
+      SmallVector<unsigned>{kI8MmaM, kI8MmaN});
+  auto accTy = RankedTensorType::get({m, n}, rw.getI32Type(), layout);
+  rw.setInsertionPoint(init);
+  Value start = ttg::ConvertLayoutOp::create(
+      rw, loc, accTy, embedToInt(rw, loc, init.getSrc()));
+  createGlobalScratchBarrier(rw, loc);
+  auto update = [&](ttng::TCGen5MMAOp op, Value incoming) -> Value {
+    auto loc = op.getLoc();
+    rw.setInsertionPoint(op);
+    MmaOperandSource a{
+        Value(), op.getA(),
+        RankedTensorType::get(aTy.getShape(), aTy.getElementType()), 1, m};
+    MmaOperandSource b{
+        Value(), op.getB(),
+        RankedTensorType::get(bTy.getShape(), bTy.getElementType()), 1, k};
+    embedSharedOperand(rw, a);
+    embedSharedOperand(rw, b);
+    createGlobalScratchBarrier(rw, loc);
+    a.preEmbedded |= embedded.contains(op.getA());
+    b.preEmbedded |= embedded.contains(op.getB());
+
+    Value acc = arith::SelectOp::create(rw, loc, op.getUseD(), incoming,
+                                        getIntConstantLike(rw, loc, accTy, 0));
+    Value zero = arith::ConstantOp::create(rw, loc, rw.getI32IntegerAttr(0));
+    Value result = emitByteLoop(rw, loc, a, b, {}, zero, zero, k, layout,
+                                rw.getI32Type(), acc, /*reuseB=*/false);
+    createGlobalScratchBarrier(rw, loc);
+    for (auto [barrier, pred] :
+         llvm::zip(op.getBarriers(), op.getBarrierPreds()))
+      createSynchronousCompletionArrive(rw, loc, barrier, pred);
+    return result;
+  };
+  if (prologue) {
+    start = update(prologue, start);
+    rw.eraseOp(prologue);
+  }
+  rw.setInsertionPoint(loop);
+  loop = addIterArgsToLoop(rw, loop, start);
+  Value result = update(op, loop.getRegionIterArgs().back());
+  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  rw.modifyOpInPlace(yield, [&] { yield.getResultsMutable().append(result); });
+  rw.setInsertionPoint(load);
+  auto outTy = load.getResult().getType();
+  Value out = ttg::ConvertLayoutOp::create(
+      rw, loc, outTy.clone(rw.getI32Type()), loop.getResults().back());
+  createGlobalScratchBarrier(rw, loc);
+  rw.replaceOp(load, unembedToFloat(rw, loc, out, outTy));
+  rw.eraseOp(op);
+  rw.eraseOp(init);
+  rw.eraseOp(alloc);
+}
+
 struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
   TCGen5MMAPattern(MLIRContext *ctx, TmemScratchManager *scratch)
       : OpRewritePattern(ctx), scratch(scratch) {}
 
   LogicalResult matchAndRewrite(ttng::TCGen5MMAOp op,
                                 PatternRewriter &rewriter) const override {
+    return rewrite(op, rewriter, false, false);
+  }
+
+  LogicalResult rewrite(ttng::TCGen5MMAOp op, PatternRewriter &rewriter,
+                        bool embeddedA, bool embeddedB) const {
     auto aMemTy = cast<ttg::MemDescType>(op.getA().getType());
     auto bMemTy = cast<ttg::MemDescType>(op.getB().getType());
     auto dMemTy = cast<ttg::MemDescType>(op.getD().getType());
@@ -2918,7 +3520,16 @@ struct TCGen5MMAPattern : public OpRewritePattern<ttng::TCGen5MMAOp> {
                                           /*rowStride=*/1, /*stride=*/k);
     if (!aSource || !bSource)
       return emitFpSanCodegenError(op.getOperation());
+    if (failed(setProbabilityFormats(
+            op, aMemTy.getElementType(), bMemTy.getElementType(),
+            dMemTy.getElementType(), *aSource, *bSource)))
+      return failure();
 
+    embedSharedOperand(rewriter, *aSource);
+    embedSharedOperand(rewriter, *bSource);
+
+    aSource->preEmbedded |= embeddedA;
+    bSource->preEmbedded |= embeddedB;
     // TMEM and D scratch are written cooperatively. In two-CTA mode, the
     // cluster barrier also makes both CTAs' shared operands visible before the
     // first direct load.
@@ -3080,6 +3691,10 @@ struct TCGen5MMAScaledPattern
                                           /*rowStride=*/1, /*stride=*/bPackedK);
     if (!aSource || !bSource)
       return emitFpSanCodegenError(op.getOperation());
+    if (failed(setProbabilityFormats(
+            op, aMemTy.getElementType(), bMemTy.getElementType(),
+            dMemTy.getElementType(), *aSource, *bSource)))
+      return failure();
 
     DotScaleConfig scale;
     scale.aElemType = op.getAType();
@@ -3098,6 +3713,11 @@ struct TCGen5MMAScaledPattern
     scale.bKPackFactor = bKPackFactor;
     scale.aScaleFactor = *aScaleFactor;
     scale.bScaleFactor = *bScaleFactor;
+
+    if (getDotScaledStorageFloatType(rewriter, scale.aElemType))
+      embedSharedOperand(rewriter, *aSource);
+    if (getDotScaledStorageFloatType(rewriter, scale.bElemType))
+      embedSharedOperand(rewriter, *bSource);
 
     // TMEM scales and D scratch are written cooperatively. In two-CTA mode,
     // rendezvous before either CTA directly reads the shared operands.
@@ -3407,24 +4027,52 @@ public:
     getOperation()->setAttr(kHomomorphicCastsAttr,
                             BoolAttr::get(&getContext(), homomorphicCasts));
 
+    PatternRewriter rw(&getContext());
+    DenseSet<Value> embedded;
+    getOperation().walk([&](ttng::AsyncTMACopyGlobalToLocalOp copy) {
+      embedTmaOperand(rw, copy, embedded);
+    });
+    getOperation().walk([&](ttg::LocalAllocOp alloc) {
+      embedPipelineOperand(rw, alloc, embedded);
+    });
+    // Promotion replaces the enclosing loop, so don't mutate it during a walk.
+    SmallVector<ttng::TCGen5MMAOp> mmas;
+    getOperation().walk([&](ttng::TCGen5MMAOp op) { mmas.push_back(op); });
+    for (auto mma : mmas)
+      promoteMmaAccumulator(rw, mma, embedded);
+
     // MMA emulation can redistribute accumulator elements across all CTAs.
     bool sharedClusterState = ttg::lookupNumCTAs(getOperation()) > 1;
     TmemScratchManager scratch(sharedClusterState);
+    // Consume the private buffers before greedy folding can replace their
+    // descriptors. Only the exact MMA operands checked above carry payloads.
+    if (!embedded.empty()) {
+      TCGen5MMAPattern lower(&getContext(), &scratch);
+      getOperation().walk([&](ttng::TCGen5MMAOp mma) {
+        bool a = embedded.contains(mma.getA());
+        bool b = embedded.contains(mma.getB());
+        if (a || b) {
+          rw.setInsertionPoint(mma);
+          if (failed(lower.rewrite(mma, rw, a, b)))
+            signalPassFailure();
+        }
+      });
+    }
     RewritePatternSet patterns(&getContext());
-    patterns
-        .add<BinaryFloatToIntPattern<arith::AddFOp, arith::AddIOp>,
-             BinaryFloatToIntPattern<arith::SubFOp, arith::SubIOp>,
-             BinaryFloatToIntPattern<arith::MulFOp, arith::MulIOp>,
-             BinaryFloatToIntPattern<arith::MinimumFOp, arith::MinSIOp>,
-             BinaryFloatToIntPattern<arith::MaximumFOp, arith::MaxSIOp>,
-             BinaryFloatToIntPattern<arith::MinNumFOp, arith::MinSIOp>,
-             BinaryFloatToIntPattern<arith::MaxNumFOp, arith::MaxSIOp>,
-             ClampFOpPattern, NegFOpPattern, AbsFOpPattern, DivFOpPattern,
-             TritonDivFOpPattern<tt::PreciseDivFOp>,
-             TritonDivFOpPattern<tt::ApproxDivFOp>, RemFOpPattern, FmaPattern,
-             ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern,
-             ExtFOpPattern, TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern,
-             PackedArithPattern, DotPattern, DotScaledPattern>(&getContext());
+    patterns.add<
+        BinaryFloatToIntPattern<arith::AddFOp, arith::AddIOp>,
+        BinaryFloatToIntPattern<arith::SubFOp, arith::SubIOp>,
+        BinaryFloatToIntPattern<arith::MulFOp, arith::MulIOp>,
+        BinaryFloatToIntPattern<arith::MinimumFOp, arith::MinSIOp>,
+        BinaryFloatToIntPattern<arith::MaximumFOp, arith::MaxSIOp>,
+        BinaryFloatToIntPattern<arith::MinNumFOp, arith::MinSIOp>,
+        BinaryFloatToIntPattern<arith::MaxNumFOp, arith::MaxSIOp>,
+        PayloadReducePattern, ClampFOpPattern, NegFOpPattern, AbsFOpPattern,
+        DivFOpPattern, TritonDivFOpPattern<tt::PreciseDivFOp>,
+        TritonDivFOpPattern<tt::ApproxDivFOp>, RemFOpPattern, FmaPattern,
+        ExpOpPattern, Exp2OpPattern, CosOpPattern, SinOpPattern, ExtFOpPattern,
+        TruncFOpPattern, FpToFpPattern, Fp4ToFpPattern, PackedArithPattern,
+        DotPattern, DotScaledPattern>(&getContext());
     patterns.add<UnaryPattern<math::LogOp>>(&getContext(), UnaryOpId::Log);
     patterns.add<UnaryPattern<math::Log2Op>>(&getContext(), UnaryOpId::Log2);
     patterns.add<UnaryPattern<math::SqrtOp>>(&getContext(), UnaryOpId::Sqrt);
@@ -3434,11 +4082,15 @@ public:
     patterns.add<UnaryPattern<math::CeilOp>>(&getContext(), UnaryOpId::Ceil);
     patterns.add<UnaryPattern<tt::PreciseSqrtOp>>(&getContext(),
                                                   UnaryOpId::PreciseSqrt);
+    patterns.add<UnaryPattern<tt::FpSanBarrierOp>>(&getContext(),
+                                                   UnaryOpId::Barrier);
+    patterns.add<FpSanHomomorphicCastPattern, CompactExp2Pattern,
+                 ProbabilityCastPattern>(&getContext());
     patterns.add<ExternElementwisePattern, ElementwiseInlineAsmPattern>(
         &getContext());
     patterns.add<TMEMLoadPattern, TMEMStorePattern, TMEMCopyPattern,
-                 TCGen5MMAPattern, TCGen5MMAScaledPattern>(&getContext(),
-                                                           &scratch);
+                 TCGen5MMAScaledPattern>(&getContext(), &scratch);
+    patterns.add<TCGen5MMAPattern>(&getContext(), &scratch);
     patterns.add<WarpGroupDotPattern>(&getContext());
     patterns.add<TCGen5CommitPattern>(&getContext(), sharedClusterState);
 

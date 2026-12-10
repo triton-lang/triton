@@ -12,7 +12,9 @@ rejected on unsupported targets before instrumentation and lowering.
     :template: autosummary/gluon-module.rst
 
     async_copy
+    bulk
     clc
+    gdc
     mbarrier
     tma
 
@@ -23,6 +25,7 @@ rejected on unsupported targets before instrumentation and lowering.
 
     add2
     allocate_tensor_memory
+    fence_async_global
     fence_async_shared
     fma2
     max2

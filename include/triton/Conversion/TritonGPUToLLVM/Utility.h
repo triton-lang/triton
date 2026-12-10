@@ -397,13 +397,9 @@ Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x);
 Value emitRedundantThreadPredicate(
     const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, Location loc,
-    const TargetInfoBase &targetInfo);
+    const TargetInfoBase &targetInfo, bool omitUniformHint = true);
 
-Value emitThreadPredicate(ThreadDomainAttr domain,
-                          ConversionPatternRewriter &rewriter, Location loc,
-                          const TargetInfoBase &targetInfo);
-
-// Inside an owner's branch, only redundant CTAs need a predicate.
+// Inside a warp scope, only redundant lanes and CTAs need a predicate.
 // An empty value means all participating threads can execute the operation.
 Value emitMemoryThreadPredicate(
     Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
@@ -467,21 +463,6 @@ public:
   SmallVector<Value> getElems() const;
 
   SmallVector<Type> getTypes() const;
-
-  // Returns a mask representing all the bits of the memdesc offsets that
-  // may be modified by an affine offset coming from a memdesc_subslice.
-  // The offsets are considered to be in the type of the memdesc.
-  // For padded layouts, we return the offsets without padding.
-  static uint64_t getMaskSpanOffsets(triton::gpu::MemDescType srcTy);
-  static std::pair<uint64_t, uint64_t>
-  getMaskSpanOffsetsAndBlocks(triton::gpu::MemDescType srcTy);
-
-  // Returns whether the shared memory access had a memdesc_subslice
-  // that is rank-preserving (soon to be called memdesc_slice)
-  static bool isAffineSharedMemoryAccess(triton::gpu::MemDescType srcTy) {
-    auto [offsetMask, blockMask] = getMaskSpanOffsetsAndBlocks(srcTy);
-    return offsetMask != 0 || blockMask != 0;
-  }
 
   Value getShmemOffset(Location loc, RewriterBase &rewriter,
                        triton::gpu::MemDescType srcTy) const;
@@ -618,7 +599,8 @@ Value getThreadId(OpBuilder &rewriter, Location loc);
 Value getLaneId(OpBuilder &rewriter, Location loc);
 
 // Get the lane ID and warp ID.
-std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc);
+std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc,
+                                         bool omitUniformHint = true);
 
 // -----------------------------------------------------------------------
 // Shared memory utilities
@@ -644,6 +626,13 @@ SmallVector<std::pair<StringAttr, Value>>
 applyLinearLayout(Location loc, RewriterBase &rewriter,
                   const LinearLayout &layout,
                   ArrayRef<std::pair<StringAttr, Value>> indices);
+
+// Apply a layout to several registers with the same thread coordinates.
+SmallVector<SmallVector<std::pair<StringAttr, Value>>>
+applyLinearLayoutVec(Location loc, RewriterBase &rewriter,
+                     const LinearLayout &layout,
+                     ArrayRef<std::pair<StringAttr, Value>> indices,
+                     ArrayRef<uint32_t> registers);
 
 SmallVector<SmallVector<unsigned>> emitOffsetForLayout(Attribute layout,
                                                        RankedTensorType type);
@@ -738,6 +727,12 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
           const TargetInfoBase &targetInfo, std::optional<int> maybeMaxVecElems,
           LowerLdStCallback lowerInst);
 
+// Load a shared memory view into the operation's distributed tensor result.
+Value lowerLocalLoad(Operation *op, triton::gpu::MemDescType srcTy,
+                     const SharedMemoryObject &smemObj,
+                     const LLVMTypeConverter *typeConverter,
+                     RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+
 // Lower local_load/local_store via ld.shared/st.shared
 SmallVector<Value>
 lowerLocalLdSt(Location loc, MLIRContext *ctx,
@@ -800,13 +795,14 @@ emitPredicated(RewriterBase &rewriter, Location loc, Value pred,
 /// acquire/release semantics and any ordering already provided by result
 /// staging.
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
-                                  RewriterBase &rewriter,
+                                  MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo);
 
-void shuffleFromCanonicalLane(Location loc, MutableArrayRef<Value> values,
-                              uint32_t laneMask,
-                              ConversionPatternRewriter &rewriter,
-                              const TargetInfoBase &targetInfo);
+/// Extend an acquire atomic's ordering to every warp after the barrier that
+/// follows it or hands out its result. No-op for non-atomic or non-acquire ops.
+void acquireAfterAtomicBarrier(Operation *op, MemSemantic memOrdering,
+                               RewriterBase &rewriter,
+                               const TargetInfoBase &targetInfo);
 
 Value broadcastScalarResult(Operation *op, Value resultVal,
                             ConversionPatternRewriter &rewriter,
@@ -827,13 +823,35 @@ void makeAllWarpGroupsIsolatedFromAbove(Operation *op);
 // Set the correct loop annotation on LLVM branch ops.
 void fixUpLoopAnnotation(ModuleOp mod);
 
-// Use storePred is supplied to skip selected producer lanes.
-SmallVector<Value> convertLayoutViaSharedMemory(
+struct SharedMemoryPack {
+  static constexpr unsigned maxBits = 128;
+
+  struct Field {
+    unsigned index;
+    Type type;
+    unsigned firstWord, numWords;
+  };
+  SmallVector<Field> fields;
+  VectorType type;
+  Value base;
+
+  SmallVector<Value> encode(Location loc, RewriterBase &rewriter,
+                            const Field &field, Value value) const;
+  Value decode(Location loc, RewriterBase &rewriter, const Field &field,
+               ArrayRef<Value> words) const;
+};
+
+SmallVector<SharedMemoryPack>
+getSharedMemoryPacks(TritonLLVMOpBuilder &b, Value smem,
+                     ArrayRef<Type> elemTypes, ArrayRef<unsigned> offsets,
+                     unsigned maxPackBits = SharedMemoryPack::maxBits);
+
+SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
     Location loc, ConversionPatternRewriter &rewriter,
     const LinearLayout &srcLayout, const LinearLayout &dstLayout,
-    ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
-    Operation *sourceOp, const TargetInfoBase &targetInfo,
-    Value storePred = {});
+    ArrayRef<SmallVector<Value>> inVals, ArrayRef<Type> elemTypes,
+    ArrayRef<unsigned> offsets, Operation *sourceOp,
+    const TargetInfoBase &targetInfo, Value storePred = {});
 
 void transferSwizzlingLocalMem(triton::gpu::ConvertLayoutOp op, Value src,
                                const TargetInfoBase &targetInfo,
