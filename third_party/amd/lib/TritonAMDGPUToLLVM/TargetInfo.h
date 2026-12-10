@@ -54,9 +54,7 @@ public:
     return targetFeatures.supportMaximumMinimum();
   }
 
-  bool supportDppBroadcast() const {
-    return targetFeatures.supportDppBroadcast();
-  }
+  bool supportGfx9Dpp() const { return targetFeatures.supportGfx9Dpp(); }
 
   bool isGFX1250Strict() const { return targetFeatures.isGFX1250Strict(); }
 

@@ -327,16 +327,16 @@ Value AtomicRMWEmitter::atomicIntraWaveReduce(RewriterBase &rewriter,
   Value elemSize = b.i64_val(operandElemType.getIntOrFloatBitWidth() / 8);
   Type ballotTy = getBallotType(rewriter);
   Value rightNeighbourAddr;
-  if (targetInfo.supportDppBroadcast()) {
+  if (targetInfo.supportGfx9Dpp()) {
     // wave_shl:1. generateI32DppMove passes 0 as the DPP `old` operand, and
     // with boundCtrl=false a lane whose right neighbour is out of range or
     // inactive gets that 0, so it never matches.
     rightNeighbourAddr = genI32TiledOp(rewriter, generateI32DppMove, rmwPtr,
                                        0x130, 0xF, 0xF, false);
   } else {
-    // Wave shifts are GFX9-only DPP controls. shuffleDown makes the last lane
-    // read itself, so it never matches; the last active lane may read an
-    // inactive lane, which can only change this heuristic count by one.
+    // shuffleDown makes the last lane read itself, so it never matches; the
+    // last active lane may read an inactive lane, which can only change this
+    // heuristic count by one.
     rightNeighbourAddr = targetInfo.shuffleDown(rewriter, loc, rmwPtr, 1).first;
   }
   Value isNeighbour = b.icmp_eq(rightNeighbourAddr, b.add(rmwPtr, elemSize));

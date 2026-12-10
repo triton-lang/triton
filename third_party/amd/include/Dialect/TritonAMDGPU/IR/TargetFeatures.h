@@ -98,7 +98,9 @@ public:
   int32_t getBufferAtomicCachePolicy(bool hasUsers) const;
 
   bool supportMaximumMinimum() const;
-  bool supportDppBroadcast() const;
+  // GFX9-only DPP controls, removed in GFX10+: row_bcast:15/31 and
+  // wave_shl/wave_rol/wave_shr/wave_ror.
+  bool supportGfx9Dpp() const;
   bool supportsPermlaneSwap() const;
   bool supportsCvtPkScalePk2() const;
   bool supportsCvtPkScalePk8() const;
