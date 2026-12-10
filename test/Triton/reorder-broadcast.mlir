@@ -21,6 +21,20 @@ tt.func @test_splat_elementwise_pattern(%arg0: f32) -> (tensor<128x128xf32>, ten
     tt.return %add, %ptr : tensor<128x128xf32>, tensor<128x128x!tt.ptr<f32>>
 }
 
+// A splat of a tensor has no scalar source, so the op stays on the splat.
+// CHECK-LABEL: @test_splat_of_tensor_elementwise_pattern
+tt.func @test_splat_of_tensor_elementwise_pattern(%arg0: tensor<f32>, %arg1: tensor<1xf32>) -> (tensor<8xf32>, tensor<8xf32>) {
+    // CHECK: %[[s0:.*]] = tt.splat %arg0 : tensor<f32> -> tensor<8xf32>
+    // CHECK-NEXT: arith.addf %[[s0]], %[[s0]] : tensor<8xf32>
+    %s0 = tt.splat %arg0 : tensor<f32> -> tensor<8xf32>
+    %add = arith.addf %s0, %s0 : tensor<8xf32>
+    // CHECK: %[[s1:.*]] = tt.splat %arg1 : tensor<1xf32> -> tensor<8xf32>
+    // CHECK-NEXT: math.absf %[[s1]] : tensor<8xf32>
+    %s1 = tt.splat %arg1 : tensor<1xf32> -> tensor<8xf32>
+    %abs = math.absf %s1 : tensor<8xf32>
+    tt.return %add, %abs : tensor<8xf32>, tensor<8xf32>
+}
+
 // CHECK-LABEL: @test_broadcast_elementwise_pattern
 tt.func @test_broadcast_elementwise_pattern(%arg0: tensor<128x1xf32>) -> (tensor<128x128xf32>, tensor<128x32xf32>) {
     // CHECK: %[[one:.*]] = arith.constant dense<1.000000e+00> : tensor<128x1xf32>

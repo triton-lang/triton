@@ -57,6 +57,10 @@ struct MoveSplatAfterElementwisePattern
       if (!isSplat(definingOp)) {
         return failure();
       }
+      // A tensor source (e.g. rank 0) has no scalar to apply the op to.
+      if (auto splatOp = dyn_cast<SplatOp>(definingOp);
+          splatOp && isa<RankedTensorType>(splatOp.getSrc().getType()))
+        return failure();
     }
 
     if (op->getNumOperands() <= 0)
