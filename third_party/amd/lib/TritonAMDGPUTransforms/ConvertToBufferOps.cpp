@@ -22,6 +22,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/MathExtras.h"
 
 #undef DEBUG_TYPE
 #define DEBUG_TYPE "tritonamdgpu-convert-buffer-ops"
@@ -41,8 +42,8 @@ namespace mlir {
 
 namespace {
 
-bool isByteOffsetSmallerThan2GB(triton::AddPtrOp addPtrOp,
-                                std::shared_ptr<DataFlowSolver> solver) {
+bool isOffsetInBufferRange(triton::AddPtrOp addPtrOp,
+                           std::shared_ptr<DataFlowSolver> solver) {
   Value elemIdx = addPtrOp.getOffset();
   LDBG("Determining value-range of element-index: " << elemIdx);
 
@@ -83,17 +84,14 @@ bool isByteOffsetSmallerThan2GB(triton::AddPtrOp addPtrOp,
     return false;
   }
 
-  // step 3: check of byte-offset is within 2G
-  int64_t elemBitSz = getIntOrFloatOrPtrBitWidth(elemTy);
-  int64_t elemMaxIdx = smax.getSExtValue();
-  int64_t byteOfst = (elemBitSz * elemMaxIdx + elemBitSz + 7) / 8;
-  int64_t szLimit2GB = (1LL << 31) - 1;
-
-  LDBG("element bit sz:" << elemBitSz << ", max byte offset:" << byteOfst
-                         << ((szLimit2GB > byteOfst) ? ", out of range"
-                                                     : ", in range"));
-
-  return byteOfst <= szLimit2GB;
+  // Compare the inclusive upper bound to the number of whole elements that
+  // fit. Computing (smax + 1) * elemBytes can overflow for i64 offsets.
+  int64_t elemBytes = llvm::divideCeil(getIntOrFloatOrPtrBitWidth(elemTy), 8);
+  int64_t numElems = triton::amdgpu::kDefaultBufferSizeBytes / elemBytes;
+  bool inRange = smax.getSExtValue() < numElems;
+  LDBG("buffer capacity in elements: "
+       << numElems << (inRange ? ", in range" : ", out of range"));
+  return inRange;
 }
 
 bool isFuncArgWith32bitPtrRange(mlir::Value value) {
@@ -157,7 +155,7 @@ bool canUseBufferOps(Value ptr,
     LDBG("base-ptr has tt.pointer_range=32 attribute");
     isSafe = true;
   } else {
-    isSafe = isByteOffsetSmallerThan2GB(addPtrOp, std::move(solver));
+    isSafe = isOffsetInBufferRange(addPtrOp, std::move(solver));
   }
 
   return isSafe;

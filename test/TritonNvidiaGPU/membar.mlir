@@ -201,8 +201,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16}>
 #shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#copy = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 2], order = [1, 0]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 #smem = #ttg.shared_memory
+!counter = !ttg.memdesc<1xi64, #shared2, #smem, mutable>
+!lhs = !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+!rhs = !ttg.memdesc<128x128xf16, #shared1, #smem>
+!src = !ttg.memdesc<128x128xf32, #copy, #smem, mutable>
+!dst = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
 
@@ -230,6 +237,47 @@ tt.func @wait_after_mma(
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttng.wait_barrier
   ttng.wait_barrier %barrier, %phase : !ttg.memdesc<1xi64, #shared2, #smem, mutable>
+  tt.return
+}
+
+// Every writer waits for the MMA to finish reading A.
+// CHECK-LABEL: @overwrite_mma_input
+// CHECK: ttng.tc_gen5_mma
+// CHECK-NEXT: ttng.wait_barrier
+// CHECK-NEXT: ttg.local_store
+tt.func @overwrite_mma_input(%x: tensor<128x128xf16, #blocked>, %y: tensor<128x128xf16, #blocked>, %acc: !dst) {
+  %true = arith.constant true
+  %false = arith.constant false
+  %phase = arith.constant 0 : i32
+  %bar = ttg.local_alloc : () -> !counter
+  ttng.init_barrier %bar, 1 : !counter
+  %a = ttg.local_alloc %x : (tensor<128x128xf16, #blocked>) -> !lhs
+  %b = ttg.local_alloc %y : (tensor<128x128xf16, #blocked>) -> !rhs
+  ttng.fence_async_shared {bCluster = false}
+  ttg.barrier local
+  ttng.tc_gen5_mma %a, %b, %acc, %false, %true, %bar[%true] {is_async} : !lhs, !rhs, !dst, !counter
+  ttng.wait_barrier %bar, %phase deps %a, %b : !counter, !lhs, !rhs
+  ttg.local_store %y, %a : tensor<128x128xf16, #blocked> -> !lhs
+  tt.return
+}
+
+// A separate commit covers the copy's shared-memory read.
+// CHECK-LABEL: @overwrite_tmem_copy_input
+// CHECK: ttng.tmem_copy
+// CHECK-NEXT: ttng.tc_gen5_commit
+// CHECK-NEXT: ttng.wait_barrier
+// CHECK-NEXT: ttg.local_store
+tt.func @overwrite_tmem_copy_input(%x: tensor<128x128xf32, #blocked>, %y: tensor<128x128xf32, #blocked>, %dst: !dst) {
+  %phase = arith.constant 0 : i32
+  %bar = ttg.local_alloc : () -> !counter
+  ttng.init_barrier %bar, 1 : !counter
+  %src = ttg.local_alloc %x : (tensor<128x128xf32, #blocked>) -> !src
+  ttng.fence_async_shared {bCluster = false}
+  ttg.barrier local
+  ttng.tmem_copy %src, %dst : !src, !dst
+  ttng.tc_gen5_commit %bar : !counter
+  ttng.wait_barrier %bar, %phase deps %src : !counter, !src
+  ttg.local_store %y, %src : tensor<128x128xf32, #blocked> -> !src
   tt.return
 }
 

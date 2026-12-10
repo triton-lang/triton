@@ -113,25 +113,21 @@ def TTI_ExperimentalGatherScatterCTAMasksOp
   }];
 }
 
-def TTI_ExperimentalLocalGatherOp
-    : TTI_Op<"experimental_local_gather"> {
-  let summary = "Gather elements from shared memory with logical base offsets";
+def TTI_ExperimentalLocalLoadTileOp
+    : TTI_Op<"experimental_local_load_tile"> {
+  let summary = "Load an aligned tile from shared memory";
   let description = [{
-    Gather elements from a shared memory descriptor using an index tensor along
-    one axis, after shifting the logical source coordinates by rank-sized scalar
-    offsets. This is intentionally private to instrumentation passes.
+    Load the tile at the given tile indices. In dimension d, result coordinate
+    i reads source coordinate tiles[d] * resultShape[d] + i. The caller must
+    supply in-bounds tile indices. Private to MMA instrumentation.
   }];
   let arguments = (ins
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
-    TT_IntTensor:$indices,
-    Variadic<I32>:$offsets,
-    I32Attr:$axis
+    Variadic<I32>:$tiles
   );
   let results = (outs TT_Tensor:$result);
-
   let assemblyFormat = [{
-    $src `[` $indices `]` `offsets` `=` `[` $offsets `]`
-    attr-dict `:` qualified(type($src)) `,` type($indices) `->` type($result)
+    $src `[` $tiles `]` attr-dict `:` qualified(type($src)) `->` type($result)
   }];
   let hasVerifier = 1;
 }
@@ -552,6 +548,24 @@ def TTI_DotI8Op : TTI_Op<"dot_i8", [
     $a `,` $b `,` $c `,` `aSigned` `=` $aSigned `,` `bSigned` `=` $bSigned
     attr-dict `:` type($a) `*` type($b) `->` type($d)
   }];
+  let hasVerifier = 1;
+}
+
+def TTI_DotI16Op : TTI_Op<"dot_i16", [
+  Pure,
+  DeclareOpInterfaceMethods<DotOpInterface>,
+  TypesMatchWith<"result's type matches accumulator's type", "d", "c", "$_self">
+]> {
+  let summary = "wrapping signed i16 dot with an i32 accumulator";
+  let description = [{
+    Multiplies signed i16 elements and accumulates modulo 2^32. Operands use
+    the K-width of an i8 MMAv2 dot so both bytes stay in the same thread.
+    The lowering reconstructs one accumulator fragment at a time.
+  }];
+  let arguments = (ins RankedTensorOf<[I16]>:$a, RankedTensorOf<[I16]>:$b,
+                       RankedTensorOf<[I32]>:$c);
+  let results = (outs RankedTensorOf<[I32]>:$d);
+  let assemblyFormat = "$a `,` $b `,` $c attr-dict `:` type($a) `*` type($b) `->` type($d)";
   let hasVerifier = 1;
 }
 

@@ -1222,3 +1222,29 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#tile = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @oversized_shared_tile(%i: i32, %j: i32) {
+    %src = ttg.local_alloc : () -> !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable>
+    // expected-error @+1 {{tile dimensions must be powers of two dividing the source}}
+    %tile = tti.experimental_local_load_tile %src[%i, %j] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<16x128xi16, #tile>
+    tt.return
+  }
+}
+
+// -----
+
+#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [1, 1], instrShape = [16, 8]}>
+#a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
+#b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
+  tt.func @short_i16_dot(%a: tensor<16x8xi16, #a>, %b: tensor<8x8xi16, #b>, %c: tensor<16x8xi32, #mma>) {
+    // expected-error @+1 {{expected K = 16 or a positive multiple of 32}}
+    %d = tti.dot_i16 %a, %b, %c : tensor<16x8xi16, #a> * tensor<8x8xi16, #b> -> tensor<16x8xi32, #mma>
+    tt.return
+  }
+}

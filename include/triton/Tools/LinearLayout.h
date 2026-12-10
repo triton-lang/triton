@@ -431,6 +431,8 @@ public:
       ArrayRef<std::pair<StringAttr, std::vector<std::vector<int32_t>>>> bases,
       ArrayRef<std::pair<StringAttr, int32_t>> outDims, bool requireSurjective);
 
+  // The image contains 2^rank distinct output coordinates.
+  int32_t getImageSizeLog2() const { return rank; }
   bool isSurjective() const { return rank == getTotalOutDimSizeLog2(); }
   bool isInjective() const { return rank == getTotalInDimSizeLog2(); }
 

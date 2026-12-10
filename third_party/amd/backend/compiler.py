@@ -533,13 +533,12 @@ class HIPBackend(BaseBackend):
 
     @staticmethod
     def is_within_2gb(arg):
-        MAX_INT_32 = 2**31 - 1
         if hasattr(arg, "ptr_range"):
-            return arg.ptr_range() <= MAX_INT_32
+            return arg.ptr_range() <= amd.DEFAULT_BUFFER_SIZE_BYTES
         # Recognize torch.Tensor subclasses without importing torch during compilation.
         is_torch_tensor = any(cls.__module__ == "torch" and cls.__qualname__ == "Tensor" for cls in type(arg).__mro__)
         if is_torch_tensor and hasattr(arg, "untyped_storage"):
-            return arg.untyped_storage().size() <= MAX_INT_32
+            return arg.untyped_storage().size() <= amd.DEFAULT_BUFFER_SIZE_BYTES
         return False
 
     @staticmethod
