@@ -12,6 +12,8 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
+#include <functional>
+
 namespace mlir::triton {
 #define GEN_PASS_DEF_TRITONNVIDIAGPUMEMBAR
 #include "TritonNVIDIAGPUToLLVM/Passes.h.inc"
@@ -48,42 +50,11 @@ struct TritonNvidiaGPUMembar
   }
 };
 
-// Preserve aliases introduced by allocator reuse. Multiple possible origins
-// are safe when every physical overlap has the same allocation origin.
-bool hasOnlySourceAliases(const membar::SMemAccess &lhs,
-                          const membar::SMemAccess &rhs,
-                          Allocation &allocation) {
-  auto *before = lhs.footprint;
-  auto *after = rhs.footprint;
-  if (!before || !after)
-    return false;
-  // A kernel-entry allocation has one lifetime across all calls.
-  auto kernel = cast<FunctionOpInterface>(allocation.getOperation());
-  bool local = lhs.issuer->getParentOfType<FunctionOpInterface>() == kernel &&
-               rhs.issuer->getParentOfType<FunctionOpInterface>() == kernel;
-  bool overlaps = false;
-  for (const auto &a : before->regionInfo.views) {
-    for (const auto &b : after->regionInfo.views) {
-      if (a.allocationFrame != b.allocationFrame)
-        return false;
-      if (!a.region.intersects(b.region))
-        continue;
-      if (a.allocation != b.allocation ||
-          a.allocation->getParentOfType<FunctionOpInterface>() != kernel ||
-          (!local &&
-           a.allocation->getBlock() != &kernel.getFunctionBody().front()))
-        return false;
-      overlaps = true;
-    }
-  }
-  return overlaps;
-}
-
 } // namespace
 
+// MembarFilterFn takes an Allocation for AMD's async-copy alias checks.
 bool NVIDIA::canSkipBarSync(const membar::SMemAccess &source,
-                            const membar::SMemAccess &sink,
-                            Allocation &allocation) {
+                            const membar::SMemAccess &sink, Allocation &) {
   Operation *before = source.issuer;
   Operation *after = sink.issuer;
   // Init and inval execute synchronously on the same lane within a region.
@@ -92,14 +63,14 @@ bool NVIDIA::canSkipBarSync(const membar::SMemAccess &source,
       isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(after))
     return true;
 
-  auto completesTransactions = [](Operation *op) {
-    return isa<ttng::AsyncLoadOpInterface, ttng::CLCTryCancelOp,
-               ttng::AsyncSharedStoreOp>(op);
-  };
-  // Accessing these live destinations requires completion, which makes their
-  // writes visible to the generic proxy.
-  if (!source.isMBarrier && completesTransactions(before))
-    return hasOnlySourceAliases(source, sink, allocation);
+  // The program must wait for the relevant read or write before a conflicting
+  // use of the live payload. This covers overwriting a tcgen05 input as well
+  // as consuming a TMA result. The allocator can still reuse the same bytes
+  // for a different allocation, which the program cannot anticipate.
+  if (!source.isMBarrier &&
+      source.completion == membar::SMemAccess::Completion::MBarrier)
+    return !mayOverlap(source.footprint, sink.footprint,
+                       std::not_fn(BufferRegionView::sameAllocation));
 
   if (source.isMBarrier && sink.isMBarrier) {
     // A wait can observe a live counter concurrently with signals or waits.

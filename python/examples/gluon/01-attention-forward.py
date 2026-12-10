@@ -104,11 +104,6 @@ def Channel(T, alloc_fn):
                 mbarrier.init(self.empty_bars.index(i), count=num_consumers)
 
         @gluon.jit
-        def prime(self, num_consumers: gl.constexpr = 1):
-            for i in gl.static_range(self.num_buffers):
-                mbarrier.arrive(self.empty_bars.index(i), count=num_consumers)
-
-        @gluon.jit
         def acquire_producer(self, counter):
             index, phase = counter.index, counter.phase
             mem = self.mem.index(index)
@@ -134,7 +129,10 @@ def Channel(T, alloc_fn):
 
         @gluon.jit
         def create_producer(self):
-            return Producer(self, self.create_counter())
+            # Empty barriers start in phase 0, so a producer that starts on
+            # phase 1 fills each buffer once before any consumer has released
+            # it, without priming the barrier with an arrive.
+            return Producer(self, BarrierCounter(gl.to_tensor(0), gl.to_tensor(1), self.num_buffers))
 
         @gluon.jit
         def create_consumer(self):
@@ -959,16 +957,6 @@ def attention_kernel(  #
     c1_chnl.init()
     exp_turnstile.init()
 
-    q_chnl.prime(qk_mma_barrier_count)
-    kv_chnl.prime(qk_mma_barrier_count)
-    o_chnl.prime()
-    epi_chnl.prime()
-    s0_chnl.prime()
-    s1_chnl.prime()
-    c0_chnl.prime()
-    c1_chnl.prime()
-    exp_turnstile.prime()
-
     chnls = (q_chnl, kv_chnl, o_chnl, epi_chnl, s0_chnl, s1_chnl, c0_chnl, c1_chnl, exp_turnstile)
     descs = (desc_q, desc_k, desc_v, desc_o)
     gl.warp_specialize([
@@ -1322,7 +1310,7 @@ def test_op(Z, H, N_CTX, HEAD_DIM, causal, dtype, use_tmem_red, cga_layout, use_
 
 @pytest.mark.enable_warmup(min_capability=10, priority=3)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e5m2])
-@pytest.mark.parametrize("cga_layout", [(), ((1, 0), )], ids=["1cta", "2ctas"])
+@pytest.mark.parametrize("cga_layout", [(), ((1, 0), ), ((1, 0), (2, 0))], ids=["1cta", "2ctas", "4ctas"])
 @pytest.mark.skipif(not is_blackwell(), reason="Gluon attention is only supported on Blackwell GPUs")
 def test_op_consan(dtype, cga_layout):
     p = KernelConfig(NUM_KV_BUFFERS=4) if dtype == torch.float16 and cga_layout and not is_blackwell_ultra() else None

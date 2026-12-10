@@ -566,3 +566,140 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %result1, %token2 : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem_a = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+#tmem_d = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @do_not_hoist_inputs_region_capture_in_loop
+  // CHECK-NOT: scf.if
+  // CHECK-NOT: ttng.tmem_alloc
+  // CHECK: scf.for
+  // CHECK:   %[[IF:.+]] = scf.if
+  // CHECK:   %[[A:.+]] = ttng.tmem_alloc %[[IF]]
+  // CHECK:   ttng.tc_gen5_mma %[[A]],
+  tt.func public @do_not_hoist_inputs_region_capture_in_loop(
+      %a0: tensor<128x64xf16, #blocked>,
+      %b: !ttg.memdesc<64x128xf16, #shared, #smem>,
+      %d: !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>,
+      %flag: i1, %ub: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    scf.for %i = %c0 to %ub step %c1 : i32 {
+      %a_val = scf.if %flag -> (tensor<128x64xf16, #blocked>) {
+        scf.yield %a0 : tensor<128x64xf16, #blocked>
+      } else {
+        %f = arith.sitofp %i : i32 to f16
+        %s = tt.splat %f : f16 -> tensor<128x64xf16, #blocked>
+        scf.yield %s : tensor<128x64xf16, #blocked>
+      }
+      %a_tmem = ttng.tmem_alloc %a_val : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>
+      ttng.tc_gen5_mma %a_tmem, %b, %d, %true, %true : !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>, !ttg.memdesc<64x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>
+    }
+    tt.return
+  }
+
+  // CHECK-LABEL: @hoist_inputs_region_capture_outside_loop
+  // CHECK: %[[IF:.+]] = scf.if
+  // CHECK: %[[A:.+]] = ttng.tmem_alloc %[[IF]]
+  // CHECK: scf.for
+  // CHECK-NOT: scf.if
+  // CHECK-NOT: ttng.tmem_alloc
+  // CHECK:   ttng.tc_gen5_mma %[[A]],
+  tt.func public @hoist_inputs_region_capture_outside_loop(
+      %a0: tensor<128x64xf16, #blocked>,
+      %a1: tensor<128x64xf16, #blocked>,
+      %b: !ttg.memdesc<64x128xf16, #shared, #smem>,
+      %d: !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>,
+      %flag: i1, %ub: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    scf.for %i = %c0 to %ub step %c1 : i32 {
+      %a_val = scf.if %flag -> (tensor<128x64xf16, #blocked>) {
+        scf.yield %a0 : tensor<128x64xf16, #blocked>
+      } else {
+        %sum = arith.addf %a1, %a1 : tensor<128x64xf16, #blocked>
+        scf.yield %sum : tensor<128x64xf16, #blocked>
+      }
+      %a_tmem = ttng.tmem_alloc %a_val : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>
+      ttng.tc_gen5_mma %a_tmem, %b, %d, %true, %true : !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>, !ttg.memdesc<64x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>
+    }
+    tt.return
+  }
+
+  // CHECK-LABEL: @do_not_hoist_inputs_nested_region_capture_in_loop
+  // CHECK-NOT: scf.if
+  // CHECK-NOT: ttng.tmem_alloc
+  // CHECK: scf.for
+  // CHECK:   %[[IF:.+]] = scf.if
+  // CHECK:     scf.if
+  // CHECK:   %[[A:.+]] = ttng.tmem_alloc %[[IF]]
+  // CHECK:   ttng.tc_gen5_mma %[[A]],
+  tt.func public @do_not_hoist_inputs_nested_region_capture_in_loop(
+      %a0: tensor<128x64xf16, #blocked>,
+      %b: !ttg.memdesc<64x128xf16, #shared, #smem>,
+      %d: !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>,
+      %flag0: i1, %flag1: i1, %ub: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    scf.for %i = %c0 to %ub step %c1 : i32 {
+      %a_val = scf.if %flag0 -> (tensor<128x64xf16, #blocked>) {
+        scf.yield %a0 : tensor<128x64xf16, #blocked>
+      } else {
+        %inner = scf.if %flag1 -> (tensor<128x64xf16, #blocked>) {
+          scf.yield %a0 : tensor<128x64xf16, #blocked>
+        } else {
+          %f = arith.sitofp %i : i32 to f16
+          %s = tt.splat %f : f16 -> tensor<128x64xf16, #blocked>
+          scf.yield %s : tensor<128x64xf16, #blocked>
+        }
+        scf.yield %inner : tensor<128x64xf16, #blocked>
+      }
+      %a_tmem = ttng.tmem_alloc %a_val : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>
+      ttng.tc_gen5_mma %a_tmem, %b, %d, %true, %true : !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>, !ttg.memdesc<64x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>
+    }
+    tt.return
+  }
+
+  // CHECK-LABEL: @hoist_inputs_nested_region_capture_outside_loop
+  // CHECK: %[[IF:.+]] = scf.if
+  // CHECK:   scf.if
+  // CHECK: %[[A:.+]] = ttng.tmem_alloc %[[IF]]
+  // CHECK: scf.for
+  // CHECK-NOT: scf.if
+  // CHECK-NOT: ttng.tmem_alloc
+  // CHECK:   ttng.tc_gen5_mma %[[A]],
+  tt.func public @hoist_inputs_nested_region_capture_outside_loop(
+      %a0: tensor<128x64xf16, #blocked>,
+      %a1: tensor<128x64xf16, #blocked>,
+      %b: !ttg.memdesc<64x128xf16, #shared, #smem>,
+      %d: !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>,
+      %flag0: i1, %flag1: i1, %ub: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    scf.for %i = %c0 to %ub step %c1 : i32 {
+      %a_val = scf.if %flag0 -> (tensor<128x64xf16, #blocked>) {
+        scf.yield %a0 : tensor<128x64xf16, #blocked>
+      } else {
+        %inner = scf.if %flag1 -> (tensor<128x64xf16, #blocked>) {
+          scf.yield %a0 : tensor<128x64xf16, #blocked>
+        } else {
+          %sum = arith.addf %a1, %a1 : tensor<128x64xf16, #blocked>
+          scf.yield %sum : tensor<128x64xf16, #blocked>
+        }
+        scf.yield %inner : tensor<128x64xf16, #blocked>
+      }
+      %a_tmem = ttng.tmem_alloc %a_val : (tensor<128x64xf16, #blocked>) -> !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>
+      ttng.tc_gen5_mma %a_tmem, %b, %d, %true, %true : !ttg.memdesc<128x64xf16, #tmem_a, #ttng.tensor_memory>, !ttg.memdesc<64x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem_d, #ttng.tensor_memory, mutable>
+    }
+    tt.return
+  }
+}

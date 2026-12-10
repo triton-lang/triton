@@ -108,7 +108,7 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
   const auto &out = init.effects.shared;
   auto *slot = out.accesses.front().footprint;
   if (llvm::none_of(peers, [&](const auto *peer) {
-        return mayOverlap(slot, peer, sameAllocation);
+        return mayOverlap(slot, peer, BufferRegionView::sameAllocation);
       }))
     return;
   walkEdges(
@@ -117,7 +117,8 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
         const auto &in = cfg.nodes[sink].effects.shared;
         unsigned join = out.threads.pending & in.threads.joins;
         bool shadow = (join & ThreadEffects::ShadowInit) &&
-                      mayOverlap(slot, in.shadowCounter, sameAllocation);
+                      mayOverlap(slot, in.shadowCounter,
+                                 BufferRegionView::sameAllocation);
         if (shadow || (join & ThreadEffects::PeerInit))
           demands.push_back({source, sink,
                              shadow || init.body
@@ -131,8 +132,12 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
 // Order conflicting peer accesses across allocation lifetimes and before
 // CTA exit. A wait moves the start of the demand on its path.
 void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
-                          const SMemAccess &access, bool trackWait,
+                          const SMemAccess &access,
                           SmallVectorImpl<Demand> &demands) {
+  // A strong cluster barrier orders synchronous accesses, including scratch.
+  // An outstanding asynchronous access can complete at a later wait and
+  // require another barrier before a peer reuses the storage.
+  bool trackWait = access.completion != SMemAccess::Completion::Synchronous;
   // Track each allocation separately across backedges. A zero frame
   // denotes multiple possible views or unknown storage.
   llvm::SmallDenseMap<Operation *, unsigned> frames;
@@ -168,7 +173,8 @@ void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
             return std::nullopt;
           }
           auto reuse = [&](const auto &a, const auto &b) {
-            return (flags & reallocated) || !sameAllocation(a, b);
+            return (flags & reallocated) ||
+                   !BufferRegionView::sameAllocation(a, b);
           };
           for (const auto &other : node.effects.shared.accesses) {
             if (!(access.exitCrossCTA || other.entryCrossCTA) ||
@@ -237,14 +243,10 @@ void discoverTMemExitDemands(MembarCFG<OpModel> &cfg,
 
 SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
   SmallVector<const BufferRegionFootprint *> peerEntries;
-  bool hasWait = false;
-  for (const auto &node : cfg.nodes) {
-    const auto &shared = node.effects.shared;
-    hasWait |= bool(shared.threads.pending & ThreadEffects::SharedCompletion);
-    for (const auto &access : shared.accesses)
+  for (const auto &node : cfg.nodes)
+    for (const auto &access : node.effects.shared.accesses)
       if (access.entryCrossCTA)
         peerEntries.push_back(access.footprint);
-  }
 
   SmallVector<Demand> demands;
   for (auto [source, producer] : llvm::enumerate(cfg.nodes)) {
@@ -254,9 +256,7 @@ SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
       if (access.exit == SMemAccess::None ||
           (!access.exitCrossCTA && peerEntries.empty()))
         continue;
-      // Implicit scratch is synchronous and has no descriptor issuer.
-      discoverReuseDemands(cfg, source, access, hasWait && access.issuer,
-                           demands);
+      discoverReuseDemands(cfg, source, access, demands);
     }
   }
 

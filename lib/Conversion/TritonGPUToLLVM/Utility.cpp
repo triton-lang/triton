@@ -995,6 +995,24 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
   return outVals;
 }
 
+Value lowerLocalLoad(Operation *op, triton::gpu::MemDescType srcTy,
+                     const SharedMemoryObject &smemObj,
+                     const LLVMTypeConverter *typeConverter,
+                     RewriterBase &rewriter, const TargetInfoBase &targetInfo) {
+  auto loc = op->getLoc();
+  auto *ctx = op->getContext();
+  auto regTy = cast<RankedTensorType>(op->getResult(0).getType());
+  auto regLayout = triton::gpu::toLinearLayout(regTy).removeZeroBasesAlongDim(
+      str_attr("register"));
+  auto sharedLayout = triton::gpu::toLinearLayoutIgnoringPadding(srcTy);
+  auto cvt =
+      invertAndComposeLocal(sharedLayout, regLayout, {str_attr("block")});
+  auto values = lowerLocalLdSt(loc, ctx, cvt, {}, smemObj.getBaseElemType(),
+                               srcTy, smemObj, rewriter, targetInfo,
+                               makeSharedLoadEmitter(targetInfo, op));
+  return packUniqueTensorElements(loc, typeConverter, values, rewriter, regTy);
+}
+
 SmallVector<Value>
 lowerLocalLdSt(Location loc, MLIRContext *ctx,
                LinearLayout cvt, // Map from registers to offset[, partition]
@@ -1033,6 +1051,14 @@ lowerLocalLdSt(Location loc, MLIRContext *ctx,
     auto bitwidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
     paddingShifts = getPaddedSharedShifts(srcTy.getEncoding(), bitwidth,
                                           /*offsetInBytes=*/true);
+  }
+
+  // A tile origin can flip low address bits in a swizzled allocation.
+  // Keep each vector below the lowest bit the origin can change.
+  if (maskSpanAffineOffset) {
+    int alignment = maskSpanAffineOffset & -maskSpanAffineOffset;
+    maybeMaxVecElems =
+        std::min(maybeMaxVecElems.value_or(alignment), alignment);
   }
 
   // Get shared memory bases from the SharedMemoryObject.

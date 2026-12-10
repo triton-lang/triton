@@ -179,6 +179,11 @@ public:
     return origin() == other.origin();
   }
 
+  static bool sameAllocation(const BufferRegionView &a,
+                             const BufferRegionView &b) {
+    return a.allocation && a.allocation == b.allocation;
+  }
+
   bool operator==(const BufferRegionView &other) const {
     if (cachedHash && other.cachedHash && cachedHash != other.cachedHash)
       return false;
@@ -294,11 +299,6 @@ struct BufferRegionFootprint {
   Attribute memorySpace;
   RegionInfo regionInfo;
 };
-
-inline bool sameAllocation(const BufferRegionView &a,
-                           const BufferRegionView &b) {
-  return a.allocation && a.allocation == b.allocation;
-}
 
 using ViewFilter = llvm::function_ref<bool(const BufferRegionView &,
                                            const BufferRegionView &)>;

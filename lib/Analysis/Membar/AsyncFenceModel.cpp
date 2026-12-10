@@ -17,7 +17,8 @@ bool mayObserveBarrier(const AsyncFenceFacts &facts,
                        ArrayRef<const BufferRegionFootprint *> barriers) {
   return facts.event == Event::WaitBarrier &&
          llvm::any_of(barriers, [&](const auto *barrier) {
-           return mayOverlap(barrier, facts.completionBarrier, sameAllocation);
+           return mayOverlap(barrier, facts.completionBarrier,
+                             BufferRegionView::sameAllocation);
          });
 }
 

@@ -201,8 +201,15 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
 #shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16}>
 #shared2 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#copy = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 2], order = [1, 0]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 #smem = #ttg.shared_memory
+!counter = !ttg.memdesc<1xi64, #shared2, #smem, mutable>
+!lhs = !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+!rhs = !ttg.memdesc<128x128xf16, #shared1, #smem>
+!src = !ttg.memdesc<128x128xf32, #copy, #smem, mutable>
+!dst = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
 
@@ -230,6 +237,47 @@ tt.func @wait_after_mma(
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttng.wait_barrier
   ttng.wait_barrier %barrier, %phase : !ttg.memdesc<1xi64, #shared2, #smem, mutable>
+  tt.return
+}
+
+// Every writer waits for the MMA to finish reading A.
+// CHECK-LABEL: @overwrite_mma_input
+// CHECK: ttng.tc_gen5_mma
+// CHECK-NEXT: ttng.wait_barrier
+// CHECK-NEXT: ttg.local_store
+tt.func @overwrite_mma_input(%x: tensor<128x128xf16, #blocked>, %y: tensor<128x128xf16, #blocked>, %acc: !dst) {
+  %true = arith.constant true
+  %false = arith.constant false
+  %phase = arith.constant 0 : i32
+  %bar = ttg.local_alloc : () -> !counter
+  ttng.init_barrier %bar, 1 : !counter
+  %a = ttg.local_alloc %x : (tensor<128x128xf16, #blocked>) -> !lhs
+  %b = ttg.local_alloc %y : (tensor<128x128xf16, #blocked>) -> !rhs
+  ttng.fence_async_shared {bCluster = false}
+  ttg.barrier local
+  ttng.tc_gen5_mma %a, %b, %acc, %false, %true, %bar[%true] {is_async} : !lhs, !rhs, !dst, !counter
+  ttng.wait_barrier %bar, %phase deps %a, %b : !counter, !lhs, !rhs
+  ttg.local_store %y, %a : tensor<128x128xf16, #blocked> -> !lhs
+  tt.return
+}
+
+// A separate commit covers the copy's shared-memory read.
+// CHECK-LABEL: @overwrite_tmem_copy_input
+// CHECK: ttng.tmem_copy
+// CHECK-NEXT: ttng.tc_gen5_commit
+// CHECK-NEXT: ttng.wait_barrier
+// CHECK-NEXT: ttg.local_store
+tt.func @overwrite_tmem_copy_input(%x: tensor<128x128xf32, #blocked>, %y: tensor<128x128xf32, #blocked>, %dst: !dst) {
+  %phase = arith.constant 0 : i32
+  %bar = ttg.local_alloc : () -> !counter
+  ttng.init_barrier %bar, 1 : !counter
+  %src = ttg.local_alloc %x : (tensor<128x128xf32, #blocked>) -> !src
+  ttng.fence_async_shared {bCluster = false}
+  ttg.barrier local
+  ttng.tmem_copy %src, %dst : !src, !dst
+  ttng.tc_gen5_commit %bar : !counter
+  ttng.wait_barrier %bar, %phase deps %src : !counter, !src
+  ttg.local_store %y, %src : tensor<128x128xf32, #blocked> -> !src
   tt.return
 }
 
@@ -486,20 +534,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
-  // A transaction-count arrival cannot share the software-only count scale.
+  // The scalar arrival contributes as much as the four warp expectations.
   // FOLD-LABEL: @arrival_with_expect_tx
-  // FOLD: ttng.init_barrier {{.*}}, 2 :
-  // FOLD: ttng.barrier_expect
-  // FOLD: ttng.arrive_barrier {{.*}}, 1 :
+  // FOLD: ttng.init_barrier {{.*}}, 8 :
+  // FOLD: ttng.arrive_barrier {{.*}}, 4 :
+  // FOLD: ttg.barrier warp local
+  // FOLD-NEXT: ttng.barrier_expect {{.*}}, 0 {per_warp},
   tt.func @arrival_with_expect_tx(%out: !tt.ptr<i32>, %value: i32) {
     %phase = arith.constant 0 : i32
     %true = arith.constant true
     %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared, #smem, mutable>
     ttng.init_barrier %bar, 2 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
     ttg.barrier local
+    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
     tt.store %out, %value : !tt.ptr<i32>
     ttng.barrier_expect %bar, 0, %true : !ttg.memdesc<1xi64, #shared, #smem, mutable>
-    ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
     ttng.wait_barrier %bar, %phase : !ttg.memdesc<1xi64, #shared, #smem, mutable>
     tt.return
   }
@@ -1058,12 +1107,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %result : !values
   }
 
-  // TMA completion makes the kernel's tile visible to the callee's load.
+  // Each call waits for its own tile before the nested helper reads it.
   // CHECK-LABEL: @tma_load_read_in_callee
   // CHECK: ttng.async_tma_copy_global_to_local
   // CHECK-NEXT: ttng.wait_barrier
   // CHECK-NEXT: {{.*}}tt.call @read_tma_tile
-  tt.func @tma_load_read_in_callee(%desc: !desc) {
+  tt.func private @tma_load_read_in_callee(%desc: !desc) attributes {noinline = true} {
     %c0 = arith.constant 0 : i32
     %true = arith.constant true
     %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #barrier, #smem, mutable>
@@ -1075,6 +1124,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %result = tt.call @read_tma_tile(%tile) : (!tile) -> !values
     ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #barrier, #smem, mutable>
     tt.print "tile" {hex = false, isSigned = array<i32: 0>} : %result : !values
+    tt.return
+  }
+
+  tt.func @tma_load_twice(%a: !desc, %b: !desc) {
+    tt.call @tma_load_read_in_callee(%a) : (!desc) -> ()
+    tt.call @tma_load_read_in_callee(%b) : (!desc) -> ()
     tt.return
   }
 
@@ -1298,19 +1353,27 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 !dst = !ttg.memdesc<4096xf32, #shared, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
   // CHECK-LABEL: @bulk_wait
+  // FOLD-LABEL: @bulk_wait
+  // FOLD: ttng.init_barrier {{.*}}, 8 :
+  // FOLD: ttng.barrier_expect {{.*}}, 10240,
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 3,
+  // FOLD: ttng.async_bulk_copy_global_to_local
+  // FOLD-NEXT: ttg.barrier warp local
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
   tt.func @bulk_wait(%src: !tt.ptr<f32>) {
     %true = arith.constant true
     %phase = arith.constant 0 : i32
     %dst = ttg.local_alloc : () -> !dst
     %bar = ttg.local_alloc : () -> !bar
-    ttng.init_barrier %bar, 1 : !bar
+    ttng.init_barrier %bar, 2 : !bar
     // CHECK: ttng.init_barrier
     // CHECK-NEXT: ttg.barrier local
     // CHECK-NEXT: ttng.barrier_expect
     // CHECK-NEXT: ttng.async_bulk_copy_global_to_local
-    // CHECK-NEXT: ttng.wait_barrier
+    // CHECK: ttng.wait_barrier
     ttng.barrier_expect %bar, 10240, %true : !bar
     ttng.async_bulk_copy_global_to_local %src, %dst, 10240, %bar, %true : !tt.ptr<f32>, !dst, !bar
+    ttng.arrive_barrier %bar, 1 : !bar
     ttng.wait_barrier %bar, %phase : !bar
     ttng.inval_barrier %bar : !bar
     tt.return

@@ -365,6 +365,8 @@ void init_triton_amd(py::module_ &m) {
   auto ttgpuir_m = passes.def_submodule("ttgpuir");
   init_triton_amd_passes_ttgpuir(ttgpuir_m);
 
+  m.attr("DEFAULT_BUFFER_SIZE_BYTES") =
+      mlir::triton::amdgpu::kDefaultBufferSizeBytes;
   m.attr("CALLING_CONV_AMDGPU_KERNEL") =
       (unsigned)llvm::CallingConv::AMDGPU_KERNEL;
 
