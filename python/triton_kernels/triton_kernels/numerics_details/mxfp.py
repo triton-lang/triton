@@ -6,7 +6,7 @@ import triton
 import torch
 import torch.nn.functional as F
 from .mxfp_details._upcast_from_mxfp import _upcast_from_mxfp
-from .mxfp_details._downcast_to_mxfp import _downcast_to_mxfp, MXFP_BLOCK_SIZE, NVFP_BLOCK_SIZE, _quantize_mxfp8_fn, _quantize_mxfp4_fn, _quantize_nvfp4_fn
+from .mxfp_details._downcast_to_mxfp import _downcast_to_mxfp, _downcast_to_mxfp_batched, MXFP_BLOCK_SIZE, NVFP_BLOCK_SIZE, _quantize_mxfp8_fn, _quantize_mxfp4_fn, _quantize_nvfp4_fn
 from triton.tools.mxfp import fp8e8m0_to_float32
 from triton.tools.tensor_descriptor import TensorDescriptor
 from triton_kernels.tensor import Tensor, wrap_torch_tensor, empty
@@ -76,25 +76,41 @@ def downcast_to_mxfp(x: torch.Tensor, out_dtype: torch.dtype, axis: int,
     y_value = empty(x.shape, out_dtype, x.device, y_layout)
     y_scale = empty(y_scale_shape, UINT8 if scale_dtype == torch.uint8 else FP8_E4M3FN, x.device, y_layout)
     if x.numel() > 0:
-        # canonicalize to a 2D tensor that paxks 4-bit values on its inner-most dimension
-        x_storage = x.storage.data.transpose(axis, -1).reshape(-1, x.shape[axis])
+        # Keep expert batches separate when flattening them would copy the weights.
+        src = x.storage.data.transpose(axis, -1)
         y_storage_value = y_value.storage.data.transpose(axis, -1).view(-1, y_value.storage.data.shape[axis])
         y_storage_scale = y_scale.storage.data.transpose(axis, -1).view(-1, y_scale.storage.data.shape[axis])
-        # performance hyper-parameters
+        strided_batch = (scale_dtype == torch.uint8 and src.ndim == 3 and axis == 1
+                         and 1 < src.shape[0] <= 65535 and src.shape[1] > 1
+                         and src.stride(0) != src.shape[1] * src.stride(1))
+        if strided_batch:
+            batches, outer_dim, quant_dim = src.shape
+            batch_stride, *src_strides = src.stride()
+        else:
+            src = src.reshape(-1, L)
+            outer_dim, quant_dim = src.shape
+            src_strides = src.stride()
         BLOCK_OUT_DIM = 32
         BLOCK_QUANT_DIM = microblock_size * 4
         NUM_WARPS = 4 if x.dtype == torch.float32 else 8
-        # launch kernel
-        blocks_out_dim = triton.cdiv(x_storage.shape[0], BLOCK_OUT_DIM)
-        blocks_quant_dim = triton.cdiv(x_storage.shape[1], BLOCK_QUANT_DIM)
-        _downcast_to_mxfp[(blocks_out_dim, blocks_quant_dim)](
+        blocks_out_dim = triton.cdiv(outer_dim, BLOCK_OUT_DIM)
+        blocks_quant_dim = triton.cdiv(quant_dim, BLOCK_QUANT_DIM)
+        grid = (blocks_out_dim, blocks_quant_dim)
+        if strided_batch:
+            launch = _downcast_to_mxfp_batched[(*grid, batches)]
+            batch_args = (batch_stride,)
+        else:
+            launch = _downcast_to_mxfp[grid]
+            batch_args = ()
+        launch(
             y_storage_value, *y_storage_value.stride(),
             y_storage_scale, *y_storage_scale.stride(),
-            x_storage, *x_storage.stride(), *x_storage.shape,
+            src, *src_strides, outer_dim, quant_dim,
             BLOCK_OUT_DIM,
             BLOCK_QUANT_DIM,
             microblock_size,
             DEQUANT_SCALE_ROUNDING_MODE.value,
+            *batch_args,
             num_warps=NUM_WARPS,
         )
     # TODO: return tensor object instead of its storage

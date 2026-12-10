@@ -219,3 +219,23 @@ def _quantize_mxfp4_fn(input, mask, pid=None):
 @triton.jit(repr=lambda _: "_dequantize_nvfp4")
 def _quantize_nvfp4_fn(input, mask, pid=None):
     return _compute_quant_and_scale(input, mask, tl.uint8, tl.float8e4nv, NVFP_BLOCK_SIZE)
+
+
+@triton.jit
+def _downcast_to_mxfp_batched(
+    mx_tensor_ptr, stride_mxt_outer, stride_mxt_quant: tl.constexpr,
+    mx_scale_ptr, stride_mx_scale_outer, stride_mx_scale_quant,
+    src_ptr, stride_src_outer, stride_src_quant, outer_dim, quant_dim,
+    BLOCK_SIZE_OUT_DIM: tl.constexpr,
+    BLOCK_SIZE_QUANT_DIM: tl.constexpr,
+    MICROBLOCK_SIZE: tl.constexpr,
+    DEQUANT_SCALE_ROUNDING_MODE: tl.constexpr,
+    src_batch_stride,
+):
+    batch = tl.program_id(2).to(tl.int64)
+    _downcast_to_mxfp(
+        mx_tensor_ptr + batch * outer_dim * stride_mxt_outer, stride_mxt_outer, stride_mxt_quant,
+        mx_scale_ptr + batch * outer_dim * stride_mx_scale_outer, stride_mx_scale_outer, stride_mx_scale_quant,
+        src_ptr + batch * src_batch_stride, stride_src_outer, stride_src_quant, outer_dim, quant_dim,
+        BLOCK_SIZE_OUT_DIM, BLOCK_SIZE_QUANT_DIM, MICROBLOCK_SIZE, DEQUANT_SCALE_ROUNDING_MODE,
+    )
