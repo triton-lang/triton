@@ -105,6 +105,11 @@ public:
     return supportsPackedType(elementType);
   }
 
+  bool supportsPackedExp2(Type *elementType) const {
+    return (elementType->isHalfTy() && computeCapability >= 75) ||
+           (elementType->isBFloatTy() && computeCapability >= 90);
+  }
+
   bool supportsPackedIntegerMax(Type *elementType) const {
     return computeCapability >= 100 && elementType->isIntegerTy(16);
   }
@@ -514,9 +519,10 @@ private:
     else if (operation.getOpcode() == Instruction::FNeg)
       node.emitted = builder.CreateFNeg(operands[0], "nvptx.negate");
     else if (intrinsic) {
-      StringRef name = intrinsic->getIntrinsicID() == Intrinsic::umax
-                           ? "nvptx.max"
-                           : "nvptx.packed.fma";
+      StringRef name =
+          intrinsic->getIntrinsicID() == Intrinsic::umax   ? "nvptx.max"
+          : intrinsic->getIntrinsicID() == Intrinsic::exp2 ? "nvptx.packed.exp2"
+                                                           : "nvptx.packed.fma";
       node.emitted = builder.CreateIntrinsic(intrinsic->getIntrinsicID(),
                                              {type}, operands, nullptr, name);
     } else
@@ -691,6 +697,8 @@ private:
     if (!intrinsic)
       return false;
     switch (intrinsic->getIntrinsicID()) {
+    case Intrinsic::exp2:
+      return costModel.supportsPackedExp2(type);
     case Intrinsic::fma:
       return costModel.supportsPackedFMA(type);
     case Intrinsic::fabs:

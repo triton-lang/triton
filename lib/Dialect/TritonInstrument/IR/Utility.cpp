@@ -204,17 +204,25 @@ uint32_t translateXorMask(uint32_t mask, uint32_t translation, int numCTAs) {
 static Value createCurrentCTAMask(OpBuilder &b, Location loc,
                                   RankedTensorType tensorType);
 
-uint32_t getMemDescLength(Value buf) {
-  auto memDescType = cast<MemDescType>(buf.getType());
-  if (isa<SharedEncodingTrait>(memDescType.getEncoding())) {
-    unsigned elSize =
-        getIntOrFloatOrPtrBitWidth(memDescType.getElementType()) / 8;
-    return static_cast<uint32_t>(product(getShapePerCTA(memDescType)) * elSize);
+uint32_t getSharedBytesPerCTA(Value buf) {
+  auto type = cast<MemDescType>(buf.getType());
+  assert(isa<SharedEncodingTrait>(type.getEncoding()) &&
+         "expected a shared-memory encoding");
+  auto layout = toLinearLayoutIgnoringPadding(type);
+  auto block = StringAttr::get(type.getContext(), "block");
+  auto dims = llvm::to_vector(layout.getOutDimNames());
+  // A broadcast CTA owns a full copy of its shard. Count distinct shards
+  // even when a block basis also changes the local offset.
+  auto shards = layout.sublayout({block}, dims);
+  auto shape = dropPipeliningDim(type.getShape(), type.getEncoding());
+  if (shape != dropPipeliningDim(type.getAllocShape(), type.getEncoding())) {
+    // Only count the CTAs reached by coordinates within the subview.
+    shards = layout.pseudoinvert().sublayout(dims, {block});
+    for (auto [dim, size] : llvm::zip_equal(dims, shape))
+      shards = shards.resizeInDim(dim, size);
   }
-  if (isa<TensorMemorySpaceAttr>(memDescType.getMemorySpace())) {
-    return getTmemAllocSizes(memDescType).numCols;
-  }
-  llvm_unreachable("Unsupported memory space for memdesc");
+  auto elems = type.getNumElements() >> shards.getImageSizeLog2();
+  return elems * type.getElementTypeBitWidth() / 8;
 }
 
 gpu::GlobalScratchAllocOp
@@ -570,6 +578,17 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
 
   Region *entryRegion = &entryPoint.getBody();
 
+  bool reports = false;
+  entryPoint.walk([&](AsyncTMACopyGlobalToLocalOp load) {
+    reports |= load.getReportValidity() != ReportValidity::NONE;
+  });
+  if (reports)
+    entryPoint.walk([&](WaitBarrierOp wait) {
+      if (wait.getPhaseType() == MBarrierPhaseType::CONDITIONAL)
+        conditionalWaits.insert(wait);
+    });
+  if (!conditionalWaits.empty() && numCTAs != 1)
+    return entryPoint.emitError("ConSan conditional reports require one CTA");
   int numMBarriers = barrierRegions.size();
   entryPoint.walk([&](Operation *op) {
     BarrierStages stages = hooks.getClusterBarrierStages(op);
@@ -583,6 +602,11 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
   int numTrackedBarriers = numMBarriers + clusterBarrierSlots.size();
   if (numTrackedBarriers > 0)
     barrierRegions.resize(llvm::NextPowerOf2(numTrackedBarriers - 1));
+  if (!conditionalWaits.empty()) {
+    // Both halves see the same contributions and lifecycle events.
+    auto copy = barrierRegions;
+    llvm::append_range(barrierRegions, copy);
+  }
 
   ImplicitLocOpBuilder b(entryPoint.getLoc(), entryPoint);
   b.setInsertionPointToStart(&entryPoint.getBody().front());

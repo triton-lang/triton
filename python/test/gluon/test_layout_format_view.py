@@ -184,8 +184,11 @@ def test_format_view_shared_linear_layout(offset_bases, block_bases, alignment, 
     assert layout.format_tensor_view(shape) == ttl_cli(to_ttg_attr(layout), shape)
 
 
-def test_format_view_padded_shared_layout():
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_format_view_padded_shared_layout(partitioned):
     layout = ttgl.PaddedSharedLayout.with_identity_for([[32, 4]], [16, 64], [1, 0])
+    if partitioned:
+        layout = ttgl.amd.cdna5.PartitionedSharedLayout(2, 2, 0, layout)
     with pytest.raises(ValueError, match="PaddedSharedLayout cannot be visualized"):
         layout.format_tensor_view([16, 64])
 
@@ -200,6 +203,14 @@ def test_format_view_coalesced_layout():
     layout = ttgl.CoalescedLayout()
     with pytest.raises(ValueError, match="CoalescedLayout cannot be visualized"):
         layout.format_tensor_view([16, 64])
+
+
+@pytest.mark.parametrize("shape", [[3], [0], [-2]])
+@pytest.mark.parametrize("layout", [ttgl.BlockedLayout([1], [32], [4], [0]), ttgl.SwizzledSharedLayout(1, 1, 1, [0])])
+@pytest.mark.parametrize("method", ["format_tensor_view", "format_hardware_view"])
+def test_format_view_invalid_shape(shape, layout, method):
+    with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
+        getattr(layout, method)(shape)
 
 
 def test_format_view_kernel():

@@ -1,5 +1,6 @@
 from __future__ import annotations  # remove after python 3.11
 import builtins
+import itertools
 import warnings
 
 from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
@@ -215,15 +216,21 @@ class TritonSemantic(Generic[TensorTy]):
         args = (a, b, c)
         # Combine the tensor and scalar types separately so every scalar is
         # compared with the actual tensor kind, independently of operand order.
-        tensor_dtype = scalar_dtype = None
+        tensor_dtypes = []
+        scalar_dtype = None
         for arg in args:
             if isinstance(arg, numbers.Number):
                 arg_dtype = self.to_tensor_type(arg)
                 scalar_dtype = arg_dtype if scalar_dtype is None else self.computation_type_impl(
                     scalar_dtype, True, arg_dtype, True, False)
             else:
-                tensor_dtype = arg.dtype if tensor_dtype is None else self.computation_type_impl(
-                    tensor_dtype, False, arg.dtype, False, False)
+                tensor_dtypes.append(arg.dtype)
+        # Promotion is not associative, so consider every original tensor pair.
+        tensor_dtype = tensor_dtypes[0] if len(tensor_dtypes) == 1 else None
+        for lhs, rhs in itertools.combinations(tensor_dtypes, 2):
+            pair_dtype = self.computation_type_impl(lhs, False, rhs, False, False)
+            tensor_dtype = pair_dtype if tensor_dtype is None else self.computation_type_impl(
+                tensor_dtype, False, pair_dtype, False, False)
         if tensor_dtype is None:
             dtype = scalar_dtype
         elif scalar_dtype is None:
@@ -1006,6 +1013,23 @@ class TritonSemantic(Generic[TensorTy]):
             else:
                 raise ValueError(f"Eviction policy {eviction_policy} not supported")
         return eviction
+
+    def _str_to_report_validity(self, report_validity, dtype):
+        if report_validity == "none":
+            return ir.REPORT_VALIDITY.NONE
+        if report_validity == "full":
+            return ir.REPORT_VALIDITY.PER_ELEM_1B
+        if report_validity != "auto":
+            raise ValueError(f'Unsupported report_validity {report_validity!r}; expected "none", "auto", or "full"')
+        if dtype == tl.float4e2m1x2:
+            return ir.REPORT_VALIDITY.PER_16B_FP4
+        if dtype.is_fp8() and dtype != tl.float8e8m0fnu:
+            return ir.REPORT_VALIDITY.PER_16B_FP8
+        if dtype.is_fp16() or dtype.is_bf16():
+            return ir.REPORT_VALIDITY.PER_16B_FP16
+        if dtype.is_fp32():
+            return ir.REPORT_VALIDITY.PER_16B_FP32
+        raise ValueError(f'report_validity="auto" does not support descriptor dtype {dtype}')
 
     def _str_to_padding_option(self, padding_option):
         padding = None  # default

@@ -15,6 +15,7 @@ __all__ = [
     "async_store",
     "bulk",
     "cluster",
+    "fence_async_global",
     "fence_async_shared",
     "gdc",
     "mbarrier",
@@ -31,11 +32,29 @@ def _check(cond, msg_fn, category=ValueError):
 
 
 @_core.builtin
+def fence_async_global(_semantic=None):
+    """
+    Order generic-proxy and asynchronous-proxy global memory accesses.
+
+    When another CTA publishes generic stores with release/acquire atomics,
+    issue this fence in the consuming CTA after the acquire and before TMA
+    accesses those stores. This fence does not wait for asynchronous operations
+    to complete.
+    """
+    _semantic.builder.create_fence_async_global()
+
+
+@_core.builtin
 def fence_async_shared(cluster=False, _semantic=None):
     """
     Order generic-proxy and asynchronous-proxy shared memory accesses.
 
     This fence does not wait for asynchronous operations to complete.
+
+    You must add this fence explicitly to order a generic-proxy access before
+    a conflicting async-proxy access across warp-specialized partitions.
+    For ``cp.async`` and ``st.async``, the earlier access must have completed
+    and be visible to the partition issuing the fence.
 
     Args:
         cluster (bool): Whether to fence across cluster. Defaults to False.

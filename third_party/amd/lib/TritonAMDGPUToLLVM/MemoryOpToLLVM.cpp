@@ -486,7 +486,8 @@ public:
     auto ldsParamsVec = targetInfo.queryLDSTransLoadParams(logicalBitWidth);
     if (ldsParamsVec.empty())
       return failure();
-    if (SharedMemoryObject::getMaskSpanOffsetsAndBlocks(srcTy).second != 0)
+    auto masks = triton::gpu::getSharedSubviewMasks(srcTy);
+    if (masks.block)
       return failure();
 
     auto dstLL = triton::gpu::toLinearLayout(dstTy);
@@ -533,7 +534,6 @@ public:
                                                          llvmElemTy, rewriter);
     SmallVector<Value> smemBases = llvm::to_vector(smemObj.getBases());
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, srcTy);
-    auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(srcTy);
     auto paddingShifts = getPaddedSharedShifts(srcTy.getEncoding(),
                                                srcTy.getElementTypeBitWidth(),
                                                /*offsetInBytes=*/true);
@@ -548,8 +548,8 @@ public:
       SmallVector<Value> values;
       auto result =
           lowerDsReadTr(op, ldsParams, loc, cvtDstLL, logicalBitWidth, values,
-                        smemBases, affineOffset, maskSpanAffineOffset,
-                        paddingShifts, llvmElemTy, rewriter, targetInfo);
+                        smemBases, affineOffset, masks.offset, paddingShifts,
+                        llvmElemTy, rewriter, targetInfo);
       if (failed(result))
         continue;
 
@@ -653,13 +653,11 @@ public:
   LogicalResult
   matchAndRewrite(triton::gpu::BarrierOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    // A local-only fence omits the vector cache invalidate. This is safe only
-    // when all waves share one L0, so an acquire in one wave covers the others.
-    auto isaFamily = targetInfo.getISAFamily();
-    bool workgroupSharesOneL0 =
-        mlir::triton::amdgpu::isCDNA(isaFamily) ||
-        (mlir::triton::amdgpu::isRDNA(isaFamily) && targetInfo.isCuMode());
-    if (op.isWarp() || !workgroupSharesOneL0)
+    // A local-only fence omits the vector cache invalidate and the store wait,
+    // which in WGP mode cover waves on the other CU. Atomics that rely on this
+    // barrier for global ordering add them per wave through the
+    // TargetInfo::{release,acquire}*AtomicBarrier hooks.
+    if (op.isWarp())
       return failure();
     // Check no other memory addrspaces are selected.
     // TensorRead/Write are allowed but noop.

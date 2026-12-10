@@ -1,5 +1,7 @@
 #include "triton/Analysis/Allocation.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/Transforms/ConSanTargetHooks.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
@@ -37,6 +39,19 @@ uint32_t getBlockBroadcastMask(Type type) {
       kBlock);
 }
 
+int getAsyncStoreBytesPerBarrier(AsyncSharedStoreOp store) {
+  auto block = StringAttr::get(store.getContext(), "block");
+  auto access = tti::getSharedMemoryAccess(store);
+  assert(access && "expected a shared store layout");
+  auto writes = ttg::getLayoutWithinBlock(access->conversion);
+  auto targets =
+      writes.sublayout(llvm::to_vector(writes.getInDimNames()), {block});
+  // st.async requires the destination and its mbarrier to be in the same
+  // CTA. Each target CTA receives the same number of distinct writes.
+  int elems = 1 << (writes.getImageSizeLog2() - targets.getImageSizeLog2());
+  return elems * store.getDst().getType().getElementTypeBitWidth() / 8;
+}
+
 } // namespace
 
 class NVIDIAConSanHooks : public tti::ConSanTargetHooks {
@@ -66,6 +81,9 @@ public:
 
   std::optional<BarrierWaitInfo>
   getBarrierWaitInfo(Operation *op) const override {
+    if (auto poll = dyn_cast<ttng::BarrierTestWaitReportOp>(op))
+      return BarrierWaitInfo{poll.getBarrier(), poll.getPhase(), poll.getPred(),
+                             poll.getWaitComplete()};
     if (auto waitOp = dyn_cast<ttng::WaitBarrierOp>(op))
       return BarrierWaitInfo{waitOp.getBarrier(), waitOp.getPhase(),
                              waitOp.getPred()};
@@ -112,6 +130,8 @@ public:
       mask = getBlockBroadcastMask(initOp.getAlloc().getType());
     if (auto waitOp = dyn_cast<ttng::WaitBarrierOp>(op))
       mask = getBlockBroadcastMask(waitOp.getAlloc().getType());
+    if (auto poll = dyn_cast<ttng::BarrierTestWaitReportOp>(op))
+      mask = getBlockBroadcastMask(poll.getAlloc().getType());
     if (auto invalOp = dyn_cast<ttng::InvalBarrierOp>(op))
       mask = getBlockBroadcastMask(invalOp.getAlloc().getType());
     if (isa<ttng::BarrierExpectOp, ttng::ArriveBarrierOp>(op)) {
@@ -220,10 +240,16 @@ public:
     }
     if (auto loadOp = dyn_cast<ttng::TMALoadLikeOpInterface>(op)) {
       info->pred = loadOp.getPred();
-      int txCount = tti::getMemDescLength(loadOp.getResult());
+      auto resultTy = cast<ttg::MemDescType>(loadOp.getResult().getType());
+      // TMA splits the logical tile across issuers even when the entire
+      // destination slice resides in one CTA's allocation.
+      int txCount = product(ttg::getShapePerCTA(resultTy)) *
+                    resultTy.getElementTypeBitWidth() / 8;
+      // Packed FP6 completes 12 payload bytes per 16-byte shared memory group.
+      if (ttg::NVMMASharedEncodingAttr::isPackedFp6(resultTy.getEncoding()))
+        txCount = txCount * 3 / 4;
       if (loadOp.getMulticast()) {
-        uint32_t resultMask =
-            getBlockBroadcastMask(loadOp.getResult().getType());
+        uint32_t resultMask = getBlockBroadcastMask(resultTy);
         uint32_t barrierMask =
             getBlockBroadcastMask(loadOp.getBarrier().getType());
         uint32_t collapsedMask = resultMask & barrierMask;
@@ -246,15 +272,14 @@ public:
       info->barriers.push_back(
           {storeOp.getBarrier(), nullptr, /*count=*/0,
            MemEffectsOpInfo::BarrierTrackingMode::EffectWrites,
-           /*txCount=*/
-           -static_cast<int>(tti::getMemDescLength(storeOp.getDst()))});
+           /*txCount=*/-getAsyncStoreBytesPerBarrier(storeOp)});
     }
     if (auto tryCancelOp = dyn_cast<ttng::CLCTryCancelOp>(op)) {
+      int bytes = tti::getSharedBytesPerCTA(tryCancelOp.getResult());
       info->barriers.push_back(
           {tryCancelOp.getMbarrier(), nullptr, /*count=*/0,
            MemEffectsOpInfo::BarrierTrackingMode::EffectWrites,
-           /*txCount=*/
-           -static_cast<int>(tti::getMemDescLength(tryCancelOp.getResult()))});
+           /*txCount=*/-bytes});
     }
     if (isa<ttng::AsyncStoreOpInterface>(op)) {
       info->trackingKind = MemEffectsOpInfo::TrackingKind::CommitCount;

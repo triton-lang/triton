@@ -157,6 +157,17 @@ def make_default_opt_flags_amd(
                 block_k = 256
                 num_warps = 8
 
+        # Specific configs for F16 x MXFP4 on CDNA3 (MI300X / MI325X).
+        if get_cdna_version() == 3:
+            split_k = 1
+            num_warps = 4
+            if slice_size <= 16:
+                block_m = 16
+                block_n = 64
+                block_k = 256
+            else:
+                block_n = 128
+
         # Specific configs for F16 x MXFP4 on RDNA.
         if get_rdna_version() in (3, 4):
             split_k = 1
