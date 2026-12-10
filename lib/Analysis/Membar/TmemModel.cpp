@@ -1,10 +1,11 @@
 #include "triton/Analysis/Membar/TmemModel.h"
 #include "triton/Analysis/Membar/CFGBuilder.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/IR/Matchers.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -46,9 +47,13 @@ static uint32_t getWarp(const LinearLayout &wordToWarp, uint32_t address) {
       .second;
 }
 
-bool TMemAccess::sameWarp(const TMemAccess &other) const {
+bool TMemAccess::sameWarp(const TMemAccess &other, bool sameBinding) const {
   if (!wordToWarp || !other.wordToWarp)
     return false;
+  // One SSA binding selects the same origin for both transfers.
+  bool sameMap = *wordToWarp == *other.wordToWarp;
+  if (sameBinding && sameMap)
+    return true;
   // Both transfers in the placement graph execute in the same warp role.
   for (const auto &a : footprint->regionInfo.views)
     for (const auto &b : other.footprint->regionInfo.views) {
@@ -56,8 +61,7 @@ bool TMemAccess::sameWarp(const TMemAccess &other) const {
              "TMEM allocations share a module frame");
       assert(!a.affineCTAOffset && !b.affineCTAOffset &&
              "TMEM views do not shift CTA coordinates");
-      if (a.region.baseOffset == b.region.baseOffset &&
-          *wordToWarp == *other.wordToWarp)
+      if (sameMap && a.region.baseOffset == b.region.baseOffset)
         continue;
       for (const auto &[cta, addresses] : a.region.ctaAddresses)
         for (const auto &[otherCTA, otherAddresses] : b.region.ctaAddresses) {
@@ -83,7 +87,6 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   auto layout = computeTMemLdStLayout(regTy, memTy);
   assert(succeeded(layout) && "TMEM layout must have been verified");
   auto *ctx = regTy.getContext();
-  auto warp = StringAttr::get(ctx, "warp");
   auto row = StringAttr::get(ctx, "row");
   auto col = StringAttr::get(ctx, "col");
 
@@ -95,74 +98,17 @@ const LinearLayout *TMemModel::getWordToWarp(RankedTensorType regTy,
   auto toWords = LinearLayout::identity1D(rows, row, row) *
                  LinearLayout::zeros1D(elementsPerWord, col, col) *
                  LinearLayout::identity1D(cols, col, col);
-  auto accesses = layout->compose(toWords);
-
-  // Complete the image after the real inputs so the inverse prefers them.
-  auto padding = StringAttr::get(ctx, "padding");
-  auto completion = LinearLayout::identity1D(rows, padding, row) *
-                    LinearLayout::identity1D(cols, padding, col);
-  auto warps = accesses.concatIns(completion)
-                   .pseudoinvert()
-                   .sublayout({row, col}, {warp});
-  // A non-surjective inverse hides other warps accessing the same word.
-  // TMEM waits only order accesses within their issuing warp.
-  if (!warps.isSurjective())
-    return nullptr;
-  it->second = std::make_unique<LinearLayout>(std::move(warps));
+  auto owners = getWarpOwners(layout->compose(toWords));
+  if (owners)
+    it->second = std::make_unique<LinearLayout>(std::move(*owners));
   return it->second.get();
 }
-
-namespace {
 
 static bool isTensorMemory(Value value) {
   auto memDescType = dyn_cast<gpu::MemDescType>(value.getType());
   return memDescType &&
          isa<TensorMemorySpaceAttr>(memDescType.getMemorySpace());
 }
-
-static TMemData::Boundary getTMemBoundary(Operation *op) {
-  using Boundary = TMemData::Boundary;
-  // Assumptions do not publish pending TMEM accesses.
-  if (isa<LLVM::AssumeOp>(op))
-    return Boundary::None;
-  // Keep transfers pending across warp and CTA barriers, mbarrier waits,
-  // and counter initialization or invalidation.
-  if (isa<gpu::BarrierOp, WaitBarrierOp, InitBarrierOp, InvalBarrierOp>(op))
-    return Boundary::None;
-  // Roles have separate CFGs. Complete transfers before launch and join.
-  if (isa<gpu::WarpSpecializeOp, gpu::WarpYieldOp, gpu::WarpReturnOp>(op))
-    return Boundary::WaitAll;
-  // A following 2CTA MMA needs completion before the cluster rendezvous.
-  if (auto barrier = dyn_cast<ClusterBarrierOp>(op))
-    return barrier.getRelaxed() ? Boundary::None : Boundary::WaitAll;
-  if (auto atomic = dyn_cast<AtomicOpInterface>(op))
-    if (atomic.getMemSemantic() == MemSemantic::RELEASE ||
-        atomic.getMemSemantic() == MemSemantic::ACQUIRE_RELEASE)
-      return Boundary::WaitNonLocal;
-  if (auto barrier = dyn_cast<gpu::MBarrierOpInterface>(op))
-    return barrier.getBarriers().empty() ? Boundary::None
-                                         : Boundary::WaitNonLocal;
-  // Global loads and prefetches do not publish earlier TMEM accesses.
-  if (isa<triton::LoadOp, PrefetchBulkOp>(op))
-    return Boundary::None;
-  // Shared-memory fences and copy-group waits do not publish TMEM accesses.
-  if (isa<FenceAsyncSharedOp, FenceMBarrierInitReleaseClusterOp,
-          gpu::AsyncCommitGroupOp, gpu::AsyncWaitOp, TMAStoreWaitOp>(op))
-    return Boundary::None;
-
-  auto memory = dyn_cast<MemoryEffectOpInterface>(op);
-  if (!memory)
-    return Boundary::WaitNonLocal;
-  SmallVector<MemoryEffects::EffectInstance> effects;
-  memory.getEffects(effects);
-  // Opaque effects can hide synchronization in inline assembly or externs.
-  bool publishes = llvm::any_of(effects, [](const auto &effect) {
-    return isa<SideEffects::DefaultResource>(effect.getResource());
-  });
-  return publishes ? Boundary::WaitNonLocal : Boundary::None;
-}
-
-} // namespace
 
 bool usesTensorMemory(ModuleOp module) {
   if (auto size = module->getAttrOfType<IntegerAttr>("ttg.tensor_memory_size"))
@@ -179,8 +125,9 @@ bool usesTensorMemory(ModuleOp module) {
 
 TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
-  // A verified scalar callback cannot access or publish TMEM.
-  if (isa<MapElementwiseOp>(op))
+  // A wait observes a phase. Its dependencies only keep allocations live.
+  // All other SharedKind::Barrier accesses can signal a peer.
+  if (isa<WaitBarrierOp>(op))
     return {};
   if (auto wait = dyn_cast<TMEMWaitOp>(op)) {
     SyncKind kind = wait.getKind() == TMEMWaitKind::LOAD ? SyncKind::WaitLoad
@@ -188,28 +135,52 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
     fixed.after |= coverage(kind);
     return {};
   }
+  using Boundary = TMemData::Boundary;
   TMemData data;
-  data.boundary = getTMemBoundary(op);
+  // Each warp role has its own CFG. Finish transfers before launch and join.
+  // A paired MMA can read the peer's TMEM after a strong cluster barrier.
+  // Ordinary CTA barriers, shared-memory fences and copy-group waits can
+  // leave TMEM transfers pending until a conflict or publication.
+  auto cluster = dyn_cast<ClusterBarrierOp>(op);
+  auto atomic = dyn_cast<AtomicOpInterface>(op);
+  if (isa<gpu::WarpSpecializeOp, gpu::WarpYieldOp, gpu::WarpReturnOp>(op) ||
+      (cluster && !cluster.getRelaxed()))
+    data.boundary = Boundary::WaitAll;
+  else if (isOpaqueCall(op) ||
+           (atomic &&
+            (atomic.getMemSemantic() == MemSemantic::RELEASE ||
+             atomic.getMemSemantic() == MemSemantic::ACQUIRE_RELEASE)))
+    data.boundary = Boundary::WaitNonLocal;
   for (const MemoryAccess &access : accesses)
-    if (isTensorMemory(access.value))
+    if (access.isShared(gpu::SharedKind::Barrier))
+      data.boundary = Boundary::WaitNonLocal;
+    else if (!access.isShared())
       data.accesses.push_back(
           {regions.getFootprint(access.value), access.isWrite});
   if (data.accesses.empty() || isa<MMAv5OpInterface, TMEMCopyOp>(op))
     return data;
 
+  using Pipeline = TMemAccess::Pipeline;
+  Pipeline pipeline;
   RankedTensorType regTy;
-  if (auto load = dyn_cast<TMEMLoadOp>(op))
+  if (auto load = dyn_cast<TMEMLoadOp>(op)) {
     regTy = load.getType();
-  else if (auto store = dyn_cast<TMEMStoreOp>(op))
+    // A later optimization can remove a dead load, even in ptxas.
+    pipeline = load.getRedOp() ? Pipeline::None : Pipeline::Conditional;
+  } else if (auto store = dyn_cast<TMEMStoreOp>(op)) {
     regTy = store.getSrc().getType();
-  else if (auto alloc = dyn_cast<TMEMAllocOp>(op))
+    pipeline = matchPattern(store.getPred(), m_One()) ? Pipeline::Unconditional
+                                                      : Pipeline::Conditional;
+  } else if (auto alloc = dyn_cast<TMEMAllocOp>(op)) {
     regTy = alloc.getSrc().getType();
-  else {
+    pipeline = Pipeline::Unconditional;
+  } else {
     data.issue = TMemData::Issue::Opaque;
     return data;
   }
   auto &access = llvm::getSingleElement(data.accesses);
   data.issue = TMemData::Issue::MayCrossRegions;
+  access.pipeline = pipeline;
   if (access.footprint) {
     auto memTy = cast<gpu::MemDescType>(
         llvm::getSingleElement(accesses).value.getType());
@@ -229,19 +200,33 @@ std::optional<SyncKind> TMemData::firstAction() const {
                                                   : SyncKind::WaitLoad;
 }
 
-TMemData::Scope TMemData::observe(const TMemData &sink) const {
-  // A scalar release needs the completion of all participating warps.
+TMemData::Dependency TMemData::observe(const TMemData &sink,
+                                       bool rebound) const {
   if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
-    return Scope::Region;
-  for (const auto &a : accesses)
-    for (const auto &b : sink.accesses)
-      if ((a.isWrite || b.isWrite) && mayOverlap(a.footprint, b.footprint)) {
-        // Only native transfers have warp maps and each names one descriptor.
-        return a.sameWarp(b) ? Scope::Warp : Scope::Region;
-      }
+    return Dependency::Region;
   if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
-    return Scope::Warp;
-  return Scope::None;
+    return Dependency::Warp;
+  using Pipeline = TMemAccess::Pipeline;
+  for (const auto &a : accesses)
+    for (const auto &b : sink.accesses) {
+      if ((!a.isWrite && !b.isWrite) || !mayOverlap(a.footprint, b.footprint))
+        continue;
+      // getFootprint gives each SSA descriptor a distinct identity when its
+      // geometry is known. A backedge or call can rebind it to another view.
+      bool sameBinding = !rebound && a.footprint == b.footprint;
+      if (!a.sameWarp(b, sameBinding))
+        return Dependency::Region;
+      // Only native, single-descriptor transfers have a warp map.
+      // PTX 9.7.18.6.2 orders st -> ld, ld -> st and st -> st in one warp.
+      if (a.pipeline == Pipeline::None || b.pipeline == Pipeline::None)
+        return Dependency::Warp;
+      // An unconditional store to the same binding overwrites every word in
+      // its issuing warp. Ordering that store covers both publication and
+      // later conflicts, even if the descriptor is rebound afterwards.
+      if (sameBinding && b.pipeline == Pipeline::Unconditional)
+        return Dependency::Covered;
+    }
+  return Dependency::None;
 }
 
 } // namespace mlir::triton::membar

@@ -13,6 +13,7 @@
 //     │   └── [j]                    TMemAccess
 //     │       ├── footprint          const BufferRegionFootprint*
 //     │       ├── isWrite            bool                 True if the op may write
+//     │       ├── pipeline           Pipeline             None | Conditional | Unconditional
 //     │       └── wordToWarp         const LinearLayout*  Issuing warp per word, if known
 //     ├── issue                      TMemData::Issue      None | RegionLocal | MayCrossRegions | Opaque
 //     └── boundary                   TMemData::Boundary   None | WaitAll | WaitNonLocal
@@ -20,10 +21,15 @@
 //
 // For a native TMEM store followed by a load
 //
-// store.observe(load)                TMemData::Scope
-// ├── None    Disjoint words. No wait needed for this pair.
-// ├── Warp    Same warp for each overlapping word. WaitStore suffices.
-// └── Region  Warps may differ. WaitStore must precede a region barrier.
+// store.observe(load, rebound)        TMemData::Dependency
+// ├── None     Disjoint words or pipelined accesses within one warp.
+// ├── Warp     Same-warp reducing load. WaitStore suffices.
+// └── Region   Warps may differ. WaitStore must precede a region barrier.
+//
+// For a pipelined load(tile) followed by an unconditional store(tile),
+// observe returns Covered if tile keeps the same binding and each word
+// stays in the same warp. The load's walk stops at the store because
+// the store's WaitStore also orders the load.
 //
 // For a MayCrossRegions store followed by an mbarrier arrival:
 // - Scalar arrival: Each warp executes WaitStore, then the warps synchronize
@@ -55,11 +61,15 @@ struct TMemAccess {
   const BufferRegionFootprint *footprint;
   // Overlapping accesses conflict when at least one writes.
   bool isWrite;
-  // A native wait suffices if each overlapping word has the same issuing warp.
+  // Conditional transfers can be predicated off or optimized away. Only an
+  // unconditional transfer can cover an earlier transfer's completion.
+  enum class Pipeline : uint8_t { None, Conditional, Unconditional };
+  Pipeline pipeline = Pipeline::None;
+  // Compare issuers for each overlapping word to detect cross-warp handoffs.
   // Null means that a unique warp per word could not be proven.
   const LinearLayout *wordToWarp = nullptr;
 
-  bool sameWarp(const TMemAccess &other) const;
+  bool sameWarp(const TMemAccess &other, bool sameBinding) const;
   bool operator==(const TMemAccess &) const = default;
 };
 
@@ -72,13 +82,13 @@ struct TMemData {
   };
   enum class Boundary : uint8_t {
     None,
-    // Each warp waits for all its pending native TMEM loads and stores.
+    // Each warp finishes its pending accesses to TMEM.
     // This assumes the next op provides bar.sync or stronger synchronization.
     WaitAll,
     // Order accesses that may cross regions before signaling peers.
     WaitNonLocal,
   };
-  enum class Scope { None, Warp, Region };
+  enum class Dependency { None, Warp, Region, Covered };
 
   // MMA and copies can still conflict with an earlier transfer.
   SmallVector<TMemAccess, 0> accesses;
@@ -89,7 +99,7 @@ struct TMemData {
 
   std::optional<SyncKind> firstAction() const;
   // Called only for a producer with a first action.
-  Scope observe(const TMemData &sink) const;
+  Dependency observe(const TMemData &sink, bool rebound) const;
   bool operator==(const TMemData &) const = default;
 };
 

@@ -574,7 +574,7 @@ def _fresh_knobs_impl(skipped_attr: Optional[Set[str]] = None):
     return fresh_function, reset_function
 
 
-def assert_no_collectives_in_ptx_loop(ptx):
+def count_ptx_loop_instructions(ptx, *ops):
     # Block order does not imply a loop: LLVM may place the exit before the
     # header. Follow branches and fallthroughs to identify actual cycles.
     lines = [line.partition("//")[0].strip() for line in ptx.splitlines()]
@@ -602,7 +602,12 @@ def assert_no_collectives_in_ptx_loop(ptx):
         return False
 
     assert any(on_cycle(branch) for branch in branches), "Expected a polling loop"
-    for i, line in enumerate(lines):
-        if any(op in line for op in ("bar.sync", "barrier.sync", "barrier.cluster", "bar.warp.sync", "bar.red",
-                                     "barrier.red", "shfl.sync", "vote.sync")):
-            assert not on_cycle(i), "Collective instruction inside a polling loop"
+    return sum(on_cycle(i) for i, line in enumerate(lines) if any(op in line for op in ops))
+
+
+def assert_no_collectives_in_ptx_loop(ptx, *, allow_shuffle=False):
+    collectives = ("bar.sync", "barrier.sync", "barrier.cluster", "bar.warp.sync", "bar.red", "barrier.red",
+                   "vote.sync")
+    if not allow_shuffle:
+        collectives += ("shfl.sync", )
+    assert not count_ptx_loop_instructions(ptx, *collectives), "Collective instruction inside a polling loop"

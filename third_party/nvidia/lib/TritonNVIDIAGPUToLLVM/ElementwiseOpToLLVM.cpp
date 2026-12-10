@@ -538,6 +538,34 @@ private:
   int computeCapability;
 };
 
+// Preserve native narrow EX2 operations as scalar LLVM intrinsics. Let the
+// target-aware LLVM vectorizer decide whether pairing them is profitable.
+struct Exp2OpConversion
+    : ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversion> {
+  using Base = ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversion>;
+  using Adaptor = typename Base::OpAdaptor;
+
+  Exp2OpConversion(LLVMTypeConverter &typeConverter,
+                   ModuleAxisInfoAnalysis &axisAnalysisPass,
+                   int computeCapability, PatternBenefit benefit)
+      : Base(typeConverter, axisAnalysisPass, benefit),
+        computeCapability(computeCapability) {}
+
+  SmallVector<Value> createDestOps(math::Exp2Op op, Adaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elementType,
+                                   MultipleOperandsRange operands,
+                                   Location loc) const {
+    if ((!elementType.isF16() || computeCapability < 75) &&
+        (!elementType.isBF16() || computeCapability < 90))
+      return {};
+    return {LLVM::Exp2Op::create(rewriter, loc, elementType, operands[0][0])};
+  }
+
+private:
+  int computeCapability;
+};
+
 struct ExpOpConversionApprox
     : ElementwiseOpConversionBase<math::ExpOp, ExpOpConversionApprox> {
   using Base = ElementwiseOpConversionBase<math::ExpOp, ExpOpConversionApprox>;
@@ -847,6 +875,10 @@ void mlir::triton::NVIDIA::populateElementwiseOpToLLVMPatterns(
   // masks.
   patterns.add<ElementwiseOpConversion<MulhiUIOp, LLVM::UMulHOp>>(
       typeConverter, axisInfoAnalysis, benefit.getBenefit() + 1);
+
+  patterns.add<Exp2OpConversion>(typeConverter, axisInfoAnalysis,
+                                 computeCapability,
+                                 PatternBenefit(benefit.getBenefit() + 1));
 
 #define POPULATE_OP(SRC_OP, DST_OP, ...)                                       \
   patterns.add<                                                                \

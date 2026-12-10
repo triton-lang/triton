@@ -24,6 +24,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/TMAUtils.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallString.h"
 
 #include <cassert>
@@ -223,15 +224,30 @@ protected:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
 };
 
+// Scalar loads in a warp scope must agree even when they control a branch.
+// Identify them before conversion, while the scope bodies are intact.
+DenseSet<Operation *> collectWarpUniformLoads(ModuleOp mod) {
+  DenseSet<Operation *> loads;
+  mod.walk([&](ttg::WarpScopeOp scope) {
+    scope.walk([&](tt::LoadOp load) {
+      if (!isa<RankedTensorType>(load.getType()))
+        loads.insert(load);
+    });
+  });
+  return loads;
+}
+
 struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                           public LoadStoreConversionBase {
   LoadOpConversion(LLVMTypeConverter &converter,
                    const NVIDIA::TargetInfo &targetInfo, int computeCapability,
                    ModuleAxisInfoAnalysis &axisAnalysisPass,
+                   DenseSet<Operation *> warpUniformLoads,
                    PatternBenefit benefit)
       : ConvertOpToLLVMPattern<triton::LoadOp>(converter, benefit),
+        LoadStoreConversionBase(targetInfo, axisAnalysisPass),
         computeCapability(computeCapability),
-        LoadStoreConversionBase(targetInfo, axisAnalysisPass) {}
+        warpUniformLoads(std::move(warpUniformLoads)) {}
 
   LogicalResult lowerWithLLVM(triton::LoadOp op, ArrayRef<Value> ptrElems,
                               Type valueElemTy, unsigned vec,
@@ -370,6 +386,10 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
         valueElemTy.getIntOrFloatBitWidth() >= 8)
       return lowerWithLLVM(op, ptrElems, valueElemTy, vec, rewriter);
 
+    // Elect one reader per participating warp, including in clusters.
+    Value reader;
+    if (warpUniformLoads.contains(op))
+      reader = b.icmp_eq(getLaneId(rewriter, loc), b.i32_val(0));
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
       // TODO: optimization when ptr is GEP with constant offset
       const size_t runStart = vecStart - vecStart % scalarizedContiguousRun;
@@ -399,7 +419,8 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
                         ? unpackedTy
                         : IntegerType::get(getContext(), width);
 
-      Value pred = mask ? maskElems[vecStart] : Value{};
+      Value pred = ttg::maybeAnd(rewriter, loc,
+                                 mask ? maskElems[vecStart] : Value{}, reader);
 
       PTXBuilder ptxBuilder;
 
@@ -511,6 +532,9 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
       }
     } // end vec
 
+    if (reader)
+      loadedVals.front() =
+          targetInfo.shuffleIdx(rewriter, loc, loadedVals.front(), 0);
     Value resultStruct = packUniqueTensorElements(
         loc, typeConverter, loadedVals, rewriter, op.getType());
     rewriter.replaceOp(op, {resultStruct});
@@ -518,6 +542,7 @@ struct LoadOpConversion : public ConvertOpToLLVMPattern<triton::LoadOp>,
   }
 
   int computeCapability;
+  DenseSet<Operation *> warpUniformLoads;
 };
 
 struct StoreOpConversion : public ConvertOpToLLVMPattern<triton::StoreOp>,
@@ -1222,7 +1247,7 @@ struct AsyncCopyGlobalToLocalOpConversion
                        "cp.async does not support non-trivial block dimension");
     }
     auto affineOffset = smemObj.getShmemOffset(loc, rewriter, dstTy);
-    auto maskSpanAffineOffset = SharedMemoryObject::getMaskSpanOffsets(dstTy);
+    auto maskSpanAffineOffset = ttg::getSharedSubviewMasks(dstTy).offset;
     auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
     lowerLdSt(loc, ctx, cvt, vals, resElemTy, smemObj.getBase(),
               /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
@@ -1468,7 +1493,7 @@ struct AsyncTMACopyGlobalToLocalOpConversion
         typeConverter->convertType(barrierTy.getElementType()), rewriter);
     auto dstMemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getResult(), llvmElemTy, rewriter);
-    uint64_t affineBlockMask = ttng::getTMASubviewCTAMask(dstTy);
+    uint64_t affineBlockMask = ttg::getSharedSubviewMasks(dstTy).block;
 
     auto voidTy = void_ty(op->getContext());
     auto id = getThreadId(rewriter, loc);
@@ -1563,6 +1588,19 @@ struct AsyncTMACopyGlobalToLocalOpConversion
                                                              : "cta") +
           ".global" + (isIm2Col ? ".im2col" : "") +
           ".mbarrier::complete_tx::bytes";
+      if (op.getReportValidity() == ReportValidity::PER_16B_FP32) {
+        tmaInst += ".mbarrier::report::validity::per_16bytes::80000000";
+      } else if (op.getReportValidity() == ReportValidity::PER_16B_FP16) {
+        tmaInst += ".mbarrier::report::validity::per_16bytes::8000";
+      } else if (op.getReportValidity() == ReportValidity::PER_16B_FP8) {
+        tmaInst += ".mbarrier::report::validity::per_16bytes::80";
+      } else if (op.getReportValidity() == ReportValidity::PER_16B_FP4) {
+        tmaInst += ".mbarrier::report::validity::per_16bytes::8";
+      } else if (op.getReportValidity() == ReportValidity::PER_ELEM_1B) {
+        tmaInst += ".mbarrier::report::validity::per_element::ff";
+      } else if (op.getReportValidity() != ReportValidity::NONE) {
+        llvm_unreachable("unsupported TMA report-validity mode");
+      }
       if (multicast)
         tmaInst += ".multicast::cluster";
       if (l2PolicyReg)
@@ -1818,7 +1856,7 @@ static void iterateGatherScatterIndices(
   Type llvmElemTy = typeConverter.convertType(smemType.getElementType());
   auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, smemObjValue,
                                                        llvmElemTy, rewriter);
-  bool crossCTA = ttng::getTMASubviewCTAMask(smemType);
+  bool crossCTA = ttg::getSharedSubviewMasks(smemType).block;
 
   Value warpId = mlir::triton::gpu::WarpIdOp::create(rewriter, loc);
   Value blockId = nvgpu::ClusterCTAIdOp::create(rewriter, loc);
@@ -1916,7 +1954,7 @@ LogicalResult AsyncTMAGatherOpConversion::matchAndRewrite(
     barrierPtr =
         LLVM::NVIDIA::getLeaderAddress(loc, rewriter, barrierPtr, barrierTy);
   }
-  bool crossCTA = ttng::getTMASubviewCTAMask(op.getResult().getType());
+  bool crossCTA = ttg::getSharedSubviewMasks(op.getResult().getType()).block;
 
   std::string ctaGroup;
   if (getModuleTwoCTAs(op)) {
@@ -2146,8 +2184,11 @@ void mlir::triton::NVIDIA::populateLoadStoreOpToLLVMPatterns(
   patterns.add<PrefetchBulkOpConversion, AsyncBulkCopyGlobalToLocalOpConversion,
                AsyncBulkCopyLocalToGlobalOpConversion>(typeConverter,
                                                        targetInfo, benefit);
-  patterns.add<LoadOpConversion, StoreOpConversion>(
-      typeConverter, targetInfo, computeCapability, axisInfoAnalysis, benefit);
+  patterns.add<LoadOpConversion>(
+      typeConverter, targetInfo, computeCapability, axisInfoAnalysis,
+      collectWarpUniformLoads(axisInfoAnalysis.getModuleOp()), benefit);
+  patterns.add<StoreOpConversion>(typeConverter, targetInfo, computeCapability,
+                                  axisInfoAnalysis, benefit);
   patterns.add<AsyncCommitGroupOpConversion, AsyncWaitOpConversion,
                AsyncCopyMbarrierArriveOpConversion>(typeConverter, benefit);
   patterns.add<AsyncTMACopyGlobalToLocalOpConversion,

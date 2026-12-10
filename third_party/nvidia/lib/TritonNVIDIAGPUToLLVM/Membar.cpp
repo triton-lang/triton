@@ -11,7 +11,8 @@
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
+
+#include <functional>
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_TRITONNVIDIAGPUMEMBAR
@@ -49,42 +50,11 @@ struct TritonNvidiaGPUMembar
   }
 };
 
-// Preserve aliases introduced by allocator reuse. Multiple possible origins
-// are safe when every physical overlap has the same allocation origin.
-bool hasOnlySourceAliases(const membar::SMemAccess &lhs,
-                          const membar::SMemAccess &rhs,
-                          Allocation &allocation) {
-  auto *before = lhs.footprint;
-  auto *after = rhs.footprint;
-  if (!before || !after)
-    return false;
-  // A kernel-entry allocation has one lifetime across all calls.
-  auto kernel = cast<FunctionOpInterface>(allocation.getOperation());
-  bool local = lhs.issuer->getParentOfType<FunctionOpInterface>() == kernel &&
-               rhs.issuer->getParentOfType<FunctionOpInterface>() == kernel;
-  bool overlaps = false;
-  for (const auto &a : before->regionInfo.views) {
-    for (const auto &b : after->regionInfo.views) {
-      if (a.allocationFrame != b.allocationFrame)
-        return false;
-      if (!a.region.intersects(b.region))
-        continue;
-      if (a.allocation != b.allocation ||
-          a.allocation->getParentOfType<FunctionOpInterface>() != kernel ||
-          (!local &&
-           a.allocation->getBlock() != &kernel.getFunctionBody().front()))
-        return false;
-      overlaps = true;
-    }
-  }
-  return overlaps;
-}
-
 } // namespace
 
+// MembarFilterFn takes an Allocation for AMD's async-copy alias checks.
 bool NVIDIA::canSkipBarSync(const membar::SMemAccess &source,
-                            const membar::SMemAccess &sink,
-                            Allocation &allocation) {
+                            const membar::SMemAccess &sink, Allocation &) {
   Operation *before = source.issuer;
   Operation *after = sink.issuer;
   // Init and inval execute synchronously on the same lane within a region.
@@ -93,44 +63,33 @@ bool NVIDIA::canSkipBarSync(const membar::SMemAccess &source,
       isa<ttng::InitBarrierOp, ttng::InvalBarrierOp>(after))
     return true;
 
-  auto completesTransactions = [](Operation *op) {
-    return isa<ttng::AsyncLoadOpInterface, ttng::CLCTryCancelOp,
-               ttng::AsyncSharedStoreOp>(op);
-  };
-  // Accessing these live destinations requires completion, which makes their
-  // writes visible to the generic proxy.
-  if (!source.isMBarrier && completesTransactions(before))
-    return hasOnlySourceAliases(source, sink, allocation);
+  // The program must wait for the relevant read or write before a conflicting
+  // use of the live payload. This covers overwriting a tcgen05 input as well
+  // as consuming a TMA result. The allocator can still reuse the same bytes
+  // for a different allocation, which the program cannot anticipate.
+  if (!source.isMBarrier &&
+      source.completion == membar::SMemAccess::Completion::MBarrier)
+    return !mayOverlap(source.footprint, sink.footprint,
+                       std::not_fn(BufferRegionView::sameAllocation));
 
   if (source.isMBarrier && sink.isMBarrier) {
-    auto signalsCompletion = [&](Operation *op) {
-      if (auto arrive = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op))
-        return arrive.getNoIncrement();
-      return completesTransactions(op) ||
-             isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp,
-                 ttng::TCGen5CommitOp, ttng::MMAv5OpInterface>(op);
-    };
-    // Contributions commute on a live counter. Check payloads separately.
-    if (signalsCompletion(before) && signalsCompletion(after))
-      return true;
-
     // A wait can observe a live counter concurrently with signals or waits.
     if (isa<ttng::WaitBarrierOp>(after))
       return true;
 
-    auto wait = dyn_cast<ttng::WaitBarrierOp>(before);
-    // Thread ordering covers direct contributions to the same counter. A
-    // scalar issuer needs a CTA rendezvous. With per-warp issuers, each warp
-    // finishes its wait before contributing to the next phase. Broadcast
-    // waits and nonidentity fromCTA routing omit participating CTAs.
-    if (!wait || ttng::hasCGABroadcast(wait.getAlloc().getType()))
-      return false;
-    auto contributesDirectly = [&](auto signal) {
-      return signal && !signal.getFromCTA() &&
-             signal.getAlloc() == wait.getAlloc();
+    // Thread ordering covers every contributing warp. Ordering a wait with an
+    // arrive with `from_cta` requires explicit cross-CTA synchronization.
+    if (isa<ttng::WaitBarrierOp>(before))
+      return isa<ttng::ArriveBarrierOp, ttng::BarrierExpectOp>(after);
+
+    // The remaining contributions commute on a live counter. Check payload
+    // hazards separately. An incrementing cp.async arrival must register
+    // before the last contribution can complete the phase.
+    auto doesNotIncrement = [](Operation *op) {
+      auto arrive = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op);
+      return !arrive || arrive.getNoIncrement();
     };
-    return contributesDirectly(dyn_cast<ttng::BarrierExpectOp>(after)) ||
-           contributesDirectly(dyn_cast<ttng::ArriveBarrierOp>(after));
+    return doesNotIncrement(before) && doesNotIncrement(after);
   }
 
   // Identical commutative atomics can be reordered when their results

@@ -42,8 +42,16 @@ Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, Value i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
                      mlir::triton::amdgpu::ISAFamily::Unknown);
 
+// Selects 4 of the 8 bytes of {a, b} with v_perm_b32: byte indices 0-3 select
+// the bytes of `b`, 4-7 those of `a`. The two functions only differ in where
+// `selector` holds the index for result byte i:
+//  - permute: in nibble i, i.e. bits [4i+3:4i] (e.g. 0x7632).
+//  - permuteBytes: in byte i, i.e. bits [8i+7:8i], as v_perm_b32 takes it
+//    (e.g. 0x07060302, the same selection).
 Value permute(Location loc, RewriterBase &rewriter, Value a, Value b,
               Value selector);
+Value permuteBytes(Location loc, RewriterBase &rewriter, Value a, Value b,
+                   Value selector);
 
 Value llGetPid(Location loc, RewriterBase &rewriter, ModuleOp moduleOp,
                ProgramIDDim axis);
@@ -149,7 +157,7 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
 // to a wider type: BF16 or FP16 for target before CDNA4.
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
                                     bool toFp16, Value packedVec,
-                                    mlir::triton::amdgpu::ISAFamily isaFamily);
+                                    const triton::AMD::TargetInfo &targetInfo);
 
 } // namespace mlir::LLVM::AMD
 

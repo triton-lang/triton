@@ -11,9 +11,22 @@ from typing import List, Tuple
 
 from triton._C.libtriton import ir
 from triton.experimental.gluon.language import _core as ttgl
-from .._core import _unwrap_if_constexpr
+from .._core import _unwrap_if_constexpr, builtin
 from .._layouts import DistributedLayout
 from .._semantic import _check
+
+_SOFFSET_ARG_DOC = """soffset (int32 scalar or tensor, optional): Offset, in elements, added to every element's
+            offset and counted by the bounds check. It is held in the instruction's scalar offset
+            register, so a uniform advance costs no per-lane arithmetic. A tensor gives each wave its
+            own value: it broadcasts to ``offsets`` and must have size 1 in every dimension the lanes
+            of the offsets' layout span, e.g. shape ``[M, 1]`` for ``[M, N]`` offsets whose rows each
+            sit in one wave. Defaults to None (0)."""
+
+
+def _format_doc(fn):
+    """Fill the shared argument descriptions into `fn`'s docstring."""
+    fn.__doc__ = fn.__doc__.format(soffset_arg=_SOFFSET_ARG_DOC)
+    return fn
 
 
 @dataclass(eq=True)
@@ -195,16 +208,72 @@ def _atomic_semantic(sem, default, allowed, op_name, semantic):
     return semantic._str_to_sem(sem, default=default)
 
 
-def _atomic_scope(scope, semantic):
+def _atomic_scope(scope, semantic, allowed=("cta", "gpu", "sys")):
     scope = _unwrap_if_constexpr(scope)
-    _check(scope is None or scope in ("cta", "gpu", "sys"),
-           lambda: f"scope must be 'cta', 'gpu' or 'sys', got {scope!r}")
+    _check(scope is None or scope in allowed,
+           lambda: f"scope must be {', '.join(repr(s) for s in allowed[:-1])} or {allowed[-1]!r}, got {scope!r}")
     return semantic._str_to_scope(scope)
 
 
-def atomic_load(desc, offsets, mask, sem, scope, soffset, semantic):
+def _atomic_operands(desc, offsets, values, mask, semantic):
+    """Broadcast atomic operands without expanding the addressed offsets."""
     _verify(desc, offsets)
-    offsets, mask, _ = _broadcast_mask_other(offsets, mask, None, desc.dtype, semantic)
+    offsets_shape = offsets.shape
+    values = [semantic.cast(semantic.to_tensor(value), desc.dtype) for value in values]
+    mask = _unwrap_if_constexpr(mask)
+    if mask is not None:
+        mask = semantic.to_tensor(mask)
+        _check(mask.dtype == ttgl.int1, lambda: f"mask must have boolean dtype, got {mask.dtype}")
+        offsets, *values, mask = semantic.broadcast_tensors(offsets, *values, mask)
+    else:
+        offsets, *values = semantic.broadcast_tensors(offsets, *values)
+    _check(offsets_shape == offsets.shape,
+           lambda: f"atomic operands must broadcast to the offsets shape {offsets_shape}, got {offsets.shape}")
+    return offsets, values, mask
+
+
+_ATOMIC_INT_TYPES = (ttgl.int32, ttgl.uint32, ttgl.int64, ttgl.uint64)
+
+
+def _atomic_rmw(op, desc, offsets, value, mask, sem, scope, soffset, semantic):
+    """Emit a buffer RMW. Target support is checked when lowering."""
+    name = f"atomic_{op.name.lower()}"
+    offsets, (value, ), mask = _atomic_operands(desc, offsets, [value], mask, semantic)
+    dtype = desc.dtype
+    supported = _ATOMIC_INT_TYPES
+    if op in (ir.ATOMIC_OP.ADD, ir.ATOMIC_OP.MIN, ir.ATOMIC_OP.MAX):
+        supported += (ttgl.float32, ttgl.float64)
+    if op == ir.ATOMIC_OP.ADD:
+        supported += (ttgl.float16, ttgl.bfloat16)
+    _check(dtype in supported, lambda: f"{name} does not support descriptor dtype {dtype}")
+    if op == ir.ATOMIC_OP.ADD and dtype.is_floating():
+        op = ir.ATOMIC_OP.FADD
+    elif op == ir.ATOMIC_OP.MIN and dtype.is_int_unsigned():
+        op = ir.ATOMIC_OP.UMIN
+    elif op == ir.ATOMIC_OP.MAX and dtype.is_int_unsigned():
+        op = ir.ATOMIC_OP.UMAX
+    sem = _atomic_semantic(sem, ir.MEM_SEMANTIC.ACQUIRE_RELEASE, ("relaxed", "acquire", "release", "acq_rel"), name,
+                           semantic)
+    scope = _atomic_scope(scope, semantic, allowed=("cta", "gpu"))
+    handle = semantic.builder.create_buffer_atomic_rmw(op, desc.handle, offsets.handle, value.handle, sem, scope,
+                                                       mask.handle if mask is not None else ir.value(),
+                                                       _soffset_operand(soffset, offsets, semantic))
+    return ttgl.tensor(handle, offsets.type.with_element_ty(desc.dtype))
+
+
+def _atomic_cas(desc, offsets, cmp, val, sem, scope, soffset, semantic):
+    offsets, (cmp, val), _ = _atomic_operands(desc, offsets, [cmp, val], None, semantic)
+    _check(desc.dtype in _ATOMIC_INT_TYPES, lambda: f"atomic_cas does not support descriptor dtype {desc.dtype}")
+    sem = _atomic_semantic(sem, ir.MEM_SEMANTIC.ACQUIRE_RELEASE, ("relaxed", "acquire", "release", "acq_rel"),
+                           "atomic_cas", semantic)
+    scope = _atomic_scope(scope, semantic, allowed=("cta", "gpu"))
+    handle = semantic.builder.create_buffer_atomic_cas(desc.handle, offsets.handle, cmp.handle, val.handle, sem, scope,
+                                                       _soffset_operand(soffset, offsets, semantic))
+    return ttgl.tensor(handle, offsets.type.with_element_ty(desc.dtype))
+
+
+def atomic_load(desc, offsets, mask, sem, scope, soffset, semantic):
+    offsets, _, mask = _atomic_operands(desc, offsets, [], mask, semantic)
     sem = _atomic_semantic(sem, ir.MEM_SEMANTIC.ACQUIRE, ("acquire", "relaxed"), "atomic_load", semantic)
     ret_ty = offsets.type.with_element_ty(desc.dtype)
     builder = semantic.builder
@@ -216,18 +285,118 @@ def atomic_load(desc, offsets, mask, sem, scope, soffset, semantic):
 
 
 def atomic_store(value, desc, offsets, mask, sem, scope, soffset, semantic):
-    _verify(desc, offsets)
-    offsets_shape = offsets.shape
-    mask = _unwrap_if_constexpr(mask)
-    if mask is None:
-        offsets, value = semantic.broadcast_tensors(offsets, value)
-    else:
-        offsets, value, mask = semantic.broadcast_tensors(offsets, value, mask)
-    _check(offsets_shape == offsets.shape,
-           lambda: f"Expected `offsets` argument to have shape {offsets.shape} but got {offsets_shape}")
-    value = semantic.cast(value, desc.dtype)
+    offsets, (value, ), mask = _atomic_operands(desc, offsets, [value], mask, semantic)
     sem = _atomic_semantic(sem, ir.MEM_SEMANTIC.RELEASE, ("release", "relaxed"), "atomic_store", semantic)
     semantic.builder.create_buffer_atomic_store(value.handle, desc.handle, offsets.handle,
                                                 mask.handle if mask is not None else ir.value(),
                                                 _soffset_operand(soffset, offsets, semantic), sem,
                                                 _atomic_scope(scope, semantic))
+
+
+def _format_atomic_doc(fn):
+    fn.__doc__ += """
+
+    Element ``i`` is accessed at ``base + soffset + offsets[i]``, with offsets in
+    descriptor elements and ``num_records`` in bytes. Descriptor bounds apply.
+    Masked-off elements issue no atomic. The returned values for masked-off or
+    out-of-bounds elements are unspecified. Which element types are supported
+    depends on the target; unsupported ones are rejected during compilation.
+
+    Args:
+        desc (buffer_descriptor): Descriptor of the global memory to update.
+        offsets (tensor): Distributed int32 or uint32 element offsets.
+        value (tensor or scalar): Operand, cast to the descriptor dtype and
+            broadcast to ``offsets`` without expanding its shape.
+        mask (tensor or scalar, optional): Boolean mask broadcastable to ``offsets``.
+        sem (str, optional): ``"relaxed"``, ``"acquire"``, ``"release"`` or
+            ``"acq_rel"``. Defaults to ``"acq_rel"``.
+        scope (str, optional): ``"cta"`` or ``"gpu"``. Defaults to ``"gpu"``.
+        {soffset_arg}
+
+    Returns:
+        tensor: The old values, with the descriptor dtype and the shape and
+        layout of ``offsets``.
+    """
+    return _format_doc(fn)
+
+
+@builtin
+@_format_atomic_doc
+def atomic_add(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """Atomically add to 32/64-bit integer or 16/32/64-bit floating-point elements.
+
+    Half and bfloat16 additions require aligned contiguous pairs, with the same
+    mask and scalar offset for both elements. Pair-wide atomicity is not implied.
+    """
+    return _atomic_rmw(ir.ATOMIC_OP.ADD, desc, offsets, value, mask, sem, scope, soffset, _semantic)
+
+
+@builtin
+@_format_atomic_doc
+def atomic_min(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """Atomically minimize 32/64-bit integer or 32/64-bit floating-point elements."""
+    return _atomic_rmw(ir.ATOMIC_OP.MIN, desc, offsets, value, mask, sem, scope, soffset, _semantic)
+
+
+@builtin
+@_format_atomic_doc
+def atomic_max(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """Atomically maximize 32/64-bit integer or 32/64-bit floating-point elements."""
+    return _atomic_rmw(ir.ATOMIC_OP.MAX, desc, offsets, value, mask, sem, scope, soffset, _semantic)
+
+
+@builtin
+@_format_atomic_doc
+def atomic_and(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """Atomically bitwise-AND 32/64-bit integer elements."""
+    return _atomic_rmw(ir.ATOMIC_OP.AND, desc, offsets, value, mask, sem, scope, soffset, _semantic)
+
+
+@builtin
+@_format_atomic_doc
+def atomic_or(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """Atomically bitwise-OR 32/64-bit integer elements."""
+    return _atomic_rmw(ir.ATOMIC_OP.OR, desc, offsets, value, mask, sem, scope, soffset, _semantic)
+
+
+@builtin
+@_format_atomic_doc
+def atomic_xor(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """Atomically bitwise-XOR 32/64-bit integer elements."""
+    return _atomic_rmw(ir.ATOMIC_OP.XOR, desc, offsets, value, mask, sem, scope, soffset, _semantic)
+
+
+@builtin
+@_format_atomic_doc
+def atomic_xchg(desc, offsets, value, mask=None, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """Atomically exchange 32/64-bit integer elements."""
+    return _atomic_rmw(ir.ATOMIC_OP.XCHG, desc, offsets, value, mask, sem, scope, soffset, _semantic)
+
+
+@builtin
+@_format_doc
+def atomic_cas(desc, offsets, cmp, val, sem=None, scope=None, *, soffset=None, _semantic=None):
+    """
+    Atomically compare and exchange 32/64-bit integer elements.
+
+    At ``base + soffset + offsets[i]``, replace the old value with ``val`` only
+    when it equals ``cmp``. Offsets count descriptor elements; ``num_records``
+    counts bytes. Descriptor bounds apply. This operation has no mask argument,
+    and returned values for out-of-bounds elements are unspecified.
+
+    Args:
+        desc (buffer_descriptor): Descriptor of the global memory to update.
+        offsets (tensor): Distributed int32 or uint32 element offsets.
+        cmp (tensor or scalar): Comparison value, cast to the descriptor dtype.
+        val (tensor or scalar): Replacement value, cast to the descriptor dtype.
+            Both values broadcast to ``offsets`` without expanding its shape.
+        sem (str, optional): ``"relaxed"``, ``"acquire"``, ``"release"`` or
+            ``"acq_rel"``. Defaults to ``"acq_rel"``.
+        scope (str, optional): ``"cta"`` or ``"gpu"``. Defaults to ``"gpu"``.
+        {soffset_arg}
+
+    Returns:
+        tensor: The old values, with the descriptor dtype and the shape and
+        layout of ``offsets``.
+    """
+    return _atomic_cas(desc, offsets, cmp, val, sem, scope, soffset, _semantic)

@@ -95,6 +95,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.inline_asm
     // CHECK-SAME: mov.u32 $0, 0x0;\0A\09@$2 ld.global.b32 { $0 }, [ $1 + 0 ];", "=r,l,b"
     %literal = tt.load %ptr, %mask, %zero : !tt.ptr<i32>
+    // CHECK-NOT: nvvm.shfl
     // CHECK: llvm.inline_asm
     // CHECK-SAME: mov.u32 $0, 0xff;\0A\09@$2 ld.global.b32 { $0 }, [ $1 + 0 ];", "=r,l,b"
     %casted = tt.load %ptr, %mask, %extended : !tt.ptr<i32>
@@ -2174,7 +2175,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   tt.func @matmul_signed_i8dot(%a: tensor<16x32xi8, #dot_operand_a>,
                                %b: tensor<32x8xi8, #dot_operand_b>,
                                %c: tensor<16x8xi32, #mma>) {
-    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}int_overflow = satfinite{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8 : (i32, i32, i32)
+    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}int_overflow = wrapped{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8 : (i32, i32, i32)
     %d = tt.dot %a, %b, %c : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     tt.return
   }
@@ -2200,6 +2201,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %d1 = tti.dot_i8 %a, %b, %d0, aSigned = true, bSigned = false : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     %d2 = tti.dot_i8 %a, %b, %d1, aSigned = false, bSigned = true : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     %d3 = tti.dot_i8 %a, %b, %d2, aSigned = false, bSigned = false : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
+    tt.return
+  }
+
+  // CHECK-LABEL: matmul_signed_i16_k16
+  tt.func @matmul_signed_i16_k16(%a: tensor<16x16xi16, #dot_operand_a>,
+                                 %b: tensor<16x8xi16, #dot_operand_b>,
+                                 %c: tensor<16x8xi32, #mma>) {
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 16>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK-NOT: nvvm.mma.sync
+    %d = tti.dot_i16 %a, %b, %c : tensor<16x16xi16, #dot_operand_a> * tensor<16x8xi16, #dot_operand_b> -> tensor<16x8xi32, #mma>
+    tt.return
+  }
+
+  // CHECK-LABEL: matmul_signed_i16_k32
+  tt.func @matmul_signed_i16_k32(%a: tensor<16x32xi16, #dot_operand_a>,
+                                 %b: tensor<32x8xi16, #dot_operand_b>,
+                                 %c: tensor<16x8xi32, #mma>) {
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = u8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = u8
+    // CHECK: nvvm.mma.sync {{.*}}k = 32>{{.*}}int_overflow = wrapped{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8
+    // CHECK-NOT: nvvm.mma.sync
+    %d = tti.dot_i16 %a, %b, %c : tensor<16x32xi16, #dot_operand_a> * tensor<32x8xi16, #dot_operand_b> -> tensor<16x8xi32, #mma>
     tt.return
   }
 }
@@ -3459,6 +3486,21 @@ tt.func private @gather_thread_local(%idx: tensor<32x1xi32, #gather_thread_local
 
 // -----
 
+#gather_warp_local_1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+
+tt.func private @gather_warp_local_indices_across_warps(%idx: tensor<128xi32, #gather_warp_local_1d>, %src: tensor<32xf32, #gather_warp_local_1d>) -> tensor<128xf32, #gather_warp_local_1d> {
+  // CHECK-LABEL: gather_warp_local_indices_across_warps
+  // CHECK: nvvm.shfl.sync idx
+  %0 = tt.gather %src[%idx] {axis = 0 : i32} : (tensor<32xf32, #gather_warp_local_1d>, tensor<128xi32, #gather_warp_local_1d>) -> tensor<128xf32, #gather_warp_local_1d>
+  tt.return %0 : tensor<128xf32, #gather_warp_local_1d>
+}
+
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 
@@ -4424,25 +4466,33 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
-  // CHECK-LABEL: @memory_ops_in_owner_scope
-  // CHECK: llvm.cond_br
-  // CHECK: llvm.inline_asm {{.*}}"ld.relaxed.gpu.global.b32
-  // CHECK: %[[OLD:.*]] = llvm.atomicrmw add {{.*}} syncscope("device") monotonic
-  // CHECK: %[[CAS:.*]] = llvm.cmpxchg %{{.*}}, %[[OLD]], %{{.*}} syncscope("device") acq_rel acquire
-  // CHECK: %[[PREV:.*]] = llvm.extractvalue %[[CAS]][0]
-  // CHECK: llvm.inline_asm {{.*}}"st.relaxed.gpu.global.b32
-  // CHECK: llvm.store %[[PREV]], {{.*}} : i32, !llvm.ptr<1>
-  tt.func public @memory_ops_in_owner_scope(%ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %v: i32) {
-    %owner = ttg.thread_predicate <31, 3>
+  // CHECK-LABEL: @memory_ops_in_warp_scope
+  // CHECK: %[[WARP:.*]] = ttg.warp_id{{$}}
+  // CHECK: %[[MASKED:.*]] = llvm.and %[[WARP]],
+  // CHECK: %[[OWNER:.*]] = llvm.icmp "eq" %[[MASKED]],
+  // CHECK: llvm.cond_br %[[OWNER]],
+  // CHECK: %[[PLAIN:.*]] = llvm.inline_asm {{.*}}@$2 ld.global.b32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[PLAIN]],
+  // CHECK: %[[LOAD:.*]] = llvm.inline_asm {{.*}}@$2 ld.relaxed.gpu.global.b32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[LOAD]],
+  // CHECK: %[[ADD:.*]] = llvm.inline_asm {{.*}}@$3 atom.global.gpu.relaxed.add.u32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[ADD]],
+  // CHECK: %[[CAS:.*]] = llvm.inline_asm {{.*}}@$4 atom.global.acq_rel.gpu.cas.b32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[CAS]],
+  // CHECK: llvm.inline_asm {{.*}}@$2 st.relaxed.gpu.global.b32
+  // CHECK: llvm.inline_asm {{.*}}@$2 st.global.b32
+  tt.func public @memory_ops_in_warp_scope(%ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %src: !tt.ptr<i32>) {
+    %owner = ttg.thread_predicate <3>
     cf.cond_br %owner, ^owner, ^done
   ^owner:
-    ttg.thread_scope {
+    ttg.warp_scope {
+      %v = tt.load %src : !tt.ptr<i32>
       %addend = tt.atomic_load relaxed, gpu, %out : (!tt.ptr<i32>) -> i32
       %old = tt.atomic_rmw add, relaxed, gpu, %ptr, %addend : (!tt.ptr<i32>, i32) -> i32
       %prev = tt.atomic_cas acq_rel, gpu, %ptr, %old, %v : (!tt.ptr<i32>, i32, i32) -> i32
       tt.atomic_store relaxed, gpu, %ptr, %prev : !tt.ptr<i32>
       tt.store %out, %prev : !tt.ptr<i32>
-      ttg.thread_yield
+      ttg.warp_scope_yield
     }
     cf.br ^done
   ^done:
@@ -4453,17 +4503,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
-  // CHECK-LABEL: @store_in_owner_scope_two_ctas
+  // CHECK-LABEL: @store_in_warp_scope_two_ctas
   // CHECK: llvm.cond_br
   // CHECK: nvg.cluster_id
   // CHECK: llvm.inline_asm {{.*}}@$2 st.global.b32
-  tt.func public @store_in_owner_scope_two_ctas(%out: !tt.ptr<i32>, %v: i32) {
-    %owner = ttg.thread_predicate <31, 3>
+  tt.func public @store_in_warp_scope_two_ctas(%out: !tt.ptr<i32>, %v: i32) {
+    %owner = ttg.thread_predicate <3>
     cf.cond_br %owner, ^owner, ^done
   ^owner:
-    ttg.thread_scope {
+    ttg.warp_scope {
       tt.store %out, %v : !tt.ptr<i32>
-      ttg.thread_yield
+      ttg.warp_scope_yield
     }
     cf.br ^done
   ^done:

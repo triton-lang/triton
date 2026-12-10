@@ -17,6 +17,8 @@
 //     │       ├── exit               Kind          Exposed to later ops
 //     │       │                                    None | Read | Write
 //     │       ├── isMBarrier         bool          Mbarrier protocol access
+//     │       ├── completion         Completion    How the access finishes
+//     │       ├── warpLayout         const SMemWarpLayout*  Warp per element
 //     │       ├── issuer             Operation*    Op that issued this access
 //     │       ├── footprint          const BufferRegionFootprint*
 //     │       │                      Possible bytes and CTAs, including padding
@@ -34,14 +36,18 @@
 // Relative coordinates can prove disjointness within one SSA binding.
 // A null index or subslice disables only that proof.
 // ThreadEffects combines issuer masks (Thread0, WarpLeaders, Warp0Leader)
-// with SharedCompletion, FullCompletion and PeerWait.
+// with SharedCompletion, GlobalCompletion and PeerWait.
 
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferIndexAnalysis.h"
 #include "triton/Analysis/BufferRegion.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/Hashing.h"
 #include <compare>
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 namespace mlir {
 
@@ -59,9 +65,9 @@ struct ThreadEffects {
     Warp0Leader = 1 << 2,             // Elected lane of the first warp.
     // Use all issuer bits when the issuing lanes are unknown.
     AnyIssuer = WarpLeaders | Warp0Leader,
-    SharedCompletion = 1 << 3, // May overlap independent global reads.
-    FullCompletion = 1 << 4,   // Must also finish before reads and kernel exit.
-    Completions = SharedCompletion | FullCompletion,
+    SharedCompletion = 1 << 3, // Join before shared accesses and global writes.
+    GlobalCompletion = 1 << 4, // Join before global accesses and kernel exit.
+    Completions = SharedCompletion | GlobalCompletion,
     PeerWait = 1 << 5,   // A peer notification can advance the counter phase.
     PeerInit = 1 << 6,   // Publish the hardware counter before a peer signal.
     ShadowInit = 1 << 7, // Publish GSan's global shadow before a peer arrival.
@@ -95,7 +101,10 @@ namespace triton::membar {
 
 struct FixedSync;
 
-enum class Conflict { None, AfterRebind, Always };
+struct SMemWarpLayout {
+  Type descriptor;
+  LinearLayout elementToWarp;
+};
 
 struct SMemAccess {
   // A write subsumes a read of the same bytes for hazard detection.
@@ -108,7 +117,12 @@ struct SMemAccess {
   bool exitCrossCTA = false;
   // A transfer can signal a counter and access a separate payload.
   bool isMBarrier = false;
-  // Only the backend barrier filter should inspect this operation.
+  // How the access finishes, independently of whether it touches a counter.
+  enum class Completion : uint8_t { Synchronous, MBarrier, OtherAsync };
+  Completion completion = Completion::Synchronous;
+  // A synchronous access can have a unique issuing warp for each element.
+  const SMemWarpLayout *warpLayout = nullptr;
+  // Null for implicit scratch, which is synchronous.
   Operation *issuer = nullptr;
   // The footprint covers every possible origin across loop iterations,
   // retaining the memory space, CTA, partition, subview and padding.
@@ -121,16 +135,16 @@ struct SMemAccess {
   // The caller supplies physical storage in its own coordinate system.
   static SMemAccess fromDescriptor(Operation *op, const MemoryAccess &effect,
                                    RelativeAddress relative);
-  bool hasStorageHazard(const SMemAccess &sink, AllocationOrigin origin,
+  bool sameWarp(const SMemAccess &sink, bool rebound) const;
+  bool hasStorageHazard(const SMemAccess &sink, ViewFilter filter = {},
                         Operation *sourceAllocation = nullptr) const;
-  Conflict conflict(const SMemAccess &sink, const MembarFilterFn &filter,
-                    Allocation &allocation) const;
+  bool conflicts(const SMemAccess &sink, const MembarFilterFn &filter,
+                 Allocation &allocation, bool rebound) const;
   auto operator<=>(const SMemAccess &) const = default;
 };
 
 struct SMemData {
   // Shared bytes the operation reads or writes, including implicit scratch.
-  // A guard or a call summary can include accesses from several operations.
   SmallVector<SMemAccess, 0> accesses;
   // What the issuing threads leave pending and what earlier work they need
   // to observe.
@@ -141,14 +155,15 @@ struct SMemData {
   // GSan publishes the matching counter's global shadow.
   const BufferRegionFootprint *shadowCounter = nullptr;
 
-  void merge(const SMemData &other);
-  Conflict conflict(const SMemData &sink, const MembarFilterFn &filter,
-                    Allocation &allocation) const;
   bool operator==(const SMemData &) const = default;
 };
 
 bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
+bool isOpaqueCall(Operation *op);
+
+/// Completion decrements the transaction count in bytes.
+bool completesTransactions(Operation *op);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {
@@ -169,6 +184,7 @@ public:
   }
 
 private:
+  const SMemWarpLayout *getWarpLayout(Operation *op);
   bool isRegionLocal(Value value);
   bool mayNotifyPeer(Operation *op, ArrayRef<MemoryAccess> accesses);
   ThreadEffects getThreadEffects(Operation *op, bool hasScratch,
@@ -184,6 +200,20 @@ private:
   BufferIndexAnalysis bufferIndexAnalysis;
   // A counter confined to this region cannot advance a peer's phase.
   DenseMap<Value, bool> regionLocalAllocations;
+
+  struct LocalLoadStoreInfo {
+    static unsigned getHashValue(const gpu::LocalLoadStore &transfer) {
+      return llvm::hash_combine(transfer.memTy, transfer.regTy,
+                                transfer.isStore);
+    }
+    static bool isEqual(const gpu::LocalLoadStore &a,
+                        const gpu::LocalLoadStore &b) {
+      return a == b;
+    }
+  };
+  DenseMap<gpu::LocalLoadStore, std::unique_ptr<SMemWarpLayout>,
+           LocalLoadStoreInfo>
+      warpLayouts;
 };
 
 } // namespace triton::membar

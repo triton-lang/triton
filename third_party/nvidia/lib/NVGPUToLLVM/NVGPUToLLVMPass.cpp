@@ -576,7 +576,7 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, std::string exclusive,
     OpBuilder b(ret);
     auto ctx = ret->getContext();
     auto loc = ret.getLoc();
-    // Multi-CTA kernels already synchronize the cluster before every return.
+    // Membar orders paired TMEM accesses before deallocation.
     if (!twoCTAs) {
       auto threads = func->getAttrOfType<DenseI32ArrayAttr>(
           NVVM::NVVMDialect::getReqntidAttrName());

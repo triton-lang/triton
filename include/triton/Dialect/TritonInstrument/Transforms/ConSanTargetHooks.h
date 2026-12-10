@@ -54,17 +54,16 @@ struct MemEffectsOpInfo {
     std::optional<gpu::SharedKind> sharedKind;
     std::variant<Value, StaticSharedBuffer> buffer;
     std::string operandName = "";
-    uint32_t length = 0;
 
     Effects(RW rw, Value buf, std::string operandName = "",
             std::optional<gpu::SharedKind> sharedKind = std::nullopt)
-        : rw(rw), sharedKind(sharedKind), buffer(buf), operandName(operandName),
-          length(getMemDescLength(buf)) {}
+        : rw(rw), sharedKind(sharedKind), buffer(buf),
+          operandName(operandName) {}
 
     Effects(RW rw, StaticSharedBuffer buffer,
             std::string operandName = "Scratch")
         : rw(rw), sharedKind(gpu::SharedKind::Generic), buffer(buffer),
-          operandName(operandName), length(buffer.length) {}
+          operandName(operandName) {}
   };
   struct BarrierInfo {
     Value barrier;
@@ -97,6 +96,7 @@ struct BarrierWaitInfo {
   Value alloc;
   Value phase;
   Value pred;
+  Value done{}; // Null for blocking waits.
 };
 
 struct BarrierInvalidateInfo {

@@ -2,6 +2,7 @@ import expecttest
 import math
 import pytest
 import re
+import triton
 from dataclasses import replace
 
 from triton.backends.compiler import GPUTarget
@@ -17,6 +18,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import mbarrier, tma, T
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 from triton.experimental.gluon.language.amd import _layouts as amd_layouts
 from triton.experimental.gluon.language.amd.cdna4 import async_copy as cdna4_async_copy
+from triton.experimental.gluon.language.amd.cdna5 import buffer as cdna5_buffer
 from triton.experimental.gluon.language.amd.cdna5 import async_copy as cdna5_async_copy
 from triton.experimental.gluon.language.amd.cdna5 import mbarrier as cdna5_mbarrier
 from triton.experimental.gluon.language.amd.cdna5 import cluster as cdna5_cluster
@@ -1263,7 +1265,7 @@ def test_rubin_namespace_extends_blackwell():
     assert rubin.TensorMemoryLayout is blackwell.TensorMemoryLayout
     assert rubin.allocate_tensor_memory is blackwell.allocate_tensor_memory
     assert rubin.tcgen05_mma_scaled is blackwell.tcgen05_mma_scaled
-    assert rubin.tma is blackwell.tma
+    assert rubin.tma is not blackwell.tma
     assert rubin.cluster is blackwell.cluster
     assert rubin.mbarrier is not blackwell.mbarrier
     assert rubin.mbarrier.allocate_mbarrier is blackwell.mbarrier.allocate_mbarrier
@@ -1448,6 +1450,40 @@ def test_packed_arith_scalar_broadcast_frontend(typed_scalar):
     assert "ttng.packed_arith fma" in module.str_nodebug()
 
 
+@pytest.mark.parametrize("dtype, ir_dtype", [(ttgl.float16, "f16"), (ttgl.bfloat16, "bf16"), (ttgl.float32, "f32"),
+                                             (ttgl.float64, "f64")])
+@pytest.mark.parametrize("scalar", [False, True])
+def test_exp2_preserves_input_type(dtype, ir_dtype, scalar):
+
+    @gluon.jit
+    def kernel(dtype: ttgl.constexpr, scalar: ttgl.constexpr):
+        if scalar:
+            value = ttgl.full((), 1.0, dtype)
+        else:
+            layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+            value = ttgl.full([128], 1.0, dtype, layout)
+        result = ttgl.exp2(value)
+        ttgl.static_assert(result.type == value.type)
+
+    module = run_parser(kernel, args=(dtype, scalar), target=BLACKWELL_TARGET)
+    exp = [line for line in module.str_nodebug().splitlines() if "math.exp2" in line]
+    assert len(exp) == 1
+    assert f": {ir_dtype}" in exp[0] if scalar else f"tensor<128x{ir_dtype}," in exp[0]
+
+
+@pytest.mark.parametrize("dtype", [ttgl.int32, ttgl.float8e5])
+def test_exp2_rejects_unsupported_input_type(dtype):
+
+    @gluon.jit
+    def kernel(dtype: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+        value = ttgl.full([128], 1, dtype, layout)
+        ttgl.exp2(value)
+
+    with pytest.raises(CompilationError, match="Expected dtype"):
+        run_parser(kernel, args=(dtype, ), target=BLACKWELL_TARGET)
+
+
 @pytest.mark.parametrize("dtype, value, ir_dtype", [(ttgl.float16, 1.0, "f16"), (ttgl.bfloat16, 1.0, "bf16"),
                                                     (ttgl.float32, 2.0**-127, "f32")])
 def test_math_scalar_promotion(dtype, value, ir_dtype):
@@ -1618,11 +1654,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 
 @gluon.jit
-def tcgen05_mma_scaled_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.constexpr, scale_layout: ttgl.constexpr):
+def tcgen05_mma_scaled_kernel(nvmma_layout: ttgl.constexpr, acc_layout: ttgl.constexpr, scale_layout: ttgl.constexpr,
+                              shared_scale: ttgl.constexpr):
     a = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], nvmma_layout)
     b = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], nvmma_layout)
     scale_a = blackwell.allocate_tensor_memory(ttgl.int8, [128, 32], scale_layout)
     scale_b = blackwell.allocate_tensor_memory(ttgl.int8, [128, 32], scale_layout)
+    if shared_scale is not None:
+        scale = ttgl.allocate_shared_memory(ttgl.int8, [128, 32], ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]))
+        if shared_scale == "a":
+            scale_a = scale
+        else:
+            scale_b = scale
     acc = blackwell.allocate_tensor_memory(ttgl.float16, [128, 128], acc_layout)
     blackwell.tcgen05_mma_scaled(a, b, acc, scale_a, scale_b, "e5m2", "e5m2")
 
@@ -1656,13 +1699,19 @@ def test_tmem_scales_layout_roundtrip(target, scale_layout):
     run_parser(tmem_scales_layout_roundtrip_kernel, *make_args(scale_layout), target=target)
 
 
-def test_tcgen05_mma_scaled():
+@pytest.mark.parametrize("shared_scale", [None, "a", "b"])
+def test_tcgen05_mma_scaled(shared_scale):
     nvmma_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16, rank=2)
     scale_layout = TensorMemoryScalesLayout()
     acc_layout = TensorMemoryLayout([128, 128], col_stride=2)
 
-    mod = run_parser(tcgen05_mma_scaled_kernel, *make_args(nvmma_layout, acc_layout, scale_layout),
-                     target=BLACKWELL_TARGET)
+    args = make_args(nvmma_layout, acc_layout, scale_layout, shared_scale)
+    if shared_scale is not None:
+        with pytest.raises(CompilationError, match=f"{shared_scale}_scale must be a tensor memory descriptor"):
+            run_parser(tcgen05_mma_scaled_kernel, *args, target=BLACKWELL_TARGET)
+        return
+
+    mod = run_parser(tcgen05_mma_scaled_kernel, *args, target=BLACKWELL_TARGET)
     expecttest.assert_expected_inline(
         anonymize_ir(mod.str_nodebug()), """\
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
@@ -1859,6 +1908,103 @@ def async_tma_kernel(input_desc, XBLOCK: ttgl.constexpr):
 
     tma.async_store(input_desc, [0, 0], smem)
     tma.store_wait(0, deps=[smem])
+
+
+@gluon.jit
+def rubin_tma_validity_kernel(input_desc, XBLOCK: ttgl.constexpr, cache_policy: ttgl.constexpr,
+                              report_validity: ttgl.constexpr):
+    smem = ttgl.allocate_shared_memory(input_desc.dtype, [XBLOCK, XBLOCK], input_desc.layout)
+    bar = ttgl.allocate_shared_memory(ttgl.int64, [1], rubin.mbarrier.MBarrierLayout())
+    rubin.mbarrier.init(bar, count=1)
+
+    rubin.mbarrier.expect(bar, input_desc.block_type.nbytes)
+    rubin.tma.async_load(input_desc, [0, 0], bar, smem, report_validity=report_validity, cache_policy=cache_policy)
+    if report_validity == "none":
+        rubin.mbarrier.wait(bar, 0)
+    else:
+        done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
+        _ = done & valid
+        rubin.mbarrier.wait(bar, 0, phase_type="conditional")
+
+    rubin.mbarrier.invalidate(bar)
+
+
+@pytest.mark.parametrize("cache_policy",
+                         [None, rubin.CachePolicy(l2=rubin.FractionalEvictionPolicy("evict_first", 1.0))])
+@pytest.mark.parametrize("dtype, report_validity, expected", [
+    (ttgl.float4e2m1x2, "auto", "per_16B_fp4"),
+    (ttgl.float8e4nv, "auto", "per_16B_fp8"),
+    (ttgl.float8e5, "auto", "per_16B_fp8"),
+    (ttgl.float8e4b15, "auto", "per_16B_fp8"),
+    (ttgl.float16, "auto", "per_16B_fp16"),
+    (ttgl.bfloat16, "auto", "per_16B_fp16"),
+    (ttgl.float32, "auto", "per_16B_fp32"),
+    (ttgl.uint8, "full", "per_elem_1B"),
+    (ttgl.float4e2m1x2, "full", "per_elem_1B"),
+    (ttgl.float32, "full", "per_elem_1B"),
+    (ttgl.uint8, "none", None),
+])
+def test_rubin_tma_validity_ir(cache_policy, dtype, report_validity, expected):
+    input = MockTensor(dtype, (1024, 1024))
+    xblock = 128
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=dtype.primitive_bitwidth, rank=2)
+    input_desc = TensorDescriptor.from_tensor(input, [xblock, xblock], shared_layout)
+
+    mod = run_parser(
+        rubin_tma_validity_kernel,
+        *make_args(input_desc, xblock, cache_policy, report_validity, num_warps=4),
+        target=RUBIN_TARGET,
+    )
+    ir = anonymize_ir(mod.str_nodebug())
+    if expected is None:
+        assert "reportValidity" not in ir
+    else:
+        assert f"reportValidity = {expected}" in ir
+    if cache_policy is not None:
+        assert "cachePolicy = #ttng.cache_policy<l2_primary = evict_first" in ir
+    if expected is not None:
+        assert ir.count("ttng.barrier_test_wait_report") == 1
+        assert "arith.xori" in ir and "arith.andi" in ir
+        assert "ttng.wait_barrier" in ir and ", conditional :" in ir
+
+
+@pytest.mark.parametrize(
+    "dtype, report_validity, error",
+    [(dtype, "auto", 'report_validity="auto" does not support descriptor dtype')
+     for dtype in (ttgl.int8, ttgl.uint8, ttgl.int16, ttgl.int32, ttgl.float8e8m0fnu)] +
+    [(ttgl.float16, mode, "Unsupported report_validity")
+     for mode in ("per_16B_fp4", "per_16B_fp8", "per_16B_fp16", "per_16B_fp32", "per_elem_1B", "invalid")])
+def test_rubin_tma_validity_rejects_unsupported(dtype, report_validity, error):
+    input = MockTensor(dtype, (1024, 1024))
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=dtype.primitive_bitwidth, rank=2)
+    input_desc = TensorDescriptor.from_tensor(input, [128, 128], shared_layout)
+    with pytest.raises(CompilationError) as exc:
+        run_parser(
+            rubin_tma_validity_kernel,
+            *make_args(input_desc, 128, None, report_validity, num_warps=4),
+            target=RUBIN_TARGET,
+        )
+    assert error in str(exc.value.__cause__)
+
+
+@gluon.jit
+def rubin_mbarrier_test_wait_validity_multicta_kernel():
+    bar = ttgl.allocate_shared_memory(
+        ttgl.int64,
+        [1],
+        rubin.mbarrier.MBarrierLayout(),
+    )
+    _ = rubin.mbarrier.test_wait_validity(bar, 0)
+
+
+def test_rubin_mbarrier_test_wait_validity_rejects_multicta():
+    with pytest.raises(CompilationError) as exc:
+        run_parser(
+            rubin_mbarrier_test_wait_validity_multicta_kernel,
+            *make_args(num_ctas=2),
+            target=RUBIN_TARGET,
+        )
+    assert "mbarrier.test_wait_validity is only supported when num_ctas == 1" in str(exc.value.__cause__)
 
 
 @pytest.mark.parametrize("target", [HOPPER_TARGET, BLACKWELL_TARGET])
@@ -2379,6 +2525,69 @@ def reduce_kernel(out):
     ttgl.store(out + ttgl.arange(0, 16, s0.type.layout), result)
 
 
+@pytest.mark.parametrize("policy", ["tree", "sequential", "invalid"])
+@pytest.mark.parametrize("op", ["reduce", "tuple_reduce"])
+@pytest.mark.parametrize("axis,keep_dims", [(1, True), (None, False)])
+def test_reduction_in_thread_policy(policy, op, axis, keep_dims):
+
+    @gluon.jit
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def tuple_combine(a, b, c, d):
+        return a + c, b + d
+
+    @gluon.jit
+    def kernel(X, POLICY: ttgl.constexpr, AXIS: ttgl.constexpr, KEEP: ttgl.constexpr, OP: ttgl.constexpr):
+        x = ttgl.load(X + ttgl.arange(0, 128)).reshape((4, 32))
+        if OP == "reduce":
+            ttgl.reduce(x, AXIS, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+        else:
+            ttgl.reduce((x, x), AXIS, tuple_combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+
+    args = (MockTensor(ttgl.int32), policy, axis, keep_dims, op)
+    if policy == "invalid":
+        with pytest.raises(CompilationError) as exc:
+            run_parser(kernel, args=args)
+        cause = exc.value
+        while cause.__cause__ is not None:
+            cause = cause.__cause__
+        assert "in_thread_reduction must be 'tree' or 'sequential'" in str(cause)
+    else:
+        module = run_parser(kernel, args=args)
+        assert module.verify()
+        ir = module.str_nodebug()
+        if policy == "tree":
+            assert "in_thread_reduction" not in ir
+        else:
+            assert "in_thread_reduction = 1 : i32" in ir
+
+
+@pytest.mark.parametrize("policy", ["tree", "sequential"])
+@pytest.mark.parametrize("target", [HOPPER_TARGET, RUBIN_TARGET, HIP_TARGET_CDNA3, HIP_TARGET_CDNA4, HIP_TARGET_RDNA4])
+def test_reduction_in_thread_policy_compile_only(policy, target):
+
+    @gluon.jit
+    def combine(a, b):
+        return a + b
+
+    @gluon.jit
+    def kernel(X, Y, POLICY: ttgl.constexpr, WARP_SIZE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [WARP_SIZE], [4], [0])
+        x = ttgl.load(X + ttgl.arange(0, 2048, layout))
+        result = ttgl.reduce(x.to(ttgl.float32), 0, combine, in_thread_reduction=POLICY)
+        ttgl.store(Y, result)
+
+    source = gluon.GluonASTSource(kernel, {"X": "*fp16", "Y": "*fp32", "POLICY": "constexpr", "WARP_SIZE": "constexpr"},
+                                  {"POLICY": policy, "WARP_SIZE": target.warp_size})
+    compiled = triton.compile(source, target=target)
+    if policy == "tree":
+        assert "in_thread_reduction" not in compiled.asm["ttgir"]
+    else:
+        assert "in_thread_reduction = 1 : i32" in compiled.asm["ttgir"]
+
+
 @pytest.mark.parametrize("target", ALL_TARGETS)
 def test_reduce(target):
     mod = run_parser(reduce_kernel, *make_args(MockTensor(ttgl.float32)), target=target)
@@ -2781,6 +2990,38 @@ def test_to_linear_layout(layout, shape, capsys):
         assert "cols=" in out
     else:
         assert "DistributedLinearLayout" in out or "SharedLinearLayout" in out
+
+
+@pytest.mark.parametrize("size,message", [(3, "Shape element 0 must be a power of 2"),
+                                          (2**21, "exceeds triton maximum tensor numel")])
+def test_to_linear_layout_invalid_shape(size, message):
+
+    @gluon.jit
+    def kernel(SIZE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        ttgl.to_linear_layout(layout, [SIZE])
+
+    with pytest.raises(CompilationError, match=message):
+        run_parser(kernel, args=(size, ), target=AMPERE_TARGET)
+
+
+@pytest.mark.parametrize("partitioned", [False, True])
+def test_to_linear_layout_padded(partitioned):
+    layout = ttgl.PaddedSharedLayout.with_identity_for([[64, 16]], [256, 64], [1, 0])
+    if partitioned:
+        layout = PartitionedSharedLayout(2, 2, 0, layout)
+
+    @gluon.jit
+    def kernel(LAYOUT: ttgl.constexpr):
+        ttgl.to_linear_layout(LAYOUT, [256, 64])
+
+    with pytest.raises(CompilationError, match="padded shared layouts have no linear layout representation"):
+        run_parser(kernel, args=(layout, ), target=HIP_TARGET_CDNA5)
+
+
+def test_distributed_linear_layout_invalid_shape():
+    with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
+        ttgl.DistributedLinearLayout([[1], [2]], [], [], [], [3])
 
 
 @filecheck_test
@@ -6147,3 +6388,223 @@ def test_tma_cache_policy_frontend_invalid(kind, policy, message):
     with pytest.raises(CompilationError, match=message):
         run_parser(tma_cache_policy_kernel, *make_args(make_tma_cache_policy_desc(kind=kind), False, policy, kind,
                                                        False), target=BLACKWELL_TARGET)
+
+
+@pytest.mark.parametrize("helper", ["mfma_scale", "wmma_scale", "padded"])
+def test_amd_layout_helper_shape_validation(helper):
+    if helper == "wmma_scale":
+        parent = ttgl.amd.AMDWMMALayout(3, True, [[0, 1], [1, 0]], instr_shape=[16, 16, 64])
+        layout = ttgl.DotOperandLayout(0, parent, 16)
+        fn = ttgl.amd.cdna5.get_wmma_scale_layout
+        args = (layout, [48, 4])
+    elif helper == "mfma_scale":
+        parent = ttgl.amd.AMDMFMALayout(4, [16, 16, 128], True, [1, 1])
+        layout = ttgl.DotOperandLayout(0, parent, 16)
+        fn = ttgl.amd.cdna4.get_mfma_scale_layout
+        args = (layout, [48, 4])
+    else:
+        parent = ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2])
+        layout = ttgl.DotOperandLayout(0, parent, 4)
+        fn = ttgl.amd.cdna4.compute_efficient_padded_shared_layout
+        args = (layout, [48, 64], ttgl.float16)
+    with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
+        fn(*args)
+
+
+@gluon.jit
+def _buffer_descriptor_atomic_kernel(ptr, out, OP: ttgl.constexpr, CAS: ttgl.constexpr, SEM: ttgl.constexpr = None,
+                                     SCOPE: ttgl.constexpr = None, SOFFSET: ttgl.constexpr = None,
+                                     MASK: ttgl.constexpr = None):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+    offsets = ttgl.arange(0, 256, layout=layout).to(ttgl.uint32)
+    desc = cdna5_buffer.make_buffer_descriptor(ptr, 4096)
+    if CAS:
+        old = OP(desc, offsets, cmp=0.0, val=1.0, sem=SEM, scope=SCOPE, soffset=SOFFSET)
+    else:
+        old = OP(desc, offsets, value=1.0, mask=MASK, sem=SEM, scope=SCOPE, soffset=SOFFSET)
+    ttgl.static_assert(old.type == ttgl.distributed_type(ptr.dtype.element_ty, [256], layout))
+    ttgl.store(out + offsets, old)
+
+
+@pytest.mark.parametrize("op,dtype,scope,mask,diagnostic", [
+    ("add", ttgl.int16, None, None, "does not support descriptor dtype"),
+    ("min", ttgl.float16, None, None, "does not support descriptor dtype"),
+    ("cas", ttgl.float32, None, None, "does not support descriptor dtype"),
+    ("add", ttgl.int32, "sys", None, "scope must be 'cta' or 'gpu'"),
+    ("cas", ttgl.int32, "sys", None, "scope must be 'cta' or 'gpu'"),
+    ("add", ttgl.int32, None, 1, "mask must have boolean dtype"),
+])
+def test_buffer_descriptor_atomic_invalid(op, dtype, scope, mask, diagnostic):
+    ptr = MockTensor(dtype)
+    with pytest.raises(CompilationError) as exc:
+        run_parser(_buffer_descriptor_atomic_kernel,
+                   *make_args(ptr, ptr, getattr(cdna5_buffer, f"atomic_{op}"), op == "cas", None, scope, None, mask),
+                   target=HIP_TARGET_CDNA5)
+    assert diagnostic in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize("cas", [False, True])
+def test_buffer_descriptor_atomic_broadcast(cas):
+
+    @gluon.jit
+    def kernel(ptr, CAS: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        rows = ttgl.arange(0, 4, layout=ttgl.SliceLayout(1, layout))[:, None]
+        cols = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))[None, :]
+        offsets = rows * 32 + cols
+        desc = cdna5_buffer.make_buffer_descriptor(ptr, 4096)
+        value = rows.to(ttgl.float32)
+        if CAS:
+            old = cdna5_buffer.atomic_cas(desc, offsets, value, 2.0, soffset=rows)
+        else:
+            old = cdna5_buffer.atomic_add(desc, offsets, value, mask=cols < 16, soffset=rows)
+        ttgl.static_assert(old.type == ttgl.distributed_type(ttgl.int64, [4, 32], layout))
+
+    mod = run_parser(kernel, *make_args(MockTensor(ttgl.int64), cas), target=HIP_TARGET_CDNA5)
+    text = mod.str_nodebug()
+    assert "arith.fptosi" in text
+    assert "soffset" in text
+    assert "tensor<4x32xi64, #blocked>" in text
+
+
+@pytest.mark.parametrize("op,dtype", [
+    ("add", "fp16"),
+    ("add", "bf16"),
+    ("add", "fp64"),
+    ("min", "fp32"),
+    ("max", "fp64"),
+    ("add", "i32"),
+    ("min", "i32"),
+    ("min", "u32"),
+    ("max", "u64"),
+    ("and", "i32"),
+    ("or", "i64"),
+    ("xor", "i32"),
+    ("xchg", "i64"),
+    ("cas", "i32"),
+])
+def test_buffer_descriptor_atomic_compilation(op, dtype):
+    import triton
+    from triton.experimental.gluon.language.amd import gfx1250
+
+    name = f"atomic_{op}"
+    assert name in cdna5_buffer.__all__
+    assert getattr(gfx1250.buffer, name) is getattr(cdna5_buffer, name)
+    source = gluon.GluonASTSource(
+        _buffer_descriptor_atomic_kernel,
+        signature={"ptr": f"*{dtype}", "out": f"*{dtype}"},
+        constexprs={
+            "OP": getattr(cdna5_buffer, f"atomic_{op}"), "CAS": op == "cas", "SEM": "relaxed" if op == "cas" else None,
+            "SCOPE": "cta" if op == "cas" else None, "SOFFSET": 2, "MASK": True
+        },
+        attrs={(0, ): [["tt.divisibility", 16]], (1, ): [["tt.divisibility", 16]]},
+    )
+    compiled = triton.compile(source, target=HIP_TARGET_CDNA5)
+    expected = "cmpswap" if op == "cas" else "swap" if op == "xchg" else op
+    if op == "add" and dtype in ("fp16", "bf16", "fp64"):
+        expected = "fadd"
+    if op in ("min", "max"):
+        expected = ("u" if dtype.startswith("u") else "f" if dtype.startswith("fp") else "s") + op
+    assert f"llvm.amdgcn.raw.ptr.buffer.atomic.{expected}" in compiled.asm["llir"]
+    assert ("relaxed, cta" if op == "cas" else "acq_rel, gpu") in compiled.asm["ttgir"]
+    assert "global_atomic_" not in compiled.asm["amdgcn"]
+
+
+@pytest.mark.parametrize("dtype,kind", [
+    ("fp16", "singleton"),
+    ("bf16", "mask"),
+    ("fp16", "odd_soffset"),
+    ("bf16", "pair_varying_soffset"),
+])
+def test_buffer_descriptor_atomic_invalid_half_pairs(dtype, kind, capfd):
+    import triton
+
+    @gluon.jit
+    def kernel(ptr, KIND: ttgl.constexpr):
+        desc = cdna5_buffer.make_buffer_descriptor(ptr, 4096)
+        if KIND == "pair_varying_soffset":
+            layout: ttgl.constexpr = ttgl.BlockedLayout([2, 1], [1, 32], [1, 4], [0, 1])
+            rows = ttgl.arange(0, 2, layout=ttgl.SliceLayout(1, layout))[:, None]
+            cols = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, layout))[None, :]
+            offsets = cols * 2 + rows
+            # Each scalar offset is wave-uniform and aligned, but the two
+            # adjacent register elements cannot share one packed instruction.
+            cdna5_buffer.atomic_add(desc, offsets, 1.0, soffset=rows * 2)
+        else:
+            layout: ttgl.constexpr = ttgl.BlockedLayout([2], [32], [4], [0])
+            size: ttgl.constexpr = 1 if KIND == "singleton" else 256
+            offsets = ttgl.arange(0, size, layout=layout)
+            mask = offsets % 2 == 0 if KIND == "mask" else offsets >= 0
+            soffset: ttgl.constexpr = 1 if KIND == "odd_soffset" else 0
+            cdna5_buffer.atomic_add(desc, offsets, 1.0, mask=mask, soffset=soffset)
+
+    source = gluon.GluonASTSource(
+        kernel,
+        signature={"ptr": f"*{dtype}"},
+        constexprs={"KIND": kind},
+        attrs={(0, ): [["tt.divisibility", 16]]},
+    )
+    with pytest.raises(RuntimeError):
+        triton.compile(source, target=HIP_TARGET_CDNA5)
+    diagnostic = "buffer half atomics require aligned contiguous pairs with a common mask and soffset"
+    assert diagnostic in capfd.readouterr().err
+
+
+# The shared atomic builtins are exported for every architecture with a
+# descriptor buffer module; hardware support is checked per target in lowering.
+@pytest.mark.parametrize("target,buffer,op,dtype,supported",
+                         [(HIP_TARGET_CDNA3, "cdna3", "add", "i32", True),
+                          (HIP_TARGET_CDNA3, "cdna3", "add", "bf16", False),  # no packed bf16 add
+                          (HIP_TARGET_CDNA4, "cdna4", "cas", "i64", True),
+                          (HIP_TARGET_CDNA4, "cdna4", "max", "fp32", False),  # no f32 min/max
+                          (HIP_TARGET_RDNA4, "rdna4", "min", "fp32", True),
+                          (HIP_TARGET_RDNA4, "rdna4", "add", "fp64", False),  # no f64 add
+                          ])
+def test_buffer_descriptor_atomic_target_support(target, buffer, op, dtype, supported, capfd):
+    import triton
+
+    module = getattr(ttgl.amd, buffer).buffer
+    assert f"atomic_{op}" in module.__all__
+
+    @gluon.jit
+    def kernel(ptr, OP: ttgl.constexpr, MAKE: ttgl.constexpr, CAS: ttgl.constexpr, WARP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([2], [WARP], [4], [0])
+        offsets = ttgl.arange(0, 8 * WARP, layout=layout)
+        desc = MAKE(ptr, 4096)
+        if CAS:
+            OP(desc, offsets, 0, 1)
+        else:
+            OP(desc, offsets, 1)
+
+    source = gluon.GluonASTSource(
+        kernel,
+        signature={"ptr": f"*{dtype}"},
+        constexprs={
+            "OP": getattr(module, f"atomic_{op}"), "MAKE": module.make_buffer_descriptor, "CAS": op == "cas", "WARP":
+            target.warp_size
+        },
+        attrs={(0, ): [["tt.divisibility", 16]]},
+    )
+    if supported:
+        compiled = triton.compile(source, target=target)
+        assert "llvm.amdgcn.raw.ptr.buffer.atomic" in compiled.asm["llir"]
+    else:
+        with pytest.raises(RuntimeError):
+            triton.compile(source, target=target)
+        assert "buffer atomic operation/type is unsupported on this target" in capfd.readouterr().err
+
+
+def test_buffer_atomic_scalar_operands():
+
+    @gluon.jit
+    def kernel(ptr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        offsets = ttgl.arange(0, 128, layout=layout)
+        desc = cdna5_buffer.make_buffer_descriptor(ptr, 512)
+        cdna5_buffer.atomic_store(1, desc, offsets, mask=True)
+        value = cdna5_buffer.atomic_load(desc, offsets, mask=True)
+        ttgl.static_assert(value.type == ttgl.distributed_type(ttgl.int32, [128], layout))
+
+    mod = run_parser(kernel, *make_args(MockTensor(ttgl.int32)), target=HIP_TARGET_CDNA5)
+    assert "amdg.buffer_atomic_store" in mod.str_nodebug()
+    assert "amdg.buffer_atomic_load" in mod.str_nodebug()

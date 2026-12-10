@@ -170,7 +170,7 @@ def test_function_argument_hints_scalar_and_pointer():
     module = run_parser(kernel, args=(MockTensor(tl.int32), 40))
     assert module.verify()
     assert module.str_nodebug().count("tt.annotate") == 2
-    run_filecheck("kernel", module.str_nodebug(), inspect.getsource(kernel.fn))
+    run_filecheck(module.str_nodebug(), inspect.getsource(kernel.fn))
 
 
 def test_function_argument_hints_tensor():
@@ -194,7 +194,7 @@ def test_function_argument_hints_tensor():
 
     module = run_parser(kernel, args=(MockTensor(tl.int32), ))
     assert module.verify()
-    run_filecheck("helper", module.str_nodebug(), inspect.getsource(helper.fn))
+    run_filecheck(module.str_nodebug(), inspect.getsource(helper.fn))
 
 
 @pytest.mark.parametrize("op", ["min", "max"])
@@ -247,6 +247,17 @@ def test_fp16_bf16_cast(scalar, src_dtype, dst_dtype):
         anchor(y)
 
     run_filecheck_test(kernel, args=(MockTensor(src_dtype), scalar, dst_dtype))
+
+
+@pytest.mark.parametrize("dst_dtype", [tl.float4e2m1x2, tl.float8e8m0fnu])
+def test_fp8e4b15_unsupported_cast(dst_dtype):
+
+    @triton.jit
+    def kernel(X, DTYPE: tl.constexpr):
+        tl.load(X + tl.arange(0, 32)).to(DTYPE)
+
+    with pytest.raises(CompilationError, match=f"Cannot cast fp8e4b15 to {dst_dtype}"):
+        run_parser(kernel, args=(MockTensor(tl.float8e4b15), dst_dtype))
 
 
 @pytest.mark.parametrize("dtype, ir_type", [(tl.float4e2m1x2, "!tt.fp4e2m1x2"), (tl.float8e8m0fnu, "f8E8M0FNU")])
@@ -672,6 +683,31 @@ def test_ternary_math_mixed_scalar_kinds(op, order):
         anchor(result)
 
     run_parser(kernel, args=(MockTensor(tl.int16), op, order))
+
+
+@pytest.mark.parametrize("op", [tl.fma, tl.clamp])
+@pytest.mark.parametrize("dtypes", [(tl.float16, tl.bfloat16, tl.int32), (tl.float16, tl.bfloat16, tl.float8e5),
+                                    (tl.float16, tl.float8e5, tl.int32)])
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_ternary_math_tensor_promotion(op, dtypes, order):
+
+    @triton.jit
+    def kernel(X, Y, Z, op: tl.constexpr):
+        offsets = tl.arange(0, 8)
+        x = tl.load(X + offsets[:, None])
+        y = tl.load(Y + offsets[None, :])
+        z = tl.load(Z)
+        result = op(x, y, z)
+        tl.static_assert(result.dtype == tl.float32)
+        tl.static_assert(result.shape == [8, 8])
+        anchor(result)
+
+    args = tuple(MockTensor(dtypes[i]) for i in order) + (op, )
+    if tl.float8e5 in dtypes and tl.int32 in dtypes:
+        with pytest.raises(CompilationError, match="unexpected type"):
+            run_parser(kernel, args=args)
+    else:
+        run_parser(kernel, args=args)
 
 
 @pytest.mark.parametrize("op", ["minimum", "maximum", "clamp", "cumsum", "cumprod"])

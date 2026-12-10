@@ -69,7 +69,7 @@ void MembarAnalysis::update(Operation *op, MembarInfo *membarInfo,
   // Finish completions that block every memory demand once before a loop.
   // Shared-copy completions can still overlap independent global reads.
   if (shared.getBufferIndexAnalysis().entersLoop(op) &&
-      (pending.threads.pending & ThreadEffects::FullCompletion))
+      (pending.threads.pending & ThreadEffects::GlobalCompletion))
     insertBarrier(op, *builder, *membarInfo);
 
   // A call's allocation belongs to the callee and is translated separately.

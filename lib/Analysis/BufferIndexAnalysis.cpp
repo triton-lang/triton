@@ -4,14 +4,15 @@
 #include "mlir/Analysis/CFGLoopInfo.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/ADT/STLExtras.h"
-#include "llvm/Analysis/CFG.h"
 #include "llvm/Support/MathExtras.h"
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace mlir {
 
@@ -22,6 +23,8 @@ struct Subslice {
   ArrayRef<int64_t> shape;
 };
 
+// Use residues in [0, modulus) so negative offsets compare correctly
+// with positive ones. For example, -1 and modulus - 1 have the same residue.
 static int64_t normalizeModuloOffset(int64_t offset, int64_t modulus) {
   return ((offset % modulus) + modulus) % modulus;
 }
@@ -39,8 +42,6 @@ struct BufferIndexExpr {
   std::optional<int64_t> loopPhase;
   int64_t loopStep = 0;
 
-  bool operator==(const BufferIndexExpr &) const = default;
-
   // Compare indices into the same descriptor, including arguments
   // without allocator IDs.
   bool isProvablyDifferentFrom(const BufferIndexExpr &other) const {
@@ -56,13 +57,6 @@ struct BufferIndexExpr {
 };
 
 namespace {
-
-std::optional<int64_t> getConstantIntValue(Value v) {
-  APInt val;
-  if (matchPattern(v, m_ConstantInt(&val)))
-    return val.getSExtValue();
-  return std::nullopt;
-}
 
 bool allIncomingValues(BlockArgument blockArg,
                        llvm::function_ref<bool(Block *, Value)> check) {
@@ -87,88 +81,55 @@ bool allIncomingValues(BlockArgument blockArg,
   return true;
 }
 
-/// Verify that `base` is provably bounded by -1 <= base < N so that
-///   select(cmpi sge/slt (addi(base, 1), N), ...)
-/// truly equals (base + 1) % N. The select form returns 0 on the wrap arm
-/// rather than (base + 1) - N; outside that range the two expressions
-/// diverge and the match would be unsound.
-///
-/// Constants are checked directly. For cf-form loop-carried counters we prove
-/// the bound inductively: incoming values to the loop-header block argument
-/// must each be either an in-range constant or the matched select itself.
-/// Given -1 <= base < N we have 0 <= base + 1 <= N, and the select maps N to 0
-/// and otherwise returns base + 1, so the next value satisfies 0 <= next < N.
-bool isBaseProvablyBounded(Value base, int64_t modulus,
-                           arith::SelectOp selectOp) {
-  assert(modulus > 0);
-
-  if (auto c = getConstantIntValue(base))
-    return *c >= -1 && *c < modulus;
-
-  auto blockArg = dyn_cast<BlockArgument>(base);
-  if (!blockArg)
-    return false;
-
-  return allIncomingValues(blockArg, [&](Block *, Value incoming) {
-    if (incoming == selectOp.getResult())
-      return true;
-    auto c = getConstantIntValue(incoming);
-    return c && *c >= -1 && *c < modulus;
-  });
+// Try the RHS first, then the LHS since addi is commutative.
+std::optional<std::pair<Value, int64_t>> matchConstantAdd(Value value) {
+  if (auto add = value.getDefiningOp<arith::AddIOp>()) {
+    if (auto c = getConstantIntValue(add.getRhs()))
+      return std::pair(add.getLhs(), *c);
+    if (auto c = getConstantIntValue(add.getLhs()))
+      return std::pair(add.getRhs(), *c);
+  }
+  return std::nullopt;
 }
 
-/// Match the one-step modular wrap the pipeliner emits on its iter_arg:
+/// Match the one-step modular wrap the pipeliner emits on its iter_arg.
 ///   select(cmpi sge (addi(base, 1), N), zero, addi(base, 1))
 ///   select(cmpi slt (addi(base, 1), N), addi(base, 1), zero)
-/// Both equal (base + 1) % N only when -1 <= base < N; outside that range
-/// the wrap arm would need to be (base + 1) - N, not 0, so accepting the
-/// match unconditionally would be unsound. We require C == 1 and verify
-/// the range assumption via isBaseProvablyBounded.
-std::optional<BufferIndexExpr> matchModuloPattern(arith::SelectOp selectOp) {
-  auto cmp = selectOp.getCondition().getDefiningOp<arith::CmpIOp>();
+///
+/// Both forms compute (base + 1) % N for -1 <= base < N and constant N > 0.
+/// The wrap arm always returns zero. For example, if base = N = 4, the
+/// select returns zero but the remainder is one.
+std::optional<BufferIndexExpr> matchModuloPattern(arith::SelectOp select) {
+  auto cmp = select.getCondition().getDefiningOp<arith::CmpIOp>();
   if (!cmp)
     return std::nullopt;
-
-  Value wrapVal, noWrapVal;
-  if (cmp.getPredicate() == arith::CmpIPredicate::sge) {
-    wrapVal = selectOp.getTrueValue();
-    noWrapVal = selectOp.getFalseValue();
-  } else if (cmp.getPredicate() == arith::CmpIPredicate::slt) {
-    noWrapVal = selectOp.getTrueValue();
-    wrapVal = selectOp.getFalseValue();
-  } else {
+  Value wrap = select.getTrueValue(), next = select.getFalseValue();
+  if (cmp.getPredicate() == arith::CmpIPredicate::slt)
+    std::swap(wrap, next);
+  else if (cmp.getPredicate() != arith::CmpIPredicate::sge)
     return std::nullopt;
-  }
-
-  auto wrapConst = getConstantIntValue(wrapVal);
-  if (!wrapConst || *wrapConst != 0)
+  if (!matchPattern(wrap, m_Zero()) || cmp.getLhs() != next)
     return std::nullopt;
 
-  auto addOp = noWrapVal.getDefiningOp<arith::AddIOp>();
-  if (!addOp || cmp.getLhs() != addOp.getResult())
-    return std::nullopt;
-
-  // Try constant on RHS then LHS (addi is commutative).
-  std::optional<int64_t> c = getConstantIntValue(addOp.getRhs());
-  Value base = addOp.getLhs();
-  if (!c) {
-    c = getConstantIntValue(addOp.getLhs());
-    base = addOp.getRhs();
-  }
-  if (!c || *c != 1)
-    return std::nullopt;
-
-  // Modulus must be a positive compile-time constant.
+  auto add = matchConstantAdd(next);
   auto mod = getConstantIntValue(cmp.getRhs());
-  if (!mod || *mod <= 0)
+  if (!add || add->second != 1 || !mod || *mod <= 0)
     return std::nullopt;
-
-  // The (base + 1) % N rewrite is only valid for -1 <= base < N.
-  if (!isBaseProvablyBounded(base, *mod, selectOp))
-    return std::nullopt;
-
-  if (auto seed = getConstantIntValue(base))
+  Value base = add->first;
+  // Prove the bound inductively for loop-carried counters. Each incoming
+  // value must be an in-range seed or the result of this select. Given
+  // -1 <= base < N, the increment lies in [0, N] and only N wraps to zero.
+  // The result is therefore in range for the next iteration. A larger
+  // increment could skip past N and lose the remainder on the wrap arm.
+  auto inRange = [&](int64_t seed) { return -1 <= seed && seed < *mod; };
+  if (auto seed = getConstantIntValue(base); seed && inRange(*seed))
     return BufferIndexExpr{nullptr, *seed + 1, *mod};
+  auto arg = dyn_cast<BlockArgument>(base);
+  if (!arg || !allIncomingValues(arg, [&](Block *, Value incoming) {
+        auto seed = getConstantIntValue(incoming);
+        return incoming == select.getResult() || (seed && inRange(*seed));
+      }))
+    return std::nullopt;
   return BufferIndexExpr{base, 1, *mod};
 }
 
@@ -178,20 +139,13 @@ BufferIndexExpr analyzeBufferIndex(Value indexValue) {
   if (auto c = getConstantIntValue(indexValue))
     return BufferIndexExpr{nullptr, *c};
 
-  if (auto addOp = indexValue.getDefiningOp<arith::AddIOp>()) {
-    auto composeWithConstant = [&](Value nonConst,
-                                   int64_t constant) -> BufferIndexExpr {
-      auto baseExpr = analyzeBufferIndex(nonConst);
-      // (x mod N) + C is not represented as (base, offset, mod); keep the
-      // full addi as the expression root.
-      if (baseExpr.modulus)
-        return BufferIndexExpr{indexValue, 0};
-      return {baseExpr.baseValue, baseExpr.constantOffset + constant};
-    };
-    if (auto offset = getConstantIntValue(addOp.getRhs()))
-      return composeWithConstant(addOp.getLhs(), *offset);
-    if (auto offset = getConstantIntValue(addOp.getLhs()))
-      return composeWithConstant(addOp.getRhs(), *offset);
+  if (auto add = matchConstantAdd(indexValue)) {
+    auto base = analyzeBufferIndex(add->first);
+    // (x % N) + C can differ from (x + C) % N. Keep the full addi as
+    // the expression root when its operand already has a modulus.
+    if (!base.modulus)
+      return {base.baseValue, base.constantOffset + add->second};
+    return BufferIndexExpr{indexValue, 0};
   }
 
   if (auto selectOp = indexValue.getDefiningOp<arith::SelectOp>())
@@ -216,11 +170,18 @@ BufferIndexExpr analyzeBufferIndex(Value indexValue) {
   return BufferIndexExpr{indexValue, 0};
 }
 
-// Each entry must establish the same seed and each backedge add the same step.
-void analyzeLoopPhase(BufferIndexExpr &expr, DominanceInfo &dominance) {
+BufferIndexExpr analyzeSlot(triton::gpu::MemDescIndexOp index,
+                            DominanceInfo &dominance) {
+  auto expr = analyzeBufferIndex(index.getIndex());
+  expr.indexedSource = index.getSrc();
+  if (!expr.modulus)
+    return expr;
+  expr.constantOffset =
+      normalizeModuloOffset(expr.constantOffset, *expr.modulus);
+  // All entries need the same seed and all backedges the same step.
   auto arg = dyn_cast_or_null<BlockArgument>(expr.baseValue);
-  if (!arg || !expr.modulus)
-    return;
+  if (!arg)
+    return expr;
   std::optional<int64_t> seed, step;
   auto check = [&](Block *pred, Value incoming) {
     auto input = analyzeBufferIndex(incoming);
@@ -241,24 +202,46 @@ void analyzeLoopPhase(BufferIndexExpr &expr, DominanceInfo &dominance) {
         normalizeModuloOffset(*seed + expr.constantOffset, *expr.modulus);
     expr.loopStep = step.value_or(0);
   }
+  return expr;
 }
 
-triton::gpu::MemDescIndexOp extractBufferIndex(Value value) {
-  // MemDescIndexOp selects a whole slot of a multi-buffered allocation; its
-  // index operand identifies the slot. MemDescViewTrait producers (trans,
-  // reshape, reinterpret, subslice) are slot-preserving, so we can walk
-  // through them to find the underlying MemDescIndexOp.
-  // Stop at block arguments, which may carry a different slot on each edge.
+} // namespace
+
+BufferIndexAnalysis::BufferIndexAnalysis(FunctionOpInterface funcOp)
+    : dominanceInfo(funcOp) {}
+
+BufferIndexAnalysis::~BufferIndexAnalysis() = default;
+
+RelativeAddress BufferIndexAnalysis::getRelativeAddress(Value value) {
+  // memdesc_index selects a whole slot of a multi-buffered allocation.
+  // Transpose, reshape, reinterpret and subslice stay within their source,
+  // including its allocation padding. Walk through them to recover the
+  // enclosing slot and slice. Stop at block arguments, which can carry
+  // different views on different incoming edges.
+  RelativeAddress address;
   while (auto *def = value.getDefiningOp()) {
-    if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def))
-      return index;
     if (def->hasTrait<OpTrait::MemDescViewTrait>()) {
+      if (auto index = dyn_cast<triton::gpu::MemDescIndexOp>(def);
+          index && !address.index) {
+        auto &expr = expressions[value];
+        if (!expr)
+          expr = std::make_unique<BufferIndexExpr>(
+              analyzeSlot(index, dominanceInfo));
+        address.index = expr.get();
+      }
+      if (auto view = dyn_cast<triton::gpu::MemDescSubsliceOp>(def);
+          view && !address.subslice) {
+        auto &coords = subslices[value];
+        if (!coords)
+          coords = std::make_unique<Subslice>(Subslice{
+              view.getSrc(), view.getOffsets(), view.getType().getShape()});
+        address.subslice = coords.get();
+      }
       value = def->getOperand(0);
       continue;
     }
     // AMD's ConvertWarpPipeline checks for conflicts before SCF-to-CF.
-    // Follow the yield of a single-block scf.execute_region to recover
-    // the slot of a descriptor passed from one stage to another.
+    // Follow descriptors passed between stages through scf.execute_region.
     auto stage = dyn_cast<scf::ExecuteRegionOp>(def);
     if (!stage || !stage.getRegion().hasOneBlock())
       break;
@@ -268,36 +251,7 @@ triton::gpu::MemDescIndexOp extractBufferIndex(Value value) {
       break;
     value = yield.getOperand(cast<OpResult>(value).getResultNumber());
   }
-  return {};
-}
-
-} // namespace
-
-BufferIndexAnalysis::BufferIndexAnalysis(FunctionOpInterface funcOp)
-    : dominanceInfo(funcOp), hasReducibleCFG(true) {
-  Region &body = funcOp.getFunctionBody();
-  if (const auto *info = getLoopInfo(&body)) {
-    // A CFG is reducible iff every retreating edge in a depth-first traversal
-    // is a backedge, i.e. its target dominates its source. Only blocks
-    // reachable from the function entry matter to membar's forward dataflow
-    // analysis.
-    llvm::ReversePostOrderTraversal<Block *> blocks(&body.front());
-    hasReducibleCFG = !llvm::containsIrreducibleCFG<Block *>(blocks, *info);
-  }
-}
-
-BufferIndexAnalysis::~BufferIndexAnalysis() = default;
-
-RelativeAddress BufferIndexAnalysis::getRelativeAddress(Value value) {
-  auto *index = getIndexExpr(value);
-  auto view = value.getDefiningOp<triton::gpu::MemDescSubsliceOp>();
-  if (!view)
-    return {index};
-  auto &coords = subslices[value];
-  if (!coords)
-    coords = std::make_unique<Subslice>(
-        Subslice{view.getSrc(), view.getOffsets(), view.getType().getShape()});
-  return {index, coords.get()};
+  return address;
 }
 
 bool RelativeAddress::disjoint(RelativeAddress other) const {
@@ -328,36 +282,18 @@ const CFGLoopInfo *BufferIndexAnalysis::getLoopInfo(Region *region) const {
   return info.get();
 }
 
-const BufferIndexExpr *BufferIndexAnalysis::getIndexExpr(Value value) {
-  // In irreducible CFGs, a cycle can rebind an index without a dominance
-  // backedge that invalidates the proof.
-  if (!hasReducibleCFG)
-    return nullptr;
-  auto index = extractBufferIndex(value);
-  if (!index)
-    return nullptr;
-  auto expr = analyzeBufferIndex(index.getIndex());
-  analyzeLoopPhase(expr, dominanceInfo);
-  expr.indexedSource = index.getSrc();
-  // Euclidean normalization: make 0 <= constantOffset < m so negative constants
-  // compare correctly against positive ones. Equivalent expressions (e.g.
-  // offset 0 and offset m) share a single interned entry.
-  if (expr.modulus)
-    expr.constantOffset =
-        normalizeModuloOffset(expr.constantOffset, *expr.modulus);
-  for (const auto &existing : expressions)
-    if (*existing == expr)
-      return existing.get();
-  expressions.push_back(std::make_unique<BufferIndexExpr>(expr));
-  return expressions.back().get();
-}
-
 bool BufferIndexAnalysis::isBackedgeSuccessor(Operation *terminator,
                                               Block *successor) const {
-  if (isa<BranchOpInterface>(terminator))
-    return !hasReducibleCFG ||
-           !isa<FunctionOpInterface>(terminator->getParentOp()) ||
-           dominanceInfo.dominates(successor, terminator->getBlock());
+  if (isa<BranchOpInterface>(terminator)) {
+    Block *from = terminator->getBlock();
+    Block *entry = &from->getParent()->front();
+    if (!postOrder.contains(entry))
+      for (Block *block : llvm::post_order(entry))
+        postOrder.try_emplace(block, postOrder.size());
+    // A definition dominates its uses. Any path back to it must cross a
+    // backward or self edge in reverse postorder, even in an irreducible CFG.
+    return postOrder.lookup(successor) >= postOrder.lookup(from);
+  }
   // Region-to-region edges can start another dynamic iteration (scf.for and
   // scf.while). Conservatively invalidate on all such edges; exits to the
   // parent operation's continuation do not revisit the region's definitions.
