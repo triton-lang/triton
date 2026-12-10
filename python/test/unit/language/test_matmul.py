@@ -1616,8 +1616,10 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
     a, a_ref = create_operand(A_DATA_TYPE, M, K, 1)
     b, b_ref = create_operand(B_DATA_TYPE, K, N, 0, B_TRANS, PACK_B_ALONG_K)
 
-    a_scale_mxfp4 = MXScaleTensor(size=(M, (K + 32 - 1) // 32), device=device).random(high=32.0)
-    b_scale_mxfp4 = MXScaleTensor(size=(N, (K + 32 - 1) // 32), device=device).random(high=32.0)
+    # CDNA5 scaled WMMA rounds partial sums to a step set by the largest block scale.
+    scale_high = 16.0 if is_hip_cdna5() else 32.0
+    a_scale_mxfp4 = MXScaleTensor(size=(M, (K + 32 - 1) // 32), device=device).random(high=scale_high)
+    b_scale_mxfp4 = MXScaleTensor(size=(N, (K + 32 - 1) // 32), device=device).random(high=scale_high)
     a_scale = a_scale_mxfp4.data
     b_scale = b_scale_mxfp4.data
 
@@ -1653,10 +1655,7 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
         ttgir = out.asm["ttgir"]
         assert "fp4Padded = true" in ttgir
 
-    # CDNA5 scaled WMMA can leave small internal rounding residuals (~5.9e-3)
-    # under catastrophic cancellation with widely varying dynamic block scales.
-    atol = 6e-3 if (is_hip_cdna5() and A_DATA_TYPE == B_DATA_TYPE == "float4" and not CONST_SCALE) else 1e-3
-    torch.testing.assert_close(output, ref_out, atol=atol, rtol=1e-3)
+    torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
 
 
 @triton.jit
