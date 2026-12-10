@@ -1,6 +1,7 @@
 #include <memory>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Utils/StructuredOpsUtils.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
@@ -9,6 +10,7 @@
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
 
 namespace mlir::triton {
@@ -18,14 +20,24 @@ namespace mlir::triton {
 
 namespace {
 
-Operation *cloneWithNewArgsAndResultTypes(PatternRewriter &rewriter,
-                                          Operation *op, ValueRange newOperands,
-                                          TypeRange newTypes) {
-  OperationState newElementwiseState(op->getLoc(), op->getName());
-  newElementwiseState.addOperands(newOperands);
-  newElementwiseState.addTypes(newTypes);
-  newElementwiseState.addAttributes(op->getAttrs());
-  return rewriter.create(newElementwiseState);
+template <typename ExpandOp>
+void expandElementwiseResults(PatternRewriter &rewriter, Operation *op,
+                              TypeRange newTypes, ValueRange newOperands) {
+  Operation *inner = mlir::clone(rewriter, op, newTypes, newOperands);
+  // Axis hints describe the expanded result.
+  auto hints = filterDiscardableAttrs(
+      op, {"tt.contiguity", "tt.divisibility", "tt.constancy"});
+  for (NamedAttribute hint : hints)
+    inner->removeDiscardableAttr(hint.getName());
+
+  SmallVector<Value> replacements;
+  for (auto [type, result] : llvm::zip_equal(op->getResultTypes(),
+                                             inner->getResults())) {
+    auto expanded = ExpandOp::create(rewriter, op->getLoc(), type, result);
+    expanded->setDiscardableAttrs(hints);
+    replacements.push_back(expanded.getResult());
+  }
+  rewriter.replaceOp(op, replacements);
 }
 
 bool isSplat(Operation *op) {
@@ -89,14 +101,8 @@ struct MoveSplatAfterElementwisePattern
       scalarResultTys.push_back(elemTy);
     }
 
-    auto newOp = cloneWithNewArgsAndResultTypes(rewriter, op, scalarOperands,
-                                                scalarResultTys);
-
-    for (unsigned iRes = 0; iRes < resultTypes.size(); ++iRes) {
-      auto newResult = SplatOp::create(rewriter, loc, resultTypes[iRes],
-                                       newOp->getResult(iRes));
-      rewriter.replaceAllUsesWith(op->getResult(iRes), newResult);
-    }
+    expandElementwiseResults<SplatOp>(rewriter, op, scalarResultTys,
+                                      scalarOperands);
     return success();
   }
 };
@@ -195,13 +201,8 @@ struct MoveBroadcastAfterElementwisePattern
     }
 
     // Create new op and broadcast results
-    auto newOp = cloneWithNewArgsAndResultTypes(rewriter, op, newOperands,
-                                                newResultTypes);
-    for (unsigned iRes = 0; iRes < newResultTypes.size(); ++iRes) {
-      auto newResult = BroadcastOp::create(rewriter, loc, resultTypes[iRes],
-                                           newOp->getResult(iRes));
-      rewriter.replaceAllUsesWith(op->getResult(iRes), newResult);
-    }
+    expandElementwiseResults<BroadcastOp>(rewriter, op, newResultTypes,
+                                          newOperands);
     return success();
   }
 };
