@@ -2,7 +2,7 @@
 #define TRITON_CONVERSION_TRITONGPUTOLLVM_FPTOFPOPTOLLVM_H
 
 #include "triton/Conversion/TritonGPUToLLVM/ElementwiseOpToLLVMBase.h"
-#include <functional>
+#include <optional>
 
 namespace mlir::triton::gpu::fptofp {
 
@@ -12,31 +12,26 @@ using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
 
 // The convert callback takes numElements inputs and returns one result per
 // input in order. Short batches are padded with undef.
-class Converter {
-public:
-  Converter(size_t numElements, CvtImpl convert,
-            ScalarCvtImpl prepareInput = nullptr,
-            ScalarCvtImpl finishOutput = nullptr);
+struct Converter {
+  size_t numElements;
+  CvtImpl convert;
+  // Optionally converts each input before the batch is padded.
+  ScalarCvtImpl prepareInput = nullptr;
+  // Optionally converts each result after dropping padded elements.
+  ScalarCvtImpl finishOutput = nullptr;
 
   SmallVector<Value> convertBatch(Location loc,
                                   ConversionPatternRewriter &rewriter,
                                   MultipleOperandsRange operands) const;
-
-private:
-  size_t numElements;
-  CvtImpl convert;
-  // Optionally converts each input before the batch is padded.
-  ScalarCvtImpl prepareInput;
-  // Optionally converts each result after dropping padded elements.
-  ScalarCvtImpl finishOutput;
 };
 
-enum class Rounding { RTNE, RTZ, Exact };
+// Exact conversions accept any rounding mode.
+inline constexpr auto Exact = std::nullopt;
 
 struct ConversionSignature {
   TypeID srcTy;
   TypeID dstTy;
-  Rounding rounding;
+  std::optional<RoundingMode> requiredRounding;
 
   bool matches(Type src, Type dst, std::optional<RoundingMode> mode) const;
 };
@@ -47,65 +42,61 @@ template <typename Target> struct Rule {
 
   ConversionSignature signature;
   Feature feature;
-  size_t numElements;
-  CvtImpl convert;
-  bool needsContiguousElements;
-  ScalarCvtImpl prepareInput;
-  ScalarCvtImpl finishOutput;
+  size_t minContiguousElements;
+  Converter converter;
+};
+
+struct RuleOptions {
+  // Prefer this rule only when a full batch is contiguous.
+  bool needsContiguousElements = false;
+  ScalarCvtImpl prepareInput = nullptr;
+  ScalarCvtImpl finishOutput = nullptr;
 };
 
 template <typename Src, typename Dst, typename Target>
-Rule<Target> rule(Rounding rounding, bool (Target::*feature)() const,
-                  size_t numElements, CvtImpl convert,
-                  bool needsContiguousElements = false,
-                  ScalarCvtImpl prepareInput = nullptr,
-                  ScalarCvtImpl finishOutput = nullptr) {
+Rule<Target> rule(std::optional<RoundingMode> rounding,
+                  bool (Target::*feature)() const, size_t numElements,
+                  CvtImpl convert, RuleOptions options = {}) {
   return {{TypeID::get<Src>(), TypeID::get<Dst>(), rounding},
           feature,
-          numElements,
-          convert,
-          needsContiguousElements,
-          prepareInput,
-          finishOutput};
-}
-
-// Earlier rules take priority over later rules.
-template <typename Target>
-FailureOr<Converter> selectRule(ArrayRef<Rule<Target>> rules,
-                                const Target &target, Type srcTy, Type dstTy,
-                                std::optional<RoundingMode> rounding,
-                                size_t contiguousElements = 1) {
-  for (const auto &rule : rules) {
-    if (!rule.signature.matches(srcTy, dstTy, rounding))
-      continue;
-    if (rule.feature && !(target.*rule.feature)())
-      continue;
-    if (rule.needsContiguousElements && contiguousElements < rule.numElements)
-      continue;
-    return Converter{rule.numElements, rule.convert, rule.prepareInput,
-                     rule.finishOutput};
-  }
-  return failure();
+          options.needsContiguousElements ? numElements : 0,
+          {numElements, convert, options.prepareInput, options.finishOutput}};
 }
 
 class OpConversion : public ElementwiseOpConversionPattern<FpToFpOp> {
 public:
-  using SelectConverter = std::function<FailureOr<Converter>(
-      FpToFpOp, Type, Type, std::optional<RoundingMode>)>;
-
-  OpConversion(LLVMTypeConverter &typeConverter,
-               ModuleAxisInfoAnalysis &axisInfoAnalysis,
-               SelectConverter selectConverter, PatternBenefit benefit);
+  using ElementwiseOpConversionPattern::ElementwiseOpConversionPattern;
 
   LogicalResult
   matchAndRewrite(FpToFpOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override;
+                  ConversionPatternRewriter &rewriter) const final;
+
+protected:
+  // Earlier rules take priority over later rules.
+  template <typename Target>
+  static FailureOr<Converter>
+  selectRule(FpToFpOp op, ArrayRef<Rule<Target>> rules, const Target &target,
+             size_t contiguousElements = 1) {
+    Type src = getElementTypeOrSelf(op.getSrc());
+    Type dst = getElementTypeOrSelf(op.getResult());
+    auto rounding = op.getRounding();
+
+    for (const auto &rule : rules) {
+      if (!rule.signature.matches(src, dst, rounding))
+        continue;
+      if (rule.feature && !(target.*rule.feature)())
+        continue;
+      if (contiguousElements < rule.minContiguousElements)
+        continue;
+      return rule.converter;
+    }
+    return emitUnsupportedConversion(op);
+  }
 
 private:
-  SelectConverter selectConverter;
+  virtual FailureOr<Converter> selectConverter(FpToFpOp op) const = 0;
+  static InFlightDiagnostic emitUnsupportedConversion(FpToFpOp op);
 };
-
-InFlightDiagnostic emitUnsupportedConversion(FpToFpOp op);
 
 // Helpers for implementing conversion rules.
 template <ScalarCvtImpl Convert>
@@ -113,12 +104,6 @@ SmallVector<Value> perElement(Location loc, ConversionPatternRewriter &rewriter,
                               ArrayRef<Value> values) {
   return llvm::map_to_vector(
       values, [&](Value value) { return Convert(loc, rewriter, value); });
-}
-
-template <CvtImpl First, CvtImpl Second>
-SmallVector<Value> chain(Location loc, ConversionPatternRewriter &rewriter,
-                         ArrayRef<Value> values) {
-  return Second(loc, rewriter, First(loc, rewriter, values));
 }
 
 Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter,

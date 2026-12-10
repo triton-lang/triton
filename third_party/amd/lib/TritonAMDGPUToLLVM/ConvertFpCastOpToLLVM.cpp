@@ -46,6 +46,12 @@ namespace {
 
 using FpCvtFeature = Rule<TargetFeatures>::Feature;
 
+template <CvtImpl First, CvtImpl Second>
+SmallVector<Value> chain(Location loc, ConversionPatternRewriter &rewriter,
+                         ArrayRef<Value> values) {
+  return Second(loc, rewriter, First(loc, rewriter, values));
+}
+
 //===----------------------------------------------------------------------===//
 // Common utilities
 //===----------------------------------------------------------------------===//
@@ -1152,7 +1158,7 @@ ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
   using Fp8Fnuz = Float8E4M3FNUZType;
   using Bf8Fnuz = Float8E5M2FNUZType;
 
-  using enum Rounding;
+  using enum RoundingMode;
 
   constexpr FpCvtFeature Always = nullptr;
   constexpr FpCvtFeature FnuzHW = &TargetFeatures::supportsCvtFp8Fnuz;
@@ -1206,25 +1212,25 @@ ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
 
       // Fp8 -> Fp32
       rule<Fp8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Fp8Fnuz>),
-      rule<Fp8Fnuz, F32>(Exact, Always, 4, perElement<fp8E4M3FnuzToFp16>, false,
-                         nullptr, fp16ToFp32),
+      rule<Fp8Fnuz, F32>(Exact, Always, 4, perElement<fp8E4M3FnuzToFp16>,
+                         {.finishOutput = fp16ToFp32}),
       rule<Fp8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Fp8Op>),
       rule<Fp8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Fp8Op>),
       rule<Fp8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Fp8>),
-      rule<Fp8, F32>(Exact, Always, 4, fp8E4M3FnToFp16, false, nullptr,
-                     fp16ToFp32),
+      rule<Fp8, F32>(Exact, Always, 4, fp8E4M3FnToFp16,
+                     {.finishOutput = fp16ToFp32}),
       rule<Bf8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Bf8Fnuz>),
-      rule<Bf8Fnuz, F32>(Exact, Always, 4, perElement<fp8E5M2FnuzToFp16>, false,
-                         nullptr, fp16ToFp32),
+      rule<Bf8Fnuz, F32>(Exact, Always, 4, perElement<fp8E5M2FnuzToFp16>,
+                         {.finishOutput = fp16ToFp32}),
       rule<Bf8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Bf8Op>),
       rule<Bf8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Bf8Op>),
       rule<Bf8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Bf8>),
-      rule<Bf8, F32>(Exact, Always, 4, fp8E5M2ToFp16, false, nullptr,
-                     fp16ToFp32),
+      rule<Bf8, F32>(Exact, Always, 4, fp8E5M2ToFp16,
+                     {.finishOutput = fp16ToFp32}),
 
       // Fp16/Bf16 -> Fp32
       rule<F16, F32>(Exact, Always, 4, perElement<extToFp32<F16>>),
@@ -1279,7 +1285,7 @@ ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
       rule<F32, BF16>(RTNE, Always, 1,
                       perElement<fp32ToBf16<RoundingMode::RTNE>>),
       rule<F32, BF16>(RTZ, Always, 2, packedFp32ToBf16Rtz,
-                      /*needsContiguousElements=*/true),
+                      {.needsContiguousElements = true}),
       rule<F32, BF16>(RTZ, Always, 1,
                       perElement<fp32ToBf16<RoundingMode::RTZ>>),
 
@@ -1294,7 +1300,7 @@ ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
       rule<F16, BF16>(RTNE, Always, 1,
                       viaFp32<F16, perElement<fp32ToBf16<RoundingMode::RTNE>>>),
       rule<F16, BF16>(RTZ, Always, 2, viaFp32<F16, packedFp32ToBf16Rtz>,
-                      /*needsContiguousElements=*/true),
+                      {.needsContiguousElements = true}),
       rule<F16, BF16>(RTZ, Always, 1,
                       viaFp32<F16, perElement<fp32ToBf16<RoundingMode::RTZ>>>),
 
@@ -1326,29 +1332,28 @@ ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
 // FpToFpOp lowering
 //===----------------------------------------------------------------------===//
 
-class SelectFpToFpConverter {
+class FpToFpOpConversion : public OpConversion {
 public:
-  explicit SelectFpToFpConverter(const AMD::TargetInfo &targetInfo)
-      : targetFeatures(targetInfo.getArch()) {}
+  FpToFpOpConversion(LLVMTypeConverter &typeConverter,
+                     ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                     const AMD::TargetInfo &targetInfo, PatternBenefit benefit)
+      : OpConversion(typeConverter, axisInfoAnalysis, benefit),
+        targetFeatures(targetInfo.getArch()) {}
 
-  FailureOr<Converter> operator()(triton::FpToFpOp op, Type srcType,
-                                  Type dstType,
-                                  std::optional<RoundingMode> rounding) const {
+private:
+  FailureOr<Converter> selectConverter(triton::FpToFpOp op) const override {
     auto contiguousElements = getNumContiguousElementsPerThread(op);
     if (!contiguousElements)
       return op.emitError(
           "Expected an operand with a distributed encoding attribute");
 
-    auto converter = selectRule(getFpCvtRules(), targetFeatures, srcType,
-                                dstType, rounding, *contiguousElements);
-    if (failed(converter))
-      return emitUnsupportedConversion(op);
-
-    setFunctionAttributes(op);
+    auto converter =
+        selectRule(op, getFpCvtRules(), targetFeatures, *contiguousElements);
+    if (succeeded(converter))
+      setFunctionAttributes(op);
     return converter;
   }
 
-private:
   void setFunctionAttributes(triton::FpToFpOp op) const {
     auto dstElementType = getElementTypeOrSelf(op.getResult());
 
@@ -1459,7 +1464,7 @@ void populateFpCastOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                     const TargetInfo &targetInfo,
                                     PatternBenefit benefit) {
 
-  patterns.add<OpConversion>(typeConverter, axisInfoAnalysis,
-                             SelectFpToFpConverter(targetInfo), benefit);
+  patterns.add<FpToFpOpConversion>(typeConverter, axisInfoAnalysis, targetInfo,
+                                   benefit);
 }
 } // namespace mlir::triton::AMD

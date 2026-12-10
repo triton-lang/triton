@@ -290,28 +290,26 @@ convertNativeFp8ToBf16(Location loc, ConversionPatternRewriter &rewriter,
 }
 
 // Use packed conversions where the target supports them.
-class SelectFpToFpConverter {
+class FpToFpOpConversion : public fptofp::OpConversion {
 public:
-  SelectFpToFpConverter(int computeCapability, int ptxVersion)
-      : computeCapability(computeCapability), ptxVersion(ptxVersion) {}
+  FpToFpOpConversion(LLVMTypeConverter &typeConverter,
+                     ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                     int computeCapability, int ptxVersion,
+                     PatternBenefit benefit)
+      : OpConversion(typeConverter, axisInfoAnalysis, benefit),
+        computeCapability(computeCapability), ptxVersion(ptxVersion) {}
 
-  FailureOr<fptofp::Converter>
-  operator()(FpToFpOp op, Type srcElementType, Type dstElementType,
-             std::optional<RoundingMode> roundingMode) const {
-    if (computeCapability < 89 && (isa<Float8E4M3FNType>(srcElementType) ||
-                                   isa<Float8E4M3FNType>(dstElementType))) {
+private:
+  FailureOr<fptofp::Converter> selectConverter(FpToFpOp op) const override {
+    if (!supportsPackedFp8() &&
+        (isa<Float8E4M3FNType>(getElementTypeOrSelf(op.getSrc())) ||
+         isa<Float8E4M3FNType>(getElementTypeOrSelf(op.getResult())))) {
       return op.emitError("Conversion from/to f8e4m3nv is only supported "
                           "on compute capability >= 89");
     }
-    auto converter =
-        fptofp::selectRule(getConversionRules(), *this, srcElementType,
-                           dstElementType, roundingMode);
-    if (failed(converter))
-      return fptofp::emitUnsupportedConversion(op);
-    return converter;
+    return selectRule(op, getConversionRules(), *this);
   }
 
-private:
   bool supportsF64ToBf16() const { return computeCapability >= 90; }
   bool supportsPackedFp8() const { return computeCapability >= 89; }
   bool supportsPackedRtzStore() const { return computeCapability >= 90; }
@@ -320,19 +318,14 @@ private:
     return computeCapability >= 100 && ptxVersion >= 92;
   }
 
-  using Rule = fptofp::Rule<SelectFpToFpConverter>;
+  using Rule = fptofp::Rule<FpToFpOpConversion>;
 
-  template <typename Src, typename Dst, fptofp::Rounding rounding>
+  template <typename Src, typename Dst, RoundingMode mode>
   static Rule truncRule(Rule::Feature feature,
                         fptofp::ScalarCvtImpl prepareInput = nullptr) {
-    static_assert(rounding == fptofp::Rounding::RTNE ||
-                  rounding == fptofp::Rounding::RTZ);
-    constexpr auto mode = rounding == fptofp::Rounding::RTNE
-                              ? RoundingMode::RTNE
-                              : RoundingMode::RTZ;
-    return fptofp::rule<Src, Dst>(rounding, feature, 1,
+    return fptofp::rule<Src, Dst>(mode, feature, 1,
                                   fptofp::perElement<truncateTo<Dst, mode>>,
-                                  false, prepareInput);
+                                  {.prepareInput = prepareInput});
   }
 
   static ArrayRef<Rule> getConversionRules() {
@@ -343,13 +336,14 @@ private:
     using E4M3 = Float8E4M3FNType;
     using E5M2 = Float8E5M2Type;
     constexpr Rule::Feature Always = nullptr;
-    constexpr auto Packed = &SelectFpToFpConverter::supportsPackedFp8;
-    constexpr auto PackedBf16 = &SelectFpToFpConverter::supportsPackedBf16;
-    constexpr auto PackedRtz = &SelectFpToFpConverter::supportsPackedRtzStore;
-    constexpr auto F64ToBf16 = &SelectFpToFpConverter::supportsF64ToBf16;
+    constexpr auto Packed = &FpToFpOpConversion::supportsPackedFp8;
+    constexpr auto PackedBf16 = &FpToFpOpConversion::supportsPackedBf16;
+    constexpr auto PackedRtz = &FpToFpOpConversion::supportsPackedRtzStore;
+    constexpr auto F64ToBf16 = &FpToFpOpConversion::supportsF64ToBf16;
+    using fptofp::Exact;
     using fptofp::perElement;
     using fptofp::rule;
-    using enum fptofp::Rounding;
+    using enum RoundingMode;
 
     static const Rule rules[] = {
         rule<F16, E4M3>(RTNE, Packed, 2, makeNativeFp8Converter<F16, E4M3>()),
@@ -358,10 +352,10 @@ private:
         rule<F32, E4M3>(RTNE, Packed, 2, makeNativeFp8Converter<F32, E4M3>()),
         rule<F32, E5M2>(RTNE, Packed, 2, makeNativeFp8Converter<F32, E5M2>()),
         rule<F32, E5M2>(RTNE, Always, 4, makeSoftwareE5M2Converter<true>()),
-        rule<F32, E5M2>(RTZ, PackedRtz, 4, convertF16ToE5M2RtzPacked, false,
-                        truncateTo<F16, RoundingMode::RTZ>),
-        rule<F32, E5M2>(RTZ, Always, 4, makeE5M2F16Converter<false>(), false,
-                        truncateTo<F16, RoundingMode::RTZ>),
+        rule<F32, E5M2>(RTZ, PackedRtz, 4, convertF16ToE5M2RtzPacked,
+                        {.prepareInput = truncateTo<F16, RTZ>}),
+        rule<F32, E5M2>(RTZ, Always, 4, makeE5M2F16Converter<false>(),
+                        {.prepareInput = truncateTo<F16, RTZ>}),
         rule<BF16, E4M3>(RTNE, PackedBf16, 2,
                          makeNativeFp8Converter<BF16, E4M3>()),
         rule<BF16, E4M3>(RTNE, Packed, 2,
@@ -371,17 +365,17 @@ private:
         rule<BF16, E5M2>(RTNE, Packed, 2,
                          makeNativeFp8Converter<BF16, E5M2, true>()),
         rule<BF16, E5M2>(RTNE, Always, 4, makeSoftwareE5M2Converter<false>(),
-                         false, bf16ToFp16ForE5M2),
+                         {.prepareInput = bf16ToFp16ForE5M2}),
 
         rule<E4M3, F16>(Exact, Packed, 2, makeNativeFp8Converter<E4M3, F16>()),
         rule<E5M2, F16>(Exact, Packed, 2, makeNativeFp8Converter<E5M2, F16>()),
         rule<E5M2, F16>(Exact, Always, 4, makeE5M2F16Converter<true>()),
         rule<E4M3, F32>(Exact, Packed, 2, makeNativeFp8Converter<E4M3, F16>(),
-                        false, nullptr, fptofp::fp16ToFp32),
+                        {.finishOutput = fptofp::fp16ToFp32}),
         rule<E5M2, F32>(Exact, Packed, 2, makeNativeFp8Converter<E5M2, F16>(),
-                        false, nullptr, fptofp::fp16ToFp32),
-        rule<E5M2, F32>(Exact, Always, 4, makeE5M2F16Converter<true>(), false,
-                        nullptr, fptofp::fp16ToFp32),
+                        {.finishOutput = fptofp::fp16ToFp32}),
+        rule<E5M2, F32>(Exact, Always, 4, makeE5M2F16Converter<true>(),
+                        {.finishOutput = fptofp::fp16ToFp32}),
 
         rule<E4M3, BF16>(Exact, PackedBf16, 2,
                          convertNativeFp8ToBf16<E4M3, true>),
@@ -421,7 +415,7 @@ private:
         truncRule<F64, BF16, RTZ>(F64ToBf16),
         // Before SM90, RTZ can go through F32 because it represents every BF16
         // value exactly. NVPTX expands RTNE without double rounding.
-        truncRule<F64, BF16, RTZ>(Always, truncateTo<F32, RoundingMode::RTZ>),
+        truncRule<F64, BF16, RTZ>(Always, truncateTo<F32, RTZ>),
     };
     return rules;
   }
@@ -913,10 +907,9 @@ void mlir::triton::NVIDIA::populateElementwiseOpToLLVMPatterns(
   patterns.add<IntToFPOpConversion<arith::SIToFPOp>,
                IntToFPOpConversion<arith::UIToFPOp>>(
       typeConverter, axisInfoAnalysis, computeCapability, benefit);
-  patterns.add<fptofp::OpConversion>(
-      typeConverter, axisInfoAnalysis,
-      SelectFpToFpConverter(computeCapability, targetInfo.getPtxVersion()),
-      benefit);
+  patterns.add<FpToFpOpConversion>(typeConverter, axisInfoAnalysis,
+                                   computeCapability,
+                                   targetInfo.getPtxVersion(), benefit);
   patterns.add<PackedArithOpConversion>(typeConverter, benefit);
 
   // ExpOpConversionApprox will try using ex2.approx if the input type is

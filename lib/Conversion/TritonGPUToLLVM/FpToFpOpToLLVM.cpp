@@ -26,23 +26,16 @@ bool ConversionSignature::matches(Type src, Type dst,
                                   std::optional<RoundingMode> mode) const {
   if (src.getTypeID() != srcTy || dst.getTypeID() != dstTy)
     return false;
-  switch (rounding) {
-  case Rounding::RTNE:
-    return mode == RoundingMode::RTNE;
-  case Rounding::RTZ:
-    return mode == RoundingMode::RTZ;
-  case Rounding::Exact:
+  if (!requiredRounding) {
     assert(isExactConversion(src, dst) &&
            "rule accepting any rounding mode must be an exact conversion");
     return true;
   }
-  llvm_unreachable("unknown Rounding");
+  // FP16 <-> BF16 defaults to RTNE.
+  if (!mode && ((src.isF16() && dst.isBF16()) || (src.isBF16() && dst.isF16())))
+    mode = RoundingMode::RTNE;
+  return requiredRounding == mode;
 }
-
-Converter::Converter(size_t numElements, CvtImpl convert,
-                     ScalarCvtImpl prepareInput, ScalarCvtImpl finishOutput)
-    : numElements(numElements), convert(convert), prepareInput(prepareInput),
-      finishOutput(finishOutput) {}
 
 SmallVector<Value>
 Converter::convertBatch(Location loc, ConversionPatternRewriter &rewriter,
@@ -71,26 +64,10 @@ Converter::convertBatch(Location loc, ConversionPatternRewriter &rewriter,
   return outputs;
 }
 
-OpConversion::OpConversion(LLVMTypeConverter &typeConverter,
-                           ModuleAxisInfoAnalysis &axisInfoAnalysis,
-                           SelectConverter selectConverter,
-                           PatternBenefit benefit)
-    : ElementwiseOpConversionPattern(typeConverter, axisInfoAnalysis, benefit),
-      selectConverter(std::move(selectConverter)) {}
-
 LogicalResult
 OpConversion::matchAndRewrite(FpToFpOp op, OpAdaptor adaptor,
                               ConversionPatternRewriter &rewriter) const {
-  Type srcType = getElementTypeOrSelf(op.getSrc());
-  Type dstType = getElementTypeOrSelf(op.getResult());
-  auto rounding = op.getRounding();
-  // FP16 <-> BF16 defaults to RTNE.
-  if (!rounding && ((srcType.isF16() && dstType.isBF16()) ||
-                    (srcType.isBF16() && dstType.isF16())))
-    rounding = RoundingMode::RTNE;
-
-  FailureOr<Converter> converter =
-      selectConverter(op, srcType, dstType, rounding);
+  auto converter = selectConverter(op);
   if (failed(converter))
     return failure();
 
@@ -106,7 +83,7 @@ Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
   return LLVM::FPExtOp::create(rewriter, loc, f32_ty, value);
 }
 
-InFlightDiagnostic emitUnsupportedConversion(FpToFpOp op) {
+InFlightDiagnostic OpConversion::emitUnsupportedConversion(FpToFpOp op) {
   auto diag = op.emitError("Unsupported conversion from ");
   diag << getElementTypeOrSelf(op.getSrc()) << " to "
        << getElementTypeOrSelf(op.getResult());
