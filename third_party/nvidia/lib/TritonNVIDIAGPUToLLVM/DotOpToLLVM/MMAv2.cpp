@@ -443,7 +443,8 @@ LogicalResult convertMMAWithType(
   if ((signedBytes && k == 16) || (aElemTy.isBF16() && k == 8))
     instrK = k;
   std::array<int64_t, 3> shape{instrM, 8, instrK};
-  // Eight lane groups span M or N. Within each group, four lanes share K.
+  // In each 8-row slice of A or 8-column slice of B, laneId / 4 selects
+  // the row or column. Its four lanes each cover instrK / 4 distinct K indices.
   int elemsPerRegister = std::max(32 / bitwidth, 1);
   NumRegisters numRegisters{instrM / 8, 1, instrK / (4 * elemsPerRegister)};
 
