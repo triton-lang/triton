@@ -24,6 +24,7 @@ add_triton_library(TritonAMDGPUTransforms
   InThreadTranspose.cpp
   FoldTrueCmpIOp.cpp
   FpSanitizer.cpp
+  GSanBufferAccess.cpp
   GSanInstrument.cpp
   UpdateAsyncWaitCount.cpp
   Utility.cpp

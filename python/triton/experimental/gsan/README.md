@@ -161,4 +161,4 @@ Differences from NVIDIA:
 Limitations:
 
 * Event waits and host synchronization between streams are not tracked; same-stream order is. Graphs are not supported.
-* Buffer ops, async copies, TDM copies, warp specialization, local barriers, and multi-CTA launches are not supported yet.
+* TDM copies, warp specialization, local barriers, and multi-CTA launches are not supported yet.

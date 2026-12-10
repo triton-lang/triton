@@ -641,12 +641,9 @@ class HIPBackend(BaseBackend):
         passes.ttir.add_triton_licm(pm)
         passes.common.add_canonicalizer(pm)
 
-        # GSan does not check buffer ops or direct async copies yet, so it
-        # disables their automatic use.
-        # Block pingpong phase-shifts warps with conditional barriers, which
-        # GSan has not been validated with.
+        # Block pingpong's conditional barriers are not validated with GSan.
         gsan = is_enabled(options, "gsan")
-        use_async_copy = is_async_copy_enabled(options.base_arch) and not gsan
+        use_async_copy = is_async_copy_enabled(options.base_arch)
         use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy) and not gsan
         amd.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
         amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
@@ -663,7 +660,7 @@ class HIPBackend(BaseBackend):
         if use_block_pingpong and options.num_stages > 1:
             amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
-        if knobs.amd.use_buffer_ops and not gsan:
+        if knobs.amd.use_buffer_ops:
             amd.passes.ttgpuir.add_canonicalize_pointers(pm)
             passes.common.add_canonicalizer(pm)
             amd.passes.ttgpuir.add_convert_to_buffer_ops(
@@ -721,7 +718,8 @@ class HIPBackend(BaseBackend):
         pm.enable_debug()
 
         if is_enabled(options, "gsan"):
-            # Reject global-memory ops GSan cannot check. Runs before
+            # Reject global-memory ops GSan cannot check, then rewrite buffer
+            # ops and direct async copies into GSan ops. Runs before
             # shared-memory allocation, since GSan adds layout conversions and
             # LDS-scratch atomics. Kernels supplied as LLIR/AMDGCN, and
             # accesses added by later hooks, are unchecked.

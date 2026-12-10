@@ -18,11 +18,11 @@ from triton.experimental.gsan import configure, create_mem_pool
 from triton.experimental.gsan._allocator import get_device_rank
 from triton.experimental.gsan._stream_sync import _runtime_state_layout
 from triton._C.libtriton.gsan_testing import AtomicScope, ScalarClock
-from triton.experimental.gsan._testing import shadow_granularity as get_shadow_granularity, shadow_cell_address
+from triton.experimental.gsan._testing import shadow_granularity as get_shadow_granularity
 from triton.experimental.gsan._testing_utils import (atomic_poll, load_one_i32, shadow_cell_from_address, store_one_i32,
                                                      thread_state_from_smid)
 from gsan_helpers import (HIP_FAILURE_RUN_TIMEOUT_S, THREADS_PER_WARP, _assert_no_gsan_runtime_output,
-                          _write_blocks_kernel, run_clean)
+                          _assert_shadow_mask, _shadow_cells_for_tensor, _write_blocks_kernel, run_clean)
 
 # GSan runs on NVIDIA GPUs and on AMD gfx1250.
 requires_gsan = pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="GSan requires CUDA or AMD gfx1250")
@@ -1733,51 +1733,6 @@ def _host_tma_reduce_add_kernel(desc, src_ptr, src_stride_0, src_stride_1, BLOCK
     indices_y = tl.arange(0, BLOCK_Y)[None, :] * src_stride_1
     src = tl.load(src_ptr + indices_x + indices_y)
     desc.atomic_add([0, 0], src)
-
-
-def _shadow_cells_for_tensor(tensor: torch.Tensor):
-    assert tensor.ndim >= 1
-    if tensor.ndim > 1:
-        return [_shadow_cells_for_tensor(tensor[i]) for i in range(tensor.shape[0])]
-
-    device_idx = tensor.device.index
-    row = []
-    for i in range(tensor.shape[0]):
-        real_ptr = tensor[i].data_ptr()
-        granularity = get_shadow_granularity(real_ptr)
-        row.append(
-            tuple((shadow_cell_address(real_ptr + byte_offset),
-                   shadow_cell_from_address(real_ptr + byte_offset, device_index=device_idx))
-                  for byte_offset in range(0, tensor.element_size(), granularity)))
-    return row
-
-
-def _assert_shadow_mask(before, after, changed_mask: torch.Tensor, *, access_kind: str) -> None:
-    assert access_kind in {"read", "write"}
-    assert len(before) == changed_mask.shape[0]
-    assert len(before[0]) == changed_mask.shape[1]
-
-    # Logical elements can share a coarse shadow cell. A change to any of them
-    # updates the cell seen through all of those elements, including masked ones.
-    changed_cells = {
-        address
-        for row_idx, col_idx in changed_mask.nonzero().tolist()
-        for address, _ in before[row_idx][col_idx]
-    }
-    for row_idx in range(changed_mask.shape[0]):
-        for col_idx in range(changed_mask.shape[1]):
-            for (address, before_cell), (after_address, after_cell) in zip(before[row_idx][col_idx],
-                                                                           after[row_idx][col_idx]):
-                assert address == after_address
-                if address in changed_cells:
-                    assert after_cell != before_cell
-                    if access_kind == "read":
-                        assert after_cell.write_clock == before_cell.write_clock
-                    else:
-                        assert after_cell.write_clock != before_cell.write_clock
-                        assert after_cell.write_clock.epoch != 0
-                else:
-                    assert after_cell == before_cell
 
 
 def _masked_tma_change_mask(storage: torch.Tensor, m_size: int, n_size: int, row_idx: int, col_idx: int,

@@ -383,22 +383,42 @@ def TritonAMDGPUFpSanitizer : Pass<"tritonamdgpu-fp-sanitizer", "mlir::ModuleOp"
 }
 
 def TritonAMDGPUGSanInstrument : Pass<"tritonamdgpu-gsan-instrument", "mlir::ModuleOp"> {
-  let summary = "Reject AMD operations that the global sanitizer (GSan) cannot check";
+  let summary = "Instrument AMD memory operations for the global sanitizer (GSan)";
   let description = [{
-    GSan instruments `tt.load`, `tt.store`, and the `tt.atomic_*` operations
-    (in the shared GSan pass).
-    Any other operation that reads or writes global memory (such as AMD
-    buffer ops, async copies, TDM copies, or `tt.descriptor_load`) would
-    silently escape race checking, so it is an error.
+    First rejects operations that GSan cannot check, then instruments AMD
+    buffer ops and direct async copies.
+    If any operation is rejected, nothing is instrumented.
+
+    Rejection: GSan instruments `tt.load`, `tt.store`, the `tt.atomic_*`
+    operations (in the shared GSan pass), and the AMD operations below.
+    Any other operation that reads or writes global memory (such as TDM
+    copies or `tt.descriptor_load`) would silently escape race checking, so
+    it is an error.
     Warp specialization, explicit warp pipelining, and local named,
     completion, conditional, and cluster barriers are not supported yet, so
     they are errors too.
-    The HIP backend options reject unsupported targets and `num_ctas` values
-    before this pass runs.
     Operations with unspecified memory effects (non-pure inline assembly or
     external calls) get a warning, since their accesses are not checked.
+
+    Buffer ops (`amdg.buffer_load`, `amdg.buffer_store`, and
+    `amdg.buffer_atomic_*`) are checked on the addresses of the in-bounds,
+    unmasked elements they access (see GSanBufferAccess.h).
+    Loads and stores keep the original op and get a GSan check before it;
+    atomics are replaced by GSan atomics, which perform the user atomic.
+    A descriptor must come from an `amdg.make_buffer_desc` in the same
+    function; otherwise its base and bound are unknown and this pass fails.
+
+    Other copies: `amdg.async_copy_local_to_global` gets a global write check.
+    Pointer global-to-local copies are checked by the shared GSan pass.
+
+    The ops created here get the GSan function arguments when lowered, so
+    this pass may run before the shared GSan pass, which ignores them.
+    Like NVIDIA async instrumentation, copies are checked with the issue epoch;
+    the interval through completion and synchronization at waits are not
+    modeled.
   }];
-  let dependentDialects = ["mlir::triton::instrument::TritonInstrumentDialect"];
+  let dependentDialects = ["mlir::triton::instrument::TritonInstrumentDialect",
+                           "mlir::arith::ArithDialect"];
 }
 
 #endif
