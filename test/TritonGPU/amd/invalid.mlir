@@ -1771,3 +1771,85 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// A plain (non-partitioned) buffer that fills the whole allocation is not a
+// strict subset of it, so the subview/partial-block contiguity checks (which
+// only compare the TDM write order against the declared layout for a strict
+// subset) never fire for it. The load lowering still writes each CTA's tile
+// row-major regardless of the declared order, so a column-major order must be
+// rejected directly for this, the common, whole-buffer case too.
+#col_major = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @tdm_load_plain_buffer_column_major(
+    %tensorDesc: !tt.tensordesc<64x64xbf16, #col_major>,
+    %memDesc: !ttg.memdesc<64x64xbf16, #col_major, #smem, mutable>
+  ) {
+    // expected-error @+1 {{TDM load/store into a non-partitioned shared memory buffer requires a row-major layout}}
+    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<64x64xbf16, #col_major> -> !ttg.memdesc<64x64xbf16, #col_major, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+// Symmetric to the load case above: the store lowering also writes each
+// CTA's tile row-major regardless of the declared order (see
+// getTDMWriteLayout), so a plain buffer with a non-row-major padded layout
+// must be rejected for stores too.
+#col_major_padded = #ttg.padded_shared<[64:+8] {order = [0, 1], shape = [32, 64]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @tdm_store_plain_buffer_column_major_padded(
+    %tensorDesc: !tt.tensordesc<32x64xf16, #col_major_padded>,
+    %memDesc: !ttg.memdesc<32x64xf16, #col_major_padded, #smem, mutable>
+  ) {
+    // expected-error @+1 {{TDM load/store into a non-partitioned shared memory buffer requires a row-major layout}}
+    %token = amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc : !ttg.memdesc<32x64xf16, #col_major_padded, #smem, mutable> -> !tt.tensordesc<32x64xf16, #col_major_padded>
+    tt.return
+  }
+}
+
+// -----
+
+// No regression: a plain buffer with the standard row-major order (the
+// common case) still verifies cleanly for both load and store, including
+// when it is split across multiple CTAs (exercising the CTA-aware
+// shapePerCTA-based degenerate-dimension handling in isTDMRowMajorLayout).
+#row_major = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @tdm_load_store_plain_buffer_row_major_multi_cta(
+    %tensorDesc: !tt.tensordesc<128x64xbf16, #row_major>,
+    %memDesc: !ttg.memdesc<128x64xbf16, #row_major, #smem, mutable>
+  ) {
+    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<128x64xbf16, #row_major> -> !ttg.memdesc<128x64xbf16, #row_major, #smem, mutable>
+    amdg.async_tdm_wait {num = 0 : i32}
+    %token2 = amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc : !ttg.memdesc<128x64xbf16, #row_major, #smem, mutable> -> !tt.tensordesc<128x64xbf16, #row_major>
+    tt.return
+  }
+}
+
+// -----
+
+// No regression for a CTA-split dimension that is degenerate (size 1) once
+// split across CTAs: `order = [0, 1]` lists dim0 before dim1, but each CTA's
+// tile is only 1 element wide along dim0 (2 rows split across 2 CTAs), so
+// there is nothing to reorder along that dimension for any single CTA and
+// the layout is still effectively row-major per CTA. isTDMRowMajorLayout
+// must use the per-CTA shape (not the raw, whole-tensor shape) to drop this
+// dimension before checking sortedness, or this would be rejected as a
+// false positive.
+#shared_cta_degenerate = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1], CGALayout = [[1, 0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @tdm_load_plain_buffer_cta_degenerate_order(
+    %tensorDesc: !tt.tensordesc<2x64xbf16, #shared_cta_degenerate>,
+    %memDesc: !ttg.memdesc<2x64xbf16, #shared_cta_degenerate, #smem, mutable>
+  ) {
+    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<2x64xbf16, #shared_cta_degenerate> -> !ttg.memdesc<2x64xbf16, #shared_cta_degenerate, #smem, mutable>
+    tt.return
+  }
+}
