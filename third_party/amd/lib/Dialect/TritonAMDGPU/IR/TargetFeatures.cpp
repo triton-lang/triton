@@ -285,7 +285,7 @@ bool TargetFeatures::supportMaximumMinimum() const {
          getISAFamily() == ISAFamily::CDNA5;
 }
 
-bool TargetFeatures::supportGfx9Dpp() const {
+bool TargetFeatures::supportDppCrossRow() const {
   switch (getISAFamily()) {
   case ISAFamily::CDNA2:
   case ISAFamily::CDNA3:

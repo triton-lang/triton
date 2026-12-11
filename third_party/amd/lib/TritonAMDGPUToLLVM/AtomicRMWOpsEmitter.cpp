@@ -327,7 +327,7 @@ Value AtomicRMWEmitter::atomicIntraWaveReduce(RewriterBase &rewriter,
   Value elemSize = b.i64_val(operandElemType.getIntOrFloatBitWidth() / 8);
   Type ballotTy = getBallotType(rewriter);
   Value rightNeighbourAddr;
-  if (targetInfo.supportGfx9Dpp()) {
+  if (targetInfo.supportDppCrossRow()) {
     // wave_shl:1. generateI32DppMove passes 0 as the DPP `old` operand, and
     // with boundCtrl=false a lane whose right neighbour is out of range or
     // inactive gets that 0, so it never matches.
