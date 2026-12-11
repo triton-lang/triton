@@ -85,6 +85,14 @@ void TaskIdBackwardPropagation::propagateToTerminator(
   }
 }
 
+static Operation *getCombinerTerminator(Operation *op) {
+  if (auto reduceOp = dyn_cast<triton::ReduceOp>(op))
+    return reduceOp.getCombineOp().front().getTerminator();
+  if (auto scanOp = dyn_cast<triton::ScanOp>(op))
+    return scanOp.getCombineOp().front().getTerminator();
+  return nullptr;
+}
+
 void TaskIdBackwardPropagation::propagateToParent(Operation *op,
                                                   const TaskId &taskId) {
   auto parentOp = op->getParentOp();
@@ -103,7 +111,8 @@ void TaskIdBackwardPropagation::propagateToParent(Operation *op,
       ChangeResult changed = condLattice->meet(taskId);
       propagateIfChanged(condLattice, changed);
     } else {
-      if (!isa<triton::FuncOp, triton::ReduceOp>(parentOp))
+      // Combiner regions are handled by visitOperation.
+      if (!isa<triton::FuncOp, triton::ReduceOp, triton::ScanOp>(parentOp))
         llvm_unreachable("Other parent ops are not supported.");
     }
     parentOp = parentOp->getParentOp();
@@ -127,10 +136,8 @@ LogicalResult TaskIdBackwardPropagation::visitOperation(
     propagateToParent(op, annotated);
 
     if (op->getNumRegions() == 1) {
-      if (auto reduceOp = dyn_cast<triton::ReduceOp>(op)) {
-        propagateToTerminator(reduceOp.getCombineOp().front().getTerminator(),
-                              results);
-      }
+      if (Operation *terminator = getCombinerTerminator(op))
+        propagateToTerminator(terminator, results);
     }
 
     return success();
@@ -148,10 +155,8 @@ LogicalResult TaskIdBackwardPropagation::visitOperation(
     propagateToParent(op, resultLattice->getValue());
 
   if (op->getNumRegions() == 1) {
-    if (auto reduceOp = dyn_cast<triton::ReduceOp>(op)) {
-      propagateToTerminator(reduceOp.getCombineOp().front().getTerminator(),
-                            results);
-    }
+    if (Operation *terminator = getCombinerTerminator(op))
+      propagateToTerminator(terminator, results);
   }
 
   return success();
