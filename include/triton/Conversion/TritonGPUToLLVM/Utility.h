@@ -665,7 +665,8 @@ struct LocalSharedMemoryAddress {
 SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
     Location loc, triton::gpu::MemDescType memDescTy,
     const LinearLayout &regLayout, ArrayRef<Value> idxValues, unsigned axis,
-    RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+    RewriterBase &rewriter, const TargetInfoBase &targetInfo,
+    bool *mayBeRedundant = nullptr);
 
 SmallVector<LocalSharedMemoryAddress>
 materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,
@@ -705,8 +706,12 @@ uint32_t applyPadding(uint32_t baseOffset,
 using LowerLdStCallback = std::function<SmallVector<Value>(
     RewriterBase &, Location, ArrayRef<Value>, Value, int, VectorType, Value)>;
 
+// The layout maps every element to its physical destination. fixedLaneMask
+// identifies lane bits fixed to a constant by the store predicate.
+bool mayHaveRedundantWriters(const LinearLayout &layout,
+                             unsigned fixedLaneMask = 0);
 LowerLdStCallback makeSharedStoreEmitter(const TargetInfoBase &targetInfo,
-                                         Value pred);
+                                         Value pred, bool mayBeRedundant);
 LowerLdStCallback makeSharedLoadEmitter(const TargetInfoBase &targetInfo,
                                         Operation *localLoadOp = nullptr);
 
@@ -822,8 +827,8 @@ SmallVector<Value> convertLayoutViaSharedMemory(
     Location loc, ConversionPatternRewriter &rewriter,
     const LinearLayout &srcLayout, const LinearLayout &dstLayout,
     ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
-    Operation *sourceOp, const TargetInfoBase &targetInfo,
-    Value storePred = {});
+    Operation *sourceOp, const TargetInfoBase &targetInfo, Value storePred = {},
+    unsigned fixedLaneMask = 0);
 
 void transferSwizzlingLocalMem(triton::gpu::ConvertLayoutOp op, Value src,
                                const TargetInfoBase &targetInfo,

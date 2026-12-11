@@ -2052,7 +2052,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
   tt.func @linear_layout_with_multiple_iterations(%src: tensor<8x4xbf16, #linear>) {
     %cvt = ttg.convert_layout %src : tensor<8x4xbf16, #linear> -> tensor<8x4xbf16, #linear1>
     // CHECK: %[[PACKED_HALVES:.*]] = llvm.shufflevector {{.*}} [0, 1, 2, 3] : vector<2xi16>
-    // CHECK-COUNT-1: llvm.store %[[PACKED_HALVES]], {{.*}} : vector<4xi16>
+    // CHECK: %[[WORD:.*]] = llvm.bitcast %[[PACKED_HALVES]] : vector<4xi16> to i64
+    // CHECK-COUNT-1: llvm.store %[[WORD]], {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
     // CHECK: nvvm.barrier
     // CHECK-COUNT: llvm.load{{.*}}->vector<2xi16>
     tt.return
@@ -2962,7 +2963,7 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // -----
 
 //  CHECK-LABEL: reduce_md_slice
-//  CHECK: llvm.store {{.*}} vector<2xi32>
+//  CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
 //  CHECK: llvm.load {{.*}} vector<2xi32>
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 32], warpsPerCTA = [1, 2, 2], order = [2, 1, 0]}>
 #sliced = #ttg.slice<{dim = 2, parent = #blocked}>
@@ -3173,7 +3174,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   // CHECK: nvg.cluster_id
   // CHECK: llvm.store
   // CHECK: %[[PEER:.*]] = nvvm.mapa
-  // CHECK: llvm.store {{.*}}, %[[PEER]]{{.*}} : vector<1xi32>, !llvm.ptr<7>
+  // CHECK: llvm.store {{.*}}, %[[PEER]] atomic syncscope("cluster") monotonic {{.*}} : i32, !llvm.ptr<7>
   tt.func public @local_store_populates_both_ctas(%arg0: tensor<2xf32, #reg>, %arg1: !ttg.memdesc<2xf32, #shared, #smem, mutable>) {
     ttg.local_store %arg0, %arg1 : tensor<2xf32, #reg> -> !ttg.memdesc<2xf32, #shared, #smem, mutable>
     tt.return
@@ -4361,7 +4362,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %gathered = ttg.local_gather %alloc[%indices] {axis = 0 : i32} : !ttg.memdesc<256x!tt.ptr<i32>, #shared, #smem, mutable>, tensor<256xi32, #blocked> -> tensor<256x!tt.ptr<i32>, #blocked>
     %other = tt.load %gathered : tensor<256x!tt.ptr<i32>, #blocked>
     // CHECK: llvm.ptrtoint {{.*}} : !llvm.ptr<1> to i64
-    // CHECK: llvm.store {{.*}} : vector<1xi64>, !llvm.ptr<3>
+    // CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
     ttg.local_scatter %alloc[%indices], %gathered {axis = 0 : i32} : !ttg.memdesc<256x!tt.ptr<i32>, #shared, #smem, mutable>, tensor<256xi32, #blocked>, tensor<256x!tt.ptr<i32>, #blocked>
     %sum = arith.addi %values, %other : tensor<256xi32, #blocked>
     tt.store %out, %sum : tensor<256x!tt.ptr<i32>, #blocked>
