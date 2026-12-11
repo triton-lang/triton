@@ -12,21 +12,44 @@ from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.language.nvidia import hopper
 from triton.tools.tensor_descriptor import TensorDescriptor
 
-from triton._internal_testing import (is_blackwell, is_cuda, is_ampere_or_newer, is_hopper_or_newer, is_sm12x,
-                                      run_in_process, skip_if_unsupported_cluster_size)
+from triton._internal_testing import (is_blackwell, is_cuda, is_hip, is_hip_cdna5, is_ampere_or_newer,
+                                      is_hopper_or_newer, is_sm12x, skip_if_unsupported_cluster_size)
 from triton.experimental.gsan import configure, create_mem_pool
+from triton.experimental.gsan._allocator import get_device_rank
+from triton.experimental.gsan._stream_sync import _runtime_state_layout
 from triton._C.libtriton.gsan_testing import AtomicScope, ScalarClock
 from triton.experimental.gsan._testing import shadow_granularity as get_shadow_granularity, shadow_cell_address
 from triton.experimental.gsan._testing_utils import (atomic_poll, load_one_i32, shadow_cell_from_address, store_one_i32,
                                                      thread_state_from_smid)
+from gsan_helpers import (THREADS_PER_WARP, _assert_no_gsan_runtime_output, _write_blocks_kernel, run_clean)
+
+# GSan runs on NVIDIA GPUs and on AMD gfx1250.
+requires_gsan = pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="GSan requires CUDA or AMD gfx1250")
+requires_graph_plan = pytest.mark.skipif(is_hip(), reason="GSan graph plans are not supported on HIP yet")
 
 
-@pytest.fixture()
-def with_gsan(fresh_knobs, shadow_granularity):
-    triton.knobs.compilation.instrumentation_mode = "gsan"
-    pool = create_mem_pool(shadow_granularity=shadow_granularity)
-    with torch.cuda.use_mem_pool(pool):
-        yield shadow_granularity
+def _first_identity_on_device() -> int:
+    """Global thread id of this device's first SM/slot (local ids add to it)."""
+    device = torch.cuda.current_device()
+    rank = get_device_rank(device)
+    return rank * _runtime_state_layout(rank, device).num_sms
+
+
+def _own_epochs() -> list[int]:
+    """Current epoch of every GSan thread identity (SM or slot) on this device."""
+    device = torch.cuda.current_device()
+    rank = get_device_rank(device)
+    layout = _runtime_state_layout(rank, device)
+    states = layout.thread_state_region.view(layout.num_sms, layout.thread_state_stride_bytes)
+    header = layout.thread_state_header_size_bytes
+    epoch_bytes = 2  # gsan::epoch_t is uint16_t
+    vector_clocks = states[:, header:header + epoch_bytes * layout.num_threads].contiguous().view(torch.int16)
+    local = torch.arange(layout.num_sms, device=vector_clocks.device)
+    own = vector_clocks[local, local + rank * layout.num_sms].int() & 0xFFFF
+    epochs = [0] * layout.num_threads
+    for local_id, epoch in enumerate(own.tolist()):
+        epochs[local_id + rank * layout.num_sms] = epoch
+    return epochs
 
 
 def _clock_buffer_snapshot_idx(token: int, state, tid: int) -> int:
@@ -140,11 +163,6 @@ def _assert_cross_sm_sync(payload_ptr: torch.Tensor, flag_ptr: torch.Tensor, exp
     assert consumer_state.vector_clock[producer_tid] >= producer_epoch
 
 
-def _assert_no_gsan_runtime_output(capfd) -> None:
-    captured = capfd.readouterr()
-    assert "GSanLibrary.cu" not in captured.out + captured.err
-
-
 @gluon.jit
 def _store_wide_i32(ptr):
     offsets = gl.arange(0, 4, layout=gl.BlockedLayout([4], [32], [1], [0]))
@@ -157,7 +175,7 @@ def _load_wide_i32(ptr, out_ptr):
     gl.store(out_ptr + offsets, gl.load(ptr + offsets))
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_load_store_updates_shadow(with_gsan):
     width = max(1, with_gsan // 4)
@@ -178,13 +196,17 @@ def test_load_store_updates_shadow(with_gsan):
     assert cell0.read_clocks[0].epoch == 0
     assert cell0.num_reads == 0
 
+    epochs_before_load = _own_epochs()
     load[(1, )](target, scratch, num_warps=1)
     cell1 = shadow_cell_from_address(target.data_ptr())
-    epoch1 = thread_state_from_smid(tid).vector_clock[tid]
-
-    assert epoch1 == epoch0 + 1
+    # The reader may run on a different SM (NVIDIA) or state slot (AMD) than
+    # the writer; either way its kernel entry starts a new epoch, which the
+    # read records.
+    reader_tid = cell1.read_clocks[0].thread_id
+    epoch1 = thread_state_from_smid(reader_tid - _first_identity_on_device()).vector_clock[reader_tid]
+    assert epoch1 == epochs_before_load[reader_tid] + 1
     assert cell1.write_clock == cell0.write_clock
-    assert cell1.read_clocks[0] == ScalarClock(epoch1, tid, AtomicScope.NON_ATOMIC)
+    assert cell1.read_clocks[0] == ScalarClock(epoch1, reader_tid, AtomicScope.NON_ATOMIC)
     # Scalar accesses are instrumented once via the redundant-thread predicate.
     assert cell1.num_reads == 1
     for byte_offset in range(0, target.numel() * target.element_size(), with_gsan):
@@ -194,7 +216,7 @@ def test_load_store_updates_shadow(with_gsan):
 @gluon.jit
 def _disjoint_access_kernel(ptr, out, counter, KIND: gl.constexpr, CELL_BYTES: gl.constexpr):
     pid = gl.program_id(0)
-    offsets = gl.arange(0, 128, layout=gl.BlockedLayout([16], [32], [1], [0]))
+    offsets = gl.arange(0, 128, layout=gl.BlockedLayout([16], [THREADS_PER_WARP], [1], [0]))
     mask = offsets // CELL_BYTES % 2 == pid
     if pid == 1:
         while gl.atomic_add(counter, 0, sem="relaxed") == 0:
@@ -208,7 +230,7 @@ def _disjoint_access_kernel(ptr, out, counter, KIND: gl.constexpr, CELL_BYTES: g
         gl.atomic_add(counter, 1, sem="relaxed")
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("kind", ["raw", "war", "waw"])
 @pytest.mark.parametrize("shadow_granularity", [1, 2, 4, 8, 16], indirect=True)
 def test_disjoint_masked_accesses(fresh_knobs, shadow_granularity, kind):
@@ -232,37 +254,60 @@ def test_disjoint_masked_accesses(fresh_knobs, shadow_granularity, kind):
         read_mask = ~first_cta if kind == "raw" else first_cta
         torch.testing.assert_close(out[read_mask], expected[read_mask])
 
+    # Inspect all cells, including cells masked off in each participating block.
+    for offset in range(0, target.numel(), shadow_granularity):
+        reader = (kind == "raw" and offset // shadow_granularity % 2 == 1
+                  or kind == "war" and offset // shadow_granularity % 2 == 0)
+        cell = shadow_cell_from_address(target.data_ptr() + offset)
+        assert (cell.num_reads > 0) == reader
+        if reader:
+            assert cell.write_clock == ScalarClock(0, 0, AtomicScope.NON_ATOMIC)
+        else:
+            assert cell.write_clock.epoch != 0
+            assert cell.write_clock.scope == AtomicScope.NON_ATOMIC
+        output_cell = shadow_cell_from_address(out.data_ptr() + offset)
+        if reader:
+            assert output_cell.write_clock.epoch != 0
+        else:
+            assert output_cell.write_clock == ScalarClock(0, 0, AtomicScope.NON_ATOMIC)
+
 
 @triton.jit
 def _byte_pool_atomic_kernel(ptr):
     tl.atomic_add(ptr, 1, sem="acq_rel")
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
 @pytest.mark.parametrize(
     "dtype,shadow_granularity",
     [(dtype, g) for dtype in (torch.float16, torch.int32, torch.int64) for g in (1, 2, 4, 8) if g <= dtype.itemsize],
     indirect=["shadow_granularity"])
 def test_atomic_updates_every_shadow_cell(with_gsan, dtype):
-    target = torch.zeros(1, dtype=dtype, device="cuda")
-    _byte_pool_atomic_kernel[(1, )](target, num_warps=1)
-    assert target.item() == 1
+    target = torch.zeros(3, dtype=dtype, device="cuda")
+    _byte_pool_atomic_kernel[(1, )](target[1:], num_warps=1)
+    torch.testing.assert_close(target, torch.tensor([0, 1, 0], dtype=dtype, device="cuda"))
     for offset in range(0, target.element_size(), with_gsan):
-        cell = shadow_cell_from_address(target.data_ptr() + offset)
+        cell = shadow_cell_from_address(target.data_ptr() + target.element_size() + offset)
         assert cell.write_clock.is_release
         assert cell.write_clock.scope == AtomicScope.GPU
         assert cell.num_reads == 1
 
+    for index in (0, 2):
+        for offset in range(0, target.element_size(), with_gsan):
+            cell = shadow_cell_from_address(target.data_ptr() + index * target.element_size() + offset)
+            assert cell.write_clock == ScalarClock(0, 0, AtomicScope.NON_ATOMIC)
+            assert cell.num_reads == 0
+
 
 @gluon.jit
 def _mixed_pool_store_kernel(pointers):
-    offsets = gl.arange(0, 512, layout=gl.BlockedLayout([16], [32], [1], [0]))
+    offsets = gl.arange(0, 512, layout=gl.BlockedLayout([16], [THREADS_PER_WARP], [1], [0]))
     for i in gl.static_range(len(pointers)):
         gl.store(pointers[i] + offsets, i + 1)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 def test_mem_pools_mix_granularities_in_one_kernel(fresh_knobs):
     triton.knobs.compilation.instrumentation_mode = "gsan"
     combinations = [(g, w) for g in (1, 2, 4, 8, 16) for w in (False, True)]
@@ -272,13 +317,14 @@ def test_mem_pools_mix_granularities_in_one_kernel(fresh_knobs):
         with torch.cuda.use_mem_pool(pool):
             tensors.append(torch.zeros(512, dtype=torch.uint8, device="cuda"))
     _mixed_pool_store_kernel[(1, )](tuple(tensors), num_warps=1)
-    for i, (tensor, (_, write_once)) in enumerate(zip(tensors, combinations)):
+    for i, (tensor, (granularity, write_once)) in enumerate(zip(tensors, combinations)):
         torch.testing.assert_close(tensor, torch.full_like(tensor, i + 1))
-        cell = shadow_cell_from_address(tensor.data_ptr())
-        assert (cell if write_once else cell.write_clock).epoch != 0
+        for offset in range(0, tensor.numel(), granularity):
+            cell = shadow_cell_from_address(tensor.data_ptr() + offset)
+            assert (cell if write_once else cell.write_clock).epoch != 0
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 def test_cuda_graph_capture_is_rejected(with_gsan):
     target = torch.zeros(max(1, with_gsan // 4), dtype=torch.int32, device="cuda")
     scratch = torch.zeros_like(target)
@@ -293,7 +339,7 @@ def test_cuda_graph_capture_is_rejected(with_gsan):
     with torch.cuda.graph(graph):
         scratch.zero_()
         assert cuda_utils.is_stream_capturing(torch.cuda.current_stream().cuda_stream)
-        with pytest.raises(RuntimeError, match="GSan does not support CUDA graph capture"):
+        with pytest.raises(RuntimeError, match="GSan does not support (CUDA|HIP) graph capture"):
             load[(1, )](target, scratch, num_warps=1)
 
     assert not cuda_utils.is_stream_capturing(torch.cuda.current_stream().cuda_stream)
@@ -865,7 +911,6 @@ def test_gsan_limits_occupancy(with_gsan, num_ctas, max_occupancy):
         pytest.skip("CTA clusters require Hopper or newer")
     out = torch.empty(4, dtype=torch.int32, device="cuda")
     compiled = _gsan_empty_kernel.warmup(out, grid=(1, ), num_ctas=num_ctas, max_occupancy=max_occupancy)
-
     assert compiled.metadata.max_occupancy == 1
 
 
@@ -955,7 +1000,7 @@ def atomic_poll_timeout_kernel(ptr, out_ptr):
 @gluon.jit
 def _atomic_poll_tensor_kernel(ptr, out_ptr, BLOCK: gl.constexpr, STRIDE: gl.constexpr, sem: gl.constexpr,
                                scope: gl.constexpr, TIMEOUT: gl.constexpr):
-    offsets = gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [32], [4], [0]))
+    offsets = gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [THREADS_PER_WARP], [4], [0]))
     matched = gl.atomic_poll(ptr + offsets * STRIDE, offsets + 1, sem=sem, scope=scope, timeout_ns=TIMEOUT)
     gl.store(out_ptr + offsets, matched)
 
@@ -963,7 +1008,7 @@ def _atomic_poll_tensor_kernel(ptr, out_ptr, BLOCK: gl.constexpr, STRIDE: gl.con
 @gluon.jit
 def _atomic_poll_tensor_sync_kernel(payload_ptr, flag_ptr, out_ptr, BLOCK: gl.constexpr, STRIDE: gl.constexpr,
                                     scope: gl.constexpr):
-    offsets = gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [32], [4], [0]))
+    offsets = gl.arange(0, BLOCK, layout=gl.BlockedLayout([1], [THREADS_PER_WARP], [4], [0]))
     pid = gl.program_id(0)
     if pid < 2:
         mask = offsets % 2 == pid
@@ -1061,8 +1106,7 @@ def _run_atomic_acquire_wraparound(kind, scope, buffer_size):
 @pytest.mark.parametrize("scope", ["gpu", "sys"])
 @pytest.mark.parametrize("buffer_size", [2, 4])
 def test_atomic_acquire_clock_buffer_wraparound(kind, scope, buffer_size):
-    result = run_in_process(_run_atomic_acquire_wraparound, args=(kind, scope, buffer_size))
-    assert result.exc is None, (result.exc, result.driver_stderr_output)
+    result = run_clean(_run_atomic_acquire_wraparound, kind, scope, buffer_size)
     assert not result.driver_stderr_output
 
 
@@ -1106,8 +1150,7 @@ def _run_atomic_acquire_live_snapshot(kind, scope):
 @pytest.mark.parametrize("kind", ["load", "poll"])
 @pytest.mark.parametrize("scope", ["gpu", "sys"])
 def test_atomic_acquire_allows_unrelated_publications(kind, scope):
-    result = run_in_process(_run_atomic_acquire_live_snapshot, args=(kind, scope))
-    assert result.exc is None, (result.exc, result.driver_stderr_output)
+    result = run_clean(_run_atomic_acquire_live_snapshot, kind, scope)
     assert not result.driver_stderr_output
 
 
@@ -1138,7 +1181,7 @@ def _transitive_atomic_sync_kernel(payload_ptr, flag0_ptr, flag1_ptr, out_ptr, r
         tl.store(out_ptr, result)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES)
 @pytest.mark.parametrize("sem, is_release", ATOMIC_SEMANTIC_CASES)
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
@@ -1152,7 +1195,7 @@ def test_atomic_add_updates_atomic_shadow(with_gsan, sem, is_release, scope, exp
         _assert_atomic_rmw_shadow(target.data_ptr() + byte_offset, expected_scope, is_release=is_release)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("sem", ["relaxed", "acquire"])
 @pytest.mark.parametrize("dtype,shadow_granularity,scope,expected_scope", ATOMIC_LOAD_STORE_SCOPE_CASES,
                          indirect=["shadow_granularity"])
@@ -1168,7 +1211,7 @@ def test_atomic_load_only_records_read(with_gsan, dtype, sem, scope, expected_sc
     _assert_atomic_read_only_shadow(target.data_ptr(), expected_scope)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("op", ["load", "store"])
 @pytest.mark.parametrize("dtype,shadow_granularity",
                          [(dtype, g)
@@ -1179,7 +1222,7 @@ def test_atomic_load_store_vectorized_shadow(with_gsan, op, dtype):
 
     @gluon.jit
     def kernel(Src, Out, STORE: gl.constexpr):
-        x = gl.arange(0, 256, layout=gl.BlockedLayout([8], [32], [1], [0]))
+        x = gl.arange(0, 256, layout=gl.BlockedLayout([8], [THREADS_PER_WARP], [1], [0]))
         mask = x // 8 % 2 == 0
         if STORE:
             values = gl.load(Src + x)
@@ -1194,9 +1237,10 @@ def test_atomic_load_store_vectorized_shadow(with_gsan, op, dtype):
 
     mask = torch.arange(256, device="cuda") // 8 % 2 == 0
     assert torch.equal(out, torch.where(mask, src, -1))
-    suffix = "b64" if dtype == torch.float64 else "v2.b32"
-    opcode = "st" if op == "store" else "ld"
-    assert f"{opcode}.relaxed.gpu.global.{suffix}" in compiled.asm["ptx"]
+    if is_cuda():
+        suffix = "b64" if dtype == torch.float64 else "v2.b32"
+        opcode = "st" if op == "store" else "ld"
+        assert f"{opcode}.relaxed.gpu.global.{suffix}" in compiled.asm["ptx"]
     target = out if op == "store" else src
     target_ptr = target.data_ptr()
     granularity = get_shadow_granularity(target_ptr)
@@ -1216,7 +1260,7 @@ def test_atomic_load_store_vectorized_shadow(with_gsan, op, dtype):
             assert cell.write_clock == ScalarClock(0, 0, AtomicScope.NON_ATOMIC)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("sem, is_release", [("relaxed", False), ("release", True)])
 @pytest.mark.parametrize("dtype,shadow_granularity,scope,expected_scope", ATOMIC_LOAD_STORE_SCOPE_CASES,
                          indirect=["shadow_granularity"])
@@ -1231,7 +1275,7 @@ def test_atomic_store_only_records_write(with_gsan, dtype, sem, is_release, scop
     _assert_atomic_store_only_shadow(target.data_ptr(), expected_scope, is_release=is_release)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("dtype,shadow_granularity",
                          [(dtype, min(4, dtype.itemsize)) for dtype in ATOMIC_LOAD_STORE_TYPES],
                          indirect=["shadow_granularity"])
@@ -1250,7 +1294,7 @@ def test_gluon_atomic_load_store_updates_shadow(with_gsan, dtype):
     assert cell.num_reads == 1
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("dtype,shadow_granularity",
                          [(dtype, g) for dtype in ATOMIC_LOAD_STORE_TYPES for g in (1, 2, 4, 8) if g <= dtype.itemsize],
                          indirect=["shadow_granularity"])
@@ -1284,7 +1328,7 @@ def test_masked_atomic_load_store_only_updates_active_lanes(with_gsan, dtype):
                 assert cell.write_clock == ScalarClock(0, 0, AtomicScope.NON_ATOMIC)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES)
 @pytest.mark.parametrize("sem, _", ATOMIC_SEMANTIC_CASES)
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
@@ -1301,7 +1345,7 @@ def test_atomic_cas_failed_only_records_read(with_gsan, sem, _, scope, expected_
         _assert_atomic_read_only_shadow(target.data_ptr() + byte_offset, expected_scope)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES)
 @pytest.mark.parametrize("sem", ["relaxed", "acquire"])
 @pytest.mark.parametrize("dtype,shadow_granularity",
@@ -1317,7 +1361,7 @@ def test_atomic_poll_only_records_read(with_gsan, dtype, sem, scope, expected_sc
         _assert_atomic_read_only_shadow(target.data_ptr() + byte_offset, expected_scope)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
 def test_atomic_poll_timeout_does_not_record_read(with_gsan):
     target = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -1332,7 +1376,7 @@ def test_atomic_poll_timeout_does_not_record_read(with_gsan):
 
 
 # Cover sub-warp and multi-warp tensors without crossing every size with every dtype.
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("dtype,shadow_granularity,block_size", [(torch.int16, 2, 16), (torch.int32, 4, 256),
                                                                  (torch.int64, 4, 256)],
                          indirect=["shadow_granularity"])
@@ -1365,7 +1409,7 @@ def test_atomic_poll_tensor_only_records_matched_reads(with_gsan, block_size, dt
                 assert cell.num_reads == 0
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("block_size", [16, 256])
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES[1:])
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
@@ -1384,7 +1428,7 @@ def test_atomic_poll_tensor_acquires_all_producers(with_gsan, capfd, block_size,
     _assert_no_gsan_runtime_output(capfd)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES[1:])
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
 def test_atomic_poll_acquire_synchronizes_cross_sm(with_gsan, capfd, scope, expected_scope):
@@ -1400,14 +1444,14 @@ def test_atomic_poll_acquire_synchronizes_cross_sm(with_gsan, capfd, scope, expe
     _assert_no_gsan_runtime_output(capfd)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES[1:])
 @pytest.mark.parametrize("dtype,shadow_granularity",
                          [(dtype, min(4, dtype.itemsize)) for dtype in ATOMIC_LOAD_STORE_TYPES],
                          indirect=["shadow_granularity"])
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
 def test_atomic_load_store_synchronizes_cross_sm(with_gsan, capfd, scope, expected_scope, dtype):
-    if dtype == torch.bool:
+    if dtype == torch.bool and is_cuda():
         # LLVM loop peeling duplicates aligned barriers and hangs the kernel.
         pytest.xfail("LLVM loop peeling breaks convergence of atomic-load result broadcasts")
 
@@ -1423,7 +1467,7 @@ def test_atomic_load_store_synchronizes_cross_sm(with_gsan, capfd, scope, expect
     _assert_no_gsan_runtime_output(capfd)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES)
 @pytest.mark.parametrize("sem, is_release", ATOMIC_SEMANTIC_CASES)
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
@@ -1440,7 +1484,7 @@ def test_atomic_cas_success_updates_atomic_shadow(with_gsan, sem, is_release, sc
         _assert_atomic_rmw_shadow(target.data_ptr() + byte_offset, expected_scope, is_release=is_release)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES[1:])
 @pytest.mark.parametrize("producer_sem", RELEASE_SEMANTIC_CASES)
 @pytest.mark.parametrize("consumer_sem", ACQUIRE_SEMANTIC_CASES)
@@ -1467,7 +1511,7 @@ def test_atomic_release_acquire_synchronizes_cross_sm(with_gsan, capfd, producer
     _assert_no_gsan_runtime_output(capfd)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES[1:])
 @pytest.mark.parametrize("release_sem", RELEASE_SEMANTIC_CASES)
 @pytest.mark.parametrize("acquire_sem", ACQUIRE_SEMANTIC_CASES)
@@ -1525,7 +1569,7 @@ def _release_rmw_chain_kernel(payload_ptr, counter_ptr, out_ptr, scope: tl.const
         tl.atomic_add(counter_ptr, 1, sem="release", scope=scope)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.parametrize("scope, expected_scope", ATOMIC_SCOPE_CASES[1:])
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
 def test_atomic_release_rmw_chain_synchronizes_all_writers(with_gsan, capfd, scope, expected_scope):
@@ -1578,7 +1622,7 @@ def _ordered_mixed_scope_release_rmw_kernel(payload_ptr, counter_ptr, ready_ptr)
         tl.atomic_add(counter_ptr, 1, sem="acq_rel", scope="sys")
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
 def test_ordered_mixed_scope_release_rmw_is_allowed(with_gsan, capfd):
     payload = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -1603,14 +1647,6 @@ def test_ordered_mixed_scope_release_rmw_is_allowed(with_gsan, capfd):
 
 
 @triton.jit
-def _write_blocks_kernel(ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-    tl.store(ptr + offsets, 1, mask=mask)
-
-
-@triton.jit
 def _read_reversed_blocks_kernel(ptr, scratch_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0)
     src_pid = tl.num_programs(0) - 1 - pid
@@ -1621,7 +1657,7 @@ def _read_reversed_blocks_kernel(ptr, scratch_ptr, n_elements, BLOCK_SIZE: tl.co
     tl.store(scratch_ptr + dst_offsets, value, mask=mask)
 
 
-@pytest.mark.skipif(not is_cuda(), reason="GSan requires CUDA")
+@requires_gsan
 def test_implicit_stream_ordering(with_gsan):
     block_size = 512 if with_gsan == 16 else 128
     size = block_size * 1024
@@ -2209,6 +2245,7 @@ def test_graph_completion_is_immutable_across_stream_slot_reuse(with_gsan):
     assert not torch.equal(snapshot.clock, _stream_sync._current_stream_clock(device, stream))
 
 
+@requires_graph_plan
 def test_explicit_graph_aborted_launch_preserves_stream_order(with_gsan):
     from triton.experimental.gsan import graph, _stream_sync
 
@@ -2227,6 +2264,7 @@ def test_explicit_graph_aborted_launch_preserves_stream_order(with_gsan):
     plan.close()
 
 
+@requires_graph_plan
 def test_explicit_graph_storage_survives_executable_close(with_gsan):
     import gc
     import weakref

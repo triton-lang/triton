@@ -352,6 +352,32 @@ def is_consan_supported(base_arch):
     return base_arch == "gfx1250"
 
 
+# Per-workgroup LDS limit (bytes) of the architectures GSan supports.
+# Reserve this budget per block to limit resident participants.
+_GSAN_LDS_LIMIT = {"gfx1250": 320 * 1024}
+# Upper bound on the static LDS of the GSan device library (its block slot
+# index) plus LLVM's alignment padding next to Triton's 16-byte aligned LDS.
+_GSAN_RUNTIME_LDS_BYTES = 16
+
+
+def is_gsan_supported(arch):
+    return arch in _GSAN_LDS_LIMIT
+
+
+def _reserve_gsan_lds(mod, options):
+    """Grow the kernel's LDS to the GSan per-CTA reservation.
+
+    AMD LDS is static, so the reservation must be part of the kernel's own LDS
+    to limit residency; the launcher does not request dynamic LDS.
+    """
+    kernel_lds = mod.get_int_attr("ttg.shared") or 0
+    available = options.min_shared_mem - _GSAN_RUNTIME_LDS_BYTES
+    if kernel_lds > available:
+        raise RuntimeError(f"GSan: kernel needs {kernel_lds} B LDS plus {_GSAN_RUNTIME_LDS_BYTES} B for the GSan "
+                           f"runtime, exceeding the {options.min_shared_mem} B limit")
+    mod.set_attr("ttg.shared", ir.builder(mod.context).get_int32_attr(available))
+
+
 def _parse_llvm_key_values(attrs, bare_value=""):
     if not isinstance(attrs, str):
         return tuple(attrs)
@@ -399,6 +425,8 @@ class HIPOptions:
     fpsan_homomorphic_casts: bool = False
     # WGP/CU execution mode for gfx11 and gfx120x; ignored on other targets.
     wgp_cu_mode: str = "wgp"
+    # GSan's per-block LDS reservation; 0 without GSan.
+    min_shared_mem: int = 0
 
     # Experimental hint for how the AMD backend schedules a kernel's instructions. The only
     # recognized value is "mfma-schedule" (gfx942 and gfx950): run the MFMA scheduler on the optimized
@@ -442,7 +470,27 @@ class HIPOptions:
         object.__setattr__(self, 'llvm_cl_opts', _parse_llvm_key_values(self.llvm_cl_opts, bare_value="true"))
 
         extern_libs = {} if self.extern_libs is None else dict(self.extern_libs)
+        if is_enabled(self, "gsan"):
+            if not is_gsan_supported(self.base_arch):
+                raise ValueError(f"GSan is not supported on {self.arch}; only gfx1250 is supported")
+            if knobs.compilation.enable_asan:
+                raise ValueError("GSan cannot be combined with AddressSanitizer (TRITON_ENABLE_ASAN)")
+            if self.num_ctas != 1:
+                raise ValueError("GSan on AMD does not support multi-CTA launches yet")
+            # Derived from the target (not the current device) so AOT and
+            # arch-override compiles reserve the right amount.
+            object.__setattr__(self, 'min_shared_mem', _GSAN_LDS_LIMIT[self.base_arch])
+            # Built by Triton itself, so it is not affected by the bitcode path knob.
+            gsan_lib = Path(__file__).parent / "lib" / "gsan-gfx1250.bc"
+            if not gsan_lib.exists():
+                raise FileNotFoundError(f"GSan device library is missing at {gsan_lib}. "
+                                        "Rebuild Triton with TRITON_BUILD_AMD_GSAN_RUNTIME=ON to generate it.")
+            # Must precede ocml/ockl: GSan calls into ockl, and libraries are
+            # linked in order with LinkOnlyNeeded.
+            extern_libs['gsan'] = str(gsan_lib)
         for lib in ["ocml", "ockl"]:
+            # Re-insert so they follow gsan even if the caller provided them.
+            extern_libs.pop(lib, None)
             extern_libs[lib] = get_amd_bitcode_path(lib)
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
 
@@ -477,11 +525,6 @@ class HIPBackend(BaseBackend):
         return f"hip:{options.arch}"
 
     def parse_options(self, opts) -> Any:
-        # The GSan allocator supports HIP, but the device runtime and
-        # instrumentation enablement are WIP.
-        if is_enabled(opts, "gsan"):
-            raise ValueError("GSan instrumentation support on the AMD backend is WIP")
-
         # Enable debug mode for ConSan, so device-side assertions are not optimized out
         if is_enabled(opts, "consan"):
             opts["debug"] = True
@@ -598,8 +641,13 @@ class HIPBackend(BaseBackend):
         passes.ttir.add_triton_licm(pm)
         passes.common.add_canonicalizer(pm)
 
-        use_async_copy = is_async_copy_enabled(options.base_arch)
-        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy)
+        # GSan does not check buffer ops or direct async copies yet, so it
+        # disables their automatic use.
+        # Block pingpong phase-shifts warps with conditional barriers, which
+        # GSan has not been validated with.
+        gsan = is_enabled(options, "gsan")
+        use_async_copy = is_async_copy_enabled(options.base_arch) and not gsan
+        use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy) and not gsan
         amd.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
         amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
         amd.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
@@ -615,7 +663,7 @@ class HIPBackend(BaseBackend):
         if use_block_pingpong and options.num_stages > 1:
             amd.passes.ttgpuir.add_block_pingpong(pm, options.num_stages)
 
-        if knobs.amd.use_buffer_ops:
+        if knobs.amd.use_buffer_ops and not gsan:
             amd.passes.ttgpuir.add_canonicalize_pointers(pm)
             passes.common.add_canonicalizer(pm)
             amd.passes.ttgpuir.add_convert_to_buffer_ops(
@@ -671,6 +719,15 @@ class HIPBackend(BaseBackend):
         # TritonGPU -> LLVM-IR (MLIR)
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
+
+        if is_enabled(options, "gsan"):
+            # Reject global-memory ops GSan cannot check. Runs before
+            # shared-memory allocation, since GSan adds layout conversions and
+            # LDS-scratch atomics. Kernels supplied as LLIR/AMDGCN, and
+            # accesses added by later hooks, are unchecked.
+            amd.passes.ttgpuir.add_gsan_instrument(pm)
+            passes.ttgpuir.add_global_sanitizer(pm)
+
         amd.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         amd.passes.ttgpuir.add_warp_pipeline_conversion(pm, options.arch)
         passes.convert.add_scf_to_cf(pm)
@@ -689,6 +746,11 @@ class HIPBackend(BaseBackend):
             passes.gluon.add_canonicalizer(pm)
             passes.common.add_cse(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+        if is_enabled(options, "gsan"):
+            pm.run(mod, 'make_llir.gsan_reserve_lds')
+            _reserve_gsan_lds(mod, options)
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
         ## __HIP_FTZ is used to control the denorm flushing behavior of exp2 op as follows:
         ## 1. If __HIP_FTZ = 1, exp2 flushes denorms in input and output regardless
         ##    of the value of kernel arg `allow_flush_denorm`.
@@ -820,7 +882,12 @@ class HIPBackend(BaseBackend):
             llvm.link_extern_libs(llvm_mod, [get_amd_bitcode_path("asanrtl")])
             libraries = [(name, get_amd_bitcode_path(name)) for name in ("ocml", "ockl")]
         else:
-            libraries = [(name, path) for (name, path) in options.extern_libs if amd.need_extern_lib(llvm_mod, name)]
+            # need_extern_lib only inspects the kernel module, which does not
+            # reference ockl directly when only the GSan library needs it.
+            always_link = {"gsan", "ockl"} if is_enabled(options, "gsan") else set()
+            libraries = [(name, path)
+                         for (name, path) in options.extern_libs
+                         if name in always_link or amd.need_extern_lib(llvm_mod, name)]
         bundled_libdir = Path(__file__).parent / 'lib'
         for name, path in libraries:
             # Only retarget the ocml/ockl bitcode that ships with Triton as it
