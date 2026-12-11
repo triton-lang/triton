@@ -4664,6 +4664,8 @@ def get_test_small_dots_cases():
         return []
     return [(2, 4, 32, 1, False, False, 'None', 'ieee', 'float16', 'float32', 1, None),
             (1, 2, 32, 1, False, False, 'None', 'ieee', 'float8e5', 'float32', 1, None),
+            (16, 8, 8, 1, False, False, 'none', 'bf16x3', 'float32', 'float32', 1, None),
+            (16, 8, 8, 1, False, False, 'none', 'bf16x6', 'float32', 'float32', 1, None),
             # N=8: TF32 K=8 (wgmma.m64n8k8, sm90+) and FP16 K=16 (wgmma.m64n8k16)
             (64, 8, 8, 4, False, False, 'None', 'tf32', 'float32', 'float32', 1, None),
             (64, 8, 16, 4, False, False, 'None', 'ieee', 'float16', 'float32', 1, None)]
@@ -4692,6 +4694,7 @@ def get_test_small_dots_cases():
 @pytest.mark.enable_warmup(min_capability=9)
 def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dtype, out_dtype, kpack, mma_nonk_size,
              num_ctas, device):
+    bf16_k8 = K == 8 and in_dtype == 'float32' and input_precision in ('bf16x3', 'bf16x6')
     if is_interpreter():
         if in_dtype == 'bfloat16':
             pytest.skip("bfloat16 is not supported in the interpreter")
@@ -4700,7 +4703,7 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
     else:
         if not is_hip() and K < 16:
             tf32_n8 = (in_dtype == 'float32' and N == 8 and K == 8 and input_precision == 'tf32')
-            if in_dtype != 'float64' and not tf32_n8:
+            if in_dtype != 'float64' and not (tf32_n8 or bf16_k8):
                 pytest.skip("small dots are supported only on HIP at the moment")
         if is_cuda():
             capability = torch.cuda.get_device_capability()
@@ -4927,6 +4930,8 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
                 assert re.search(r'tcgen05.mma.cta_group::1.kind::f16', ptx)
             else:
                 assert re.search(r'tcgen05.mma.cta_group::1.kind::tf32', ptx)
+        elif bf16_k8:
+            assert 'mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32' in ptx
         elif input_precision in ("bf16x3", "bf16x6"):
             assert re.search(r'[mma|wgmma.mma_async].sync.aligned.m\d+n\d+k16(?:.row.col)?.f32.bf16.bf16', ptx)
         else:
