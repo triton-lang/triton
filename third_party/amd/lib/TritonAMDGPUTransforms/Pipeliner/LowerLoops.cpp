@@ -1,6 +1,7 @@
 #include "Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "LDSEncoding.h"
 #include "StreamOps.h"
+#include "SubtileFusion.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "amd/lib/TritonAMDGPUToLLVM/AsyncUtility.h"
 #include "amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
@@ -8,7 +9,6 @@
 #include "amd/lib/TritonAMDGPUTransforms/Utility.h"
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
-#include "triton/Dialect/TritonGPU/IR/CGAEncodingAttr.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/Support/Debug.h"
@@ -27,9 +27,9 @@ using mlir::triton::amdgpu::TargetFeatures;
 // operations, and create schedule for these operations. After lowerLoops,
 // schedule will be passed to expandLoops and eventually to PipelineExpander.
 //
-// LDS encodings are chosen in LDSEncoding.h. The ops that replace each load
-// are built in StreamOps.h. This file decides which ops to build and where
-// they go in the schedule.
+// The LDS encodings are chosen in LDSEncoding.h, the ops replacing each load
+// are built by StreamOps.h and SubtileFusion.h; this file decides which ops to
+// build and where they go in the schedule.
 //===----------------------------------------------------------------------===//
 
 using mlir::triton::AMD::AttrBypassLDS;
@@ -52,11 +52,13 @@ void scheduleLocalLoad(ttg::LocalLoadOp localLoadOp,
 }
 
 // Convert load ops into shared memory allocation loads and apply
-// multi-buffering based on the required number of buffers.
+// multi-buffering based on the required number of buffers. The loads of each
+// of `subtileGroups` share one whole-tile buffer.
 LoadToStreamOpMap
 createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
                 const int &numBuffers, bool useAsyncCopy,
-                tt::ModuleAxisInfoAnalysis &axisInfoAnalysis) {
+                tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                ArrayRef<SubtileLoadGroup> subtileGroups = {}) {
   IRRewriter builder(forOp);
   Location loc = forOp.getLoc();
   Value minusOne = arith::ConstantIntOp::create(builder, loc, -1, 32);
@@ -83,6 +85,11 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
   // Patch the yield with the updated counter.
   appendToForOpYield(forOp, {extractIdx});
 
+  DenseMap<Operation *, const SubtileLoadGroup *> groupOf;
+  for (const SubtileLoadGroup &group : subtileGroups)
+    for (tt::DescriptorLoadOp child : group.children)
+      groupOf[child] = &group;
+
   LoadToStreamOpMap loadToStreamOp;
   for (auto &[op, info] : loadToInfo) {
     if (!info.sharedEncoding)
@@ -93,6 +100,14 @@ createStreamOps(const LoadToInfoMap &loadToInfo, scf::ForOp &forOp,
     auto gatherOp = dyn_cast<tt::DescriptorGatherOp>(op);
     if (!loadOp && !descLoadOp && !gatherOp)
       continue;
+
+    // The first child of a group reached materializes the whole group.
+    if (const SubtileLoadGroup *group = groupOf.lookup(op)) {
+      if (!loadToStreamOp.count(op))
+        createFusedTDMAsyncCopy(*group, info.sharedEncoding, forOp, extractIdx,
+                                numBuffers, loadToStreamOp);
+      continue;
+    }
 
     // Create an allocation that can hold distance number of loadOp shapes.
     auto ty = cast<RankedTensorType>(op->getResultTypes()[0]);
@@ -400,18 +415,23 @@ LogicalResult initSchedule(scf::ForOp forOp, int maxDist, Stages &stages,
 // Stream op placement
 //
 // A chain is one load's replacement: the ops that fill an LDS buffer and the
-// local_load that reads the tile back. Each read is placed beside the dot it
-// feeds, and the chain's fill ops are placed to serve that read: they take the
-// stages and clusters of the read's group, except for the copy, which goes to
-// the group that refills the slot.
+// local_load that reads the tile back. Chains of one fused whole-tile copy
+// share their fill ops, so placement works on two levels. Each read is placed
+// on its own, beside the dot it feeds; each buffer is filled once, placed to
+// serve every read of it.
+//
+// A fill schedule is written in the form of a single chain's: the stages and
+// clusters of the group whose read the fill serves, with the copy moved to the
+// group that refills the slot.
 //===----------------------------------------------------------------------===//
 
 void scheduleTDMFill(Operation *tdmOp, Operation *waitOp, int copyStage,
                      tt::CoarseSchedule &schedule, const Stages &stages,
                      const Clusters &clusters) {
   schedule.insert(tdmOp, copyStage, clusters[SCHED_GLOBAL_LOAD]);
-  // The wait runs with the read it guards, in that read's stage and group,
-  // and placeFill sends the copy to the refill group. Under LDS prefetch
+  // The wait runs with the first read it guards, in that read's stage and
+  // group, and placeFill sends the copy to the refill group; gatherSharedFills
+  // can move both for a fused buffer. Under LDS prefetch
   // each group issues its copy before its wait, so the copy stays in flight
   // across the wait; with interleaved dots that copy belongs to another
   // chain. The copy follows the last read of the slot it overwrites, and
@@ -516,7 +536,9 @@ assignReadPlacements(const LoadToStreamOpMap &loadToStreamOp,
 // Advancing half of the groups is a performance heuristic; read.group + 1 is
 // enough for correctness. On gfx1250, for an fp16 GEMM with a 256x256x64 tile
 // sliced 2x2 in M/N (num_stages=3, 4096^3 and 8192^3), half is 6-9% faster,
-// and Membar inserts 4 barriers per iteration instead of 8.
+// and Membar inserts 4 barriers per iteration instead of 8. This was measured
+// without subtile fusion; when gatherSharedFills places a fused buffer's copy,
+// both choices give the same code.
 int getRefillGroup(ReadPlacement read, int numGroups) {
   int group = read.group + numGroups / 2;
   group = read.prefetched ? group % numGroups : std::min(group, numGroups - 1);
@@ -553,23 +575,111 @@ void scheduleRead(ttg::LocalLoadOp localLoad, ReadPlacement read,
                     groupClusters[read.group][SCHED_LOCAL_LOAD]);
 }
 
-// Coarse-schedule slot for one chain's fill ops. `stages` and `clusters` are
+// One LDS buffer: the chain whose ops fill it and every chain reading it.
+struct StreamBuffer {
+  Operation *origLoad;
+  StreamOpVariant fill;
+  SmallVector<ReadPlacement> reads;
+};
+
+// Coarse-schedule slot for one buffer's fill ops. `stages` and `clusters` are
 // arrays indexed by SchedType (copy, wait, local store, ...), same shape as a
-// single chain's.
+// single chain. Wait uses the earliest read (prefetched first); the copy uses
+// the latest refill group's load cluster.
 struct FillPlacement {
   Stages stages;
   Clusters clusters;
 };
 
-// The wait has to precede the read and the copy has to follow it: the wait
-// runs with the read, and the copy goes to the refill group.
-FillPlacement placeFill(ReadPlacement read, const Stages &stages,
+// A buffer's wait has to precede all of its reads and its copy has to follow
+// all of them: the wait serves the earliest read, prefetched ones first since
+// they run a stage early, and the copy goes to the latest refill group.
+FillPlacement placeFill(const StreamBuffer &buffer, const Stages &stages,
                         ArrayRef<Clusters> groupClusters) {
-  int refillGroup = getRefillGroup(read, groupClusters.size());
-  FillPlacement fill{getReadStages(read, stages), groupClusters[read.group]};
+  ReadPlacement first =
+      *llvm::min_element(buffer.reads, [](ReadPlacement a, ReadPlacement b) {
+        return std::make_pair(!a.prefetched, a.group) <
+               std::make_pair(!b.prefetched, b.group);
+      });
+  int numGroups = groupClusters.size();
+  int refillGroup = 0;
+  for (ReadPlacement read : buffer.reads)
+    refillGroup = std::max(refillGroup, getRefillGroup(read, numGroups));
+
+  FillPlacement fill{getReadStages(first, stages), groupClusters[first.group]};
   fill.clusters[SCHED_GLOBAL_LOAD] =
       groupClusters[refillGroup][SCHED_GLOBAL_LOAD];
   return fill;
+}
+
+// placeFill parks each fused buffer's wait next to that buffer's earliest
+// (prefetched) read. Fusion still emits one wait per parent tile, so two
+// fused operands (A and B) get two waits, and collisions can put those
+// waits in different groups:
+//
+//   %a1 = ttg.local_load %sliceA1            // current K
+//   %b1 = ttg.local_load %sliceB1
+//   d1
+//   %wA = amdg.async_tdm_wait %tokA          // placeFill(A)
+//   %a0 = ttg.local_load %sliceA0            // next K, feeds the backedge
+//   d2
+//   %wB = amdg.async_tdm_wait %tokB          // placeFill(B), one group later
+//   %b0 = ttg.local_load %sliceB0
+//   copy A, copy B
+//
+// If every current-K slice of every fused buffer is read before any next-K
+// slice, that split is a single cut. Move every fused copy and wait to the
+// group right after the cut, in the order the single-dot schedule uses: the
+// group's dot, the copies, the waits, which fold into one, and then the
+// next-K reads. The copies follow every current-K read, so the slots they
+// refill are no longer read, and they stay in flight across the wait, which
+// only has to retire the previous iteration's copies:
+//
+//   %a1 = ttg.local_load %sliceA1
+//   %b1 = ttg.local_load %sliceB1
+//   d1
+//   copy A, copy B
+//   %w  = amdg.async_tdm_wait %tokA, %tokB
+//   %a0 = ttg.local_load %sliceA0
+//   %b0 = ttg.local_load %sliceB0
+//
+// Only buffers with a next-K slice take part. A buffer read only at the
+// current K waits in the compute stage ahead of its first read, which can
+// come before the cut, so it keeps the fill placeFill gave it.
+void gatherSharedFills(ArrayRef<StreamBuffer> buffers,
+                       MutableArrayRef<FillPlacement> fills,
+                       ArrayRef<Clusters> groupClusters) {
+  auto isGathered = [](const StreamBuffer &buffer) {
+    return buffer.reads.size() >= 2 &&
+           llvm::any_of(buffer.reads,
+                        [](ReadPlacement read) { return read.prefetched; });
+  };
+  int numGroups = groupClusters.size();
+  int lastCurrentRead = -1;
+  int firstNextRead = numGroups;
+  for (const StreamBuffer &buffer : buffers) {
+    if (!isGathered(buffer))
+      continue;
+    for (ReadPlacement read : buffer.reads) {
+      if (read.prefetched)
+        firstNextRead = std::min(firstNextRead, read.group);
+      else
+        lastCurrentRead = std::max(lastCurrentRead, read.group);
+    }
+  }
+  if (firstNextRead == 0 || firstNextRead == numGroups ||
+      lastCurrentRead >= firstNextRead)
+    return;
+
+  const Clusters &afterCut = groupClusters[firstNextRead];
+  for (auto [buffer, fill] : llvm::zip(buffers, fills)) {
+    if (!isGathered(buffer))
+      continue;
+    assert(fill.stages[SCHED_ASYNC_WAIT] != fill.stages[SCHED_COMPUTE] &&
+           "a gathered wait must run a stage ahead of the current-K reads");
+    fill.clusters[SCHED_GLOBAL_LOAD] = afterCut[SCHED_GLOBAL_LOAD];
+    fill.clusters[SCHED_ASYNC_WAIT] = afterCut[SCHED_ASYNC_WAIT];
+  }
 }
 
 void scheduleStreamOps(const LoadToStreamOpMap &loadToStreamOp,
@@ -591,19 +701,36 @@ void scheduleStreamOps(const LoadToStreamOpMap &loadToStreamOp,
           : SmallVector<ReadPlacement>(loadToStreamOp.size(),
                                        ReadPlacement{0, true});
 
+  // Group chains by the op that fills their buffer, so the subtile loads of
+  // one fused whole-tile copy become one buffer with all of their reads.
+  SmallVector<StreamBuffer> buffers;
+  DenseMap<Operation *, unsigned> bufferIndex;
   for (auto [chain, read] : llvm::zip(loadToStreamOp, reads)) {
     auto &[l, streamOps] = chain;
-    FillPlacement fill = placeFill(read, stages, groupClusters);
-    int copyStage = schedule[l].first;
-    if (auto ops = std::get_if<TDMChainOps>(&streamOps))
+    auto [it, inserted] =
+        bufferIndex.try_emplace(getChainFillOp(streamOps), buffers.size());
+    if (inserted)
+      buffers.push_back({l, streamOps, {}});
+    buffers[it->second].reads.push_back(read);
+  }
+
+  SmallVector<FillPlacement> fills;
+  for (const StreamBuffer &buffer : buffers)
+    fills.push_back(placeFill(buffer, stages, groupClusters));
+  if (interleaved)
+    gatherSharedFills(buffers, fills, groupClusters);
+
+  for (auto [buffer, fill] : llvm::zip(buffers, fills)) {
+    int copyStage = schedule[buffer.origLoad].first;
+    if (auto ops = std::get_if<TDMChainOps>(&buffer.fill))
       scheduleTDMFill(ops->tdmOp, ops->waitOp, copyStage, schedule, fill.stages,
                       fill.clusters);
-    else if (auto ops = std::get_if<AsyncCopyChainOps>(&streamOps))
+    else if (auto ops = std::get_if<AsyncCopyChainOps>(&buffer.fill))
       scheduleAsyncCopyFill(*ops, copyStage, schedule, fill.stages,
                             fill.clusters);
-    else if (auto ops = std::get_if<StreamCopyChainOps>(&streamOps))
-      scheduleStreamCopyFill(*ops, cast<tt::LoadOp>(l), schedule, fill.stages,
-                             fill.clusters);
+    else if (auto ops = std::get_if<StreamCopyChainOps>(&buffer.fill))
+      scheduleStreamCopyFill(*ops, cast<tt::LoadOp>(buffer.origLoad), schedule,
+                             fill.stages, fill.clusters);
   }
 
   for (auto [chain, read] : llvm::zip(loadToStreamOp, reads))
@@ -632,9 +759,17 @@ void updateSchedule(scf::ForOp &forOp, const LoadToInfoMap &loadToInfo,
                           schedule)))
     return;
 
+  // A sliced kernel issues one descriptor load per slice of an operand tile.
+  // Fuse each group of slices that form one larger tile into a single TDM
+  // copy of that tile: one copy and one wait, with each slice read back
+  // through memdesc_subslice next to the dot that uses it.
+  SmallVector<SubtileLoadGroup> subtileGroups =
+      findSubtileLoadGroups(loadToInfo);
+
   // Convert the loads into shared memory allocations and loads from them.
-  auto loadToStreamOps = createStreamOps(loadToInfo, forOp, numBuffers,
-                                         useAsyncCopy, axisInfoAnalysis);
+  auto loadToStreamOps =
+      createStreamOps(loadToInfo, forOp, numBuffers, useAsyncCopy,
+                      axisInfoAnalysis, subtileGroups);
 
   scheduleStreamOps(loadToStreamOps, schedule, stages, groupClusters, dots);
   dumpScheduleDebug(schedule, DEBUG_TYPE, "Coarse schedule stream ops:");
