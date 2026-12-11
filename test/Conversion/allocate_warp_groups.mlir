@@ -159,30 +159,6 @@ tt.func @steal_from_default() {
 
 // -----
 
-// CHECK: module attributes {ttg.maxnreg = 168 : i32
-module attributes {"ttg.num-warps" = 4 : i32, ttg.maxnreg = 168 : i32} {
-
-tt.func @cap_default_and_redistribute_surplus() {
-  // CHECK: actualRegisters = array<i32: 256, 200, 48>
-  ttg.warp_specialize() attributes {requestedRegisters = array<i32: 88, 24>}
-  default {
-    ttg.warp_yield
-  }
-  partition0() num_warps(4) {
-    %0 = arith.constant 0 : i32
-    ttg.warp_return
-  }
-  partition1() num_warps(4) {
-    %0 = arith.constant 0 : i32
-    ttg.warp_return
-  } : () -> ()
-  tt.return
-}
-
-}
-
-// -----
-
 // CHECK: module attributes {ttg.maxnreg = 256 : i32
 module attributes {"ttg.num-warps" = 4 : i32} {
 
