@@ -469,12 +469,26 @@ getTmemCompatibleLayouts(Operation *op, RankedTensorType tensorType,
   return layouts;
 }
 
-// Verify if the distributed layout can be mapped onto tensor memory.
+bool TritonNvidiaGPUDialect::isTmemLayoutCompatible(RankedTensorType regType,
+                                                    gpu::MemDescType memType,
+                                                    int maxNReg) {
+  // Verification revisits the same transfers after every pass. Compatibility
+  // depends only on the two uniqued types and the current register budget.
+  auto key = std::make_tuple(regType, memType, maxNReg);
+  if (compatibleTmemLayouts.contains(key))
+    return true;
+  if (failed(computeTMemLdStEncodingInfo(regType, memType, maxNReg)))
+    return false;
+  compatibleTmemLayouts.insert(key);
+  return true;
+}
+
 bool isDistributedLayoutTMemCompatible(Operation *op,
                                        RankedTensorType tensorType,
                                        gpu::MemDescType memType) {
-  auto maxnreg = getContextualMaxNReg(op);
-  return succeeded(computeTMemLdStEncodingInfo(tensorType, memType, maxnreg));
+  auto *dialect = op->getContext()->getLoadedDialect<TritonNvidiaGPUDialect>();
+  return dialect->isTmemLayoutCompatible(tensorType, memType,
+                                         getContextualMaxNReg(op));
 }
 
 LogicalResult TensorMemoryEncodingAttr::verify(
