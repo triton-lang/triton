@@ -123,7 +123,8 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
     const LinearLayout &srcLayout, const LinearLayout &dstLayout,
     const SmallVector<SmallVector<Value>> &inVals,
     const LLVMTypeConverter *typeConverter, const TargetInfoBase &targetInfo,
-    bool forceWarpShuffle = false, Value storePred = {}) {
+    bool forceWarpShuffle = false, Value storePred = {},
+    unsigned fixedLaneMask = 0) {
   auto *ctx = rewriter.getContext();
   auto elemTypes = op.getElementTypes();
   // The proper way to lower reduce would be to lower it to:
@@ -150,7 +151,7 @@ SmallVector<SmallVector<Value>> convertLayoutValues(
           elemTypes, [&](Type ty) { return typeConverter->convertType(ty); });
       return convertLayoutViaSharedMemory(loc, rewriter, srcLayout, dstLayout,
                                           inVals, types, scratch.offsets, op,
-                                          targetInfo, storePred);
+                                          targetInfo, storePred, fixedLaneMask);
     }
   }
   assert(!storePred && "selected producers require a shared-memory conversion");

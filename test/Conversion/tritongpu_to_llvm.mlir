@@ -1628,7 +1628,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     // CHECK: %[[MASK:.*]] = llvm.mlir.constant(62 : i32)
     // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]] : i32
     // CHECK: llvm.shl %[[BITS]],
-    // CHECK: llvm.store {{.*}}vector<4xi32>, !llvm.ptr<3>
+    // CHECK: st.relaxed.cta.shared::cta.v4.b32
     // CHECK-COUNT-2: nvvm.ldmatrix {{.*}}num = 4
     %0 = ttg.convert_layout %arg : tensor<512xf16, #src> -> tensor<512xf16, #dst>
     tt.return
@@ -2072,7 +2072,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
   tt.func @linear_layout_with_multiple_iterations(%src: tensor<8x4xbf16, #linear>) {
     %cvt = ttg.convert_layout %src : tensor<8x4xbf16, #linear> -> tensor<8x4xbf16, #linear1>
     // CHECK: %[[PACKED_HALVES:.*]] = llvm.shufflevector {{.*}} [0, 1, 2, 3] : vector<2xi16>
-    // CHECK-COUNT-1: llvm.store %[[PACKED_HALVES]], {{.*}} : vector<4xi16>
+    // CHECK: %[[WORD:.*]] = llvm.bitcast %[[PACKED_HALVES]] : vector<4xi16> to i64
+    // CHECK-COUNT-1: llvm.store %[[WORD]], {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
     // CHECK: nvvm.barrier
     // CHECK-COUNT: llvm.load{{.*}}->vector<2xi16>
     tt.return
@@ -2901,9 +2902,9 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // Four 64-bit records come before the validity bytes to keep the records aligned.
 // CHECK-LABEL: @reduce_interwarp_tuple
 // CHECK: llvm.getelementptr {{.*}}[32]
-// CHECK: llvm.store {{.*}} <alignment = 8> : vector<4xi16>, !llvm.ptr<3>
+// CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic <alignment = 8> : i64, !llvm.ptr<3>
 // CHECK-NOT: nvvm.barrier
-// CHECK: llvm.store {{.*}} vector<1xi8>, !llvm.ptr<3>
+// CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic <alignment = 1> : i8, !llvm.ptr<3>
 // CHECK: nvvm.barrier
 // CHECK-NOT: nvvm.barrier
 // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<3> -> vector<4xi16>
@@ -2929,9 +2930,9 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
   }
 
   // CHECK-LABEL: @reduce_three_i64
-  // CHECK: llvm.store {{.*}} vector<2xi64>, !llvm.ptr<3>
+  // CHECK: st.relaxed.cta.shared::cta.v2.b64
   // CHECK-NOT: nvvm.barrier
-  // CHECK: llvm.store {{.*}} vector<1xi64>, !llvm.ptr<3>
+  // CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic <alignment = 8> : i64, !llvm.ptr<3>
   // CHECK: nvvm.barrier
   // CHECK-NOT: nvvm.barrier
   // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> vector<2xi64>
@@ -2952,7 +2953,7 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
   // With no common register bits, all 128 bits are available for tuple fields.
   // CHECK-LABEL: @reduce_eight_i16
-  // CHECK: llvm.store {{.*}} vector<4xi32>, !llvm.ptr<3>
+  // CHECK: st.relaxed.cta.shared::cta.v4.b32
   // CHECK: nvvm.barrier
   // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> vector<4xi32>
   tt.func private @reduce_eight_i16(%a: !coord, %b: !coord, %c: !coord, %d: !coord,
@@ -3097,7 +3098,7 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // -----
 
 //  CHECK-LABEL: reduce_md_slice
-//  CHECK: llvm.store {{.*}} vector<2xi32>
+//  CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
 //  CHECK: llvm.load {{.*}} vector<2xi32>
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 32], warpsPerCTA = [1, 2, 2], order = [2, 1, 0]}>
 #sliced = #ttg.slice<{dim = 2, parent = #blocked}>
@@ -3308,7 +3309,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   // CHECK: nvg.cluster_id
   // CHECK: llvm.store
   // CHECK: %[[PEER:.*]] = nvvm.mapa
-  // CHECK: llvm.store {{.*}}, %[[PEER]]{{.*}} : vector<1xi32>, !llvm.ptr<7>
+  // CHECK: llvm.store {{.*}}, %[[PEER]] atomic syncscope("cluster") monotonic {{.*}} : i32, !llvm.ptr<7>
   tt.func public @local_store_populates_both_ctas(%arg0: tensor<2xf32, #reg>, %arg1: !ttg.memdesc<2xf32, #shared, #smem, mutable>) {
     ttg.local_store %arg0, %arg1 : tensor<2xf32, #reg> -> !ttg.memdesc<2xf32, #shared, #smem, mutable>
     tt.return
@@ -4496,7 +4497,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %gathered = ttg.local_gather %alloc[%indices] {axis = 0 : i32} : !ttg.memdesc<256x!tt.ptr<i32>, #shared, #smem, mutable>, tensor<256xi32, #blocked> -> tensor<256x!tt.ptr<i32>, #blocked>
     %other = tt.load %gathered : tensor<256x!tt.ptr<i32>, #blocked>
     // CHECK: llvm.ptrtoint {{.*}} : !llvm.ptr<1> to i64
-    // CHECK: llvm.store {{.*}} : vector<1xi64>, !llvm.ptr<3>
+    // CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
     ttg.local_scatter %alloc[%indices], %gathered {axis = 0 : i32} : !ttg.memdesc<256x!tt.ptr<i32>, #shared, #smem, mutable>, tensor<256xi32, #blocked>, tensor<256x!tt.ptr<i32>, #blocked>
     %sum = arith.addi %values, %other : tensor<256xi32, #blocked>
     tt.store %out, %sum : tensor<256x!tt.ptr<i32>, #blocked>

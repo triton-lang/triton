@@ -65,13 +65,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // TUPLE-LABEL: llvm.func {{.*}}@test_scan_tuple_reverse
 // TUPLE-DAG: llvm.getelementptr %arg3[1024]
 // TUPLE-DAG: llvm.getelementptr %arg3[2048]
-// TUPLE: llvm.store {{.*}}vector<2xi64>, !llvm.ptr<3>
-// TUPLE-COUNT-2: llvm.store {{.*}}vector<4xi32>, !llvm.ptr<3>
+// AMD-TUPLE: llvm.store {{.*}}vector<2xi64>, !llvm.ptr<3>
+// NV-TUPLE: st.relaxed.cta.shared::cta.v2.b64
+// AMD-TUPLE-COUNT-2: llvm.store {{.*}}vector<4xi32>, !llvm.ptr<3>
+// NV-TUPLE-COUNT-2: st.relaxed.cta.shared::cta.v4.b32
 // TUPLE: [[BARRIER:nvvm.barrier|rocdl.s.barrier]]
 // TUPLE-COUNT-2: llvm.load {{.*}} : !llvm.ptr<3> -> vector<2xi64>
 // TUPLE-COUNT-4: llvm.load {{.*}} : !llvm.ptr<3> -> vector<4xi32>
 // TUPLE: [[BARRIER]]
-// TUPLE: llvm.store {{.*}}vector<2xi64>, !llvm.ptr<3>
+// AMD-TUPLE: llvm.store {{.*}}vector<2xi64>, !llvm.ptr<3>
+// NV-TUPLE: st.relaxed.cta.shared::cta.v2.b64
 // TUPLE: [[BARRIER]]
 // TUPLE-COUNT-2: llvm.load {{.*}} : !llvm.ptr<3> -> vector<2xi64>
 // TUPLE: llvm.return
