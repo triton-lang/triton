@@ -551,7 +551,11 @@ def get_entry_points():
 def get_git_commit_hash(length=8):
     try:
         cmd = ['git', 'rev-parse', f'--short={length}', 'HEAD']
-        return "+git{}".format(subprocess.check_output(cmd).strip().decode('utf-8'))
+        git_hash = subprocess.check_output(cmd).strip().decode('utf-8')
+        # Nightly wheels put the date first so that newer builds sort higher.
+        nightly_date = os.environ.get("TRITON_NIGHTLY_DATE", "")
+        nightly = f"nightly{nightly_date}." if nightly_date else ""
+        return f"+{nightly}git{git_hash}"
     except Exception:
         return ""
 
