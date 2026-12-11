@@ -1,8 +1,11 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
@@ -19,6 +22,168 @@ namespace nvidia_gpu {
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h.inc"
 
 namespace {
+// Hoisting may either initialize the TMEM allocation directly or insert a
+// store before the loop. Follow the token from that initialization to the final
+// load and reject other accumulator users.
+static bool hasSingleAccumulator(scf::ForOp loop, TCGen5MMAOp mma,
+                                 TMEMAllocOp alloc) {
+  auto dep = dyn_cast_if_present<BlockArgument>(mma.getAccDep());
+  if (!dep || dep.getOwner() != loop.getBody() || !dep.hasOneUse() ||
+      !mma.getToken() || !mma.getToken().hasOneUse())
+    return false;
+  unsigned idx = dep.getArgNumber() - loop.getNumInductionVars();
+  auto yield = cast<scf::YieldOp>(loop.getBody()->getTerminator());
+  if (yield.getOperand(idx) != mma.getToken())
+    return false;
+  // Accumulator initialization can also introduce one loop-carried useD bit.
+  for (auto arg : loop.getRegionIterArgs())
+    if (arg != dep && arg != mma.getUseD())
+      return false;
+  Value init = loop.getInitArgs()[idx];
+  auto store = init.getDefiningOp<TMEMStoreOp>();
+  if (store && store.getDst() == alloc.getResult())
+    init = store.getDep();
+  if (!alloc.getToken() || init != alloc.getToken() || !init.hasOneUse())
+    return false;
+  Value result = loop.getResult(idx);
+  if (!result.hasOneUse())
+    return false;
+  auto load = dyn_cast<TMEMLoadOp>(*result.getUsers().begin());
+  return load && load.getSrc() == alloc.getResult() &&
+         llvm::all_of(alloc.getResult().getUsers(), [&](Operation *user) {
+           return user == mma || user == load || user == store;
+         });
+}
+
+// Extra staging allocations or other MMAs can change whether the split fits
+// in shared memory. Accept only the straight-line pipeline measured on SM100.
+static bool hasExpectedPipeline(scf::ForOp loop, TMEMAllocOp accumulator,
+                                ArrayRef<Operation *> pipeline) {
+  if (!llvm::all_of(pipeline, [&](Operation *op) {
+        return op->getBlock() == loop.getBody();
+      }))
+    return false;
+  for (Operation &op : loop.getBody()->without_terminator()) {
+    if (llvm::is_contained(pipeline, &op))
+      continue;
+    if (!isa<arith::AddIOp, arith::SubIOp, arith::MulIOp, arith::ConstantOp>(
+            op) ||
+        !isa<IntegerType>(op.getResult(0).getType()))
+      return false;
+  }
+  auto walk = loop->getParentOp()->walk([&](Operation *op) {
+    if (isa<ttg::LocalAllocOp, TMEMAllocOp, DescriptorOpInterface,
+            MMAv5OpInterface, scf::ForOp, scf::WhileOp>(op) &&
+        op != accumulator && op != loop && !llvm::is_contained(pipeline, op))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  return !walk.wasInterrupted();
+}
+
+// Run before ordinary LHS promotion, once TMA layouts and the accumulator
+// dependency are known. The full converted weight occupies 64 KiB. Two 32 KiB
+// producers can overlap conversion with MMA without a second full weight tile.
+static void splitConvertedWeight(TCGen5MMAOp mma) {
+  auto loop = dyn_cast<scf::ForOp>(mma->getParentOp());
+  if (!loop || !isa<FuncOp>(loop->getParentOp()) ||
+      !loop->hasAttr(kWarpSpecializeAttrName) ||
+      getNumStagesOrDefault(loop, /*defaultNumStages=*/2) != 2 ||
+      mma.getTwoCtas() || mma.getIsAsync() || mma.getMulticast() ||
+      mma.getAType() || mma.getBType() || !mma.getBarriers().empty())
+    return;
+
+  auto a = mma.getA().getDefiningOp<ttg::LocalAllocOp>();
+  auto b = mma.getB().getDefiningOp<ttg::LocalAllocOp>();
+  auto d = mma.getD().getDefiningOp<TMEMAllocOp>();
+  if (!a || !b || !d || !a.getSrc() || !b.getSrc() || !a->hasOneUse() ||
+      !b->hasOneUse() || d->getBlock() != loop->getBlock())
+    return;
+  auto act = a.getSrc().getDefiningOp<DescriptorLoadOp>();
+  auto castWeights = b.getSrc().getDefiningOp<FpToFpOp>();
+  if (!act || !act->hasOneUse() || !castWeights || !castWeights->hasOneUse())
+    return;
+  auto weights = castWeights.getSrc().getDefiningOp<DescriptorLoadOp>();
+  if (!weights || !weights->hasOneUse() || !hasSingleAccumulator(loop, mma, d))
+    return;
+
+  OpBuilder builder(mma);
+  auto cga = ttg::CGAEncodingAttr::get1CTALayout(mma.getContext(), 2);
+  auto sharedLayout = [&](unsigned bits) {
+    return ttg::NVMMASharedEncodingAttr::get(mma.getContext(), 128,
+                                             /*transposed=*/false, bits,
+                                             /*fp4Padded=*/false, cga);
+  };
+  auto shared = ttg::SharedMemorySpaceAttr::get(mma.getContext());
+  auto bf16 = builder.getBF16Type();
+  auto aTy = ttg::MemDescType::get({128, 128}, bf16, sharedLayout(16), shared);
+  auto bTy = ttg::MemDescType::get({128, 256}, bf16, sharedLayout(16), shared);
+  auto dTy = mma.getD().getType();
+  auto dEnc = dyn_cast<TensorMemoryEncodingAttr>(dTy.getEncoding());
+  auto weightTy = weights.getType();
+  if (a.getType() != aTy || b.getType() != bTy ||
+      !isa<Float8E4M3FNType>(weightTy.getElementType()) ||
+      act.getDesc().getType().getSharedLayout() != aTy.getEncoding() ||
+      weights.getDesc().getType().getSharedLayout() != sharedLayout(8) ||
+      act.getDesc().getType().getShape() != aTy.getShape() ||
+      weights.getDesc().getType().getShape() != bTy.getShape() ||
+      dTy.getShape() != ArrayRef<int64_t>{128, 256} ||
+      !dTy.getElementType().isF32() || !dEnc || dEnc.getBlockM() != 128 ||
+      dEnc.getBlockN() != 256 || dEnc.getColStride() != 1 || dEnc.getTwoCTAs())
+    return;
+
+  if (!hasExpectedPipeline(loop, d, {act, weights, castWeights, a, b, mma}))
+    return;
+
+  // The exact 128-byte swizzle above makes each 64-BF16 K half a complete
+  // swizzle atom. Both static views retain the full allocation shape.
+  // Infer all distributed weight layouts before making any changes.
+  auto enc = weightTy.getEncoding();
+  auto *infer = dyn_cast<DialectInferLayoutInterface>(&enc.getDialect());
+  Attribute reshaped, transposed, half;
+  if (!infer ||
+      failed(infer->inferReshapeOpEncoding(weightTy.getShape(), enc,
+                                           {2, 64, 256}, reshaped, {})) ||
+      failed(infer->inferTransOpEncoding(reshaped, {2, 64, 256}, {1, 2, 0},
+                                         transposed, {})) ||
+      failed(infer->inferSplitOpEncoding(transposed, half, {64, 256, 2}, {})))
+    return;
+  auto loc = castWeights.getLoc();
+  auto type = [&](ArrayRef<int64_t> shape, Attribute layout) {
+    return RankedTensorType::get(shape, weightTy.getElementType(), layout);
+  };
+  Value reshape = ReshapeOp::create(builder, loc, type({2, 64, 256}, reshaped),
+                                    weights, /*efficientLayout=*/false);
+  Value trans = TransOp::create(builder, loc, type({64, 256, 2}, transposed),
+                                reshape, ArrayRef<int32_t>{1, 2, 0});
+  auto halfTy = type({64, 256}, half);
+  auto split = SplitOp::create(builder, loc, halfTy, halfTy, trans);
+  auto aHalf = aTy.cloneWith(ArrayRef<int64_t>{128, 64}, bf16);
+  auto bHalf =
+      ttg::MemDescType::get({64, 256}, bf16, bTy.getEncoding(), shared);
+  Value token = mma.getAccDep();
+  Value useD = mma.getUseD();
+  Value accumulate = arith::ConstantIntOp::create(builder, mma.getLoc(), 1, 1);
+  for (auto [i, tile] : llvm::enumerate(split.getResults())) {
+    Value view = ttg::MemDescSubsliceOp::create(
+        builder, mma.getLoc(), aHalf, a,
+        ArrayRef<int32_t>{0, static_cast<int32_t>(i * 64)});
+    Value converted = FpToFpOp::create(builder, loc, halfTy.clone(bf16), tile,
+                                       castWeights.getRoundingAttr());
+    Value buffer =
+        ttg::LocalAllocOp::create(builder, b.getLoc(), bHalf, converted);
+    auto dot =
+        TCGen5MMAOp::create(builder, mma.getLoc(), token.getType(), view,
+                            buffer, mma.getD(), token, useD, mma.getPred());
+    token = dot.getToken();
+    useD = accumulate;
+  }
+  mma.getToken().replaceAllUsesWith(token);
+  mma.erase();
+  b.erase();
+  castWeights.erase();
+}
+
 template <class MMAOpTy>
 Attribute getLHSTMemLayout(MMAOpTy tcGen5MMAOp, gpu::MemDescType lhsTMEMType) {
   int numWarps = ttg::lookupNumWarps(tcGen5MMAOp);
@@ -107,6 +272,9 @@ public:
   void runOnOperation() override {
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
+
+    if (splitWeights)
+      m.walk(splitConvertedWeight);
 
     RewritePatternSet patterns(context);
     patterns.add<LHSToTMem<TCGen5MMAOp>>(context);

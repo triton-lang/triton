@@ -234,6 +234,11 @@ def TritonNvidiaGPUPromoteLHSToTMemPass : Pass<"tritongpu-promote-lhs-to-tmem", 
     Promote LHS operand of MMAv5 op to Tensor Memory.
   }];
 
+  let options = [
+    Option<"splitWeights", "split-weights", "bool", "false",
+           "Split converted weights for the two-stage SM100 warp-specialized pipeline">
+  ];
+
   let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
                            "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
                            "mlir::triton::TritonDialect"];

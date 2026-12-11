@@ -346,7 +346,9 @@ class CUDABackend(BaseBackend):
             passes.ttir.add_triton_licm(pm)
             passes.ttgpuir.add_optimize_accumulator_init(pm)
             passes.ttgpuir.add_hoist_tmem_alloc(pm, False)
-            nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm)
+            split_weights = (capability == 100 and opt.num_ctas == 1 and opt.num_warps == 4 and opt.num_stages == 2
+                             and not opt.clc and opt.maxnreg is None and opt.max_occupancy is None)
+            nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm, split_weights)
             passes.ttgpuir.add_assign_latencies(pm, opt.num_stages)
             passes.ttgpuir.add_schedule_loops(pm)
             passes.ttgpuir.add_warp_specialize(pm, opt.num_stages)

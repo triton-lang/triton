@@ -1575,10 +1575,11 @@ void replaceUsesAndPropagateType(
                                            newDstType, val, subview.getIndex());
     } else if (auto subslice = dyn_cast<ttg::MemDescSubsliceOp>(user)) {
       ttg::MemDescType oldType = subslice.getType();
-      bool isMutable = cast<ttg::MemDescType>(val.getType()).getMutableMemory();
+      auto sourceType = cast<ttg::MemDescType>(val.getType());
       Type newDstType = ttg::MemDescType::get(
           oldType.getShape(), oldType.getElementType(), oldType.getEncoding(),
-          oldType.getMemorySpace(), isMutable, oldType.getAllocShape());
+          oldType.getMemorySpace(), sourceType.getMutableMemory(),
+          sourceType.getAllocShape());
       newVal = ttg::MemDescSubsliceOp::create(
           builder, subslice.getLoc(), newDstType, val, subslice.getOffsets());
     } else if (auto trans = dyn_cast<ttg::MemDescTransOp>(user)) {
