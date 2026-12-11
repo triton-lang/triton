@@ -747,3 +747,18 @@ def test_ir_module_released_at_shutdown(tmp_path):
     script.write_text(code)
     result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True)
     assert "nanobind: leaked" not in result.stderr, result.stderr
+
+
+@triton.jit
+def fp8e4b15_cast_kernel(X, Y, B: tl.constexpr):
+    offs = tl.arange(0, B)
+    x = tl.load(X + offs)
+    tl.store(Y + offs, x.to(tl.float8e4b15).to(tl.float32))
+
+
+@pytest.mark.parametrize("arch", [70, 80])
+@pytest.mark.parametrize("src_ty", ["fp16", "fp32", "bf16", "fp64", "fp8e5", "i8", "i16", "i32", "i64", "u8", "u32"])
+def test_fp8e4b15_cast_from_any_type(arch, src_ty):
+    # Only fp16 and fp32 used to convert; the rest stopped at a bare assert.
+    src = ASTSource(fp8e4b15_cast_kernel, {"X": f"*{src_ty}", "Y": "*fp32", "B": "constexpr"}, constexprs={"B": 16})
+    triton.compile(src, target=GPUTarget("cuda", arch, 32), options={"num_warps": 1})
