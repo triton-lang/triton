@@ -1608,9 +1608,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %BB_DOT = ttg.local_load %BB : !ttg.memdesc<16x16xf16, #shared0, #smem> -> tensor<16x16xf16, #dot_operand_b>
     %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf32, #mma0>
 
-    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 16>{{.*}}layout_a = row{{.*}}layout_b = col : (vector<2xf16>, vector<2xf16>, f32)
+    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 16>{{.*}}layout_a = row{{.*}}layout_b = col : (vector<2xf16>, vector<2xf16>, f32) -> !llvm.struct<(f32, f32, f32, f32)>
     %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<16x16xf16, #dot_operand_a> * tensor<16x16xf16, #dot_operand_b> -> tensor<16x16xf32, #mma0>
 
+    tt.return
+  }
+}
+
+// -----
+
+#src = #ttg.linear<{register=[[1], [2], [4], [32]], lane=[[0], [8], [16], [64], [128]], warp=[[256]], block=[]}>
+#dst = #ttg.linear<{register=[[1], [128], [256], [32]], lane=[[2], [4], [0], [8], [16]], warp=[[64]], block=[]}>
+// Common register basis 32 lets both rounds reuse the same 512 bytes.
+// CHECK: ttg.shared = 512 : i32
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
+  // CHECK-LABEL: convert_ldmatrix_broadcast_lane
+  tt.func @convert_ldmatrix_broadcast_lane(%arg: tensor<512xf16, #src>) {
+    // The store offset uses consecutive thread bits 1 through 5.
+    // CHECK: %[[MASK:.*]] = llvm.mlir.constant(62 : i32)
+    // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]] : i32
+    // CHECK: llvm.shl %[[BITS]],
+    // CHECK: llvm.store {{.*}}vector<4xi32>, !llvm.ptr<3>
+    // CHECK-COUNT-2: nvvm.ldmatrix {{.*}}num = 4
+    %0 = ttg.convert_layout %arg : tensor<512xf16, #src> -> tensor<512xf16, #dst>
     tt.return
   }
 }
@@ -1701,17 +1721,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // CHECK-LABEL: convert_dot_fp8
-  tt.func @convert_dot_fp8(%A: tensor<16x16xf8E5M2, #blocked0>, %B: tensor<16x16xf8E5M2, #blocked0>) {
-    %AA = ttg.local_alloc %A : (tensor<16x16xf8E5M2, #blocked0>) -> !ttg.memdesc<16x16xf8E5M2, #shared0, #smem>
-    %BB = ttg.local_alloc %B : (tensor<16x16xf8E5M2, #blocked0>) -> !ttg.memdesc<16x16xf8E5M2, #shared0, #smem>
+  tt.func @convert_dot_fp8(%A: tensor<8x32xf8E5M2, #blocked0>, %B: tensor<32x16xf8E5M2, #blocked0>) {
+    %AA = ttg.local_alloc %A : (tensor<8x32xf8E5M2, #blocked0>) -> !ttg.memdesc<8x32xf8E5M2, #shared0, #smem>
+    %BB = ttg.local_alloc %B : (tensor<32x16xf8E5M2, #blocked0>) -> !ttg.memdesc<32x16xf8E5M2, #shared0, #smem>
     // CHECK: nvvm.ldmatrix %{{.*}}, num = 2, layout = <row>, shape = <m = 8, n = 8>, element_type = <b16> : (!llvm.ptr<3>) -> !llvm.struct<(i32, i32)>
     // CHECK-NOT: nvvm.ldmatrix
-    %AA_DOT = ttg.local_load %AA : !ttg.memdesc<16x16xf8E5M2, #shared0, #smem> -> tensor<16x16xf8E5M2, #dot_operand_a>
-    %BB_DOT = ttg.local_load %BB : !ttg.memdesc<16x16xf8E5M2, #shared0, #smem> -> tensor<16x16xf8E5M2, #dot_operand_b>
-    %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf32, #mma0>
+    %AA_DOT = ttg.local_load %AA : !ttg.memdesc<8x32xf8E5M2, #shared0, #smem> -> tensor<8x32xf8E5M2, #dot_operand_a>
+    %BB_DOT = ttg.local_load %BB : !ttg.memdesc<32x16xf8E5M2, #shared0, #smem> -> tensor<32x16xf8E5M2, #dot_operand_b>
+    %cst0 = arith.constant dense<0.000000e+00> : tensor<8x16xf32, #mma0>
 
     // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = e5m2{{.*}}multiplicand_b_ptx_type = e5m2 : (i32, i32, f32)
-    %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<16x16xf8E5M2, #dot_operand_a> * tensor<16x16xf8E5M2, #dot_operand_b> -> tensor<16x16xf32, #mma0>
+    %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<8x32xf8E5M2, #dot_operand_a> * tensor<32x16xf8E5M2, #dot_operand_b> -> tensor<8x16xf32, #mma0>
 
     tt.return
   }
@@ -2175,7 +2195,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   tt.func @matmul_signed_i8dot(%a: tensor<16x32xi8, #dot_operand_a>,
                                %b: tensor<32x8xi8, #dot_operand_b>,
                                %c: tensor<16x8xi32, #mma>) {
-    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}int_overflow = wrapped{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8 : (i32, i32, i32)
+    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}int_overflow = wrapped{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8 : (i32, i32, i32) -> !llvm.struct<(i32, i32, i32, i32)>
     %d = tt.dot %a, %b, %c : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     tt.return
   }
@@ -2201,6 +2221,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %d1 = tti.dot_i8 %a, %b, %d0, aSigned = true, bSigned = false : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     %d2 = tti.dot_i8 %a, %b, %d1, aSigned = false, bSigned = true : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     %d3 = tti.dot_i8 %a, %b, %d2, aSigned = false, bSigned = false : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
+    tt.return
+  }
+
+  // CHECK-LABEL: matmul_i8_k16_tiles
+  tt.func @matmul_i8_k16_tiles(%a: tensor<32x16xi8, #dot_operand_a>,
+                               %b: tensor<16x16xi8, #dot_operand_b>,
+                               %c: tensor<32x16xi32, #mma>) {
+    // CHECK: %[[A0:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A1:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A2:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A3:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[B0:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[B1:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: nvvm.mma.sync A[%[[A0]], %[[A1]]] B[%[[B0]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A0]], %[[A1]]] B[%[[B1]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A2]], %[[A3]]] B[%[[B0]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A2]], %[[A3]]] B[%[[B1]]] {{.*}}k = 16>
+    %d = tti.dot_i8 %a, %b, %c, aSigned = true, bSigned = true : tensor<32x16xi8, #dot_operand_a> * tensor<16x16xi8, #dot_operand_b> -> tensor<32x16xi32, #mma>
     tt.return
   }
 
@@ -2860,6 +2898,77 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
 // -----
 
+// Four 64-bit records come before the validity bytes to keep the records aligned.
+// CHECK-LABEL: @reduce_interwarp_tuple
+// CHECK: llvm.getelementptr {{.*}}[32]
+// CHECK: llvm.store {{.*}} <alignment = 8> : vector<4xi16>, !llvm.ptr<3>
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.store {{.*}} vector<1xi8>, !llvm.ptr<3>
+// CHECK: nvvm.barrier
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<3> -> vector<4xi16>
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.load {{.*}} !llvm.ptr<3> -> i8
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.return
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+!mask = tensor<128xi1, #blocked>
+!coord = tensor<128xi16, #blocked>
+!value = tensor<128xi32, #blocked>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func private @reduce_interwarp_tuple(%valid: !mask, %row: !coord, %value: !value, %col: !coord) -> (i1, i16, i32, i16) {
+    %result:4 = "tt.reduce"(%valid, %row, %value, %col) <{axis = 0 : i32}> ({
+    ^bb0(%a: i1, %ra: i16, %x: i32, %ca: i16, %b: i1, %rb: i16, %y: i32, %cb: i16):
+      %any = arith.ori %a, %b : i1
+      %r = arith.select %a, %ra, %rb : i16
+      %first = arith.select %a, %x, %y : i32
+      %c = arith.select %a, %ca, %cb : i16
+      tt.reduce.return %any, %r, %first, %c : i1, i16, i32, i16
+    }) : (!mask, !coord, !value, !coord) -> (i1, i16, i32, i16)
+    tt.return %result#0, %result#1, %result#2, %result#3 : i1, i16, i32, i16
+  }
+
+  // CHECK-LABEL: @reduce_three_i64
+  // CHECK: llvm.store {{.*}} vector<2xi64>, !llvm.ptr<3>
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.store {{.*}} vector<1xi64>, !llvm.ptr<3>
+  // CHECK: nvvm.barrier
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> vector<2xi64>
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> i64
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.return
+  tt.func private @reduce_three_i64(%x: tensor<128xi64, #blocked>, %y: tensor<128xi64, #blocked>, %z: tensor<128xi64, #blocked>) -> (i64, i64, i64) {
+    %result:3 = "tt.reduce"(%x, %y, %z) <{axis = 0 : i32}> ({
+    ^bb0(%x0: i64, %y0: i64, %z0: i64, %x1: i64, %y1: i64, %z1: i64):
+      %sx = arith.addi %x0, %x1 : i64
+      %sy = arith.addi %y0, %y1 : i64
+      %sz = arith.addi %z0, %z1 : i64
+      tt.reduce.return %sx, %sy, %sz : i64, i64, i64
+    }) : (tensor<128xi64, #blocked>, tensor<128xi64, #blocked>, tensor<128xi64, #blocked>) -> (i64, i64, i64)
+    tt.return %result#0, %result#1, %result#2 : i64, i64, i64
+  }
+
+  // With no common register bits, all 128 bits are available for tuple fields.
+  // CHECK-LABEL: @reduce_eight_i16
+  // CHECK: llvm.store {{.*}} vector<4xi32>, !llvm.ptr<3>
+  // CHECK: nvvm.barrier
+  // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> vector<4xi32>
+  tt.func private @reduce_eight_i16(%a: !coord, %b: !coord, %c: !coord, %d: !coord,
+                                    %e: !coord, %f: !coord, %g: !coord, %h: !coord)
+      -> (i16, i16, i16, i16, i16, i16, i16, i16) {
+    %r:8 = "tt.reduce"(%a, %b, %c, %d, %e, %f, %g, %h) <{axis = 0 : i32}> ({
+    ^bb0(%a0: i16, %b0: i16, %c0: i16, %d0: i16, %e0: i16, %f0: i16, %g0: i16, %h0: i16,
+         %a1: i16, %b1: i16, %c1: i16, %d1: i16, %e1: i16, %f1: i16, %g1: i16, %h1: i16):
+      tt.reduce.return %a0, %b0, %c0, %d0, %e0, %f0, %g0, %h0 : i16, i16, i16, i16, i16, i16, i16, i16
+    }) : (!coord, !coord, !coord, !coord, !coord, !coord, !coord, !coord) -> (i16, i16, i16, i16, i16, i16, i16, i16)
+    tt.return %r#0, %r#1, %r#2, %r#3, %r#4, %r#5, %r#6, %r#7 : i16, i16, i16, i16, i16, i16, i16, i16
+  }
+}
+
+// -----
+
 // CHECK-LABEL: sum_reduction_commuted
 //       CHECK:  %[[M:.+]] = llvm.mlir.constant(-1 : i32) : i32
 //       CHECK:   nvvm.redux.sync  add %{{.*}}, %[[M]]
@@ -3055,7 +3164,7 @@ module attributes {ttg.global_scratch_memory_alignment = 1 : i32, ttg.global_scr
 
     %3 = ttg.local_load %1 : !ttg.memdesc<16x16xf64, #shared1, #smem, mutable> -> tensor<16x16xf64, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>>
 
-    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 8, n = 8, k = 4>{{.*}}layout_a = row{{.*}}layout_b = col : (f64, f64, f64)
+    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 8, n = 8, k = 4>{{.*}}layout_a = row{{.*}}layout_b = col : (f64, f64, f64) -> !llvm.struct<(f64, f64)>
 
     %out = tt.dot %2, %3, %cst, inputPrecision = tf32 : tensor<16x16xf64, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<16x16xf64, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>> -> tensor<16x16xf64, #mma>
 
@@ -3594,7 +3703,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 module attributes {"ttg.num-warps" = 8 : i32, ttg.target = "cuda:120"} {
   // CHECK-LABEL: mmav2_e5m2_e5m2_fp16
   tt.func public @mmav2_e5m2_e5m2_fp16(%arg0: tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>, %arg1: tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>, %arg2: tensor<32x32xf16, #mma>) {
-    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}multiplicand_a_ptx_type = e5m2{{.*}}multiplicand_b_ptx_type = e5m2 : (i32, i32, vector<2xf16>)
+    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}multiplicand_a_ptx_type = e5m2{{.*}}multiplicand_b_ptx_type = e5m2 : (i32, i32, vector<2xf16>) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)>
     %0 = tt.dot %arg0, %arg1, %arg2 {maxNumImpreciseAcc = 1073741824 : i32} : tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> -> tensor<32x32xf16, #mma>
     tt.return
   }
