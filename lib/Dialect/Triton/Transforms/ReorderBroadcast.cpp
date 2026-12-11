@@ -18,13 +18,26 @@ namespace mlir::triton {
 
 namespace {
 
+bool isAxisInfoHintAttr(StringRef name) {
+  return name == "tt.contiguity" || name == "tt.divisibility" ||
+         name == "tt.constancy";
+}
+
 Operation *cloneWithNewArgsAndResultTypes(PatternRewriter &rewriter,
                                           Operation *op, ValueRange newOperands,
-                                          TypeRange newTypes) {
+                                          TypeRange newTypes,
+                                          bool dropAxisInfoHints = false) {
   OperationState newElementwiseState(op->getLoc(), op->getName());
   newElementwiseState.addOperands(newOperands);
   newElementwiseState.addTypes(newTypes);
-  newElementwiseState.addAttributes(op->getAttrs());
+  if (!dropAxisInfoHints) {
+    newElementwiseState.addAttributes(op->getAttrs());
+  } else {
+    for (NamedAttribute attr : op->getAttrs()) {
+      if (!isAxisInfoHintAttr(attr.getName()))
+        newElementwiseState.addAttribute(attr.getName(), attr.getValue());
+    }
+  }
   return rewriter.create(newElementwiseState);
 }
 
@@ -90,7 +103,8 @@ struct MoveSplatAfterElementwisePattern
     }
 
     auto newOp = cloneWithNewArgsAndResultTypes(rewriter, op, scalarOperands,
-                                                scalarResultTys);
+                                                scalarResultTys,
+                                                /*dropAxisInfoHints=*/true);
 
     for (unsigned iRes = 0; iRes < resultTypes.size(); ++iRes) {
       auto newResult = SplatOp::create(rewriter, loc, resultTypes[iRes],

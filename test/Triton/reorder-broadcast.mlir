@@ -65,3 +65,16 @@ tt.func @test_broadcast_mix_type_op_pattern(%arg0: tensor<128x1xf32>, %arg1: f32
 
     tt.return %sel : tensor<128x128xf32>
 }
+
+// CHECK-LABEL: @test_splat_drops_axis_info_hints
+tt.func @test_splat_drops_axis_info_hints(%a: i32, %b: i32) -> tensor<8x16xi32> {
+    // CHECK-NOT: tt.contiguity
+    // CHECK-NOT: tt.divisibility
+    // CHECK-NOT: tt.constancy
+    // CHECK: %[[add:.*]] = arith.addi %{{.*}}, %{{.*}} : i32
+    // CHECK-NEXT: %{{.*}} = tt.splat %[[add]] : i32 -> tensor<8x16xi32>
+    %sa = tt.splat %a : i32 -> tensor<8x16xi32>
+    %sb = tt.splat %b : i32 -> tensor<8x16xi32>
+    %r = arith.addi %sa, %sb {tt.contiguity = dense<[1, 1]> : tensor<2xi32>, tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.constancy = dense<[1, 1]> : tensor<2xi32>} : tensor<8x16xi32>
+    tt.return %r : tensor<8x16xi32>
+}
