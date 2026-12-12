@@ -199,3 +199,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %0#0 : tensor<128x256xf32, #mma>
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // The scalar load initially puts the index load in stage 2. The next
+  // iteration's stage-0 gather needs it in stage 1, before the gather.
+  // CHECK-LABEL: @loop_carried_gather
+  // CHECK: ttg.async_copy_global_to_local
+  // CHECK: scf.for
+  // CHECK:   %[[ROWS:.*]] = tt.load
+  // CHECK:   %[[PTR:.*]] = tt.addptr %{{.*}}, %[[ROWS]]
+  // CHECK:   ttg.async_copy_global_to_local %[[PTR]],
+  tt.func @loop_carried_gather(%n: i32, %blocks: !tt.ptr<i32>, %indices: tensor<64x!tt.ptr<i32>, #blocked>,
+                               %x: tensor<64x!tt.ptr<f32>, #blocked>, %init: tensor<64xi32, #blocked>) -> tensor<64xf32, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %zero = arith.constant dense<0.0> : tensor<64xf32, #blocked>
+    %r:2 = scf.for %i = %c0 to %n step %c1 iter_args(%rows = %init, %acc = %zero) -> (tensor<64xi32, #blocked>, tensor<64xf32, #blocked>) : i32 {
+      %ptr = tt.addptr %blocks, %i : !tt.ptr<i32>, i32
+      %offset = tt.load %ptr : !tt.ptr<i32>
+      %offsets = tt.splat %offset : i32 -> tensor<64xi32, #blocked>
+      %idx = tt.addptr %indices, %offsets : tensor<64x!tt.ptr<i32>, #blocked>, tensor<64xi32, #blocked>
+      %next = tt.load %idx : tensor<64x!tt.ptr<i32>, #blocked>
+      %addr = tt.addptr %x, %rows : tensor<64x!tt.ptr<f32>, #blocked>, tensor<64xi32, #blocked>
+      %val = tt.load %addr : tensor<64x!tt.ptr<f32>, #blocked>
+      %sum = arith.addf %acc, %val : tensor<64xf32, #blocked>
+      scf.yield %next, %sum : tensor<64xi32, #blocked>, tensor<64xf32, #blocked>
+    } {tt.num_stages = 3 : i32}
+    tt.return %r#1 : tensor<64xf32, #blocked>
+  }
+}
