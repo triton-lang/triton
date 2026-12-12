@@ -7,7 +7,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: tt.fp_to_fp
     // CHECK: arith.mulf
     // CHECK-NOT: amdg.scaled_upcast_fp8
-    %0 = amdg.scaled_upcast_fp8 %src scale %scale : tensor<32x128xf8E4M3FN, #blocked>, tensor<32x128xbf16, #blocked> -> tensor<32x128xbf16, #blocked>
+    %0 = amdg.scaled_upcast_fp8 %src scale %scale {axis = 1 : i32} : tensor<32x128xf8E4M3FN, #blocked>, tensor<32x128xbf16, #blocked> -> tensor<32x128xbf16, #blocked>
     tt.return %0 : tensor<32x128xbf16, #blocked>
   }
 }
@@ -72,5 +72,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     // CHECK: arith.mulf
     %0 = amdg.scaled_upcast_fp4 %src scale %scale {axis = 0 : i32} : tensor<256x8xi8, #packed_axis0>, tensor<8x8xi8, #scale_axis0> -> tensor<512x8xf16, #unpacked_axis0>
     tt.return %0 : tensor<512x8xf16, #unpacked_axis0>
+  }
+}
+
+// -----
+
+#unpacked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @compact_scaled_upcast_fp8
+  tt.func public @compact_scaled_upcast_fp8(%src: tensor<8x512xf8E4M3FN, #unpacked>, %scale: tensor<8x16xi8, #scale>) -> tensor<8x512xbf16, #unpacked> {
+    // A compact scale is repeated over the block it covers before the multiply.
+    // CHECK: tt.fp_to_fp
+    // CHECK: tt.reshape {{.*}} -> tensor<8x16x1xbf16,
+    // CHECK: tt.broadcast {{.*}} -> tensor<8x16x32xbf16,
+    // CHECK: tt.reshape {{.*}} -> tensor<8x512xbf16,
+    // CHECK: arith.mulf
+    // CHECK-NOT: amdg.scaled_upcast_fp8
+    %0 = amdg.scaled_upcast_fp8 %src scale %scale {axis = 1 : i32} : tensor<8x512xf8E4M3FN, #unpacked>, tensor<8x16xi8, #scale> -> tensor<8x512xbf16, #unpacked>
+    tt.return %0 : tensor<8x512xbf16, #unpacked>
   }
 }

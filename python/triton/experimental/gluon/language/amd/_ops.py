@@ -242,7 +242,10 @@ def _scaled_upcast(src, scale, elem_type, axis, semantic):
         _check(scale.dtype in {ttgl.int8, ttgl.uint8},
                lambda: f"Unsupported scale dtype for fp8 scaled_upcast: {scale.dtype}")
         ret_ty = scale.type.with_element_ty(elem_type)
-        handle = semantic.builder.create_scaled_upcast_fp8(ret_ty.to_ir(semantic.builder), src.handle, scale.handle)
+        # The op carries a scaled axis for compact scales; this API only takes
+        # expanded ones, so any in-range axis describes them equally well.
+        handle = semantic.builder.create_scaled_upcast_fp8(ret_ty.to_ir(semantic.builder), src.handle, scale.handle,
+                                                           len(src.type.shape) - 1)
         return _wrap_scaled_upcast_result(handle, elem_type, semantic)
 
     axis = _validate_scaled_upcast_fp4_args(src, scale, axis)

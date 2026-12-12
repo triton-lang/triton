@@ -719,8 +719,9 @@ void init_gluon_ir(py::module_ &m) {
 
              SmallVector<int64_t> scaleShape(resultTy->getShape());
              scaleShape[axis] = scaleSize;
-             auto scaleLayout = ttag::inferScaledUpcastFp4ScaleLayout(
+             auto scaleLayout = ttag::inferScaledUpcastScaleLayout(
                  ttg::toLinearLayout(*resultTy), scaleShape, axis,
+                 /*groupSize=*/8,
                  [&]() { return mlir::emitError(self.getLastLoc()); });
              check(succeeded(scaleLayout),
                    "failed to infer scaled_upcast_fp4 scale layout");
@@ -1459,10 +1460,10 @@ void init_gluon_ir(py::module_ &m) {
                                                          axis);
            })
       .def("create_scaled_upcast_fp8",
-           [](GluonOpBuilder &self, Type resultType, Value input,
-              Value scale) -> Value {
+           [](GluonOpBuilder &self, Type resultType, Value input, Value scale,
+              int axis) -> Value {
              return self.create<ttag::ScaledUpcastFp8Op>(resultType, input,
-                                                         scale);
+                                                         scale, axis);
            })
       .def("create_scaled_downcast_fp4",
            [](GluonOpBuilder &self, Value input, Value scale,

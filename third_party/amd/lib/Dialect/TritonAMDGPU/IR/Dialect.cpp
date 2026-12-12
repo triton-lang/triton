@@ -641,18 +641,57 @@ LogicalResult verifyScaledUpcastScaleType(Operation *op,
          << scaleTy.getElementType();
 }
 
-// The v_cvt_scale_pk8 lowering upcasts 8 register-consecutive fp4 values with a
-// single scale, check that 8 elements in the scale layout are all broadcasts.
-bool pk8GroupSharesSingleScale(const LinearLayout &scaleLL,
-                               StringAttr kRegister) {
-  return groupSharesSingleScale(scaleLL, kRegister, /*groupSize=*/8);
+// Checks that `scaleTy` has the same rank as `outputTy`, matches it on every
+// dimension but `axis`, and divides it along `axis`. Shared by every scaled
+// cast; for the upcast ops an equal extent along `axis` is the expanded form.
+template <typename OpT>
+LogicalResult verifyScaledCastScaleShapeAndAxis(OpT op,
+                                                RankedTensorType outputTy,
+                                                RankedTensorType scaleTy) {
+  auto outputShape = outputTy.getShape();
+  auto scaleShape = scaleTy.getShape();
+  if (outputShape.size() != scaleShape.size())
+    return op.emitError() << "scale and output must have the same rank";
+
+  int64_t axis = op.getAxis();
+  int64_t rank = outputTy.getRank();
+  if (axis < 0 || axis >= rank)
+    return op.emitError() << "axis out of range: " << axis << " for rank "
+                          << rank;
+
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    if (dim == axis)
+      continue;
+    if (outputShape[dim] != scaleShape[dim])
+      return op.emitError()
+             << "scale and output must match on non-axis dimensions";
+  }
+  if (outputShape[axis] % scaleShape[axis] != 0)
+    return op.emitError() << "expected output.shape[axis] to be divisible by "
+                             "scale.shape[axis], but got output["
+                          << axis << "]=" << outputShape[axis] << ", scale["
+                          << axis << "]=" << scaleShape[axis];
+  return success();
+}
+
+// fp4 always goes through 4 packed input bytes (8 values) at a time, on the
+// hardware paths and in the software emulation alike.
+int64_t scaledUpcastGroupSize(ScaledUpcastFp4Op op) { return 8; }
+
+int64_t scaledUpcastGroupSize(ScaledUpcastFp8Op op) {
+  // getScaledUpcastTarget() is empty when the module has no hardware scaled
+  // upcast, which is exactly when the lowering emulates it one value at a time.
+  auto features = getScaledUpcastTarget(op);
+  if (!features || !features->supportsHwScaledUpcast())
+    return 1;
+  return features->supportsCvtPkScalePk8() ? 8 : 4;
 }
 
 // Validates the output/scale shape relationship and returns the number of
 // output elements each scale covers along the scaled axis (>= 1), or nullopt if
 // the shapes are incompatible. A block of 1 means the scales are expanded to
 // the output shape; anything larger means compact scales.
-std::optional<int64_t> scaledUpcastFp4ScaleBlock(ScaledUpcastFp4Op op) {
+template <typename OpT> std::optional<int64_t> scaledUpcastScaleBlock(OpT op) {
   auto outputShape = op.getOutput().getType().getShape();
   auto scaleShape = op.getScale().getType().getShape();
   int64_t axis = op.getAxis();
@@ -669,8 +708,9 @@ std::optional<int64_t> scaledUpcastFp4ScaleBlock(ScaledUpcastFp4Op op) {
 }
 
 // Derives the scale layout for `op` given the encoding of its output.
+template <typename OpT>
 FailureOr<LinearLayout>
-inferScaleLayoutForOp(ScaledUpcastFp4Op op, Attribute outputEnc,
+inferScaleLayoutForOp(OpT op, Attribute outputEnc,
                       function_ref<InFlightDiagnostic()> emitError = nullptr) {
   if (!outputEnc || !isa<gpu::LayoutEncodingTrait>(outputEnc)) {
     if (emitError)
@@ -680,13 +720,15 @@ inferScaleLayoutForOp(ScaledUpcastFp4Op op, Attribute outputEnc,
   auto outputLL =
       gpu::toLinearLayout(op.getOutput().getType().getShape(),
                           cast<gpu::LayoutEncodingTrait>(outputEnc));
-  return inferScaledUpcastFp4ScaleLayout(
-      outputLL, op.getScale().getType().getShape(), op.getAxis(), emitError);
+  return inferScaledUpcastScaleLayout(
+      outputLL, op.getScale().getType().getShape(), op.getAxis(),
+      scaledUpcastGroupSize(op), emitError);
 }
 
-std::optional<Attribute>
-inferScaledUpcastFp4ScaleEncoding(ScaledUpcastFp4Op op, Attribute outputEnc) {
-  auto scaleBlock = scaledUpcastFp4ScaleBlock(op);
+template <typename OpT>
+std::optional<Attribute> inferScaledUpcastScaleEncoding(OpT op,
+                                                        Attribute outputEnc) {
+  auto scaleBlock = scaledUpcastScaleBlock(op);
   if (!scaleBlock)
     return std::nullopt;
   // Expanded scales have the same axis extent as the output and reuse
@@ -700,7 +742,7 @@ inferScaledUpcastFp4ScaleEncoding(ScaledUpcastFp4Op op, Attribute outputEnc) {
                                       std::move(*scaleLL));
 }
 
-LogicalResult verifyScaledUpcastFp4ScaleLayout(ScaledUpcastFp4Op op) {
+template <typename OpT> LogicalResult verifyScaledUpcastScaleLayout(OpT op) {
   RankedTensorType scaleTy = op.getScale().getType();
   auto scaleEnc = scaleTy.getEncoding();
   auto outputEnc = op.getOutput().getType().getEncoding();
@@ -851,42 +893,11 @@ LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t packFactor,
   return success();
 }
 
-template <typename OpT>
-LogicalResult verifyScaledDowncastScaleShapeAndAxis(OpT op,
-                                                    RankedTensorType outputTy,
-                                                    RankedTensorType scaleTy) {
-  auto outputShape = outputTy.getShape();
-  auto scaleShape = scaleTy.getShape();
-  if (outputShape.size() != scaleShape.size())
-    return op.emitError() << "scale and output must have the same rank";
-
-  int64_t axis = op.getAxis();
-  int64_t rank = outputTy.getRank();
-  if (axis < 0 || axis >= rank)
-    return op.emitError() << "axis out of range: " << axis << " for rank "
-                          << rank;
-
-  for (int64_t dim = 0; dim < rank; ++dim) {
-    if (dim == axis)
-      continue;
-    if (outputShape[dim] != scaleShape[dim])
-      return op.emitError()
-             << "scale and output must match on non-axis dimensions";
-  }
-  if (scaleShape[axis] <= 0 || outputShape[axis] % scaleShape[axis] != 0)
-    return op.emitError() << "expected output.shape[axis] to be divisible by "
-                             "scale.shape[axis], but got output["
-                          << axis << "]=" << outputShape[axis] << ", scale["
-                          << axis << "]=" << scaleShape[axis];
-  return success();
-}
-
 } // namespace
 
-FailureOr<LinearLayout>
-inferScaledUpcastFp4ScaleLayout(const LinearLayout &outputLL,
-                                ArrayRef<int64_t> scaleShape, int64_t axis,
-                                function_ref<InFlightDiagnostic()> emitError) {
+FailureOr<LinearLayout> inferScaledUpcastScaleLayout(
+    const LinearLayout &outputLL, ArrayRef<int64_t> scaleShape, int64_t axis,
+    int64_t groupSize, function_ref<InFlightDiagnostic()> emitError) {
   auto *ctx = outputLL.getOutDimNames().begin()->getContext();
   auto fail = [&](const llvm::Twine &reason) {
     if (emitError)
@@ -918,14 +929,17 @@ inferScaledUpcastFp4ScaleLayout(const LinearLayout &outputLL,
     return fail("could not derive a scale layout from the output layout");
 
   auto kRegister = StringAttr::get(ctx, "register");
-  // Compact scales: the 8 register-consecutive fp4 of a v_cvt_scale_pk8 group
+  // Compact scales: the register-consecutive values a single conversion covers
   // must share a single scale; otherwise the lowering has no single held scale
   // to apply to the group (e.g. a group that spans two scale blocks along the
   // scaled axis, or one that crosses rows of a non-scaled dim).
-  if (elementsPerScale > 1 && !pk8GroupSharesSingleScale(*scaleLL, kRegister))
-    return fail("the 8 elements of a v_cvt_scale_pk8 group would not share a "
-                "single scale; the scaled axis must place 8 register-"
-                "consecutive elements within one scale block");
+  if (elementsPerScale > 1 &&
+      !groupSharesSingleScale(*scaleLL, kRegister, groupSize))
+    return fail(llvm::Twine("the ") + llvm::Twine(groupSize) +
+                " elements of a scaled conversion group would not share a "
+                "single scale; the scaled axis must place " +
+                llvm::Twine(groupSize) +
+                " register-consecutive elements within one scale block");
 
   // Drop the broadcast register bases so the layout keeps a single register per
   // distinct scale value.
@@ -982,6 +996,12 @@ computeScaledCastScaleLayout(const LinearLayout &outputLayout, int64_t axis,
 
 std::optional<LinearLayout>
 ScaledUpcastFp4Op::computeScaleLayout(const LinearLayout &outputLayout,
+                                      int64_t axis, int64_t elementsPerScale) {
+  return computeScaledCastScaleLayout(outputLayout, axis, elementsPerScale);
+}
+
+std::optional<LinearLayout>
+ScaledUpcastFp8Op::computeScaleLayout(const LinearLayout &outputLayout,
                                       int64_t axis, int64_t elementsPerScale) {
   return computeScaledCastScaleLayout(outputLayout, axis, elementsPerScale);
 }
@@ -1226,27 +1246,10 @@ LogicalResult ScaledUpcastFp4Op::verify() {
   auto scaleShape = scaleTy.getShape();
   if (outputShape.size() != scaleShape.size())
     return emitError() << "scale and output must have the same rank";
+  if (failed(verifyScaledCastScaleShapeAndAxis(*this, outputTy, scaleTy)))
+    return failure();
 
-  int64_t axis = getAxis();
-  int64_t rank = outputTy.getRank();
-  if (axis < 0 || axis >= rank)
-    return emitError() << "axis out of range: " << getAxis() << " for rank "
-                       << rank;
-
-  for (int64_t dim = 0; dim < rank; ++dim) {
-    if (dim == axis)
-      continue;
-    if (outputShape[dim] != scaleShape[dim])
-      return emitError()
-             << "scale and output must match on non-axis dimensions";
-  }
-  if (scaleShape[axis] <= 0 || outputShape[axis] % scaleShape[axis] != 0)
-    return emitError() << "expected output.shape[axis] to be divisible by "
-                          "scale.shape[axis], but got output["
-                       << axis << "]=" << outputShape[axis] << ", scale["
-                       << axis << "]=" << scaleShape[axis];
-
-  if (failed(verifyScaledUpcastFp4ScaleLayout(*this)))
+  if (failed(verifyScaledUpcastScaleLayout(*this)))
     return failure();
 
   if (failed(mlir::triton::gpu::Fp4ToFpOp::verifyFp4ToFp(*this, inputTy,
@@ -1266,7 +1269,7 @@ Attribute ScaledUpcastFp4Op::inferDstEncoding(unsigned opIdx,
   // The layout of scale is either identical to the output or a quotient along
   // the scaled axis (compact scales).
   if (opIdx == 1) {
-    auto scaleEnc = inferScaledUpcastFp4ScaleEncoding(*this, srcEnc);
+    auto scaleEnc = inferScaledUpcastScaleEncoding(*this, srcEnc);
     return scaleEnc.value_or(Attribute());
   }
   Attribute dstEnc;
@@ -1289,7 +1292,7 @@ Attribute ScaledUpcastFp4Op::inferSrcEncoding(unsigned opIdx,
   // The layout of scale is either identical to the output or a quotient along
   // the scaled axis (compact scales).
   if (opIdx == 1) {
-    auto scaleEnc = inferScaledUpcastFp4ScaleEncoding(*this, dstEnc);
+    auto scaleEnc = inferScaledUpcastScaleEncoding(*this, dstEnc);
     return scaleEnc.value_or(Attribute());
   }
   Attribute srcEnc;
@@ -1312,7 +1315,7 @@ LogicalResult ScaledDowncastFp4Op::verify() {
   RankedTensorType inputTy = getInput().getType();
   RankedTensorType outputTy = getOutput().getType();
   RankedTensorType scaleTy = getScale().getType();
-  if (failed(verifyScaledDowncastScaleShapeAndAxis(*this, outputTy, scaleTy)))
+  if (failed(verifyScaledCastScaleShapeAndAxis(*this, outputTy, scaleTy)))
     return failure();
 
   if (failed(verifyScaledDowncastScaleLayout(*this, /*packFactor=*/2,
@@ -1372,15 +1375,33 @@ Attribute ScaledDowncastFp4Op::inferSrcEncoding(unsigned opIdx,
 
 Attribute ScaledUpcastFp8Op::inferDstEncoding(unsigned opIdx,
                                               Attribute srcEnc) {
+  if (opIdx == 1)
+    assert(false &&
+           "Inference of dst from scale operatnd is not implemented yet");
   return srcEnc;
 }
 
 Attribute ScaledUpcastFp8Op::inferSrcEncoding(unsigned opIdx,
                                               Attribute dstEnc) {
+  if (opIdx == 1)
+    return inferScaledUpcastScaleEncoding(*this, dstEnc).value_or(Attribute());
   return dstEnc;
 }
 
 LogicalResult ScaledUpcastFp8Op::verify() {
+  RankedTensorType inputTy = getInput().getType();
+  RankedTensorType outputTy = getOutput().getType();
+  // The upcast itself is elementwise; only the scale may be compact.
+  if (inputTy.getShape() != outputTy.getShape())
+    return emitError() << "input and output must have the same shape";
+  if (inputTy.getEncoding() != outputTy.getEncoding())
+    return emitError() << "input and output must have the same encoding";
+  if (failed(verifyScaledCastScaleShapeAndAxis(*this, outputTy,
+                                               getScale().getType())))
+    return failure();
+  if (failed(verifyScaledUpcastScaleLayout(*this)))
+    return failure();
+
   auto features = getScaledUpcastTarget(*this);
   if (!features)
     return success();
@@ -1421,7 +1442,7 @@ LogicalResult ScaledDowncastFp8Op::verify() {
     return emitError() << "input and output must have the same shape";
   if (inputTy.getEncoding() != outputTy.getEncoding())
     return emitError() << "input and output must have the same encoding";
-  if (failed(verifyScaledDowncastScaleShapeAndAxis(*this, outputTy, scaleTy)))
+  if (failed(verifyScaledCastScaleShapeAndAxis(*this, outputTy, scaleTy)))
     return failure();
 
   return verifyScaledDowncastScaleLayout(*this, /*packFactor=*/1,
