@@ -183,9 +183,14 @@ Value createIncrementModulo(OpBuilder &builder, Location loc, Value counter,
 LoopLikeOpInterface lowerTMADescriptors(LoopLikeOpInterface loop,
                                         CoarseSchedule &schedule);
 
+// Return the top-level ops in the loop body that use `op`'s results, following
+// view ops and values carried to the next iteration through the loop's yield.
+// If `sameIterationUsers` is given, the users reached without going through
+// the yield are also added to it.
 DenseSet<Operation *>
 getTopLevelUsersInLoop(Operation *op, scf::ForOp forOp,
-                       std::function<bool(Operation *)> filter = nullptr);
+                       std::function<bool(Operation *)> filter = nullptr,
+                       DenseSet<Operation *> *sameIterationUsers = nullptr);
 
 // Return the "first" op in terms of the stage and cluster ordering
 Operation *

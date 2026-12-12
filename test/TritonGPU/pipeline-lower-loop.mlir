@@ -2374,3 +2374,30 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#A = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+// A load whose value is carried to the next iteration and used there in an
+// earlier stage (an index loaded one iteration ahead by hand) is consumed in
+// the same pipelined iteration that loads it: it is not pipelined.
+// CHECK-LABEL: @no_async_copy_for_loop_carried_use_in_earlier_stage
+// CHECK-NOT: ttg.local_alloc
+// CHECK: scf.for {{.*}} iter_args(%[[PREV:.*]] = %{{.*}})
+// CHECK:   "use"(%[[PREV]])
+// CHECK:   %[[A:.*]] = tt.load
+// CHECK-NOT: ttg.async_copy_global_to_local
+// CHECK:   scf.yield %[[A]]
+tt.func @no_async_copy_for_loop_carried_use_in_earlier_stage(%lb : index, %ub : index, %step : index,
+                 %a_ptr_init : tensor<128x32x!tt.ptr<f16>, #A> {tt.divisibility = dense<[16, 16]> : tensor<2xi32>, tt.contiguity = dense<[1, 16]> : tensor<2xi32>},
+                 %a_init : tensor<128x32xf16, #A>) -> () {
+  %r = scf.for %iv = %lb to %ub step %step iter_args(%a_prev = %a_init) -> (tensor<128x32xf16, #A>) {
+    "use"(%a_prev) {loop.cluster = 1 : i32, loop.stage = 0 : i32} : (tensor<128x32xf16, #A>) -> ()
+    %a = tt.load %a_ptr_init {loop.cluster = 0 : i32, loop.stage = 1 : i32} : tensor<128x32x!tt.ptr<f16>, #A>
+    scf.yield %a : tensor<128x32xf16, #A>
+  } {tt.scheduled_max_stage = 1 : i32}
+  tt.return
+}
+}
