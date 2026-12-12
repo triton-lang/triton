@@ -117,6 +117,10 @@ class InstrumentationHook(Hook):
     # FIXME(fywkevin): change to a more reasonable value after we have support for periodic buffer dumping.
     profile_buffer_size: int = 1
     profile_buffer_alignment: int = 128
+    # Metadata file of each loaded kernel, keyed by function handle. Shared by all hook instances: a kernel is
+    # loaded (and `init_handle` called) only once, but it can be launched in later sessions. libproton keeps
+    # its function metadata across sessions for the same reason.
+    metadata_path: Dict[Any, Optional[str]] = {}
 
     def __init__(self, mode_obj: Union[None, str, mode.InstrumentationMode]):
         # Mapping of function objects to their scope ID pairs
@@ -124,7 +128,6 @@ class InstrumentationHook(Hook):
 
         self.allocator = CudaAllocator(self)
         self.buffer = None
-        self.metadata_path: Dict[Any, Optional[str]] = {}
         self._instrumentation_backend: Optional[str] = None
 
     def activate(self):
