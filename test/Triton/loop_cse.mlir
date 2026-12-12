@@ -84,3 +84,36 @@ tt.func @multiple_op_results(%arg0: i32) -> (i32, i32) {
   }
   tt.return %0#0, %0#1 : i32, i32
 }
+
+// Identical reduces whose combiners print are not merged; pure ones are.
+// CHECK-LABEL: @cse_reduce_with_print
+tt.func @cse_reduce_with_print(%x: tensor<16xf32>) -> (f32, f32, f32, f32) {
+  // CHECK-COUNT-2: tt.print "combiner"
+  // CHECK-NOT: tt.print
+  // CHECK: %[[PURE:.*]] = "tt.reduce"
+  // CHECK-NOT: "tt.reduce"
+  // CHECK: tt.return %{{.*}}, %{{.*}}, %[[PURE]], %[[PURE]]
+  %a = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+  ^bb0(%p: f32, %q: f32):
+    tt.print "combiner" {hex = false, isSigned = array<i32: 0>} : %p : f32
+    %s = arith.addf %p, %q : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<16xf32>) -> f32
+  %b = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+  ^bb0(%p: f32, %q: f32):
+    tt.print "combiner" {hex = false, isSigned = array<i32: 0>} : %p : f32
+    %s = arith.addf %p, %q : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<16xf32>) -> f32
+  %c = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+  ^bb0(%p: f32, %q: f32):
+    %s = arith.addf %p, %q : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<16xf32>) -> f32
+  %d = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+  ^bb0(%p: f32, %q: f32):
+    %s = arith.addf %p, %q : f32
+    tt.reduce.return %s : f32
+  }) : (tensor<16xf32>) -> f32
+  tt.return %a, %b, %c, %d : f32, f32, f32, f32
+}
