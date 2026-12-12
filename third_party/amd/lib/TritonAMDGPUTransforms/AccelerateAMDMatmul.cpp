@@ -886,6 +886,15 @@ public:
           rewriter, loc, resultType, v, reshapeScale);
     }
 
+    // The hardware scaled-upcast conversions take the scale from the carrier's
+    // exponent byte and already return NaN for the E8M0 NaN byte 0xFF
+    // (verified on gfx950), so the per-element select is redundant there. The
+    // software-emulation path (used where there is no hardware upcast, e.g.
+    // gfx942) multiplies by scaleToF32(scale), which maps 0xFF to NaN, so it
+    // needs no select either. TODO: Test on gfx1250.
+    if (!targetFeatures.supportsCvtPkScalePk8())
+      return result;
+
     // If the scale is NaN, return NaN, else return the scaled value.
     return maskNan(rewriter, dotOp, result, scale, kDim);
   }
