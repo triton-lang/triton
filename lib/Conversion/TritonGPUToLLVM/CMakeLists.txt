@@ -10,6 +10,7 @@ add_triton_library(TritonGPUToLLVM
     ConvertLayoutOpToLLVM.cpp
     ElementwiseOpToLLVM.cpp
     Fp4ToFpOpToLLVMBase.cpp
+    FpToFpOpToLLVM.cpp
     FuncOpToLLVM.cpp
     GatherOpToLLVM.cpp
     GlobalScratchMemoryAllocation.cpp

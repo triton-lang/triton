@@ -32,19 +32,20 @@ public:
   ContainerT::size_type size() const { return end() - begin(); }
 };
 
-// Base pattern for elementwise conversion using ConcreteT. Unpacks individual
-// elements from a `!llvm.struct` via `llvm.extactvalue`, calls
-// ConcreteT::createDestOps on each element, and packs them back into an
+// Base pattern for elementwise conversion. Unpacks individual
+// elements from a `!llvm.struct` via `llvm.extractvalue`, calls
+// `convert` on the element operands, and packs the results back into a
 // `!llvm.struct` using `llvm.insertvalue`.
 //
 // Also supports processing the inputs in a vectorized form by consuming and
-// producing multiple operand sets in ConcreteT::createDestOps.
-template <typename SourceOp, typename ConcreteT>
-class ElementwiseOpConversionBase : public ConvertOpToLLVMPattern<SourceOp> {
+// producing multiple elements per batch. Each result returned by `convert`
+// consumes one input operand set.
+template <typename SourceOp>
+class ElementwiseOpConversionPattern : public ConvertOpToLLVMPattern<SourceOp> {
 public:
   using OpAdaptor = typename SourceOp::Adaptor;
 
-  explicit ElementwiseOpConversionBase(
+  explicit ElementwiseOpConversionPattern(
       LLVMTypeConverter &typeConverter,
       ModuleAxisInfoAnalysis &axisAnalysisPass,
       PatternBenefit benefit = patternBenefitDefault)
@@ -107,9 +108,12 @@ public:
     }
     return outVals;
   }
-  LogicalResult
-  matchAndRewrite(SourceOp op, OpAdaptor adaptor,
-                  ConversionPatternRewriter &rewriter) const override {
+
+protected:
+  template <typename Convert>
+  LogicalResult rewriteElements(SourceOp op, OpAdaptor adaptor,
+                                ConversionPatternRewriter &rewriter,
+                                Convert convert) const {
     auto resultTy = op.getType();
     Location loc = op->getLoc();
     // element type
@@ -127,8 +131,7 @@ public:
 
     SmallVector<Value> resultVals;
     for (auto it = allOperands.begin(), end = allOperands.end(); it != end;) {
-      auto curr = static_cast<const ConcreteT *>(this)->createDestOps(
-          op, adaptor, rewriter, elemTy, MultipleOperandsRange(it, end), loc);
+      auto curr = convert(elemTy, MultipleOperandsRange(it, end), loc);
       if (curr.size() == 0)
         return failure();
       for (auto v : curr) {
@@ -146,8 +149,28 @@ public:
     return success();
   }
 
-protected:
   ModuleAxisInfoAnalysis &axisAnalysisPass;
+};
+
+// Base pattern for elementwise conversion using `ConcreteT::createDestOps`.
+template <typename SourceOp, typename ConcreteT>
+class ElementwiseOpConversionBase
+    : public ElementwiseOpConversionPattern<SourceOp> {
+public:
+  using Base = ElementwiseOpConversionPattern<SourceOp>;
+  using Base::Base;
+  using typename Base::OpAdaptor;
+
+  LogicalResult
+  matchAndRewrite(SourceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    return this->rewriteElements(
+        op, adaptor, rewriter,
+        [&](Type elemTy, MultipleOperandsRange operands, Location loc) {
+          return static_cast<const ConcreteT *>(this)->createDestOps(
+              op, adaptor, rewriter, elemTy, operands, loc);
+        });
+  }
 };
 
 // Trivial case where we map elementwise to an existing LLVM operator
