@@ -163,7 +163,7 @@ def is_cuda():
 
 def is_hip_cdna4_above():
     target = triton.runtime.driver.active.get_current_target()
-    return target.backend == "hip" and target.arch in ("gfx950", "gfx1250")
+    return target.backend == "hip" and target.arch in ("gfx950", "gfx1250", "gfx1251")
 
 
 def get_cuda_autotune_config():

@@ -5,6 +5,7 @@ import triton.language as tl
 from triton._C.libtriton import llvm
 from triton.backends.amd import compiler
 from triton.backends.compiler import GPUTarget
+from triton._internal_testing import CDNA5_ARCHS
 
 
 def test_fp_fusion():
@@ -69,7 +70,7 @@ define amdgpu_kernel void @alias_scope_kernel(ptr addrspace(1) %a, ptr addrspace
     assert "alias_scope_kernel:" in assembly
 
 
-@pytest.mark.parametrize("arch", ["gfx90a", "gfx942", "gfx950", "gfx1250", "gfx1250-strict"])
+@pytest.mark.parametrize("arch", ["gfx90a", "gfx942", "gfx950", *CDNA5_ARCHS])
 @pytest.mark.parametrize("enable_misched", [False, True])
 def test_mir_roundtrip(arch, enable_misched, tmp_path):
     triple = compiler.amd.get_target_triple(arch)
@@ -247,11 +248,12 @@ define amdgpu_kernel void @named_barrier_kernel() {
     assert "named_barrier_kernel:" in assembly
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("a_dtype,b_dtype,k_dim", [
     ("fp16", "fp16", 32),
     *[(a, b, k) for a in ["fp8e4nv", "fp8e5"] for b in ["fp8e4nv", "fp8e5"] for k in [64, 128]],
 ])
-def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
+def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim, arch):
     # AccelerateAMDMatmul must keep the f16 accumulator and select the
     # f16-accumulate wmma instead of widening the dot to f32.
     @triton.jit
@@ -272,8 +274,7 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
         "BLOCK_M": "constexpr", "BLOCK_N": "constexpr", "BLOCK_K": "constexpr", "NUM_K_ITERS": "constexpr"
     }
     constexprs = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": k_dim, "NUM_K_ITERS": 4}
-    k = triton.compile(src=triton.compiler.ASTSource(kernel, signature, constexprs),
-                       target=GPUTarget("hip", "gfx1250", 32))
+    k = triton.compile(src=triton.compiler.ASTSource(kernel, signature, constexprs), target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     if a_dtype == "fp16":
@@ -283,5 +284,50 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
         b_ty = "fp8" if b_dtype == "fp8e4nv" else "bf8"
         # NOTE: the wmma layout is transposed, which swaps A and B
         operands = b_ty + "_" + a_ty
-    assert f"v_wmma_f16_16x16x{k_dim}_{operands}" in amdgcn
+    # x128 fp8 wmma does not exist on gfx1250-strict, so it falls back to x64
+    instr_k = 64 if arch == "gfx1250-strict" and k_dim == 128 else k_dim
+    assert f"v_wmma_f16_16x16x{instr_k}_{operands}" in amdgcn
     assert "v_wmma_f32_" not in amdgcn
+
+
+_HIP_FEATURE_ENVS = ("TRITON_HIP_USE_ASYNC_COPY", "TRITON_HIP_USE_EXPERT_SCHEDULING", "TRITON_HIP_USE_COEXEC_SCHEDULER")
+
+
+@pytest.mark.parametrize(("arch", "warp_size", "async_copy", "cdna5"), [
+    ("gfx942", 64, False, False),
+    ("gfx950", 64, True, False),
+    ("gfx1250", 32, True, True),
+    ("gfx1251", 32, True, True),
+])
+def test_cdna5_features_in_compiled_kernel(arch, warp_size, async_copy, cdna5, monkeypatch):
+    # CI exports TRITON_HIP_USE_ASYNC_COPY=1; clear overrides so the arch defaults apply
+    for env in _HIP_FEATURE_ENVS:
+        monkeypatch.delenv(env, raising=False)
+
+    @triton.jit
+    def matmul(a_ptr, b_ptr, c_ptr, K_ITERS: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+               BLOCK_K: tl.constexpr):
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k in range(K_ITERS):
+            a = tl.load(a_ptr + offs_m[:, None] * BLOCK_K * K_ITERS + k * BLOCK_K + offs_k[None, :])
+            b = tl.load(b_ptr + (k * BLOCK_K + offs_k[:, None]) * BLOCK_N + offs_n[None, :])
+            acc = tl.dot(a, b, acc)
+        tl.store(c_ptr + offs_m[:, None] * BLOCK_N + offs_n[None, :], acc)
+
+    signature = {
+        "a_ptr": "*fp16", "b_ptr": "*fp16", "c_ptr": "*fp32",  #
+        "K_ITERS": "constexpr", "BLOCK_M": "constexpr", "BLOCK_N": "constexpr", "BLOCK_K": "constexpr"
+    }
+    constexprs = {"K_ITERS": 4, "BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 32}
+    # The pipeliner only uses async copies for loads it knows are aligned.
+    attrs = {(i, ): [["tt.divisibility", 16]] for i in range(3)}
+    k = triton.compile(triton.compiler.ASTSource(matmul, signature, constexprs, attrs),
+                       target=GPUTarget("hip", arch, warp_size))
+
+    assert any(op in k.asm["ttgir"]
+               for op in ("ttg.async_copy_global_to_local", "amdg.buffer_load_to_local")) == async_copy
+    assert ('"amdgpu-expert-scheduling-mode"="true"' in k.asm["llir"]) == cdna5
+    assert ('"amdgpu-sched-strategy"="coexec"' in k.asm["llir"]) == cdna5

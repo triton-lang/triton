@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file -mlir-disable-threading -test-buffer-region-alias -verify-diagnostics -o /dev/null
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file -mlir-disable-threading -test-buffer-region-alias -verify-diagnostics -o /dev/null
 
 // The full/even/odd family has three views but only two physical membership
 // atoms. All masks collapse to the exact atoms touched by each access.

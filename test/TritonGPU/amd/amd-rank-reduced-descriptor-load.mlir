@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-optimize-descriptor-encoding --tritonamdgpu-convert-tensor-ops | FileCheck %s
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file --tritonamdgpu-optimize-descriptor-encoding --tritonamdgpu-convert-tensor-ops | FileCheck %s
 
 
 #blocked = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>

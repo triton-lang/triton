@@ -5,6 +5,7 @@
 // RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1170" | FileCheck %s --check-prefixes=NO-F16,NO-BF16,BUF-F32,NO-F64
 // RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1200" | FileCheck %s --check-prefixes=BUF-F16,BUF-BF16,BUF-F32,NO-F64
 // RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1250" | FileCheck %s --check-prefixes=BUF-F16,BUF-BF16,BUF-F32,BUF-F64
+// RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1251" | FileCheck %s --check-prefixes=BUF-F16,BUF-BF16,BUF-F32,BUF-F64
 
 // Buffer atomic fadd is emitted only for target/type combinations enabled by
 // TargetFeatures. Unsupported combinations stay on the generic atomic path.

@@ -1590,8 +1590,8 @@ def main():
     if not torch.cuda.is_available():
         parser.error('this example requires an AMD CDNA5 GPU')
     target = triton.runtime.driver.active.get_current_target()
-    if target.backend != 'hip' or target.arch != 'gfx1250':
-        parser.error(f'this example requires CDNA5 (gfx1250), got {target}')
+    if target.backend != 'hip' or not target.arch.startswith('gfx125'):
+        parser.error(f'this example requires CDNA5 (gfx125X), got {target}')
     mode = args.input_mode
     for dtype in dtypes:
         args.input_mode = ('random' if dtype == 'fp8_mxfp4' else 'trig') if mode == 'auto' else mode

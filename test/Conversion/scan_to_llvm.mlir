@@ -1,18 +1,23 @@
 // RUN: split-file %s %t
 // RUN: triton-opt %t/tuple.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --convert-nv-gpu-to-llvm --canonicalize | FileCheck %s --check-prefixes=TUPLE,NV-TUPLE --implicit-check-not=nvvm.barrier
 // RUN: triton-opt %t/tuple.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefixes=TUPLE,AMD-TUPLE --implicit-check-not=rocdl.s.barrier
+// RUN: triton-opt %t/tuple.mlir --allocate-amdgpu-shared-memory=arch=gfx1251 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 --canonicalize | FileCheck %s --check-prefixes=TUPLE,AMD-TUPLE --implicit-check-not=rocdl.s.barrier
 // RUN: triton-opt %t/warp-transpose.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=TRANSPOSE
 // RUN: triton-opt %t/warp-transpose.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=AMD-TRANSPOSE
+// RUN: triton-opt %t/warp-transpose.mlir --allocate-amdgpu-shared-memory=arch=gfx1251 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 --canonicalize | FileCheck %s --check-prefix=AMD-TRANSPOSE
 // RUN: triton-opt %t/cross-cta.mlir --allocate-shared-memory --triton-nvidia-gpu-membar=compute-capability=90 | FileCheck %s --check-prefix=SCRATCH-REUSE
 // RUN: triton-opt %t/cross-cta.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm=compute-capability=90 --canonicalize | FileCheck %s --check-prefix=CROSS-CTA
 
 // RUN: triton-opt %t/shuffle-offsets.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=OFFSETS
 // RUN: triton-opt %t/shuffle-offsets.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=AMD-OFFSETS
+// RUN: triton-opt %t/shuffle-offsets.mlir --allocate-amdgpu-shared-memory=arch=gfx1251 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 --canonicalize | FileCheck %s --check-prefix=AMD-OFFSETS
 // RUN: triton-opt %t/interwarp-groups.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm | FileCheck %s --check-prefix=GROUPED-OFFSETS
 // RUN: triton-opt %t/interwarp-groups.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=INTERWARP-GROUPS
 // RUN: triton-opt %t/interwarp-groups.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=AMD-INTERWARP-GROUPS
+// RUN: triton-opt %t/interwarp-groups.mlir --allocate-amdgpu-shared-memory=arch=gfx1251 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 --canonicalize | FileCheck %s --check-prefix=AMD-INTERWARP-GROUPS
 // RUN: triton-opt %t/interwarp-packed.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=INTERWARP-PACKED --implicit-check-not="{{shfl|nvvm.barrier}}"
 // RUN: triton-opt %t/interwarp-packed.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=INTERWARP-PACKED --implicit-check-not="{{ds.bpermute|ds.swizzle|permlane|rocdl.s.barrier}}"
+// RUN: triton-opt %t/interwarp-packed.mlir --allocate-amdgpu-shared-memory=arch=gfx1251 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 --canonicalize | FileCheck %s --check-prefix=INTERWARP-PACKED --implicit-check-not="{{ds.bpermute|ds.swizzle|permlane|rocdl.s.barrier}}"
 // RUN: triton-opt %t/gfx90a.mlir --allocate-amdgpu-shared-memory=arch=gfx90a --convert-triton-amdgpu-to-llvm=gfx-arch=gfx90a --canonicalize | FileCheck %s --check-prefix=GFX90A
 
 // RUN: triton-opt %t/tiny-totals.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=TINY-TOTALS
@@ -20,6 +25,7 @@
 
 // RUN: triton-opt %t/lane-local-carries.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=LOCAL
 // RUN: triton-opt %t/lane-local-carries.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=LOCAL
+// RUN: triton-opt %t/lane-local-carries.mlir --allocate-amdgpu-shared-memory=arch=gfx1251 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 --canonicalize | FileCheck %s --check-prefix=LOCAL
 
 //--- cross-cta.mlir
 // SCRATCH-REUSE-LABEL: @cross_cta
