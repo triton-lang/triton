@@ -182,6 +182,7 @@ LayoutConversionScratchConfig getLayoutConversionScratchConfig(
 
 unsigned ReduceOpHelper::getScratchSizeInBytes(
     GetNumScratchElemsFn numScratchElemsGetter) {
+  auto kReg = StringAttr::get(op.getContext(), "register");
   auto kLane = StringAttr::get(op.getContext(), "lane");
   auto regLl = reducedRegLaneLayout(srcTy, axis);
   auto kAxis = *(regLl.getOutDimNames().begin() + axis);
@@ -193,7 +194,10 @@ unsigned ReduceOpHelper::getScratchSizeInBytes(
     auto config = getLayoutConversionScratchConfig(
         regLl, tmpLl, op.getElementTypes(), numScratchElemsGetter);
     bytes = std::max(bytes, config.sizeInBytes);
-    regLl = zeroBasesAlongDimAndReorder(tmpLl, axis, kLane);
+    // Mirror reduceWithinThreads and reduceWithinWarps.
+    regLl = zeroBasesAlongDimAndReorder(tmpLl, axis, kReg)
+                .removeZeroBasesAlongDim(kReg);
+    regLl = zeroBasesAlongDimAndReorder(regLl, axis, kLane);
   }
   return bytes;
 }
@@ -252,6 +256,7 @@ LinearLayout
 ReduceOpHelper::getInterWarpReductionLayout(const LinearLayout &layout,
                                             unsigned axis) {
   auto *ctx = layout.getOutDimNames().begin()->getContext();
+  auto kReg = mlir::StringAttr::get(ctx, "register");
   auto kLane = mlir::StringAttr::get(ctx, "lane");
   auto kWarp = mlir::StringAttr::get(ctx, "warp");
   auto kBlock = mlir::StringAttr::get(ctx, "block");
@@ -290,6 +295,34 @@ ReduceOpHelper::getInterWarpReductionLayout(const LinearLayout &layout,
   // reduction with just one convert_layout
   if (llvm::popcount(zeroLaneBases) >= totalAxisBases)
     return swapAxisBasesIntoLanes(zeroLaneBases, /*includeBlock=*/true);
+
+  // Otherwise, fill the zero lane bases and append the remaining axis bases to
+  // the register bases. This moves no basis of another dimension, so one
+  // convert_layout is still enough. Only do it for at most two axis bases:
+  // each appended basis doubles the values a thread loads, and with more the
+  // two-conversion path below may reduce within a warp with redux.sync.
+  // For example, reducing dim0 with bases written as [dim0, dim1]:
+  //   reg  = [[0,1], [0,2]]
+  //   lane = [[0,4], [0,8], [0,16], [0,32], [0,0]]
+  //   warp = [[1,0], [2,0]]
+  // becomes
+  //   reg  = [[0,1], [0,2], [2,0]]
+  //   lane = [[0,4], [0,8], [0,16], [0,32], [1,0]]
+  //   warp = [[0,0], [0,0]]
+  if (totalAxisBases <= 2) {
+    auto filled = swapAxisBasesIntoLanes(zeroLaneBases, /*includeBlock=*/true);
+    auto newBases = filled.getBases();
+    auto &regBases = newBases[kReg];
+    // Registers are combined from bit 0 and lanes from the highest bit, so
+    // append in reverse to match the two-conversion path below.
+    for (auto dim : {kBlock, kWarp})
+      for (auto &basis : llvm::reverse(newBases[dim]))
+        if (basis[axis] != 0) {
+          regBases.push_back(basis);
+          llvm::fill(basis, 0);
+        }
+    return LinearLayout(std::move(newBases), outDims);
+  }
 
   // If we can fit all the bases inside the lane dimension, we can perform the
   // reduction with two convert_layouts
