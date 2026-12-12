@@ -826,3 +826,47 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+#mma3 = #ttg.amd_wmma<{version = 3, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 32]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // A negated accumulator, tt.dot(a, b, -c), is folded into the C modifier
+  // (C_mod = 1) of the first instruction of the K chain. The second one
+  // accumulates onto that result.
+  // GFX1250-LABEL: wmma3_dot_bf16_neg_acc
+  // GFX1250-DAG: %[[ZERO:[0-9]+]] = llvm.mlir.constant(0 : i16) : i16
+  // GFX1250-DAG: %[[NEG:[0-9]+]] = llvm.mlir.constant(1 : i16) : i16
+  // GFX1250-NOT: llvm.fneg
+  // GFX1250: %[[D0:[0-9]+]] = llvm.call_intrinsic "llvm.amdgcn.wmma.f32.16x16x32.bf16"(%{{[0-9]+}}, %{{[0-9]+}}, %[[NEG]], %{{[0-9]+}}, %{{[0-9]+}}, %{{[0-9]+}})
+  // GFX1250-NOT: llvm.fneg
+  // GFX1250: llvm.call_intrinsic "llvm.amdgcn.wmma.f32.16x16x32.bf16"(%{{[0-9]+}}, %{{[0-9]+}}, %[[ZERO]], %[[D0]], %{{[0-9]+}}, %{{[0-9]+}})
+  tt.func @wmma3_dot_bf16_neg_acc(%arg0: tensor<16x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma3, kWidth = 8}>>, %arg1: tensor<64x16xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma3, kWidth = 8}>>, %arg2: tensor<16x16xf32, #mma3>, %arg3: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    %neg = arith.negf %arg2 : tensor<16x16xf32, #mma3>
+    %0 = tt.dot %arg0, %arg1, %neg, inputPrecision = ieee : tensor<16x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma3, kWidth = 8}>> * tensor<64x16xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma3, kWidth = 8}>> -> tensor<16x16xf32, #mma3>
+    %ptr0 = tt.splat %arg3 : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>, #mma3>
+    tt.store %ptr0, %0 : tensor<16x16x!tt.ptr<f32>, #mma3>
+    tt.return
+  }
+}
+
+// -----
+
+#mma3 = #ttg.amd_wmma<{version = 3, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 32]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // The negation has another use, so it is not folded.
+  // GFX1250-LABEL: wmma3_dot_bf16_neg_acc_multi_use
+  // GFX1250-NOT: llvm.mlir.constant(1 : i16)
+  // GFX1250: llvm.fneg
+  // GFX1250-NOT: llvm.mlir.constant(1 : i16)
+  // GFX1250: llvm.call_intrinsic "llvm.amdgcn.wmma.f32.16x16x32.bf16"
+  tt.func @wmma3_dot_bf16_neg_acc_multi_use(%arg0: tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma3, kWidth = 8}>>, %arg1: tensor<32x16xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma3, kWidth = 8}>>, %arg2: tensor<16x16xf32, #mma3>, %arg3: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}, %arg4: !tt.ptr<f32> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
+    %neg = arith.negf %arg2 : tensor<16x16xf32, #mma3>
+    %0 = tt.dot %arg0, %arg1, %neg, inputPrecision = ieee : tensor<16x32xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma3, kWidth = 8}>> * tensor<32x16xbf16, #ttg.dot_op<{opIdx = 1, parent = #mma3, kWidth = 8}>> -> tensor<16x16xf32, #mma3>
+    %ptr0 = tt.splat %arg3 : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>, #mma3>
+    tt.store %ptr0, %0 : tensor<16x16x!tt.ptr<f32>, #mma3>
+    %ptr1 = tt.splat %arg4 : !tt.ptr<f32> -> tensor<16x16x!tt.ptr<f32>, #mma3>
+    tt.store %ptr1, %neg : tensor<16x16x!tt.ptr<f32>, #mma3>
+    tt.return
+  }
+}
