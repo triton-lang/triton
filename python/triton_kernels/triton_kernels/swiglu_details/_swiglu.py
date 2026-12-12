@@ -79,15 +79,16 @@ def _swiglu(Out, OutExpectedScale, OutActualScale, OutChecksumScale, A, AScale, 
     for pid in tl.range(tl.program_id(0), M_BLOCKS * N_BLOCKS, tl.num_programs(0), num_stages=2):
         pid_m = (pid // N_BLOCKS)
         pid_n = (pid % N_BLOCKS)
-        off_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-        off_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        # int64 offsets: row/column index times stride can exceed 2**31
+        off_m = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+        off_n = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
         mask_m = off_m < M
         mask_n = off_n < N
         packed_off_n = pid_n * BLOCK_N + tl.arange(0, 2 * BLOCK_N) // 2
         packed_mask_n = packed_off_n < N
         packed_mask_n = tl.max_constancy(packed_mask_n, [16])
         # load a
-        packed_off_n = pid_n * 2 * BLOCK_N + tl.arange(0, 2 * BLOCK_N)
+        packed_off_n = pid_n.to(tl.int64) * 2 * BLOCK_N + tl.arange(0, 2 * BLOCK_N)
         packed_offs = off_m[:, None] * stride_am + packed_off_n[None, :] * stride_an
         if EVEN_N:
             a_packed = tl.load(A + packed_offs, mask=mask_m[:, None], other=0.)

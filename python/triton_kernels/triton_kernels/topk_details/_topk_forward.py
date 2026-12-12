@@ -113,7 +113,7 @@ def _topk_forward(X, stride_xm,  # inputs
     x_dtype: tl.constexpr = X.dtype.element_ty
 
     # load logits
-    offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_m = pid.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_y_n = tl.arange(0, N_EXPTS_ACT_PAD)
     mask_y_n = offs_y_n < N_EXPTS_ACT
     mask_m = offs_m[:, None] < n_rows
