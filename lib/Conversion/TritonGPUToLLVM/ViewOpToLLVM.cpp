@@ -519,17 +519,20 @@ struct MemDescReinterpretOpConversion
     Type srcElemTy = getTypeConverter()->convertType(srcTy.getElementType());
     Type dstElemTy = getTypeConverter()->convertType(dstTy.getElementType());
 
-    // PartitionedSharedEncoding is not yet supported for memdesc_reinterpret
-    if (isa<PartitionedSharedEncodingAttr>(srcTy.getEncoding())) {
-      return b.notifyMatchFailure(
-          op,
-          "PartitionedSharedEncoding not yet supported in memdesc_reinterpret");
-    }
-
     auto smemObj =
         getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(), srcElemTy, b);
-    Value newBase = smemObj.getShmemAffineBase(loc, b, srcTy);
-    SharedMemoryObject newObj(newBase, dstElemTy, dstTy.getRank(), loc, b);
+    Attribute srcEnc = srcTy.getEncoding();
+    SmallVector<Value> newBases;
+    if (isa<PartitionedSharedEncodingAttr>(srcEnc)) {
+      assert(dropPipeliningDim(srcTy.getShape(), srcEnc) ==
+                 dropPipeliningDim(srcTy.getAllocShape(), srcEnc) &&
+             "partitioned memdesc_reinterpret does not support layout "
+             "subviews");
+      newBases = llvm::to_vector(smemObj.getBases());
+    } else {
+      newBases = {smemObj.getShmemAffineBase(loc, b, srcTy)};
+    }
+    SharedMemoryObject newObj(newBases, dstElemTy, dstTy.getRank(), loc, b);
     b.replaceOp(op, getStructFromSharedMemoryObject(loc, newObj, b));
     return success();
   }

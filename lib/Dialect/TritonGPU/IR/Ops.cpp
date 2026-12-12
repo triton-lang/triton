@@ -692,9 +692,19 @@ LogicalResult MemDescReinterpretOp::verify() {
     return dropPipeliningDim(ty.getShape(), encoding) !=
            dropPipeliningDim(ty.getAllocShape(), encoding);
   };
-  if (isa<PartitionedSharedEncodingAttr>(srcEnc) ||
-      isa<PartitionedSharedEncodingAttr>(dstEnc))
-    return emitError("cannot reinterpret partitioned shared layouts");
+
+  auto srcPart = dyn_cast<PartitionedSharedEncodingAttr>(srcEnc);
+  auto dstPart = dyn_cast<PartitionedSharedEncodingAttr>(dstEnc);
+  if (static_cast<bool>(srcPart) != static_cast<bool>(dstPart))
+    return emitError(
+        "cannot reinterpret between partitioned and non-partitioned layouts");
+  if (srcPart) {
+    if (srcPart.getNumPartitions() != dstPart.getNumPartitions())
+      return emitError(
+          "partitioned reinterpret must preserve the partition count");
+    if (isLayoutSubview(srcTy))
+      return emitError("cannot reinterpret a partitioned source subview");
+  }
 
   if (isPaddedEncoding(srcEnc) != isPaddedEncoding(dstEnc))
     return emitError(
