@@ -672,4 +672,22 @@ TEST(MembarCut, BranchBypassesOnlyLegalInsertionPoint) {
   checkPlacements(cfg, demand, [](const llvm::BitVector &) { return false; });
 }
 
+TEST(MembarCut, DeferSiteCloserToRemainingConsumer) {
+  // Node 1 writes A, node 3 writes B, node 4 reads A, node 5 reads B,
+  // and node 6 reuses A's storage. A single barrier at node 4 covers both
+  // RAW demands (1->4 and 3->5); the remaining WAR demand (4->6) should defer
+  // its barrier to node 6 rather than splitting the two sibling reads at 5.
+  auto cfg = linearCFG({0, 1, 1, 1, 1, 1, 1});
+  const Demand demands[] = {{1, 4, SyncKind::RegionBarrier},
+                            {3, 5, SyncKind::RegionBarrier},
+                            {4, 6, SyncKind::RegionBarrier}};
+  auto solution = solveMembarCut(cfg, demands);
+  ASSERT_TRUE(solution);
+  EXPECT_EQ(solution->cost, 2u);
+  EXPECT_EQ(solution->sites.count(), 2u);
+  EXPECT_TRUE(solution->sites.test(site(4, SyncKind::RegionBarrier)));
+  EXPECT_TRUE(solution->sites.test(site(6, SyncKind::RegionBarrier)));
+  EXPECT_FALSE(solution->sites.test(site(5, SyncKind::RegionBarrier)));
+}
+
 } // namespace

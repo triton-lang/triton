@@ -1530,3 +1530,36 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:86"} {
+  // The WAR barrier for convert_layout reusing A's shared memory should be
+  // deferred before convert_layout instead of splitting local_load A and B.
+  // CHECK-LABEL: @defer_war_barrier_past_sibling_local_load
+  // CHECK: ttg.local_alloc
+  // CHECK: tt.load
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  // CHECK-NEXT: {{.*}}ttg.local_load
+  // CHECK-NEXT: {{.*}}tt.dot
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: {{.*}}ttg.convert_layout
+  tt.func @defer_war_barrier_past_sibling_local_load(%a_in: tensor<64x64xf32, #blocked1>, %b_ptr: tensor<64x64x!tt.ptr<f32>, #blocked1>) -> tensor<64x64xf32, #blocked1> {
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #blocked>
+    %a_smem = ttg.local_alloc %a_in : (tensor<64x64xf32, #blocked1>) -> !ttg.memdesc<64x64xf32, #shared, #smem>
+    %b_in = tt.load %b_ptr : tensor<64x64x!tt.ptr<f32>, #blocked1>
+    %b_smem = ttg.local_alloc %b_in : (tensor<64x64xf32, #blocked1>) -> !ttg.memdesc<64x64xf32, #shared, #smem>
+    %a = ttg.local_load %a_smem : !ttg.memdesc<64x64xf32, #shared, #smem> -> tensor<64x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.local_load %b_smem : !ttg.memdesc<64x64xf32, #shared, #smem> -> tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %c = tt.dot %a, %b, %cst, inputPrecision = ieee : tensor<64x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x64xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<64x64xf32, #blocked>
+    %out = ttg.convert_layout %c : tensor<64x64xf32, #blocked> -> tensor<64x64xf32, #blocked1>
+    tt.return %out : tensor<64x64xf32, #blocked1>
+  }
+}
