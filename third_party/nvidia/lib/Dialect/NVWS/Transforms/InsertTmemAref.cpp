@@ -93,13 +93,16 @@ struct TmemAccessDag {
     auto useElse = uses[1];
 
     auto ifOp = cast<scf::IfOp>(useThen->getOwner()->getParentOp());
-    node->user.reset(new Node(ifOp, nullptr, {}, node));
-    auto ifOpNode = node->user.get();
-
     if (ifOp.thenBlock() != useThen->getOwner()->getBlock())
       std::swap(useThen, useElse);
     assert(ifOp.thenBlock() == useThen->getOwner()->getBlock());
     assert(ifOp.elseBlock() == useElse->getOwner()->getBlock());
+
+    // The token enters the if through its then- and else-branch uses; record
+    // the then-branch use so that a loop whose body starts with this if can
+    // recover the body's token argument.
+    node->user.reset(new Node(ifOp, useThen, {}, node));
+    auto ifOpNode = node->user.get();
 
     // Create access DAGs for then/else blocks.
     auto thenDag =
@@ -172,8 +175,14 @@ struct TmemAccessDag {
     // entering the region
     auto subDag =
         std::make_unique<Node>(nullptr, nullptr, std::nullopt, nullptr);
-    assert(tokArg.hasOneUse());
-    addOp(*tokArg.getUses().begin(), subDag.get());
+    assert(!tokArg.use_empty() && "expecting a token use in the loop body");
+    if (tokArg.hasOneUse()) {
+      addOp(*tokArg.getUses().begin(), subDag.get());
+    } else {
+      // The first TMEM access in the body is conditional: the token is used
+      // once in the then-branch and once in the else-branch of an scf.if.
+      addIfOp(tokArg, subDag.get());
+    }
     loopNode->partitionId = getPartitionId(loop, tokPos);
 
     // finalNode keep track of partition ownership transfer ownership when
