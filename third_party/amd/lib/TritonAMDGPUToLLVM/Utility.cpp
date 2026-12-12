@@ -11,6 +11,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Tools/LayoutUtils.h"
 namespace tt = mlir::triton;
 using mlir::triton::ModuleAxisInfoAnalysis;
 using mlir::triton::amdgpu::ISAFamily;
@@ -903,6 +904,103 @@ canCoalesceWriteIntoSharedMemory(MLIRContext *ctx,
       LinearLayout::identity1D(threadsPerWarp, kLane, kOffset);
 
   return divideLeft(srcToSharedLayout, coalescedLayout).has_value();
+}
+
+std::optional<DsReadTrTiling>
+getDsReadTrTiling(const LinearLayout &cvt,
+                  const triton::AMD::TargetInfo::LDSTransLoadParams &params,
+                  unsigned warpSize) {
+  auto *ctx = cvt.getInDimNames().begin()->getContext();
+  auto S = [ctx](StringRef v) { return StringAttr::get(ctx, v); };
+  auto kReg = S("register");
+  auto kLane = S("lane");
+  auto kWarp = S("warp");
+  auto kOffset = S("offset");
+  auto kAddr = S("addr");
+
+  // A ds_read_trK_bN instruction takes one LDS base address from each of the
+  // lanes in a warp, reads N / K contiguous K-bit elements from each base, and
+  // distributes the elements along the lanes in a manner that can be described
+  // by a bijective linear map
+  //
+  //                           F: R ⊕ L  ->  C ⊕ A,
+  //
+  // where R and L are the destination register and lane index spaces, and C and
+  // A are the contiguous-offset and address-providing lane index spaces.
+  //
+  // The LinearLayout `fullTile` describes this map. Its `tile` factor maps the
+  // first t := log2(N / K) bases of L to C. The bases mapped to A are an order-
+  // preserving interleaving of the bases of R and the remaining bases of L:
+  //
+  //                   R[0:a], L[t:t + b], R[a:t], L[t + b:p],
+  //
+  // where p := log2(lanesPerWarp), and a and b are instruction-specific
+  // parameters.
+  auto tile = LinearLayout::identity1D(params.tileSize, kLane, kOffset);
+  const unsigned numInstrRegBits = llvm::Log2_32(params.tileSize);
+  const unsigned numAddrLaneBits = llvm::Log2_32(warpSize) - numInstrRegBits;
+  auto fullTile =
+      tile *
+      LinearLayout::identity1D(1 << params.leadingRegBases, kReg, kAddr) *
+      LinearLayout::identity1D(1 << params.leadingLaneBases, kLane, kAddr) *
+      LinearLayout::identity1D(1 << (numInstrRegBits - params.leadingRegBases),
+                               kReg, kAddr) *
+      LinearLayout::identity1D(1 << (numAddrLaneBits - params.leadingLaneBases),
+                               kLane, kAddr) *
+      LinearLayout::identity1D(1, kWarp, kAddr);
+
+  if (cvt.getInDimSize(kReg) < fullTile.getInDimSize(kReg))
+    return std::nullopt;
+
+  auto maybeQuot = divideLeft(cvt, tile);
+  if (!maybeQuot.has_value())
+    return std::nullopt;
+
+  auto reps = zerosLike(tile) * maybeQuot.value();
+  // fullTile.invert() is a map from kOffset, kAddr into kReg, kLane, kWarp
+  // addrToOffset gives us a map from kAddr into kOffset, which is the map of
+  // the addresses each lane should hold
+  auto addrToOffset = fullTile.invert().compose(reps);
+  return DsReadTrTiling{std::move(fullTile), std::move(reps),
+                        std::move(addrToOffset)};
+}
+
+std::optional<LinearLayout>
+getDsReadTrIssueLayout(const triton::AMD::TargetInfo &targetInfo,
+                       const LinearLayout &cvt, unsigned bitWidth,
+                       std::optional<int> paddedMinInterval) {
+  // Mirrors the checks TransLocalLoadOpConversion makes for a local_load.
+  if (targetInfo.getBaseArch() != "gfx950" || (bitWidth != 16 && bitWidth != 8))
+    return std::nullopt;
+  auto *ctx = cvt.getInDimNames().begin()->getContext();
+  auto S = [ctx](StringRef v) { return StringAttr::get(ctx, v); };
+  auto kReg = S("register");
+  auto kLane = S("lane");
+  auto kWarp = S("warp");
+  auto kOffset = S("offset");
+  auto kAddr = S("addr");
+  auto cvtNoBlock = cvt.quotient({S("block")});
+  if (!cvtNoBlock)
+    return std::nullopt;
+
+  for (const auto &params : targetInfo.queryLDSTransLoadParams(bitWidth)) {
+    if (paddedMinInterval &&
+        *paddedMinInterval < static_cast<int>(params.instBitWidth / bitWidth))
+      continue;
+    auto tiling =
+        getDsReadTrTiling(*cvtNoBlock, params, targetInfo.getWarpSize());
+    if (!tiling)
+      continue;
+    std::vector<std::vector<int32_t>> regBases;
+    for (int32_t i = 1; i < static_cast<int32_t>(params.tileSize); i *= 2)
+      regBases.push_back({i});
+    return LinearLayout({{kReg, regBases},
+                         {kLane, tiling->addrToOffset.getBases().lookup(kAddr)},
+                         {kWarp, tiling->reps.getBases().lookup(kWarp)}},
+                        {{kOffset, cvtNoBlock->getOutDimSize(kOffset)}},
+                        /*requireSurjective=*/false);
+  }
+  return std::nullopt;
 }
 
 // On architectures supporting scattering into LDS we are only constraint by the

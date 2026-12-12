@@ -129,6 +129,38 @@ struct DirectToLdsVecInfo {
   bool maskIsLimiting() const { return fromPtr != 0 && fromMask < fromPtr; }
 };
 
+// How a ds_read_tr* instruction with |params| reads the register-to-offset
+// layout |cvt| (padding ignored). The lowering and the bank conflict estimate
+// both use it.
+struct DsReadTrTiling {
+  // (register, lane) -> (offset, addr): one instruction's map from the
+  // destination registers and lanes to the contiguous offsets each issuing
+  // lane reads and the issuing lane itself.
+  LinearLayout fullTile;
+  // |cvt| with the contiguous part of the tile mapped to zero.
+  LinearLayout reps;
+  // addr -> offset: the LDS offset each issuing lane provides.
+  LinearLayout addrToOffset;
+};
+
+// Returns std::nullopt if |cvt| cannot be read with ds_read_tr* |params|.
+std::optional<DsReadTrTiling>
+getDsReadTrTiling(const LinearLayout &cvt,
+                  const triton::AMD::TargetInfo::LDSTransLoadParams &params,
+                  unsigned warpSize);
+
+// On gfx950, if a local_load of |bitWidth|-bit elements whose
+// register-to-shared layout is |cvt| (padding ignored) lowers to ds_read_tr*,
+// returns the layout as the issuing lanes see it: register bases move within
+// the contiguous chunk one lane reads, lane bases move between the addresses
+// the lanes provide, and warp bases move between warps. Returns std::nullopt
+// otherwise. |paddedMinInterval| is the minimum padding interval of a padded
+// shared layout.
+std::optional<LinearLayout>
+getDsReadTrIssueLayout(const triton::AMD::TargetInfo &targetInfo,
+                       const LinearLayout &cvt, unsigned bitWidth,
+                       std::optional<int> paddedMinInterval);
+
 // Returns true if we can load directly from global |srcTy| to shared memory
 // |dstEnc| for the given target.
 // This function expects the caller to pass in |vectorSize| as the vector size

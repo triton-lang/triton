@@ -2,6 +2,7 @@
 #include "AtomicRMWOpsEmitter.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
+#include "Utility.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -152,49 +153,18 @@ lowerDsReadTr(Operation *op,
     basesVec = LLVM::buildBasePtrVector(loc, rewriter, smemBases);
   }
 
-  // A ds_read_trK_bN instruction takes one LDS base address from each of the
-  // lanes in a warp, reads N / K contiguous K-bit elements from each base, and
-  // distributes the elements along the lanes in a manner that can be described
-  // by a bijective linear map
-  //
-  //                           F: R ⊕ L  ->  C ⊕ A,
-  //
-  // where R and L are the destination register and lane index spaces, and C and
-  // A are the contiguous-offset and address-providing lane index spaces.
-  //
-  // The LinearLayout `fullTile` describes this map. Its `tile` factor maps the
-  // first t := log2(N / K) bases of L to C. The bases mapped to A are an order-
-  // preserving interleaving of the bases of R and the remaining bases of L:
-  //
-  //                   R[0:a], L[t:t + b], R[a:t], L[t + b:p],
-  //
-  // where p := log2(lanesPerWarp), and a and b are instruction-specific
-  // parameters.
-  auto tile = LinearLayout::identity1D(ldsParams.tileSize, kLane, kOffset);
-  const unsigned numInstrRegBits = llvm::Log2_32(ldsParams.tileSize);
-  const unsigned numAddrLaneBits =
-      llvm::Log2_32(targetInfo.getWarpSize()) - numInstrRegBits;
-  auto fullTile =
-      tile *
-      LinearLayout::identity1D(1 << ldsParams.leadingRegBases, kReg, kAddr) *
-      LinearLayout::identity1D(1 << ldsParams.leadingLaneBases, kLane, kAddr) *
-      LinearLayout::identity1D(
-          1 << (numInstrRegBits - ldsParams.leadingRegBases), kReg, kAddr) *
-      LinearLayout::identity1D(
-          1 << (numAddrLaneBits - ldsParams.leadingLaneBases), kLane, kAddr) *
-      LinearLayout::identity1D(1, kWarp, kAddr);
-
-  if (cvtLayout.getInDimSize(kReg) < fullTile.getInDimSize(kReg)) {
+  // fullTile maps one instruction's destination registers and lanes to the
+  // contiguous offsets and issuing lanes; addrToOffset is the map of the
+  // addresses each lane should hold. See DsReadTrTiling.
+  auto tiling = LLVM::AMD::getDsReadTrTiling(cvtLayout, ldsParams,
+                                             targetInfo.getWarpSize());
+  if (!tiling)
     return failure();
-  }
-
-  auto maybeQuot = divideLeft(cvtLayout, tile);
-  if (!maybeQuot.has_value()) {
-    return failure();
-  }
 
   // From here on we perform the lowering
-  auto reps = zerosLike(tile) * maybeQuot.value();
+  LinearLayout fullTile = std::move(tiling->fullTile);
+  LinearLayout reps = std::move(tiling->reps);
+  LinearLayout addrToOffset = std::move(tiling->addrToOffset);
 
   // Sanity check
   assert(fullTile.getInDimSize(kReg) * logicalBitWidth ==
@@ -202,14 +172,10 @@ lowerDsReadTr(Operation *op,
 
   // If we are lowering a subslice, the subslice offsets shall not touch the
   // contiguous part of the tile
-  if (logicalMaskSpanAffineOffset & (tile.getOutDimSize(kOffset) - 1)) {
+  if (logicalMaskSpanAffineOffset & (ldsParams.tileSize - 1)) {
     return failure();
   }
 
-  // fullTile.invert() is a map from kOffset, kAddr into kReg, kLane, kWarp
-  // addrToOffset gives us a map from kAddr into kOffset, which is the map of
-  // the addresses each lane should hold
-  auto addrToOffset = fullTile.invert().compose(reps);
   // sanity check
   assert(addrToOffset.getInDimSizeLog2(kAddr) >= 3 &&
          addrToOffset.getInDimSizeLog2(kAddr) <= 6);

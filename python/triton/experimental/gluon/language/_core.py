@@ -847,7 +847,7 @@ def barrier(*, cluster: bool = False, _semantic=None):
 
 
 @builtin
-def bank_conflicts(distr_ty, shared_ty, _semantic=None) -> int:
+def bank_conflicts(distr_ty, shared_ty, is_load=True, _semantic=None) -> int:
     """
     Count the bank conflicts per wavefront of each instruction generated when
     reading/writing the distributed tensor from/to the shared memory descriptor
@@ -860,13 +860,19 @@ def bank_conflicts(distr_ty, shared_ty, _semantic=None) -> int:
     Args:
         distr_ty (distributed_type): The distributed tensor.
         shared_ty (shared_memory_descriptor_type): The shared memory descriptor.
+        is_load (bool): Whether to count the conflicts of reading the tensor from
+            shared memory (``local_load``) or of writing it (``local_store``).
+            The two can differ because the instructions differ, e.g. on CDNA4 some
+            loads lower to ``ds_read_b64_tr_*``, which no store uses. Only gfx950
+            distinguishes the two; other targets return the load count. Defaults to True.
 
     Returns:
         int: The number of bank conflicts.
     """
     distr_ty = _unwrap_if_constexpr(distr_ty)
     shared_ty = _unwrap_if_constexpr(shared_ty)
-    return _semantic.bank_conflicts(distr_ty, shared_ty)
+    is_load = _unwrap_if_constexpr(is_load)
+    return _semantic.bank_conflicts(distr_ty, shared_ty, is_load)
 
 
 @builtin
