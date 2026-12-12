@@ -123,6 +123,10 @@ InstrumentationProfiler::getParserConfig(uint64_t functionId,
     throw makeInvalidArgument("Only warp granularity is supported for now");
   }
   config->totalUnits = functionMetadata.at(functionId).getNumWarps();
+  if (config->scratchMemSize == 0) {
+    throw makeInvalidArgument("Function " + std::to_string(functionId) +
+                              " has no profile scratch memory");
+  }
   config->numBlocks = bufferSize / config->scratchMemSize;
   config->uidVec = getUnitIdVector(modeOptions, config->totalUnits);
 
@@ -210,6 +214,16 @@ void InstrumentationProfiler::exitInstrumentedOp(uint64_t streamId,
                                                  uint64_t functionId,
                                                  uint8_t *buffer, size_t size) {
   if (!buffer || !hostBuffer)
+    return;
+
+  // Check the function before touching any profiler state. Kernels without
+  // proton scopes have no profile scratch memory, so there is nothing to parse.
+  auto metadataIt = functionMetadata.find(functionId);
+  if (metadataIt == functionMetadata.end()) {
+    throw makeRuntimeError("No instrumentation metadata for function " +
+                           std::to_string(functionId));
+  }
+  if (metadataIt->second.getScratchMemorySize() == 0)
     return;
 
   void *device = runtime->getDevice();
