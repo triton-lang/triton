@@ -631,18 +631,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   // CHECK-LABEL: atomic_runtime_lds_reduction
   tt.func @atomic_runtime_lds_reduction(%arg0 : tensor<64x!tt.ptr<f32>, #blocked5>, %arg2 : tensor<64xf32, #blocked5>) {
 
-    // CHECK-COUNT-7: rocdl.update.dpp
+    // compaction:
+    // CHECK: rocdl.ballot
+    // CHECK-NOT: rocdl.update.dpp
+    // CHECK: rocdl.mbcnt.lo
+    // CHECK: rocdl.mbcnt.hi
     // CHECK: llvm.bitcast
-    // CHECK-COUNT: llvm.amdgcqn.ds.permute
+    // CHECK: llvm.amdgcn.ds.permute
     // CHECK: llvm.bitcast
     // CHECK: llvm.ptrtoint
     // CHECK: llvm.bitcast
     // CHECK-COUNT-2: llvm.amdgcn.ds.permute
     // CHECK: llvm.bitcast
     // CHECK: llvm.inttoptr
-    // CHECK: rocdl.ballot
+    // CHECK: llvm.intr.ctpop
+
+    // neighbour check (wave_shl:1 on each address half):
     // CHECK: llvm.ptrtoint
+    // CHECK-COUNT-2: rocdl.update.dpp {{.*}} with 304, 15, 15, false : i32
     // CHECK: rocdl.ballot
+    // CHECK: llvm.intr.ctpop
 
     // loop body:
     // CHECK: llvm.bitcast

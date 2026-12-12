@@ -2635,12 +2635,13 @@ struct AtomicRMWOpConversion
       vec = std::min<unsigned>(vec, getMaskAlignment(op.getMask()));
     }
 
-    // CDNA3/CDNA4 arch allows to accelerate its atomics with LDS reduction
-    // algorithm, which is only applicable for atomics with no return. Otherwise
-    // we have to deal with an additional overhead.
+    // CDNA3/CDNA4/CDNA5 accelerate their atomics with LDS reduction algorithm,
+    // which is only applicable for atomics with no return. Otherwise we have to
+    // deal with an additional overhead.
     bool enableIntraWaveReduce =
-        llvm::is_contained({ISAFamily::CDNA3, ISAFamily::CDNA4},
-                           targetInfo.getISAFamily()) &&
+        llvm::is_contained(
+            {ISAFamily::CDNA3, ISAFamily::CDNA4, ISAFamily::CDNA5},
+            targetInfo.getISAFamily()) &&
         tensorTy && opResult.use_empty();
 
     // TODO: support data types less than 32 bits

@@ -267,3 +267,62 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+// gfx1250 lacks the GFX9-only wave_shl/row_bcast DPP controls, so the
+// intra-wave atomic reduction uses ballot/mbcnt and lane shuffles, and is sized
+// for a 32-lane wave.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // COMMON-LABEL: atomic_runtime_lds_reduction
+  tt.func @atomic_runtime_lds_reduction(%arg0 : tensor<32x!tt.ptr<f32>, #blocked>, %arg1 : tensor<32xf32, #blocked>, %arg2 : tensor<32xi1, #blocked>) {
+    // Compact active lanes to the start of the wave.
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: rocdl.ballot
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: rocdl.mbcnt.lo
+    // COMMON-NOT: rocdl.mbcnt.hi
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON-COUNT-3: llvm.amdgcn.ds.permute
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: llvm.inttoptr
+
+    // Neighbour-address heuristic against half the wave: shuffle the right
+    // neighbour's address, ballot the matches and count them.
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: llvm.ptrtoint
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON-COUNT-2: rocdl.ds_bpermute
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: [[EQ:%.*]] = rocdl.ballot {{%.*}} : i32
+    // COMMON-NEXT: llvm.intr.ctpop([[EQ]]) : (i32) -> i32
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: [[HALF:%.*]] = llvm.mlir.constant(16 : i32) : i32
+    // COMMON-NEXT: llvm.icmp "ult" {{%.*}}, [[HALF]] : i32
+
+    // Group lanes sharing an address.
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON-COUNT-2: llvm.amdgcn.readfirstlane
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: rocdl.ballot
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: rocdl.mbcnt.lo
+    // COMMON-NOT: rocdl.mbcnt.hi
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON-COUNT-4: llvm.amdgcn.ds.permute
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: rocdl.ballot
+
+    // Reduce each group to its leader in log2(32) steps.
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON-COUNT-5: llvm.amdgcn.ds.bpermute
+    // COMMON-NOT: llvm.amdgcn.ds.bpermute
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: llvm.atomicrmw fadd
+    // COMMON-NOT: rocdl.update.dpp
+    // COMMON: llvm.return
+    %0 = tt.atomic_rmw fadd, relaxed, gpu, %arg0, %arg1, %arg2 {allocation.offset = 0 : i32} : (tensor<32x!tt.ptr<f32>, #blocked>, tensor<32xf32, #blocked>, tensor<32xi1, #blocked>) -> tensor<32xf32, #blocked>
+    tt.return
+  }
+}
