@@ -15,6 +15,7 @@ from numpy.random import RandomState
 
 import triton
 import triton.language as tl
+from triton.language import range as tl_range
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from triton._internal_testing import (
@@ -6982,6 +6983,7 @@ def test_map_elementwise_pack(device):
 # -----------------------
 
 
+@pytest.mark.interpreter
 @pytest.mark.parametrize("lo, hi, iv", [(2**35, 2**35 + 20, 1), (2**35, 2**35 + 20, 2), (2**35, 2**35 + 20, 3),
                                         (15, -16, -1), (15, -16, -2), (15, -16, -3), (-18, -22, -1), (22, 18, -1)])
 def test_for_iv(lo, hi, iv, device):
@@ -6999,6 +7001,7 @@ def test_for_iv(lo, hi, iv, device):
     assert out[0] == sum(range(lo, hi, iv))
 
 
+@pytest.mark.interpreter
 @pytest.mark.parametrize("use_tl_range", [False, True], ids=["range", "tl_range"])
 @pytest.mark.parametrize("lower, upper, step", [
     pytest.param(("int32", 0), ("uint8", 127), ("int32", 1), id="uint8_upper_control"),
@@ -7041,6 +7044,29 @@ def test_for_loop_operand_signedness(lower, upper, step, use_tl_range, device):
     kernel[(1, )](*operands, out, use_tl_range)
     expected = range(lower[1], upper[1], step[1])
     assert out.tolist() == [len(expected), sum(expected)]
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("upper_dtype, step_dtype, expected_dtype, expected_sum", [
+    (torch.int64, torch.int32, tl.int64, -1),
+    (torch.int32, torch.int64, tl.int64, -1),
+    (torch.uint32, torch.int32, tl.uint32, 2**32 - 1),
+])
+def test_for_loop_aliased_range_dtype(upper_dtype, step_dtype, expected_dtype, expected_sum, device):
+
+    @triton.jit
+    def kernel(Upper, Step, Out, DTYPE: tl.constexpr):
+        total = tl.full((), 0, tl.int64)
+        for i in tl_range(-1, tl.load(Upper), tl.load(Step), 2):
+            tl.static_assert(i.dtype == DTYPE)
+            total += i.to(tl.int64)
+        tl.store(Out, total)
+
+    upper = torch.tensor([1], dtype=upper_dtype, device=device)
+    step = torch.tensor([1], dtype=step_dtype, device=device)
+    out = torch.empty(1, dtype=torch.int64, device=device)
+    kernel[(1, )](upper, step, out, expected_dtype)
+    assert out.item() == expected_sum
 
 
 @pytest.mark.interpreter
