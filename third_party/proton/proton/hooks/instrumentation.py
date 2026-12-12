@@ -255,6 +255,10 @@ class InstrumentationHook(Hook):
         if InstrumentationHook.enable_host_buffer:
             self._populate_host_buffer(func)
 
+        # The profiling allocator only runs for kernels with profile scratch memory.
+        # Drop this launch's buffer so a later kernel without scopes does not see it.
+        self.buffer = None
+
     def _populate_host_buffer(self, function: Any) -> None:
         if function and self.metadata_path[function]:
             import torch
