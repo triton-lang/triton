@@ -197,8 +197,13 @@ void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
                      ttng::createTritonNvidiaGPUFuseTMEMLoadReducePass);
   ADD_PASS_WRAPPER_0("add_tma_lowering",
                      ttng::createTritonNvidiaGPUTMALoweringPass);
-  ADD_PASS_WRAPPER_0("add_promote_lhs_to_tmem",
-                     ttng::createTritonNvidiaGPUPromoteLHSToTMemPass);
+  m.def(
+      "add_promote_lhs_to_tmem",
+      [](mlir::PassManager &pm, bool splitWeights) {
+        pm.addPass(ttng::createTritonNvidiaGPUPromoteLHSToTMemPass(
+            ttng::TritonNvidiaGPUPromoteLHSToTMemPassOptions{splitWeights}));
+      },
+      py::arg("pm"), py::arg("split_weights") = false);
   ADD_PASS_WRAPPER_0("add_remove_tmem_tokens",
                      ttng::createTritonNvidiaGPURemoveTMEMTokensPass);
   ADD_PASS_WRAPPER_0("add_check_matmul_two_cta",

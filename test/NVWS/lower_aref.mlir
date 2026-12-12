@@ -751,3 +751,40 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+!ring = !ttg.memdesc<1x128x128xbf16, #shared, #smem, mutable>
+!put = !ttg.memdesc<128x128xbf16, #shared, #smem, mutable, 1x128x128>
+!get = !ttg.memdesc<128x128xbf16, #shared, #smem, 1x128x128>
+!half = !ttg.memdesc<128x64xbf16, #shared, #smem, 1x128x128>
+!desc = !tt.tensordesc<128x128xbf16, #shared>
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  // After indexing the ring, the mutable subslice must retain the entire
+  // selected tile as its allocation, including the other half.
+  // CHECK-LABEL: @lower_subslice_of_aref
+  // CHECK: ttng.async_tma_copy_global_to_local
+  // CHECK: [[TILE:%.*]] = ttg.memdesc_index {{.*}} : !ttg.memdesc<3x128x128xbf16, {{.*}}> -> !ttg.memdesc<128x128xbf16, {{.*}}, mutable>
+  // CHECK: [[HALF:%.*]] = ttg.memdesc_subslice [[TILE]][0, 64] {{.*}} -> !ttg.memdesc<128x64xbf16, {{.*}}, mutable, 128x128>
+  // CHECK: ttg.local_load [[HALF]]
+  tt.func @lower_subslice_of_aref(%a: !desc, %k_end: i32) {
+    %zero = arith.constant 0 : i32
+    %step = arith.constant 128 : i32
+    %alloc = ttg.local_alloc : () -> !ring
+    %ref = nvws.aref.create %alloc : <[!ring]>
+    scf.for %k = %zero to %k_end step %step : i32 {
+      %dst, %p = nvws.aref.put.enter %ref {ttg.partition = array<i32: 2>} : <[!ring]> -> !put, !ttg.async.token
+      nvws.descriptor_load %a[%zero, %k] 32768 %dst {ttg.partition = array<i32: 2>} : !desc, i32, i32, !put
+      nvws.aref.put.exit %ref, %p [#nvws.async_op<tma_load>] {ttg.partition = array<i32: 2>} : <[!ring]>, !ttg.async.token
+      %src, %g = nvws.aref.get.enter %ref {ttg.partition = array<i32: 1>} : <[!ring]> -> !get, !ttg.async.token
+      %view = ttg.memdesc_subslice %src[0, 64] {ttg.partition = array<i32: 1>} : !get -> !half
+      %data = ttg.local_load %view {ttg.partition = array<i32: 1>} : !half -> tensor<128x64xbf16, #blocked>
+      nvws.aref.get.exit %ref, %g [#nvws.async_op<none>] {ttg.partition = array<i32: 1>} : <[!ring]>, !ttg.async.token
+      "use"(%data) {ttg.partition = array<i32: 1>} : (tensor<128x64xbf16, #blocked>) -> ()
+    } {tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32, ttg.partition = array<i32: 0, 1, 2>}
+    tt.return
+  }
+}

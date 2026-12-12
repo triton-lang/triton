@@ -262,6 +262,34 @@ def matmul_tma_ws_kernel(  #
     c_desc.store((off_am, off_bn), c)
 
 
+@pytest.mark.parametrize("consan", [False, True])
+@pytest.mark.parametrize("iterations", [1, 2, 3, 9, 32])
+@pytest.mark.parametrize("seed", [0, 1])
+@pytest.mark.skipif(not is_blackwell() or torch.cuda.get_device_capability() != (10, 0), reason="Requires SM100")
+def test_warp_specialize_weight_split_buffer_reuse(iterations, seed, consan, with_allocator, fresh_compilation_knobs):
+    from test_compile_only import _ws_converted_weights
+
+    if consan:
+        triton.knobs.compilation.instrumentation_mode = "consan"
+
+    # Both output dimensions have a partial tile. Small integer inputs make
+    # the FP32 reference exact, including the nonzero initial accumulator.
+    m, n, stride = 251, 505, 512
+    k = iterations * 128
+    rng = torch.Generator(device="cuda").manual_seed(seed)
+    a = torch.randint(-4, 5, (m, k), generator=rng, device="cuda").to(torch.bfloat16)
+    b = torch.randint(-4, 5, (k, stride), generator=rng, device="cuda").to(torch.float8_e4m3fn)[:, :n]
+    out = torch.full((256, stride), float("nan"), dtype=torch.float32, device="cuda")
+    kernel = _ws_converted_weights[(2, 2)](TensorDescriptor.from_tensor(a, [128, 128]),
+                                           TensorDescriptor.from_tensor(b, [128, 256]), out, k, m, n, stride, 128, 256,
+                                           128, True, None, False, False, 7, num_stages=2)
+    if is_compile_warmup():
+        return
+    torch.testing.assert_close(out[:m, :n], a.float() @ b.float() + 7, rtol=0, atol=0)
+    assert out[m:, :].isnan().all() and out[:, n:].isnan().all()
+    assert kernel.asm["ttgir"].count("ttng.tc_gen5_mma ") == 2
+
+
 def exceeds_smem_capacity(num_stages, BLOCK_M, BLOCK_N, BLOCK_K, use_fp8):
     return (num_stages * BLOCK_K * (BLOCK_M + BLOCK_N) + BLOCK_M * BLOCK_N) * (1 if use_fp8 else 2) > 228 * 1024
 

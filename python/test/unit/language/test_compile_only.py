@@ -428,6 +428,90 @@ def test_compile_only_expect_zero() -> None:
     assert "tt.assert" not in fpsan.asm["ttir"]
 
 
+@triton.jit
+def _ws_converted_weights(a, b, c, k, m, n, stride, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                          WS: tl.constexpr, LOOP_STAGES: tl.constexpr, TRANSPOSE_A: tl.constexpr,
+                          EXTRA_USE: tl.constexpr, INITIAL: tl.constexpr, PIECES: tl.constexpr = 1):
+    row = tl.program_id(0) * BM
+    col = tl.program_id(1) * BN
+    acc = tl.full((BM, BN), INITIAL, tl.float32)
+    for i in tl.range(k // BK, warp_specialize=WS, num_stages=LOOP_STAGES):
+        for part in tl.static_range(PIECES):
+            off = i * BK + part * (BK // PIECES)
+            if TRANSPOSE_A:
+                x = a.load([off, row]).T
+            else:
+                x = a.load([row, off])
+            y = b.load([off, col]).to(tl.bfloat16)
+            if EXTRA_USE:
+                acc += y.to(tl.float32)
+            acc = tl.dot(x, y, acc)
+    rows = row + tl.arange(0, BM)
+    cols = col + tl.arange(0, BN)
+    tl.store(c + rows[:, None] * stride + cols[None, :], acc, (rows[:, None] < m) & (cols[None, :] < n))
+
+
+@pytest.mark.parametrize("changes,expect_split", [
+    ({}, True),
+    ({"INITIAL": 7}, True),
+    ({"BM": 64}, False),
+    ({"BN": 128}, False),
+    ({"BK": 64}, False),
+    ({"PIECES": 2}, False),
+    ({"WS": False}, False),
+    ({"LOOP_STAGES": 1}, False),
+    ({"num_stages": 1, "LOOP_STAGES": 2}, False),
+    ({"num_warps": 8}, False),
+    ({"maxnreg": 128}, False),
+    ({"max_occupancy": 1}, False),
+    ({"arch": 103}, False),
+    ({"num_ctas": 2}, False),
+    ({"clc": True}, False),
+    ({"TRANSPOSE_A": True}, False),
+    ({"EXTRA_USE": True}, False),
+    ({"weight_dtype": "bf16"}, False),
+])
+def test_compile_only_warp_specialized_weight_split(changes, expect_split):
+    constants = dict(BM=128, BN=256, BK=128, WS=True, LOOP_STAGES=None, TRANSPOSE_A=False, EXTRA_USE=False, INITIAL=0,
+                     PIECES=1)
+    constants.update((key, value) for key, value in changes.items() if key in constants)
+    options = dict(num_warps=4, num_stages=2)
+    options.update((key, value)
+                   for key, value in changes.items()
+                   if key in {"num_warps", "num_stages", "num_ctas", "clc", "maxnreg", "max_occupancy"})
+    bm, bn, bk = constants["BM"], constants["BN"], constants["BK"] // constants["PIECES"]
+    signature = {
+        "a": f"tensordesc<bf16[{bm},{bk}]>",
+        "b": f"tensordesc<{changes.get('weight_dtype', 'fp8e4nv')}[{bk},{bn}]>",
+        "c": "*fp32",
+        **dict.fromkeys(("k", "m", "n", "stride"), "i32"),
+        **dict.fromkeys(constants, "constexpr"),
+    }
+    src = ASTSource(_ws_converted_weights, signature, constants)
+    kernel = triton.compile(src, target=GPUTarget("cuda", changes.get("arch", 100), 32), options=options)
+    ir = kernel.asm["ttgir"]
+    mmas = [line for line in ir.splitlines() if "ttng.tc_gen5_mma " in line]
+    if not expect_split:
+        # Software pipelining may peel an MMA into the prologue. Each copy
+        # must still consume a weight tile of the original reduction width.
+        assert mmas and all(f"!ttg.memdesc<{bk}x{bn}xbf16," in line for line in mmas)
+        if constants["PIECES"] == 2:
+            assert len(mmas) == 2 and ir.count("ttng.async_tma_copy_global_to_local ") == 4
+        return
+    assert len(mmas) == 2
+    copies = [line for line in ir.splitlines() if "ttng.async_tma_copy_global_to_local " in line]
+    assert len(copies) == 2
+    assert any("128x128xbf16" in line for line in copies)
+    assert any("128x256xf8E4M3FN" in line for line in copies)
+    assert all(re.search(r": !ttg.memdesc<128x64xbf16, [^,]+, #smem,", line) for line in mmas)
+    assert len(re.findall(r"ttg.local_alloc : \(\) -> !ttg.memdesc<1x64x256xbf16,", ir)) == 2
+    assert not re.search(r"ttng\.tmem_store [^\n]*xbf16", ir)
+    views = re.findall(r"ttg\.memdesc_subslice (%[\w.]+)\[0, (0|64)\]", ir)
+    assert len(views) == 2 and views[0][0] == views[1][0]
+    assert {offset for _, offset in views} == {"0", "64"}
+    assert kernel.metadata.tmem_size == 256
+
+
 def test_compile_only_dot() -> None:
 
     @triton.jit
