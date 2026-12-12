@@ -1219,6 +1219,10 @@ OpFoldResult FpToFpOp::fold(FoldAdaptor adaptor) {
 
   auto resElemType = cast<FloatType>(getElementTypeOrSelf(getType()));
   const llvm::fltSemantics &semantic = resElemType.getFloatSemantics();
+  // Formats such as f8E8M0FNU have no zero encoding, so APFloat::getZero would
+  // abort; leave the cast in place.
+  if (!llvm::APFloat::semanticsHasZero(semantic))
+    return {};
 
   if (matchPattern(srcVal, m_PosZeroFloat())) {
     llvm::APFloat posZero =
