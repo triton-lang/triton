@@ -525,6 +525,17 @@ void init_triton_amd(py::module_ &m) {
     return mlir::triton::AMD::TargetInfo(arch).supportsMultiCTALaunch();
   });
 
+  m.def("has_warp_pipeline_borders",
+        [](mlir::ModuleOp &mod) { return mlir::hasWarpPipelineBorders(mod); });
+
+  m.def("has_cond_barrier", [](mlir::ModuleOp &mod) {
+    return mod
+        .walk([](mlir::triton::amdgpu::CondBarrierOp) {
+          return mlir::WalkResult::interrupt();
+        })
+        .wasInterrupted();
+  });
+
   m.def("supports_tdm", [](const std::string &arch) {
     return mlir::triton::AMD::TargetInfo(arch).supportsTDM();
   });

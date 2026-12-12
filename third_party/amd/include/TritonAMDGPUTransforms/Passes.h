@@ -12,6 +12,10 @@ namespace mlir {
 
 void registerConSanAMDHooks();
 
+// Returns true if `module` has warp_pipeline_stage borders, which the warp
+// pipeliner turns into stage regions.
+bool hasWarpPipelineBorders(ModuleOp module);
+
 /// Generate the code for registering passes.
 #define GEN_PASS_REGISTRATION
 #include "TritonAMDGPUTransforms/Passes.h.inc"
