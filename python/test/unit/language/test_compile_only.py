@@ -747,3 +747,23 @@ def test_ir_module_released_at_shutdown(tmp_path):
     script.write_text(code)
     result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True)
     assert "nanobind: leaked" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("arch", [80, 90])
+def test_atomic_add_dot_accumulator_loop(arch):
+
+    @triton.jit
+    def kernel(a, b, c, o, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+        om, on, ok = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+        acc = tl.zeros([M, N], tl.float32)
+        for _ in range(4):
+            x = tl.load(a + om[:, None] * K + ok[None, :])
+            y = tl.load(b + ok[:, None] * N + on[None, :])
+            old = tl.atomic_add(c + om[:, None] * N + on[None, :], acc)
+            acc = tl.dot(x, y, old)
+        tl.store(o + om[:, None] * N + on[None, :], acc)
+
+    sig = {"a": "*fp16", "b": "*fp16", "c": "*fp32", "o": "*fp32", "M": "constexpr", "N": "constexpr", "K": "constexpr"}
+    src = ASTSource(kernel, sig, {"M": 128, "N": 128, "K": 128})
+    compiled = triton.compile(src, target=GPUTarget("cuda", arch, 32), options={"num_warps": 4})
+    assert compiled.asm["ptx"]

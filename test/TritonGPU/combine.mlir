@@ -5064,3 +5064,134 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-DAG: [[$BLOCKED:#.*]] = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+  // CHECK-DAG: [[$MMA:#.*]] = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
+  // CHECK-LABEL: @atomic_rmw_dot_accumulator_loop
+  // CHECK: %[[INIT:.*]] = arith.constant dense<0.000000e+00> : tensor<128x128xf32, [[$MMA]]>
+  // CHECK: %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[ACC:.*]] = %[[INIT]]) -> (tensor<128x128xf32, [[$MMA]]>)
+  // CHECK:   %[[ACC_BLK:.*]] = ttg.convert_layout %[[ACC]] : tensor<128x128xf32, [[$MMA]]> -> tensor<128x128xf32, [[$BLOCKED]]>
+  // CHECK:   %[[OLD:.*]] = tt.atomic_rmw fadd, relaxed, gpu, %{{.*}}, %[[ACC_BLK]] : (tensor<128x128x!tt.ptr<f32>, [[$BLOCKED]]>, tensor<128x128xf32, [[$BLOCKED]]>) -> tensor<128x128xf32, [[$BLOCKED]]>
+  // CHECK:   %[[OLD_MMA:.*]] = ttg.convert_layout %[[OLD]] : tensor<128x128xf32, [[$BLOCKED]]> -> tensor<128x128xf32, [[$MMA]]>
+  // CHECK:   %[[DOT:.*]] = tt.dot %{{.*}}, %{{.*}}, %[[OLD_MMA]] : {{.*}} -> tensor<128x128xf32, [[$MMA]]>
+  // CHECK:   scf.yield %[[DOT]] : tensor<128x128xf32, [[$MMA]]>
+  // CHECK: }
+  // CHECK: tt.return %[[LOOP]] : tensor<128x128xf32, [[$MMA]]>
+  tt.func public @atomic_rmw_dot_accumulator_loop(
+      %c_ptr: tensor<128x128x!tt.ptr<f32>, #blocked>,
+      %a: tensor<128x32xf16, #dot0>,
+      %b: tensor<32x128xf16, #dot1>,
+      %ub: i32) -> tensor<128x128xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %init = arith.constant dense<0.0> : tensor<128x128xf32, #blocked1>
+    %loop = scf.for %iv = %c0 to %ub step %c1 iter_args(%acc = %init) -> (tensor<128x128xf32, #blocked1>) : i32 {
+      %acc_blk = ttg.convert_layout %acc : tensor<128x128xf32, #blocked1> -> tensor<128x128xf32, #blocked>
+      %old = tt.atomic_rmw fadd, relaxed, gpu, %c_ptr, %acc_blk : (tensor<128x128x!tt.ptr<f32>, #blocked>, tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked>
+      %old_cvt = ttg.convert_layout %old : tensor<128x128xf32, #blocked> -> tensor<128x128xf32, #blocked1>
+      %dot_acc = ttg.convert_layout %old_cvt : tensor<128x128xf32, #blocked1> -> tensor<128x128xf32, #mma>
+      %dot = tt.dot %a, %b, %dot_acc : tensor<128x32xf16, #dot0> * tensor<32x128xf16, #dot1> -> tensor<128x128xf32, #mma>
+      %dot_cvt = ttg.convert_layout %dot : tensor<128x128xf32, #mma> -> tensor<128x128xf32, #blocked1>
+      scf.yield %dot_cvt : tensor<128x128xf32, #blocked1>
+    }
+    %res = ttg.convert_layout %loop : tensor<128x128xf32, #blocked1> -> tensor<128x128xf32, #mma>
+    tt.return %res : tensor<128x128xf32, #mma>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-DAG: [[$BLOCKED:#.*]] = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+  // CHECK-DAG: [[$MMA:#.*]] = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16]}>
+  // CHECK-LABEL: @atomic_rmw_warp_group_dot_accumulator_loop
+  // CHECK: %[[INIT:.*]] = arith.constant dense<0.000000e+00> : tensor<128x64xf32, [[$MMA]]>
+  // CHECK: %[[LOOP:.*]] = scf.for {{.*}} iter_args(%[[ACC:.*]] = %[[INIT]]) -> (tensor<128x64xf32, [[$MMA]]>)
+  // CHECK:   %[[ACC_BLK:.*]] = ttg.convert_layout %[[ACC]] : tensor<128x64xf32, [[$MMA]]> -> tensor<128x64xf32, [[$BLOCKED]]>
+  // CHECK:   %[[OLD:.*]] = tt.atomic_rmw fadd, relaxed, gpu, %{{.*}}, %[[ACC_BLK]] : (tensor<128x64x!tt.ptr<f32>, [[$BLOCKED]]>, tensor<128x64xf32, [[$BLOCKED]]>) -> tensor<128x64xf32, [[$BLOCKED]]>
+  // CHECK:   %[[OLD_MMA:.*]] = ttg.convert_layout %[[OLD]] : tensor<128x64xf32, [[$BLOCKED]]> -> tensor<128x64xf32, [[$MMA]]>
+  // CHECK:   %[[DOT:.*]] = ttng.warp_group_dot %{{.*}}, %{{.*}}, %[[OLD_MMA]] : {{.*}} -> tensor<128x64xf32, [[$MMA]]>
+  // CHECK:   scf.yield %[[DOT]] : tensor<128x64xf32, [[$MMA]]>
+  // CHECK: }
+  // CHECK: tt.return %[[LOOP]] : tensor<128x64xf32, [[$MMA]]>
+  tt.func public @atomic_rmw_warp_group_dot_accumulator_loop(
+      %c_ptr: tensor<128x64x!tt.ptr<f32>, #blocked>,
+      %a: tensor<128x64xf16, #dot0>,
+      %b: !ttg.memdesc<64x64xf16, #shared, #smem>,
+      %ub: i32) -> tensor<128x64xf32, #mma> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %init = arith.constant dense<0.0> : tensor<128x64xf32, #blocked1>
+    %loop = scf.for %iv = %c0 to %ub step %c1 iter_args(%acc = %init) -> (tensor<128x64xf32, #blocked1>) : i32 {
+      %acc_blk = ttg.convert_layout %acc : tensor<128x64xf32, #blocked1> -> tensor<128x64xf32, #blocked>
+      %old = tt.atomic_rmw fadd, relaxed, gpu, %c_ptr, %acc_blk : (tensor<128x64x!tt.ptr<f32>, #blocked>, tensor<128x64xf32, #blocked>) -> tensor<128x64xf32, #blocked>
+      %old_cvt = ttg.convert_layout %old : tensor<128x64xf32, #blocked> -> tensor<128x64xf32, #blocked1>
+      %dot_acc = ttg.convert_layout %old_cvt : tensor<128x64xf32, #blocked1> -> tensor<128x64xf32, #mma>
+      %dot = ttng.warp_group_dot %a, %b, %dot_acc : tensor<128x64xf16, #dot0> * !ttg.memdesc<64x64xf16, #shared, #smem> -> tensor<128x64xf32, #mma>
+      %dot_cvt = ttg.convert_layout %dot : tensor<128x64xf32, #mma> -> tensor<128x64xf32, #blocked1>
+      scf.yield %dot_cvt : tensor<128x64xf32, #blocked1>
+    }
+    %res = ttg.convert_layout %loop : tensor<128x64xf32, #blocked1> -> tensor<128x64xf32, #mma>
+    tt.return %res : tensor<128x64xf32, #mma>
+  }
+}
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
+#dot0 = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>
+#dot1 = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:80", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-DAG: [[$BLOCKED:#.*]] = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+  // CHECK-DAG: [[$BLOCKED1:#.*]] = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+  // CHECK-DAG: [[$MMA:#.*]] = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 8]}>
+  // CHECK-LABEL: @convert_layout_mma_in_while
+  // CHECK: %[[INIT:.*]] = arith.constant dense<0.000000e+00> : tensor<128x128xf32, [[$BLOCKED1]]>
+  // CHECK: %[[LOOP:.*]] = scf.while (%[[ACC:.*]] = %[[INIT]]) : (tensor<128x128xf32, [[$BLOCKED1]]>) -> tensor<128x128xf32, [[$BLOCKED]]> {
+  // CHECK:   %[[ACC_BLK:.*]] = ttg.convert_layout %[[ACC]] : tensor<128x128xf32, [[$BLOCKED1]]> -> tensor<128x128xf32, [[$BLOCKED]]>
+  // CHECK:   %[[OLD:.*]] = tt.atomic_rmw fadd, relaxed, gpu, %{{.*}}, %[[ACC_BLK]] : (tensor<128x128x!tt.ptr<f32>, [[$BLOCKED]]>, tensor<128x128xf32, [[$BLOCKED]]>) -> tensor<128x128xf32, [[$BLOCKED]]>
+  // CHECK:   scf.condition(%{{.*}}) %[[OLD]] : tensor<128x128xf32, [[$BLOCKED]]>
+  // CHECK: } do {
+  // CHECK: ^bb0(%[[AFTER:.*]]: tensor<128x128xf32, [[$BLOCKED]]>):
+  // CHECK:   %[[DOT_ACC:.*]] = ttg.convert_layout %[[AFTER]] : tensor<128x128xf32, [[$BLOCKED]]> -> tensor<128x128xf32, [[$MMA]]>
+  // CHECK:   %[[DOT:.*]] = tt.dot %{{.*}}, %{{.*}}, %[[DOT_ACC]] : {{.*}} -> tensor<128x128xf32, [[$MMA]]>
+  // CHECK:   %[[YIELD:.*]] = ttg.convert_layout %[[DOT]] : tensor<128x128xf32, [[$MMA]]> -> tensor<128x128xf32, [[$BLOCKED1]]>
+  // CHECK:   scf.yield %[[YIELD]] : tensor<128x128xf32, [[$BLOCKED1]]>
+  // CHECK: }
+  // CHECK: tt.return %[[LOOP]] : tensor<128x128xf32, [[$BLOCKED]]>
+  tt.func public @convert_layout_mma_in_while(
+      %c_ptr: tensor<128x128x!tt.ptr<f32>, #blocked>,
+      %a: tensor<128x32xf16, #dot0>,
+      %b: tensor<32x128xf16, #dot1>,
+      %cond: i1) -> tensor<128x128xf32, #blocked> {
+    %init = arith.constant dense<0.0> : tensor<128x128xf32, #blocked1>
+    %loop = scf.while (%acc = %init) : (tensor<128x128xf32, #blocked1>) -> tensor<128x128xf32, #blocked> {
+      %acc_blk = ttg.convert_layout %acc : tensor<128x128xf32, #blocked1> -> tensor<128x128xf32, #blocked>
+      %old = tt.atomic_rmw fadd, relaxed, gpu, %c_ptr, %acc_blk : (tensor<128x128x!tt.ptr<f32>, #blocked>, tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked>
+      scf.condition(%cond) %old : tensor<128x128xf32, #blocked>
+    } do {
+    ^bb0(%after_acc: tensor<128x128xf32, #blocked>):
+      %dot_acc = ttg.convert_layout %after_acc : tensor<128x128xf32, #blocked> -> tensor<128x128xf32, #mma>
+      %dot = tt.dot %a, %b, %dot_acc : tensor<128x32xf16, #dot0> * tensor<32x128xf16, #dot1> -> tensor<128x128xf32, #mma>
+      %dot_cvt = ttg.convert_layout %dot : tensor<128x128xf32, #mma> -> tensor<128x128xf32, #blocked1>
+      scf.yield %dot_cvt : tensor<128x128xf32, #blocked1>
+    }
+    tt.return %loop : tensor<128x128xf32, #blocked>
+  }
+}
