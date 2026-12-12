@@ -1385,6 +1385,10 @@ struct CanonicalizeIntToPtrOfPtrToInt : public OpRewritePattern<IntToPtrOp> {
     auto ptrToIntOp = intToPtrOp.getSrc().getDefiningOp<PtrToIntOp>();
     if (!ptrToIntOp)
       return failure();
+    // tt.bitcast cannot change the address space, so keep the round trip.
+    if (triton::getAddressSpace(getElementTypeOrSelf(ptrToIntOp.getSrc())) !=
+        triton::getAddressSpace(getElementTypeOrSelf(intToPtrOp.getType())))
+      return failure();
     rewriter.replaceOpWithNewOp<BitcastOp>(intToPtrOp, intToPtrOp.getType(),
                                            ptrToIntOp.getSrc());
     return success();
