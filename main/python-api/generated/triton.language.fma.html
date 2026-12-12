@@ -162,14 +162,30 @@
 <h1>triton.language.fma<a class="headerlink" href="#triton-language-fma" title="Link to this heading"></a></h1>
 <dl class="py function">
 <dt class="sig sig-object py" id="triton.language.fma">
-<span class="sig-prename descclassname"><span class="pre">triton.language.</span></span><span class="sig-name descname"><span class="pre">fma</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">z</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.language.fma" title="Link to this definition"></a></dt>
-<dd><p>Computes the element-wise fused multiply-add of <code class="code docutils literal notranslate"><span class="pre">x</span></code>, <code class="code docutils literal notranslate"><span class="pre">y</span></code>, and <code class="code docutils literal notranslate"><span class="pre">z</span></code>.</p>
+<span class="sig-prename descclassname"><span class="pre">triton.language.</span></span><span class="sig-name descname"><span class="pre">fma</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">y</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">z</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rounding_mode</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">'rn'</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">_semantic</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#triton.language.fma" title="Link to this definition"></a></dt>
+<dd><p>Computes the element-wise fused multiply-add of <code class="code docutils literal notranslate"><span class="pre">x</span></code>, <code class="code docutils literal notranslate"><span class="pre">y</span></code>, and
+<code class="code docutils literal notranslate"><span class="pre">z</span></code>: <code class="docutils literal notranslate"><span class="pre">x</span> <span class="pre">*</span> <span class="pre">y</span> <span class="pre">+</span> <span class="pre">z</span></code> with a single rounding.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>x</strong> (<em>Block</em>) – the input values</p></li>
-<li><p><strong>y</strong> (<em>Block</em>) – the input values</p></li>
-<li><p><strong>z</strong> (<em>Block</em>) – the input values</p></li>
+<li><p><strong>x</strong> – the first multiplicand</p></li>
+<li><p><strong>y</strong> – the second multiplicand</p></li>
+<li><p><strong>z</strong> – the addend</p></li>
+<li><p><strong>rounding_mode</strong> – the rounding mode for the final result. Must be a
+compile-time constant: <code class="docutils literal notranslate"><span class="pre">&quot;rn&quot;</span></code> (round to nearest, ties to even; the
+default), <code class="docutils literal notranslate"><span class="pre">&quot;rz&quot;</span></code> (round toward zero), <code class="docutils literal notranslate"><span class="pre">&quot;rd&quot;</span></code> (round
+toward negative infinity), or <code class="docutils literal notranslate"><span class="pre">&quot;ru&quot;</span></code> (round toward positive
+infinity). The directed modes (<code class="docutils literal notranslate"><span class="pre">&quot;rz&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;rd&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;ru&quot;</span></code>) are only
+supported for <code class="docutils literal notranslate"><span class="pre">fp32</span></code> and <code class="docutils literal notranslate"><span class="pre">fp64</span></code> operands: NVIDIA PTX provides
+<code class="docutils literal notranslate"><span class="pre">fma.rn</span></code>/<code class="docutils literal notranslate"><span class="pre">fma.rz</span></code>/<code class="docutils literal notranslate"><span class="pre">fma.rm</span></code>/<code class="docutils literal notranslate"><span class="pre">fma.rp</span></code> for <code class="docutils literal notranslate"><span class="pre">f32</span></code>/<code class="docutils literal notranslate"><span class="pre">f64</span></code> on all
+targets since <code class="docutils literal notranslate"><span class="pre">sm_20</span></code>/<code class="docutils literal notranslate"><span class="pre">sm_13</span></code> (including Hopper <code class="docutils literal notranslate"><span class="pre">sm_90</span></code>,
+Blackwell <code class="docutils literal notranslate"><span class="pre">sm_100</span></code> and later), while the half-precision
+<code class="docutils literal notranslate"><span class="pre">fma.{f16,bf16}</span></code> forms are <code class="docutils literal notranslate"><span class="pre">.rn</span></code>-only; AMD CDNA3 (<code class="docutils literal notranslate"><span class="pre">gfx942</span></code>),
+CDNA4 (<code class="docutils literal notranslate"><span class="pre">gfx950</span></code>) and CDNA5 (<code class="docutils literal notranslate"><span class="pre">gfx1250</span></code>) expose all four modes for
+single and double precision through the <code class="docutils literal notranslate"><span class="pre">MODE.FP_ROUND</span></code> fields
+(0=nearest-even, 1=+inf, 2=-inf, 3=toward-zero), lowered here via the
+LLVM constrained-FMA intrinsic, as in the OCML
+<code class="docutils literal notranslate"><span class="pre">__ocml_fma_rt*</span></code> device functions.</p></li>
 </ul>
 </dd>
 </dl>
