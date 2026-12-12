@@ -294,6 +294,89 @@ tt.func @epilogue_if(%lb : index, %ub : index, %step : index, %cnd : i1,
   tt.return %loop#2: tensor<128x128xf32, #C>
 }
 
+// CHECK-LABEL: @dist1_if_ptr_update
+tt.func @dist1_if_ptr_update(%lb : i32, %ub : i32, %step : i32, %limit : i32,
+                             %a_ptr_init : tensor<128x32x!tt.ptr<f16>, #AL>,
+                             %b_ptr_init : tensor<32x128x!tt.ptr<f16>, #BL>) -> tensor<128x128xf32, #C> {
+  %c_init = arith.constant dense<0.00e+00> : tensor<128x128xf32, #C>
+  %a_off1 = arith.constant dense<4> : tensor<128x32xi32, #AL>
+  %a_off2 = arith.constant dense<8> : tensor<128x32xi32, #AL>
+  %b_off = arith.constant dense<4> : tensor<32x128xi32, #BL>
+
+  %loop:3 = scf.for %iv = %lb to %ub step %step iter_args(%a_ptr = %a_ptr_init, %b_ptr = %b_ptr_init, %prev_c = %c_init) -> (tensor<128x32x!tt.ptr<f16>, #AL>, tensor<32x128x!tt.ptr<f16>, #BL>, tensor<128x128xf32, #C>) : i32 {
+    // CHECK: tt.load {{.*}} {loop.cluster = 3 : i32, loop.stage = 0 : i32}
+    %a_ = tt.load %a_ptr {tt.latency = 2 : i32} : tensor<128x32x!tt.ptr<f16>, #AL>
+    // CHECK: ttg.convert_layout {{.*}} {loop.cluster = 0 : i32, loop.stage = 2 : i32}
+    %a = ttg.convert_layout %a_ : tensor<128x32xf16, #AL> -> tensor<128x32xf16, #A>
+    // CHECK: tt.load {{.*}} {loop.cluster = 3 : i32, loop.stage = 0 : i32}
+    %b_ = tt.load %b_ptr {tt.latency = 2 : i32} : tensor<32x128x!tt.ptr<f16>, #BL>
+    // CHECK: ttg.convert_layout {{.*}} {loop.cluster = 0 : i32, loop.stage = 2 : i32}
+    %b = ttg.convert_layout %b_ : tensor<32x128xf16, #BL> -> tensor<32x128xf16, #B>
+    // CHECK: tt.dot {{.*}} {loop.cluster = 0 : i32, loop.stage = 2 : i32}
+    %c = tt.dot %a, %b, %prev_c : tensor<128x32xf16, #A> * tensor<32x128xf16, #B> -> tensor<128x128xf32, #C>
+    // CHECK: arith.cmpi {{.*}} {loop.cluster = 2 : i32, loop.stage = 1 : i32}
+    %cond = arith.cmpi slt, %iv, %limit : i32
+    // CHECK: scf.if
+    // CHECK: } {loop.cluster = 2 : i32, loop.stage = 1 : i32}
+    %next_a_ptr = scf.if %cond -> tensor<128x32x!tt.ptr<f16>, #AL> {
+      %p = tt.addptr %a_ptr, %a_off1 : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<128x32xi32, #AL>
+      scf.yield %p : tensor<128x32x!tt.ptr<f16>, #AL>
+    } else {
+      %p = tt.addptr %a_ptr, %a_off2 : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<128x32xi32, #AL>
+      scf.yield %p : tensor<128x32x!tt.ptr<f16>, #AL>
+    }
+    // CHECK: tt.addptr {{.*}} {loop.cluster = 2 : i32, loop.stage = 1 : i32}
+    %next_b_ptr = tt.addptr %b_ptr, %b_off : tensor<32x128x!tt.ptr<f16>, #BL>, tensor<32x128xi32, #BL>
+    scf.yield %next_a_ptr, %next_b_ptr, %c : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<32x128x!tt.ptr<f16>, #BL>, tensor<128x128xf32, #C>
+  }
+  tt.return %loop#2: tensor<128x128xf32, #C>
+}
+
+// CHECK-LABEL: @dist1_if_and_epilogue_if
+tt.func @dist1_if_and_epilogue_if(%lb : i32, %ub : i32, %step : i32, %limit : i32, %store_cnd : i1,
+                                  %a_ptr_init : tensor<128x32x!tt.ptr<f16>, #AL>,
+                                  %b_ptr_init : tensor<32x128x!tt.ptr<f16>, #BL>,
+                                  %c_ptr_store : tensor<128x128x!tt.ptr<f32>, #C>) -> tensor<128x128xf32, #C> {
+  %c_init = arith.constant dense<0.00e+00> : tensor<128x128xf32, #C>
+  %a_off1 = arith.constant dense<4> : tensor<128x32xi32, #AL>
+  %a_off2 = arith.constant dense<8> : tensor<128x32xi32, #AL>
+  %b_off = arith.constant dense<4> : tensor<32x128xi32, #BL>
+
+  %loop:3 = scf.for %iv = %lb to %ub step %step iter_args(%a_ptr = %a_ptr_init, %b_ptr = %b_ptr_init, %prev_c = %c_init) -> (tensor<128x32x!tt.ptr<f16>, #AL>, tensor<32x128x!tt.ptr<f16>, #BL>, tensor<128x128xf32, #C>) : i32 {
+    // CHECK: tt.load {{.*}} {loop.cluster = 3 : i32, loop.stage = 0 : i32}
+    %a_ = tt.load %a_ptr {tt.latency = 2 : i32} : tensor<128x32x!tt.ptr<f16>, #AL>
+    // CHECK: ttg.convert_layout {{.*}} {loop.cluster = 0 : i32, loop.stage = 2 : i32}
+    %a = ttg.convert_layout %a_ : tensor<128x32xf16, #AL> -> tensor<128x32xf16, #A>
+    // CHECK: tt.load {{.*}} {loop.cluster = 3 : i32, loop.stage = 0 : i32}
+    %b_ = tt.load %b_ptr {tt.latency = 2 : i32} : tensor<32x128x!tt.ptr<f16>, #BL>
+    // CHECK: ttg.convert_layout {{.*}} {loop.cluster = 0 : i32, loop.stage = 2 : i32}
+    %b = ttg.convert_layout %b_ : tensor<32x128xf16, #BL> -> tensor<32x128xf16, #B>
+    // CHECK: tt.dot {{.*}} {loop.cluster = 0 : i32, loop.stage = 2 : i32}
+    %c = tt.dot %a, %b, %prev_c : tensor<128x32xf16, #A> * tensor<32x128xf16, #B> -> tensor<128x128xf32, #C>
+    // CHECK: arith.cmpi {{.*}} {loop.cluster = 2 : i32, loop.stage = 1 : i32}
+    %cond = arith.cmpi slt, %iv, %limit : i32
+    // CHECK: scf.if
+    // CHECK: } {loop.cluster = 2 : i32, loop.stage = 1 : i32}
+    %next_a_ptr = scf.if %cond -> tensor<128x32x!tt.ptr<f16>, #AL> {
+      %p = tt.addptr %a_ptr, %a_off1 : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<128x32xi32, #AL>
+      scf.yield %p : tensor<128x32x!tt.ptr<f16>, #AL>
+    } else {
+      %p = tt.addptr %a_ptr, %a_off2 : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<128x32xi32, #AL>
+      scf.yield %p : tensor<128x32x!tt.ptr<f16>, #AL>
+    }
+    // CHECK: tt.addptr {{.*}} {loop.cluster = 2 : i32, loop.stage = 1 : i32}
+    %next_b_ptr = tt.addptr %b_ptr, %b_off : tensor<32x128x!tt.ptr<f16>, #BL>, tensor<32x128xi32, #BL>
+    // Independent epilogue `scf.if` must still be pushed to the epilogue cluster at the last stage.
+    // CHECK: scf.if
+    // CHECK: } {loop.cluster = 5 : i32, loop.stage = 2 : i32}
+    scf.if %store_cnd {
+      tt.store %c_ptr_store, %c_init : tensor<128x128x!tt.ptr<f32>, #C>
+    }
+    scf.yield %next_a_ptr, %next_b_ptr, %c : tensor<128x32x!tt.ptr<f16>, #AL>, tensor<32x128x!tt.ptr<f16>, #BL>, tensor<128x128xf32, #C>
+  }
+  tt.return %loop#2: tensor<128x128xf32, #C>
+}
+
 // CHECK-LABEL: @intermediate_use
 tt.func @intermediate_use(%lb : index, %ub : index, %step : index,
                   %a_ptr_init : tensor<128x32x!tt.ptr<f16>, #AL>,
