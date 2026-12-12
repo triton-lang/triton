@@ -850,8 +850,18 @@ struct BufferLoadOpConversion
     }
 
     // Get the mask
-    SmallVector<Value> maskElems =
-        getMaskElemsAndUpdateVeclen(rewriter, loc, llMask, mask, vec);
+    SmallVector<Value> maskElems;
+    // A packed FP6 group is 32 register bytes: 24 code bytes, loaded with a
+    // 16-byte and an 8-byte load (six registers need an even-aligned start),
+    // and 8 zero bytes. The vector is the whole group regardless of offsets.
+    bool fp6Packed = op.getFp6Packed();
+    if (fp6Packed) {
+      vec = 32;
+      if (llMask)
+        maskElems = unpackTensorElements(loc, llMask, rewriter, mask.getType());
+    } else {
+      maskElems = getMaskElemsAndUpdateVeclen(rewriter, loc, llMask, mask, vec);
+    }
 
     // Get the `other` value (if any)
     SmallVector<Value> otherElems;
@@ -862,28 +872,39 @@ struct BufferLoadOpConversion
     // Create the resource descriptor and then emit the buffer_load intrinsic(s)
     Value rsrcDesc = getResourceDescriptor(bufferEmitter, ptr, llPtr);
     SmallVector<Value> loadedVals;
-    Type vecTy = LLVM::getVectorType(valueElemTy, vec);
+    // Each load is (first element, number of elements) within the vector.
+    SmallVector<std::pair<unsigned, unsigned>> loads = {{0, vec}};
+    if (fp6Packed)
+      loads = {{0, 16}, {16, 8}};
     for (size_t vecStart = 0; vecStart < numElems; vecStart += vec) {
       Value pred = mask ? maskElems[vecStart] : b.int_val(1, 1);
-      Value falseVal = createZeroVector(rewriter, loc, cast<VectorType>(vecTy));
-      if (otherElems.size() != 0)
-        falseVal = packElementRangeIntoVector(
-            rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
-            otherElems, vecStart);
-      Value vecSoffsetBytes =
-          tensorSoffset
-              ? getTensorScalarOffsetBytes(rewriter, loc, bufferEmitter,
-                                           valueElemTy, soffsetElems[vecStart])
-              : soffsetBytes;
-      Value loadVal =
-          bufferEmitter.emitLoad(vecTy, rsrcDesc, offsetElems[vecStart],
-                                 vecSoffsetBytes, pred, falseVal, *aux);
-      for (size_t ii = 0; ii < vec; ++ii) {
-        Value vecIdx = createIndexAttrConstant(
-            rewriter, loc, getTypeConverter()->getIndexType(), ii);
-        Value loaded = b.extract_element(valueElemTy, loadVal, vecIdx);
-        loadedVals.push_back(loaded);
+      for (auto [first, count] : loads) {
+        size_t start = vecStart + first;
+        Type vecTy = LLVM::getVectorType(valueElemTy, count);
+        Value falseVal =
+            createZeroVector(rewriter, loc, cast<VectorType>(vecTy));
+        if (otherElems.size() != 0)
+          falseVal = packElementRangeIntoVector(
+              rewriter, this->getTypeConverter(), loc, cast<VectorType>(vecTy),
+              otherElems, start);
+        Value vecSoffsetBytes =
+            tensorSoffset
+                ? getTensorScalarOffsetBytes(rewriter, loc, bufferEmitter,
+                                             valueElemTy, soffsetElems[start])
+                : soffsetBytes;
+        Value loadVal =
+            bufferEmitter.emitLoad(vecTy, rsrcDesc, offsetElems[start],
+                                   vecSoffsetBytes, pred, falseVal, *aux);
+        for (size_t ii = 0; ii < count; ++ii) {
+          Value vecIdx = createIndexAttrConstant(
+              rewriter, loc, getTypeConverter()->getIndexType(), ii);
+          Value loaded = b.extract_element(valueElemTy, loadVal, vecIdx);
+          loadedVals.push_back(loaded);
+        }
       }
+      // The 8 padding bytes of a packed FP6 group are zero.
+      while (loadedVals.size() < vecStart + vec)
+        loadedVals.push_back(b.int_val(8, 0));
     } // end vec
 
     Value resultStruct = packTensorElements(loc, getTypeConverter(), loadedVals,
@@ -941,8 +962,18 @@ struct BufferLoadToLocalOpConversion
     //     [x, x, y, y, ...].
     unsigned vec = getVectorSize(ptr, offset, axisAnalysisPass);
     LLVM::AMD::DirectToLdsVecInfo vecInfo;
-    SmallVector<Value> maskElems = getMaskElemsAndDirectToLdsVec(
-        rewriter, loc, llMask, mask, vec, vecInfo);
+    SmallVector<Value> maskElems;
+    // A packed FP6 group is a 32-byte LDS slot filled by two 16-byte transfers
+    // of its 24 code bytes; the second one also reads 8 bytes into the padding.
+    // The offsets are only 8-byte aligned, so force the vector size.
+    if (op.getFp6Packed()) {
+      vec = vecInfo.fromPtr = vecInfo.fromMask = 16;
+      if (llMask)
+        maskElems = unpackTensorElements(loc, llMask, rewriter, mask.getType());
+    } else {
+      maskElems = getMaskElemsAndDirectToLdsVec(rewriter, loc, llMask, mask,
+                                                vec, vecInfo);
+    }
 
     SmallVector<Value> offsetElems =
         unpackTensorElements(loc, llOffset, rewriter, offset.getType());

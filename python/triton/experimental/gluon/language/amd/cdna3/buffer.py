@@ -9,7 +9,7 @@ module.
 
 from __future__ import annotations
 
-from ..._core import builtin
+from ..._core import builtin, _unwrap_if_constexpr
 from .. import _buffer
 from .._buffer import (
     _format_doc,
@@ -65,7 +65,8 @@ def make_buffer_descriptor(base, num_records, _semantic=None) -> buffer_descript
 
 @builtin
 @_format_doc
-def load(desc, offsets, mask=None, other=None, *, soffset=None, scope=None, cache_policy=None, _semantic=None):
+def load(desc, offsets, mask=None, other=None, *, soffset=None, scope=None, cache_policy=None, fp6_packed=False,
+         _semantic=None):
     """
     Load from global memory through a buffer descriptor into registers.
 
@@ -84,11 +85,16 @@ def load(desc, offsets, mask=None, other=None, *, soffset=None, scope=None, cach
             never hoists. Defaults to None (no coherence beyond the wave).
         {soffset_arg}
         cache_policy (CachePolicy, optional): Cache hints. Defaults to None.
+        fp6_packed (bool, optional): Load FP6 stored densely in global memory (32 values in 24 bytes, in the bit order of
+            :func:`~triton.experimental.gluon.language.amd.cdna4.mfma_scaled` operands) into its operand form: each
+            32 register-consecutive values get the 24 bytes starting at the first one's offset and 8 zero bytes.
+            Defaults to False.
 
     Returns:
         tensor: The loaded values, with the shape and layout of ``offsets``.
     """
-    return _buffer.load(desc, offsets, mask, other, soffset, scope, cache_policy, _CachePolicy, _semantic)
+    return _buffer.load(desc, offsets, mask, other, soffset, scope, cache_policy, _CachePolicy, _semantic,
+                        _unwrap_if_constexpr(fp6_packed))
 
 
 @builtin

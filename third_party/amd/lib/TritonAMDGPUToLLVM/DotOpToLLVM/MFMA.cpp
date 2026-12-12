@@ -677,14 +677,18 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
     ScaleDotElemType aElemType = op.getAElemType();
     ScaleDotElemType bElemType = op.getBElemType();
 
-    auto supportsTypes = [](ScaleDotElemType elemType) {
-      return elemType == ScaleDotElemType::E2M1 ||
-             elemType == ScaleDotElemType::E4M3 ||
-             elemType == ScaleDotElemType::E5M2;
+    auto isFp6 = [](ScaleDotElemType elemType) {
+      return elemType == ScaleDotElemType::E2M3 ||
+             elemType == ScaleDotElemType::E3M2;
     };
-
-    if (!supportsTypes(aElemType) || !supportsTypes(bElemType)) {
-      llvm::report_fatal_error("NYI: mxfp6\n");
+    // A lane's 32 FP6 values are a 32-byte group, i.e. 32 consecutive i8 along
+    // K.
+    for (auto [elemType, tensorTy] :
+         {std::pair{aElemType, aTensorTy}, std::pair{bElemType, bTensorTy}}) {
+      auto dotEnc = dyn_cast<DotOperandEncodingAttr>(tensorTy.getEncoding());
+      if (isFp6(elemType) && (!tensorTy.getElementType().isInteger(8) ||
+                              !dotEnc || dotEnc.getKWidth() != 32))
+        return op.emitError("FP6 operands must be i8 with kWidth = 32");
     }
 
     auto ctx = op.getContext();
@@ -761,6 +765,17 @@ struct ScaledDotOpMFMAConversionHelper : DotOpMFMAConversionHelper {
         loadedB, numRepB, numRepN, numRepK, bKWidth, bKBase, bTensorTy,
         bTensorTy.getElementType(), allowXF32,
         /*preserveBF16=*/false);
+
+    // A lane's FP6 operand is 32 bytes (kWidth = 32): 32 codes packed in dwords
+    // 0-5 followed by 8 padding bytes. The instruction takes the six dwords.
+    for (auto [elemType, operands] :
+         {std::pair{aElemType, &operandA}, std::pair{bElemType, &operandB}}) {
+      if (!isFp6(elemType))
+        continue;
+      for (auto &[key, value] : *operands)
+        value = LLVM::ShuffleVectorOp::create(
+            rewriter, loc, value, value, ArrayRef<int32_t>{0, 1, 2, 3, 4, 5});
+    }
 
     // Scales have the same replica distributions as their corresponding
     // operands.
