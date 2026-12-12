@@ -1036,21 +1036,40 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
     %zero = arith.constant 0 : i32
     %step = arith.constant 128 : i32
     // CHECK: [[FULL:%.*]], [[TOKEN:%.*]] = nvws.aref.get.enter [[AREF:%[^ ]+]] {{.*}}ttg.partition = array<i32: 1>{{.*}} -> !ttg.memdesc<128x128xbf16
-    // CHECK: [[LO:%.*]] = ttg.memdesc_subslice [[FULL]][0, 0] {{.*}}ttg.partition = array<i32: 1>{{.*}} -> !ttg.memdesc<128x64xbf16, {{.*}}, 1x128x128>
-    // CHECK: [[HI:%.*]] = ttg.memdesc_subslice [[FULL]][0, 64]
+    // CHECK: [[LO:%.*]] = ttg.memdesc_subslice [[FULL]][0, 0] {{.*}}loop.stage = 1 : i32, ttg.partition = array<i32: 1>{{.*}} -> !ttg.memdesc<128x64xbf16, {{.*}}, 1x128x128>
+    // CHECK: [[HI:%.*]] = ttg.memdesc_subslice [[FULL]][0, 64] {{.*}}loop.stage = 1 : i32, ttg.partition = array<i32: 1>{{.*}} -> !ttg.memdesc<128x64xbf16, {{.*}}, 1x128x128>
     // CHECK: [[FIRST:%.*]] = ttng.tc_gen5_mma [[LO]],
     // CHECK-NOT: nvws.aref.get.exit [[AREF]],
     // CHECK: ttng.tc_gen5_mma [[HI]], {{.*}}[[FIRST]]
     // CHECK: nvws.aref.get.exit [[AREF]], [[TOKEN]] [#nvws.async_op<tc5mma>]
     %done = scf.for %k = %zero to %k_end step %step iter_args(%dep = %init) -> (!ttg.async.token) : i32 {
       %a_tile = tt.descriptor_load %a[%zero, %k] {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : !desc -> tensor<128x128xbf16, #blocked>
-      %buffer = ttg.local_alloc %a_tile {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 2>} : (tensor<128x128xbf16, #blocked>) -> !tile
-      %lo = ttg.memdesc_subslice %buffer[0, 0] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 2>} : !tile -> !half
-      %hi = ttg.memdesc_subslice %buffer[0, 64] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 2>} : !tile -> !half
+      %buffer = ttg.local_alloc %a_tile {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : (tensor<128x128xbf16, #blocked>) -> !tile
+      %lo = ttg.memdesc_subslice %buffer[0, 0] {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : !tile -> !half
+      %hi = ttg.memdesc_subslice %buffer[0, 64] {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : !tile -> !half
       %first = ttng.tc_gen5_mma %lo, %w0, %acc[%dep], %true, %true {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : !half, !weights, !acc
       %second = ttng.tc_gen5_mma %hi, %w1, %acc[%first], %true, %true {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : !half, !weights, !acc
       scf.yield {ttg.partition = array<i32: 1>} %second : !ttg.async.token
     } {tt.scheduled_max_stage = 1 : i32, tt.warp_specialize, ttg.partition = array<i32: 0, 1, 2>, ttg.partition.outputs = [array<i32: 1>], ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32}
+    tt.return
+  }
+
+  // The view already belongs to the consumer. Replacing the local allocation
+  // must propagate the new backing shape even without MMA partition changes.
+  // CHECK-LABEL: @replace_subslice_source
+  // CHECK: [[TILE:%.*]], {{.*}} = nvws.aref.get.enter {{.*}} -> !ttg.memdesc<128x128xbf16, {{.*}}, 1x128x128>
+  // CHECK: [[VIEW:%.*]] = ttg.memdesc_subslice [[TILE]][0, 64] {{.*}} -> !ttg.memdesc<128x64xbf16, {{.*}}, 1x128x128>
+  // CHECK: ttg.local_load [[VIEW]]
+  tt.func @replace_subslice_source(%a: !desc, %k_end: i32) {
+    %zero = arith.constant 0 : i32
+    %step = arith.constant 128 : i32
+    scf.for %k = %zero to %k_end step %step : i32 {
+      %tile = tt.descriptor_load %a[%zero, %k] {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : !desc -> tensor<128x128xbf16, #blocked>
+      %buffer = ttg.local_alloc %tile {loop.cluster = 1 : i32, loop.stage = 0 : i32, ttg.partition = array<i32: 2>} : (tensor<128x128xbf16, #blocked>) -> !tile
+      %view = ttg.memdesc_subslice %buffer[0, 64] {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : !tile -> !half
+      %data = ttg.local_load %view {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : !half -> tensor<128x64xbf16, #blocked>
+      "use"(%data) {loop.cluster = 0 : i32, loop.stage = 1 : i32, ttg.partition = array<i32: 1>} : (tensor<128x64xbf16, #blocked>) -> ()
+    } {tt.scheduled_max_stage = 1 : i32, tt.warp_specialize, ttg.partition = array<i32: 0, 1, 2>, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 0 : i32}
     tt.return
   }
 }

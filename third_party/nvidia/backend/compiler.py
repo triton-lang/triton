@@ -346,6 +346,8 @@ class CUDABackend(BaseBackend):
             passes.ttir.add_triton_licm(pm)
             passes.ttgpuir.add_optimize_accumulator_init(pm)
             passes.ttgpuir.add_hoist_tmem_alloc(pm, False)
+            # Restrict the split to measured SM100 launch settings. The rewrite
+            # checks the loop schedule, operand layouts and accumulator dependencies.
             split_weights = (capability == 100 and opt.num_ctas == 1 and opt.num_warps == 4 and opt.num_stages == 2
                              and not opt.clc and opt.maxnreg is None and opt.max_occupancy is None)
             nvidia.passes.ttnvgpuir.add_promote_lhs_to_tmem(pm, split_weights)
