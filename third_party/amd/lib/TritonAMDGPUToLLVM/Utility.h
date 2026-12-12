@@ -159,6 +159,14 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
                                     bool toFp16, Value packedVec,
                                     const triton::AMD::TargetInfo &targetInfo);
 
+// Scaled MXFP4 -> BF16 for targets with the FNUZ fp8 cvt (CDNA3): applies the
+// f32 scale to the fp8-cvt f32 results before the single truncation to BF16,
+// matching upcast8xMxfp4_SW followed by a scale multiply bit for bit.
+SmallVector<Value>
+scaledUpcast8xMxfp4ToBf16_Fnuz(RewriterBase &rewriter, Operation *op,
+                               Value packedVec, Value scaleF32,
+                               const triton::AMD::TargetInfo &targetInfo);
+
 } // namespace mlir::LLVM::AMD
 
 #endif // TRITON_THIRD_PARTY_AMD_LIB_TRITONAMDGPUTOLLVM_UTILITY_H_
