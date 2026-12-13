@@ -5064,3 +5064,169 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#src = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#dst8 = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#dst16 = #ttg.blocked<{sizePerThread = [16], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+// CHECK-DAG: #[[$DST8:.*]] = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+// CHECK-DAG: #[[$DST16:.*]] = #ttg.blocked<{sizePerThread = [16], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  // CHECK-LABEL: @remat_convert_closed_same_target
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK-COUNT-5: math.exp {{.*}} : tensor<1024xf32, #[[$DST8]]>
+  // CHECK-NOT: math.exp
+  // CHECK: arith.fptosi {{.*}} : tensor<1024xf32, #[[$DST8]]> to tensor<1024xi8, #[[$DST8]]>
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK: tt.return
+  tt.func @remat_convert_closed_same_target(%x: f32) -> (tensor<1024xf32, #dst8>, tensor<1024xi8, #dst8>) {
+    %0 = tt.splat %x : f32 -> tensor<1024xf32, #src>
+    %1 = math.exp %0 : tensor<1024xf32, #src>
+    %2 = math.exp %1 : tensor<1024xf32, #src>
+    %3 = math.exp %2 : tensor<1024xf32, #src>
+    %4 = math.exp %3 : tensor<1024xf32, #src>
+    %5 = math.exp %4 : tensor<1024xf32, #src>
+    %i = arith.fptosi %5 : tensor<1024xf32, #src> to tensor<1024xi8, #src>
+    %fcvt = ttg.convert_layout %5 : tensor<1024xf32, #src> -> tensor<1024xf32, #dst8>
+    %icvt = ttg.convert_layout %i : tensor<1024xi8, #src> -> tensor<1024xi8, #dst8>
+    tt.return %fcvt, %icvt : tensor<1024xf32, #dst8>, tensor<1024xi8, #dst8>
+  }
+
+  // Prioritize eliminating the wider f32 convert even when the i8 convert appears first.
+  // CHECK-LABEL: @remat_convert_closed_different_targets
+  // CHECK-COUNT-5: math.exp {{.*}} : tensor<2048xf32, #[[$DST8]]>
+  // CHECK-NOT: math.exp
+  // CHECK: %[[I:.*]] = arith.fptosi {{.*}} : tensor<2048xf32, #[[$DST8]]> to tensor<2048xi8, #[[$DST8]]>
+  // CHECK: %[[ICVT:.*]] = ttg.convert_layout %[[I]] : tensor<2048xi8, #[[$DST8]]> -> tensor<2048xi8, #[[$DST16]]>
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK: tt.return %[[ICVT]], %{{.*}}
+  tt.func @remat_convert_closed_different_targets(%x: f32) -> (tensor<2048xi8, #dst16>, tensor<2048xf32, #dst8>) {
+    %0 = tt.splat %x : f32 -> tensor<2048xf32, #src>
+    %1 = math.exp %0 : tensor<2048xf32, #src>
+    %2 = math.exp %1 : tensor<2048xf32, #src>
+    %3 = math.exp %2 : tensor<2048xf32, #src>
+    %4 = math.exp %3 : tensor<2048xf32, #src>
+    %5 = math.exp %4 : tensor<2048xf32, #src>
+    %i = arith.fptosi %5 : tensor<2048xf32, #src> to tensor<2048xi8, #src>
+    %icvt = ttg.convert_layout %i : tensor<2048xi8, #src> -> tensor<2048xi8, #dst16>
+    %fcvt = ttg.convert_layout %5 : tensor<2048xf32, #src> -> tensor<2048xf32, #dst8>
+    tt.return %icvt, %fcvt : tensor<2048xi8, #dst16>, tensor<2048xf32, #dst8>
+  }
+
+  // Do not duplicate when a non-convert use remains in #src.
+  // CHECK-LABEL: @no_remat_convert_closed_with_anchor_use
+  // CHECK-COUNT-5: math.exp
+  // CHECK-NOT: math.exp
+  // CHECK: ttg.convert_layout {{.*}} -> tensor<1024xf32, #[[$DST8]]>
+  // CHECK: tt.return
+  tt.func @no_remat_convert_closed_with_anchor_use(%x: f32) -> (tensor<1024xf32, #dst8>, tensor<1024xi8, #src>) {
+    %0 = tt.splat %x : f32 -> tensor<1024xf32, #src>
+    %1 = math.exp %0 : tensor<1024xf32, #src>
+    %2 = math.exp %1 : tensor<1024xf32, #src>
+    %3 = math.exp %2 : tensor<1024xf32, #src>
+    %4 = math.exp %3 : tensor<1024xf32, #src>
+    %5 = math.exp %4 : tensor<1024xf32, #src>
+    %i = arith.fptosi %5 : tensor<1024xf32, #src> to tensor<1024xi8, #src>
+    %fcvt = ttg.convert_layout %5 : tensor<1024xf32, #src> -> tensor<1024xf32, #dst8>
+    tt.return %fcvt, %i : tensor<1024xf32, #dst8>, tensor<1024xi8, #src>
+  }
+}
+
+// -----
+
+#src2d = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [2, 2], order = [1, 0]}>
+#load2d = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [0, 1]}>
+#store8_2d = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#store16_2d = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+// CHECK-DAG: #[[$LOAD2D:.*]] = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [4, 8], warpsPerCTA = [2, 2], order = [0, 1]}>
+// CHECK-DAG: #[[$STORE8:.*]] = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+// CHECK-DAG: #[[$STORE16:.*]] = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  // Runs after hoistConvert so the hoisted store layout (#store8_2d) is chosen.
+  // CHECK-LABEL: @remat_convert_closed_after_hoist
+  // CHECK: ttg.convert_layout {{.*}} : tensor<64x64xbf16, #[[$LOAD2D]]> -> tensor<64x64xbf16, #[[$STORE8]]>
+  // CHECK-COUNT-5: math.exp {{.*}} : tensor<64x64xf32, #[[$STORE8]]>
+  // CHECK-NOT: math.exp
+  // CHECK: ttg.convert_layout {{.*}} : tensor<64x64xi8, #[[$STORE8]]> -> tensor<64x64xi8, #[[$STORE16]]>
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK: tt.return
+  tt.func @remat_convert_closed_after_hoist(%ptr: tensor<64x64x!tt.ptr<bf16>, #load2d>, %x: f32) -> (tensor<64x64xbf16, #store8_2d>, tensor<64x64xi8, #store16_2d>) {
+    %val = tt.load %ptr : tensor<64x64x!tt.ptr<bf16>, #load2d>
+    %val_f32 = arith.extf %val : tensor<64x64xbf16, #load2d> to tensor<64x64xf32, #load2d>
+    %0 = tt.splat %x : f32 -> tensor<64x64xf32, #src2d>
+    %1 = math.exp %0 : tensor<64x64xf32, #src2d>
+    %2 = math.exp %1 : tensor<64x64xf32, #src2d>
+    %3 = math.exp %2 : tensor<64x64xf32, #src2d>
+    %4 = math.exp %3 : tensor<64x64xf32, #src2d>
+    %5 = math.exp %4 : tensor<64x64xf32, #src2d>
+    %i = arith.fptosi %5 : tensor<64x64xf32, #src2d> to tensor<64x64xi8, #src2d>
+    %fcvt = ttg.convert_layout %5 : tensor<64x64xf32, #src2d> -> tensor<64x64xf32, #load2d>
+    %prod = arith.mulf %val_f32, %fcvt : tensor<64x64xf32, #load2d>
+    %out = arith.truncf %prod : tensor<64x64xf32, #load2d> to tensor<64x64xbf16, #load2d>
+    %out_cvt = ttg.convert_layout %out : tensor<64x64xbf16, #load2d> -> tensor<64x64xbf16, #store8_2d>
+    %icvt = ttg.convert_layout %i : tensor<64x64xi8, #src2d> -> tensor<64x64xi8, #store16_2d>
+    tt.return %out_cvt, %icvt : tensor<64x64xbf16, #store8_2d>, tensor<64x64xi8, #store16_2d>
+  }
+}
+
+// -----
+
+#src = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#dst8 = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+// CHECK-DAG: #[[$DST8:.*]] = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  // Do not re-encode when a masked tt.histogram would get mismatched src/mask layouts.
+  // CHECK-LABEL: @no_remat_convert_closed_masked_histogram
+  // CHECK: tt.histogram
+  // CHECK: ttg.convert_layout {{.*}} -> tensor<1024xi32, #[[$DST8]]>
+  // CHECK: ttg.convert_layout {{.*}} -> tensor<1024xf32, #[[$DST8]]>
+  // CHECK: tt.return
+  tt.func @no_remat_convert_closed_masked_histogram(%x: f32, %mask: tensor<1024xi1, #src>) -> (tensor<1024xi32, #dst8>, tensor<1024xf32, #dst8>) {
+    %0 = tt.splat %x : f32 -> tensor<1024xf32, #src>
+    %1 = math.exp %0 : tensor<1024xf32, #src>
+    %2 = math.exp %1 : tensor<1024xf32, #src>
+    %3 = math.exp %2 : tensor<1024xf32, #src>
+    %4 = math.exp %3 : tensor<1024xf32, #src>
+    %5 = math.exp %4 : tensor<1024xf32, #src>
+    %idx = arith.fptosi %5 : tensor<1024xf32, #src> to tensor<1024xi32, #src>
+    %h = tt.histogram %idx, %mask : tensor<1024xi32, #src> -> tensor<1024xi32, #src>
+    %sum = arith.addi %idx, %h : tensor<1024xi32, #src>
+    %c1 = ttg.convert_layout %sum : tensor<1024xi32, #src> -> tensor<1024xi32, #dst8>
+    %c2 = ttg.convert_layout %5 : tensor<1024xf32, #src> -> tensor<1024xf32, #dst8>
+    tt.return %c1, %c2 : tensor<1024xi32, #dst8>, tensor<1024xf32, #dst8>
+  }
+}
+
+// -----
+
+#w_src = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#w_shuf1 = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#w_shuf2 = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#w_smem = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [1, 0]}>
+// CHECK-DAG: #[[$WSMEM:.*]] = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [1, 0]}>
+// CHECK-DAG: #[[$WSHUF1:.*]] = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+// CHECK-DAG: #[[$WSHUF2:.*]] = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  // Do not trade 1 cross-warp smem convert + 2 intra-warp shuffles for 2 smem converts;
+  // instead re-encode to an intra-warp layout (1 smem + 1 shuffle).
+  // CHECK-LABEL: @no_remat_convert_closed_smem_for_shuffles
+  // CHECK-COUNT-5: math.exp {{.*}} : tensor<32x32xf32, #[[$WSHUF1]]>
+  // CHECK-NOT: math.exp
+  // CHECK: ttg.convert_layout {{.*}} : tensor<32x32xf32, #[[$WSHUF1]]> -> tensor<32x32xf32, #[[$WSMEM]]>
+  // CHECK: ttg.convert_layout {{.*}} : tensor<32x32xf32, #[[$WSHUF1]]> -> tensor<32x32xf32, #[[$WSHUF2]]>
+  // CHECK-NOT: ttg.convert_layout
+  // CHECK: tt.return
+  tt.func @no_remat_convert_closed_smem_for_shuffles(%x: f32) -> (tensor<32x32xf32, #w_smem>, tensor<32x32xf32, #w_shuf1>, tensor<32x32xf32, #w_shuf2>) {
+    %0 = tt.splat %x : f32 -> tensor<32x32xf32, #w_src>
+    %1 = math.exp %0 : tensor<32x32xf32, #w_src>
+    %2 = math.exp %1 : tensor<32x32xf32, #w_src>
+    %3 = math.exp %2 : tensor<32x32xf32, #w_src>
+    %4 = math.exp %3 : tensor<32x32xf32, #w_src>
+    %5 = math.exp %4 : tensor<32x32xf32, #w_src>
+    %c0 = ttg.convert_layout %5 : tensor<32x32xf32, #w_src> -> tensor<32x32xf32, #w_smem>
+    %c1 = ttg.convert_layout %5 : tensor<32x32xf32, #w_src> -> tensor<32x32xf32, #w_shuf1>
+    %c2 = ttg.convert_layout %5 : tensor<32x32xf32, #w_src> -> tensor<32x32xf32, #w_shuf2>
+    tt.return %c0, %c1, %c2 : tensor<32x32xf32, #w_smem>, tensor<32x32xf32, #w_shuf1>, tensor<32x32xf32, #w_shuf2>
+  }
+}
