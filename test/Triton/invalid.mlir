@@ -293,6 +293,21 @@ tt.func @reduce_with_release(%addresses: tensor<32xi64>) {
 
 // -----
 
+tt.func private @extern_impure(!tt.ptr<i32>, i32)
+
+tt.func @reduce_call_extern(%arg: tensor<32xi32>, %p: !tt.ptr<i32>) -> i32 {
+  %r = "tt.reduce"(%arg) ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    // expected-error @+1 {{'tt.call' op is not allowed in a tt.reduce callback}}
+    tt.call @extern_impure(%p, %lhs) : (!tt.ptr<i32>, i32) -> ()
+    %s = arith.addi %lhs, %rhs : i32
+    tt.reduce.return %s : i32
+  }) {axis = 0 : i32} : (tensor<32xi32>) -> i32
+  tt.return %r : i32
+}
+
+// -----
+
 tt.func public @fn(%v: tensor<4x128xf32>) {
     // expected-error @+1 {{requires the same shape}}
     %a = "tt.scan" (%v) ({
