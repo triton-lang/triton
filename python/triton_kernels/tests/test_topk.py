@@ -63,6 +63,40 @@ def test_topk_arbitrary_k_forward_backward(k, apply_softmax, use_provided_indice
     assert_close(x_ref.grad, x.grad)
 
 
+@pytest.mark.parametrize("layout", ["transpose", "sliced", "provided", "both"])
+@pytest.mark.parametrize("apply_softmax", [True, False])
+@pytest.mark.parametrize("k", [5, 8])
+def test_topk_strided_inputs(layout, apply_softmax, k):
+    torch.manual_seed(0)
+    n_rows, n_experts = 33, 67
+    if layout == "transpose":
+        x = torch.randn((n_experts, n_rows), device="cuda").T
+    elif layout == "provided":
+        x = torch.randn((n_rows, n_experts), device="cuda")
+    else:
+        x = torch.randn((n_rows, 2 * n_experts), device="cuda")[:, 1::2]
+
+    indices = None
+    if layout in ("provided", "both"):
+        order = x.argsort(dim=1, descending=True)
+        indices = order[:, :k] if layout == "provided" else order[:, 1:2 * k:2]
+
+    x.requires_grad_()
+    x_ref = x.detach().contiguous().requires_grad_()
+    actual = topk(x, k, apply_softmax=apply_softmax, y_indx=indices)
+    expected = topk_torch(x_ref, k, apply_softmax=apply_softmax, y_indx=indices)
+    assert_close(expected.vals, actual.vals)
+    assert_equal(expected.indx, actual.indx)
+    assert_equal(expected.mask.storage.data, actual.mask.storage.data)
+    assert_equal(expected.mask_metadata.col_sum, actual.mask_metadata.col_sum)
+    assert_equal(expected.mask_metadata.col_sorted_indx, actual.mask_metadata.col_sorted_indx)
+    assert_equal(expected.mask_metadata.row_sorted_indx, actual.mask_metadata.row_sorted_indx)
+    grad = torch.randn_like(actual.vals)
+    actual.vals.backward(grad)
+    expected.vals.backward(grad)
+    assert_close(x_ref.grad, x.grad)
+
+
 @pytest.mark.parametrize("use_provided_indices", [False, True])
 @pytest.mark.parametrize("n_rows", [1, 7, 16, 31, 32, 128])
 @pytest.mark.parametrize("k", [8, 18, 33, 63, 64])
