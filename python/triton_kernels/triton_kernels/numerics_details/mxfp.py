@@ -132,6 +132,14 @@ def upcast_from_mxfp(
     # upcast
     pack_multiple = 2 if tensor.dtype == torch.uint8 else 1
     logical_quant_dim = tensor.shape[axis] * pack_multiple
+    scale_block_size = MXFP_BLOCK_SIZE.value if scale.dtype == torch.uint8 else NVFP_BLOCK_SIZE.value
+    expected_scale_shape = (
+        *tensor.shape[:axis],
+        triton.cdiv(logical_quant_dim, scale_block_size),
+        *tensor.shape[axis + 1:],
+    )
+    assert scale.shape == expected_scale_shape, \
+        f"Invalid scale shape: expected {expected_scale_shape}, got {scale.shape}"
     tensor = tensor.transpose(axis, tensor.ndim - 1).contiguous()
     scale = scale.transpose(axis, scale.ndim - 1).contiguous()
     original_out_shape = tensor.shape[:-1] + (logical_quant_dim, )
@@ -154,7 +162,6 @@ def upcast_from_mxfp(
         reshaped_out = out.view(-1, out.shape[-1])
 
         is_fp4 = reshaped_tensor.dtype == torch.uint8
-        scale_block_size = MXFP_BLOCK_SIZE.value if scale.dtype == torch.uint8 else NVFP_BLOCK_SIZE.value
 
         # performance hyper-parameters
         BLOCK_OUT_DIM = 64
