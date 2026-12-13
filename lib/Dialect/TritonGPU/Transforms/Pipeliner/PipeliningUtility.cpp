@@ -325,12 +325,23 @@ int mlir::triton::getCopyVecBytes(RankedTensorType registerTy,
                                   ttg::SharedEncodingTrait sharedEnc) {
   auto regLayout = ttg::toLinearLayout(registerTy);
   // The pipeliner allocates a full buffer of this shape for each stage.
-  auto sharedLayout = ttg::toLinearLayout(registerTy.getShape(), sharedEnc);
+  // Padded encodings have no plain linear layout; use the unpadded linear
+  // component and cap the vector width at the padding interval.
+  tt::LinearLayout sharedLayout;
+  std::optional<int> maxVecElems;
+  if (auto paddedEnc = dyn_cast<ttg::PaddedSharedEncodingAttr>(sharedEnc)) {
+    sharedLayout = paddedEnc.getLinearComponent();
+    maxVecElems = paddedEnc.getMinInterval();
+  } else {
+    sharedLayout = ttg::toLinearLayout(registerTy.getShape(), sharedEnc);
+  }
   auto regToSharedLayout = regLayout.invertAndCompose(sharedLayout);
   auto kBlock = StringAttr::get(registerTy.getContext(), "block");
   if (!regToSharedLayout.isTrivialOver(kBlock))
     return 0;
-  const int vecElems = regToSharedLayout.getNumConsecutiveInOut();
+  int vecElems = regToSharedLayout.getNumConsecutiveInOut();
+  if (maxVecElems)
+    vecElems = std::min(vecElems, *maxVecElems);
   return vecElems * getIntOrFloatOrPtrBitWidth(registerTy.getElementType()) / 8;
 }
 

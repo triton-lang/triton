@@ -1213,6 +1213,31 @@ def test_lhs_in_tmem(BLOCK_M, BLOCK_N, BLOCK_K, a_trans, dtype_src_str, device, 
         assert "#ttng.tensor_memory" in lhs[1]
 
 
+@pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K", [(128, 128, 64)])
+@pytest.mark.parametrize("NUM_STAGES", [1, 2])
+@pytest.mark.skipif(not is_hip_cdna4(), reason="Requires CDNA4 transposed LDS reads")
+def test_trans_dot_operand_folds_into_lds_cdna4(BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, device):
+    # C = A^T @ B where the A tile is loaded as stored and transposed with
+    # tl.trans before tl.dot. The transpose must fold into the shared-memory
+    # layout so the operand is read with ds_read_b64_tr_b16 instead of being
+    # transposed in registers with v_perm_b32 (issue #13219).
+    M, N, K = 512, 256, 256
+    torch.manual_seed(0)
+    a_km = torch.randn(K, M, dtype=torch.bfloat16, device=device)  # A stored K-major
+    b = torch.randn(K, N, dtype=torch.bfloat16, device=device)
+    output = torch.empty(M, N, dtype=torch.float32, device=device)
+    grid = (triton.cdiv(M, BLOCK_M) * triton.cdiv(N, BLOCK_N), 1)
+    k = matmul_kernel[grid](a_km, b, output, M, N, K, a_km.stride(1), a_km.stride(0), b.stride(0), b.stride(1),
+                            output.stride(0), output.stride(1), BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES=NUM_STAGES,
+                            A_TRANS=True)
+    if is_compile_warmup():
+        return
+    ref = torch.matmul(a_km.T.float(), b.float())
+    torch.testing.assert_close(ref, output, atol=0.03, rtol=0.03)
+    assert "ds_read_b64_tr_b16" in k.asm["amdgcn"]
+    assert "v_perm_b32" not in k.asm["amdgcn"]
+
+
 @triton.jit
 def lhs_in_tmem_kernel_mxfp(  #
         a_ptr, b_ptr, output_ptr,  #
