@@ -346,4 +346,7 @@ def triton_key():
 
 def get_cache_key(src, backend, backend_options, env_vars):
     key = f"{triton_key()}-{src.hash()}-{backend.hash()}-{backend_options.hash()}-{str(sorted(env_vars.items()))}"
+    if knobs.runtime.add_stages_inspection_hook is not None:
+        stages_key, _ = knobs.runtime.add_stages_inspection_hook()
+        key += stages_key
     return key

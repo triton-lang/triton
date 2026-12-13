@@ -1627,12 +1627,13 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
   PyObject *arg_annotations = NULL;
   Py_buffer signature;
   PyObject *kernel_args = NULL;
-  if (!PyArg_ParseTuple(args, "iiiKKpp(iii)OOOOOOy*O", &gridX, &gridY, &gridZ,
-                        &_stream, &_function, &launch_cooperative_grid,
-                        &launch_pdl, &num_warps, &num_ctas, &shared_memory,
-                        &launch_metadata, &launch_enter_hook, &launch_exit_hook,
-                        &global_scratch_obj, &profile_scratch_obj,
-                        &arg_annotations, &signature, &kernel_args)) {
+  int trailing = 0;
+  if (!PyArg_ParseTuple(
+          args, "iiiKKpp(iii)OOOOOOy*O|i", &gridX, &gridY, &gridZ, &_stream,
+          &_function, &launch_cooperative_grid, &launch_pdl, &num_warps,
+          &num_ctas, &shared_memory, &launch_metadata, &launch_enter_hook,
+          &launch_exit_hook, &global_scratch_obj, &profile_scratch_obj,
+          &arg_annotations, &signature, &kernel_args, &trailing)) {
     return NULL;
   }
 
@@ -1690,7 +1691,16 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
       goto cleanup;
     }
   }
-  // Add scratch objects.
+  // Keep the original parameter offsets when a plugin appends arguments.
+  if (trailing) {
+    if (trailing < 0 || trailing > params_idx) {
+      PyErr_SetString(PyExc_ValueError, "Invalid number of trailing arguments");
+      goto cleanup;
+    }
+    params_idx -= trailing;
+    memmove(params + params_idx + 2, params + params_idx,
+            trailing * sizeof(*params));
+  }
   params[params_idx] = alloca(sizeof(void *));
   if (!extractPointer(params[params_idx++], global_scratch_obj)) {
     goto cleanup;

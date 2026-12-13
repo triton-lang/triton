@@ -1,4 +1,5 @@
 import triton
+import triton.language as tl
 
 import os
 import pathlib
@@ -31,6 +32,73 @@ def test_dynamic_instrumentation_and_dialect_loading():
         unregister_instrumentation(point="ttgpuir-to-llvmir", backend="test")
 
     assert not instrument("context", point="load-dialects", backend="test")
+
+
+@pytest.mark.skipif(not is_cuda(), reason="requires CUDA")
+@pytest.mark.parametrize("before_scratch", [False, True])
+def test_pipeline_launcher(before_scratch, fresh_knobs, fresh_triton_cache):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import torch
+
+    @triton.jit
+    def kernel(out, values):
+        tl.store(out, values[0] + values[1])
+
+    builds = []
+    extra = iter([(10, ), (20, ), (30, ), ()])
+
+    class Plugin:
+
+        def __call__(self, backend=None, stages=None, *args):
+            if stages is None:
+                key = f"extra-value-{before_scratch}"
+                return key, key
+            assemble = stages["cubin"]
+
+            def cubin(ptx, metadata):
+                builds.append(metadata["name"])
+                metadata["before_scratch"] = before_scratch
+                # Read values[1] from a new parameter, leaving its original slot unused.
+                header, params = ptx.split(f'.entry {metadata["name"]}(')
+                params, body = params.split(")", 1)
+                params = params.split(",")
+                value = params[2]
+                params[2] = ".param .u32 unused"
+                params.insert(3 if before_scratch else len(params), value)
+                return assemble(f'{header}.entry {metadata["name"]}({",".join(params)}){body}', metadata)
+
+            stages["cubin"] = cubin
+
+        def wrap_launcher(self, base):
+
+            class Launcher(base):
+
+                def __init__(self, src, metadata):
+                    super().__init__(src, metadata, extra_signature=("i32", ), before_scratch=metadata.before_scratch)
+
+                def __call__(self, *args):
+                    super().__call__(*args, extra_args=next(extra))
+
+            return Launcher
+
+    out = torch.empty((), dtype=torch.int32, device="cuda")
+    args = (out, (2, 3))
+    with ThreadPoolExecutor(1) as pool, triton.AsyncCompileMode(pool):
+        plain = kernel.warmup(*args, grid=(1, )).result()
+        fresh_knobs.runtime.add_stages_inspection_hook = Plugin()
+        warm = kernel.warmup(*args, grid=(1, )).result()
+        assert warm.hash != plain.hash
+    cached = triton.compile(warm.src, target=warm.metadata.target)
+    assert len(builds) == 1
+    fresh_knobs.runtime.add_stages_inspection_hook = None
+    for compiled, expected in [(warm, 12), (cached, 22), (warm, 32)]:
+        compiled[(1, 1, 1)](*args)
+        assert out.item() == expected
+    with pytest.raises(ValueError, match="expected 1, got 0"):
+        warm[(1, 1, 1)](*args)
+    kernel[(1, )](*args)
+    assert out.item() == 5
 
 
 @pytest.mark.skipif(not is_cuda(), reason="only currently tested on CUDA")

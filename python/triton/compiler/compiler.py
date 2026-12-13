@@ -250,10 +250,9 @@ def _compile(src, target, options, _env_vars, build_stack):
     options = backend.parse_options(dict(options or dict(), **extra_options))
     # create cache manager
     env_vars = get_cache_invalidating_env_vars() if _env_vars is None else _env_vars
+    stages_hook = knobs.runtime.add_stages_inspection_hook
+    wrap_launcher = getattr(stages_hook, "wrap_launcher", None)
     key = get_cache_key(src, backend, options, env_vars=env_vars)
-    if knobs.runtime.add_stages_inspection_hook is not None:
-        inspect_stages_key, inspect_stages_hash = knobs.runtime.add_stages_inspection_hook()
-        key += inspect_stages_key
     hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
     fn_cache_manager = get_cache_manager(hash)
     # For dumping/overriding only hash the source as we want it to be independent of triton
@@ -273,7 +272,7 @@ def _compile(src, target, options, _env_vars, build_stack):
     metadata_path = metadata_group.get(metadata_filename)
     always_compile = knobs.compilation.always_compile
     if (metadata_path is None and not always_compile and type(fn_cache_manager) is FileCacheManager
-            and not enable_override and not enable_ir_dump and knobs.runtime.add_stages_inspection_hook is None):
+            and not enable_override and not enable_ir_dump and stages_hook is None):
         # Concurrent JIT callers can miss the same group before its owner has
         # published it. Recheck the exact group once the builder releases it.
         build_stack.enter_context(fn_cache_manager._lock_compile(metadata_filename))
@@ -282,7 +281,7 @@ def _compile(src, target, options, _env_vars, build_stack):
     if not always_compile and metadata_path is not None:
         build_stack.close()
         # cache hit!
-        res = CompiledKernel(src, metadata_group, hash)
+        res = CompiledKernel(src, metadata_group, hash, wrap_launcher)
         if compilation_listener:
             compilation_listener(
                 src=src,
@@ -376,7 +375,7 @@ def _compile(src, target, options, _env_vars, build_stack):
         compilation_listener(src=src, metadata=metadata, metadata_group=metadata_group, times=timer.end(),
                              cache_hit=False)
     # return handle to compiled kernel
-    return CompiledKernel(src, metadata_group, hash)
+    return CompiledKernel(src, metadata_group, hash, wrap_launcher)
 
 
 def make_backend(target: GPUTarget) -> BaseBackend:
@@ -422,7 +421,7 @@ def _raise_error(err, *args, **kwargs):
 
 class CompiledKernel:
 
-    def __init__(self, src, metadata_group, hash):
+    def __init__(self, src, metadata_group, hash, wrap_launcher=None):
         from collections import namedtuple
         metadata_path = next((Path(p) for c, p in metadata_group.items() if c.endswith(".json")))
         metadata = json.loads(metadata_path.read_text())
@@ -454,6 +453,7 @@ class CompiledKernel:
         self._run = None
         self._init_lock = threading.RLock()
         self._launcher = None
+        self._wrap_launcher = wrap_launcher
 
     def __del__(self):
 
@@ -476,7 +476,10 @@ class CompiledKernel:
             # A load hook on the initializing thread can inspect the launcher.
             if self._launcher is not None:
                 return self._launcher
-            self._launcher = driver.active.launcher_cls(self.src, self.metadata)
+            launcher_cls = driver.active.launcher_cls
+            if self._wrap_launcher is not None:
+                launcher_cls = self._wrap_launcher(launcher_cls)
+            self._launcher = launcher_cls(self.src, self.metadata)
             try:
                 # If the end hook failed, retry it without loading another module.
                 if self.module is None:

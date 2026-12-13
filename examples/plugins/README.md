@@ -339,3 +339,43 @@ if __name__ == '__main__':
     h = kernel2[grid](BLOCK_SIZE=1024)
     print(h.asm["ttgir"])
 ```
+
+## Extending the kernel launcher
+
+A stage hook that changes the kernel ABI can define `wrap_launcher(base)`. Triton
+keeps this callable with the compiled kernel, including on disk cache hits, and
+calls it with the backend launcher class when initializing the kernel. Return a
+launcher class or factory accepting `(src, metadata)`. If only some kernels
+are transformed, mark them in the stage metadata and return the standard
+launcher for unmarked kernels. Include the ABI in both cache keys returned by
+the stage hook. Keep the hook installed until compilation finishes, including
+any asynchronous work.
+
+For example, if a CUDA stage appends a 64-bit launch ID to the kernel, the hook
+can supply the ID on each launch.
+
+```python
+import itertools
+
+launch_ids = itertools.count()
+
+def wrap_launcher(base):
+    class Launcher(base):
+        def __init__(self, src, metadata):
+            super().__init__(src, metadata, extra_signature=("i64",))
+
+        def __call__(self, *args):
+            return super().__call__(*args, extra_args=(next(launch_ids),))
+
+    return Launcher
+
+inspect_stages_hook.wrap_launcher = wrap_launcher
+```
+
+CUDA packs these scalars and pointers after the global and profile scratch pointers.
+Use `before_scratch=True` alongside `extra_signature` to keep scratch last.
+The launcher's `shared` attribute sets the dynamic shared memory size for
+both module loading and kernel launch.
+The first four launch arguments are the three grid dimensions and the stream.
+Acquire per-launch resources in `__call__` since a cached launcher can outlive
+the scope in which the kernel was compiled.

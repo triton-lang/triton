@@ -282,7 +282,7 @@ def wrap_handle_tensordesc(launcher, signature, tensordesc_meta):
 
 class CudaLauncher(object):
 
-    def __init__(self, src, metadata):
+    def __init__(self, src, metadata, *, extra_signature=(), before_scratch=False):
         signature = dict(src.signature)
         tensordesc_meta = getattr(metadata, "tensordesc_meta", None)
         tensordesc_abi = TensorDescABI.CUDA_TMA if tensordesc_meta else TensorDescABI.DECOMPOSED
@@ -309,12 +309,21 @@ class CudaLauncher(object):
             signature["_gsan_launch_index"] = "i64"
 
         utils = triton.runtime.driver.active.utils
+        self.num_extra_args = len(extra_signature)
+        launch = utils.launch
+        for ty in extra_signature:
+            if not isinstance(ty, str) or ty == "constexpr" or ty.startswith("tensordesc"):
+                raise ValueError("Extra kernel arguments must be scalars or pointers")
+            signature[object()] = ty
+        if self.num_extra_args and not before_scratch:
+            trailing = self.num_extra_args
+            launch = lambda *args: utils.launch(*args, trailing)
         expanded_signature = expand_signature(signature.values(), tensordesc_abi)
         self.arg_annotations = annotate_arguments(expanded_signature)
         self.kernel_signature = utils.build_signature_metadata(
             [ty for _, ty in get_kernel_argument_layout(signature.values(), tensordesc_abi)])
         self.num_ctas = getattr(metadata, "num_ctas", 1)
-        self.launch = wrap_handle_tensordesc(utils.launch, signature, tensordesc_meta)
+        self.launch = wrap_handle_tensordesc(launch, signature, tensordesc_meta)
         self.global_scratch_size = metadata.global_scratch_size
         self.global_scratch_align = metadata.global_scratch_align
         self.profile_scratch_size = metadata.profile_scratch_size
@@ -323,7 +332,7 @@ class CudaLauncher(object):
         self.launch_pdl = metadata.launch_pdl
 
     def __call__(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata, launch_enter_hook,
-                 launch_exit_hook, *args):
+                 launch_exit_hook, *args, extra_args=()):
         active_driver = triton.runtime.driver.active
 
         def allocate_scratch(size, align, allocator):
@@ -363,6 +372,12 @@ class CudaLauncher(object):
             gsan_state_ptr = gsan_allocator.get_global_state_pointer() + device_rank * GSAN_PER_DEVICE_STATE_STRIDE
             launch_table, launch_index = gsan_stream_sync.get_launch_state(device, stream, self.launch_pdl)
             kernel_args = (*args, gsan_state_ptr, launch_table, launch_index)
+
+        if self.num_extra_args or extra_args:
+            if len(extra_args) != self.num_extra_args:
+                raise ValueError(f"Wrong number of extra kernel arguments (expected {self.num_extra_args}, "
+                                 f"got {len(extra_args)})")
+            kernel_args += extra_args
 
         num_warps, num_ctas, _ = kernel_metadata
         kernel_metadata = (num_warps, num_ctas, self.shared)
