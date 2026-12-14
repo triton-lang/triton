@@ -50,6 +50,54 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+!tile = !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory, mutable>
+!barrier = !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!result = tensor<128x128xf32, #blocked>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.target" = "cuda:100"} {
+  tt.func public @call_promoted_mma(%n: i32) -> !result {
+    %a = ttg.local_alloc : () -> !tile
+    %b = ttg.local_alloc : () -> !tile
+    %bar = ttg.local_alloc : () -> !barrier
+    ttng.init_barrier %bar, 1 : !barrier
+    %value = tt.call @promoted_mma(%a, %b, %bar, %n) : (!tile, !tile, !barrier, i32) -> !result
+    ttng.inval_barrier %bar : !barrier
+    tt.return %value : !result
+  }
+  // A private helper can be called from a partition. Even after promoting
+  // the accumulator, the emulation still reads the shared operands.
+  // CHECK-LABEL: tt.func private @promoted_mma(
+  // CHECK-NOT: ttg.global_scratch_alloc
+  // CHECK: scf.for {{.*}} iter_args({{.*}}) -> (tensor<128x128xi32,
+  // CHECK: tti.experimental_local_load_tile
+  // CHECK: tti.experimental_local_load_tile
+  // CHECK: ttng.fence_async_shared {bCluster = false}
+  // CHECK-NEXT: ttg.barrier global_read|global_write
+  // CHECK-NEXT: ttng.arrive_barrier
+  // CHECK: ttng.wait_barrier
+  tt.func private @promoted_mma(%a: !tile, %b: !tile, %bar: !barrier, %n: i32) -> !result attributes {noinline = true} {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %true = arith.constant true
+    %zero = arith.constant dense<0.0> : !result
+    %d = ttng.tmem_alloc : () -> !acc
+    ttng.tmem_store %zero, %d, %true : !result -> !acc
+    scf.for %i = %c0 to %n step %c1 : i32 {
+      ttng.tc_gen5_mma %a, %b, %d, %true, %true, %bar[%true] {is_async} : !tile, !tile, !acc, !barrier
+      %phase = arith.andi %i, %c1 : i32
+      ttng.wait_barrier %bar, %phase : !barrier
+    }
+    %v = ttng.tmem_load %d : !acc -> !result
+    tt.return %v : !result
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #blocked_reduce = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #red = #ttg.slice<{dim = 1, parent = #blocked_reduce}>
@@ -524,6 +572,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK: tti.experimental_local_load_tile
     // CHECK: tti.experimental_local_load_tile
     // CHECK: tt.store
+    // CHECK-NOT: ttng.fence_async_shared
     // CHECK: ttg.barrier global_read|global_write
     // CHECK-NEXT: ttng.cluster_barrier
     // CHECK-NEXT: ttng.arrive_barrier
@@ -617,7 +666,10 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
 #tmem_scale_a = #ttng.tensor_memory_scales_encoding<CGALayout = [[1, 0]]>
 #tmem_scale_b = #ttng.tensor_memory_scales_encoding<CGALayout = [[0, 0]]>
-module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 65544 : i32, ttg.tensor_memory_size = 0 : i32, "ttg.total-num-warps" = 1 : i32} {
+!barrier = !ttg.memdesc<2xi64, #shared1, #smem, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  // The default partition must fence its emulated reads before the worker
+  // can observe completion and reuse the shared operands.
   // CHECK-LABEL: @tcgen05_mma_scaled_two_ctas
   tt.func public @tcgen05_mma_scaled_two_ctas() {
     // CHECK-COUNT-3: ttg.global_scratch_alloc {{.*}}shared_cluster_state
@@ -627,18 +679,30 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 0{{.*}}kWidth = 2
     // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 1{{.*}}kWidth = 2
     // CHECK: tt.store
-    // CHECK: ttg.barrier global_read|global_write
+    // CHECK: ttng.fence_async_shared {bCluster = true}
+    // CHECK-NEXT: ttg.barrier global_read|global_write
     // CHECK-NEXT: ttng.cluster_barrier
     // CHECK-NEXT: ttng.arrive_barrier
     // CHECK-NOT: ttng.tc_gen5_mma_scaled
     %true = arith.constant true
-    %a = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<256x256xi8, #shared_a, #smem, mutable>
-    %b = ttg.local_alloc {allocation.offset = 4096 : i32} : () -> !ttg.memdesc<256x128xi8, #shared_b, #smem, mutable>
-    %d = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %a = ttg.local_alloc : () -> !ttg.memdesc<256x256xi8, #shared_a, #smem, mutable>
+    %b = ttg.local_alloc : () -> !ttg.memdesc<256x128xi8, #shared_b, #smem, mutable>
+    %d = ttng.tmem_alloc : () -> !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>
     %a_scale = ttng.tmem_alloc : () -> !ttg.memdesc<256x8xf8E4M3FN, #tmem_scale_a, #ttng.tensor_memory, mutable>
     %b_scale = ttng.tmem_alloc : () -> !ttg.memdesc<128x8xf8E4M3FN, #tmem_scale_b, #ttng.tensor_memory, mutable>
-    %bar = ttg.local_alloc {allocation.offset = 8192 : i32} : () -> !ttg.memdesc<1xi64, #shared1, #smem, mutable>
-    ttng.tc_gen5_mma_scaled %a, %b, %d, %a_scale, %b_scale, %true, %true lhs = e2m1 rhs = e2m1, %bar[%true] {is_async, two_ctas} : !ttg.memdesc<256x256xi8, #shared_a, #smem, mutable>, !ttg.memdesc<256x128xi8, #shared_b, #smem, mutable>, !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<256x8xf8E4M3FN, #tmem_scale_a, #ttng.tensor_memory, mutable>, !ttg.memdesc<128x8xf8E4M3FN, #tmem_scale_b, #ttng.tensor_memory, mutable>, !ttg.memdesc<1xi64, #shared1, #smem, mutable>
+    %bar = ttg.local_alloc : () -> !barrier
+    ttng.init_barrier %bar, 1 : !barrier
+    ttg.warp_specialize(%bar)
+    default {
+      ttng.tc_gen5_mma_scaled %a, %b, %d, %a_scale, %b_scale, %true, %true lhs = e2m1 rhs = e2m1, %bar[%true] {is_async, two_ctas} : !ttg.memdesc<256x256xi8, #shared_a, #smem, mutable>, !ttg.memdesc<256x128xi8, #shared_b, #smem, mutable>, !ttg.memdesc<256x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.memdesc<256x8xf8E4M3FN, #tmem_scale_a, #ttng.tensor_memory, mutable>, !ttg.memdesc<128x8xf8E4M3FN, #tmem_scale_b, #ttng.tensor_memory, mutable>, !barrier
+      ttg.warp_yield
+    }
+    partition0(%done: !barrier) num_warps(1) {
+      %phase = arith.constant 0 : i32
+      ttng.wait_barrier %done, %phase : !barrier
+      ttg.warp_return
+    } : (!barrier) -> ()
+    ttng.inval_barrier %bar : !barrier
     tt.return
   }
 }
