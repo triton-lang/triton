@@ -42,15 +42,18 @@ def mfma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, cd_regclass=Non
     https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf.
     Currently supported only on CDNA4 hardware.
 
+    FP6 (``e2m3``, ``e3m2``) operands are ``uint8`` with ``k_width=32``: each 32 bytes along K hold 32 values in the
+    first 24 bytes, value ``i`` in bits ``[6i, 6i+6)`` of the little-endian 192-bit integer, followed by 8 padding bytes.
+
     Args:
         a (tensor): The operand A to be multiplied.
         a_scale (Optional[tensor]): Scale factor for operand A.
         a_format (str): Format of operand A. Available formats: ``e2m1``,
-            ``e4m3``, ``e5m2``.
+            ``e2m3``, ``e3m2``, ``e4m3``, ``e5m2``.
         b (tensor): The operand B to be multiplied.
         b_scale (Optional[tensor]): Scale factor for operand B.
         b_format (str): Format of operand B. Available formats: ``e2m1``,
-            ``e4m3``, ``e5m2``.
+            ``e2m3``, ``e3m2``, ``e4m3``, ``e5m2``.
         acc (tensor): Accumulator tensor.
         cd_regclass (str, optional): Experimental. Register class for the accumulator input (C)
             and result (D) of the scaled MFMA instructions, as for ``mfma``: ``"a"`` for AGPRs or
@@ -67,8 +70,12 @@ def mfma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, cd_regclass=Non
     b_format = _unwrap_if_constexpr(b_format)
     a_scale = _unwrap_if_constexpr(a_scale)
     b_scale = _unwrap_if_constexpr(b_scale)
-    assert a_format in {"e2m1", "e4m3", "e5m2"}, f"Unsupported lhs_format: {a_format}"
-    assert b_format in {"e2m1", "e4m3", "e5m2"}, f"Unsupported rhs_format: {b_format}"
+    assert a_format in {"e2m1", "e2m3", "e3m2", "e4m3", "e5m2"}, f"Unsupported lhs_format: {a_format}"
+    assert b_format in {"e2m1", "e2m3", "e3m2", "e4m3", "e5m2"}, f"Unsupported rhs_format: {b_format}"
+    for operand, fmt in ((a, a_format), (b, b_format)):
+        if fmt in ("e2m3", "e3m2"):
+            assert operand.dtype == uint8 and operand.type.layout.k_width == 32, \
+                "FP6 operands must be uint8 with k_width=32"
 
     cd_regclass = _check_cd_regclass(cd_regclass, acc)
     ret = _mma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, get_mfma_scale_layout, _semantic)
@@ -161,7 +168,7 @@ def compute_efficient_padded_shared_layout(dot_operand_layout, shape, dtype, is_
         is_k_contig (bool): K is the contiguous dim in shared memory.
     Returns:
         The layout, or ``None`` if the input falls outside the supported set.
-        Common reasons for ``None``: ``k_width`` not in {4, 8, 16}; element
+        Common reasons for ``None``: ``k_width`` not in {4, 8, 16}, or 32 with 8-bit elements; element
         bitwidth not in {4, 8, 16}; or an MFMA instruction shape or kWidth
         combination not handled by the underlying algorithm.
 

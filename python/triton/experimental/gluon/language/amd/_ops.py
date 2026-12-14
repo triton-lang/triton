@@ -12,6 +12,8 @@ _DOWNCAST_FORMAT_TO_ELEM_TYPE = {
     "e4m3": ttgl.float8e4nv,
     "e5m2": ttgl.float8e5,
     "e2m1": ttgl.uint8,
+    "e2m3": ttgl.uint8,
+    "e3m2": ttgl.uint8,
 }
 
 
@@ -219,9 +221,36 @@ def _mma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, scale_fn, seman
 
     a_scale = _create_and_broadcast_default_scale(0, a_scale, a_format, scale_factor)
     b_scale = _create_and_broadcast_default_scale(1, b_scale, b_format, scale_factor)
+    if a_format in _FP6_FORMATS or b_format in _FP6_FORMATS:
+        return _dot_scaled_fp6(a, a_scale, a_format, b, b_scale, b_format, acc, scale_factor, semantic)
     output = semantic.dot_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, fast_math=False, lhs_k_pack=True,
                                  rhs_k_pack=True, out_dtype=ttgl.float32)
     return ttgl.tensor(output.handle, acc.type)
+
+
+_FP6_FORMATS = ("e2m3", "e3m2")
+
+
+def _dot_scaled_fp6(a, a_scale, a_format, b, b_scale, b_format, acc, scale_factor, semantic):
+    """Builds tt.dot_scaled with FP6 operands, which semantic.dot_scaled does not accept."""
+
+    def operand(x, fmt):
+        return x if fmt in _FP6_FORMATS else semantic._bitcast_to_fp_type(x, fmt)
+
+    def k_extent(x, fmt, k_dim):
+        return x.type.shape[k_dim] * (2 if fmt == "e2m1" else 1)
+
+    M, K = a.type.shape[-2], k_extent(a, a_format, -1)
+    N = b.type.shape[-1]
+    _check(
+        K == k_extent(b, b_format, -2), lambda: f"Reduction dimension should pack the same number of elements; "
+        f"(lhs: {a.type.shape} vs rhs: {b.type.shape})")
+    semantic.verify_scaled_shape(M, N, K, a_scale, b_scale, scale_factor)
+    a, b = operand(a, a_format), operand(b, b_format)
+    handle = semantic.builder.create_dot_scaled(a.handle, a_scale.handle,
+                                                semantic._str_to_fp_type(a_format), b.handle, b_scale.handle,
+                                                semantic._str_to_fp_type(b_format), False, True, True, acc.handle)
+    return ttgl.tensor(handle, acc.type)
 
 
 def _scaled_upcast(src, scale, elem_type, axis, semantic):
@@ -280,7 +309,8 @@ def _check_scaled_downcast_scale_shape(input_shape, scale_shape, axis, axis_exte
            f"{scale_shape[axis]}")
 
 
-def _scaled_downcast(input, scale, elem_type, axis, semantic):
+def _scaled_downcast(input, scale, format, axis, semantic):
+    elem_type = _downcast_format_to_elem_type(format)
     rank = _validate_scaled_downcast_common(input, scale)
     input_shape = input.type.shape
     scale_shape = scale.type.shape
@@ -296,6 +326,17 @@ def _scaled_downcast(input, scale, elem_type, axis, semantic):
                                                              elem_type.to_ir(semantic.builder), axis)
         ret_ty = input.type.with_element_ty(elem_type)
         return ttgl.tensor(handle, ret_ty)
+
+    # fp6: packed with padding, so the output keeps the input shape.
+    if format in ("e2m3", "e3m2"):
+        axis = _normalize_axis(axis, rank, "axis is required for fp6 scaled_downcast")
+        _check_scaled_downcast_scale_shape(
+            input_shape, scale_shape, axis, input_shape[axis],
+            "Expected scale shape for fp6 scaled_downcast to match the input shape on non-axis dimensions")
+
+        handle = semantic.builder.create_scaled_downcast_fp6(input.handle, scale.handle, axis,
+                                                             semantic._str_to_fp_type(format))
+        return ttgl.tensor(handle, input.type.with_element_ty(elem_type))
 
     _check(elem_type in {ttgl.int8, ttgl.uint8},
            lambda: f"Expected elem_type to be fp8 (e4m3/e5m2) or packed fp4 (int8/uint8) but got {elem_type}")
@@ -329,6 +370,10 @@ def scaled_downcast(input, scale, format, axis=-1, _semantic=None):
       packed into one output byte (even element -> low nibble, next element ->
       high nibble), so the result extent along ``axis`` is halved (the inverse
       of ``scaled_upcast``).
+    * ``"e2m3"`` / ``"e3m2"`` (packed fp6): the output keeps the shape and
+      layout of ``input``; each 32 bytes along ``axis`` hold 32 values in the
+      first 24 bytes, value ``i`` in bits ``[6i, 6i+6)`` of the little-endian
+      192-bit integer, followed by 8 zero bytes.
 
     ``axis`` (default: last dim) selects the dimension along which scales are
     shared. ``scale`` provides one E8M0 byte per block of consecutive input
@@ -338,5 +383,5 @@ def scaled_downcast(input, scale, format, axis=-1, _semantic=None):
     kernel is compiled.
     """
     axis = _unwrap_if_constexpr(axis)
-    elem_type = _downcast_format_to_elem_type(format)
-    return _scaled_downcast(input, scale, elem_type, axis, _semantic)
+    format = _unwrap_if_constexpr(format)
+    return _scaled_downcast(input, scale, format, axis, _semantic)

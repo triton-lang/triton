@@ -771,10 +771,11 @@ std::optional<Attribute> inferScaledDowncastScaleEncoding(OpT op,
 
 // Verifies that the scale's shape and layout fit the output and the target's
 // v_cvt_scalef32 groups. Sizes are in dst elements: a packed fp4 element is one
-// i8 holding two fp4 values.
+// i8 holding two fp4 values. `fixedGroupSize` replaces the target's group size.
 template <typename OpT>
-LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t packFactor,
-                                              StringRef valueName) {
+LogicalResult
+verifyScaledDowncastScaleLayout(OpT op, int64_t packFactor, StringRef valueName,
+                                std::optional<int64_t> fixedGroupSize = {}) {
   auto countOf = [](int64_t count, StringRef noun) {
     return (Twine(count) + " " + noun + (count == 1 ? "" : "s")).str();
   };
@@ -788,8 +789,8 @@ LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t packFactor,
   if (!scaleEnc)
     return success();
 
-  std::optional<int64_t> groupSize;
-  if (auto features = getModuleTargetFeatures(op)) {
+  std::optional<int64_t> groupSize = fixedGroupSize;
+  if (auto features = getModuleTargetFeatures(op); features && !groupSize) {
     groupSize = features->getScaledDowncastGroupSize(packFactor);
     if (!groupSize)
       return op.emitError() << "scaled downcast requires a CDNA4 or CDNA5 "
@@ -993,6 +994,11 @@ ScaledDowncastFp4Op::computeScaleLayout(const LinearLayout &outputLayout,
 }
 
 std::optional<LinearLayout> ScaledDowncastFp8Op::computeScaleLayout(
+    const LinearLayout &outputLayout, int64_t axis, int64_t elementsPerScale) {
+  return computeScaledCastScaleLayout(outputLayout, axis, elementsPerScale);
+}
+
+std::optional<LinearLayout> ScaledDowncastFp6Op::computeScaleLayout(
     const LinearLayout &outputLayout, int64_t axis, int64_t elementsPerScale) {
   return computeScaledCastScaleLayout(outputLayout, axis, elementsPerScale);
 }
@@ -1428,6 +1434,44 @@ LogicalResult ScaledDowncastFp8Op::verify() {
                                          /*valueName=*/"fp8 value");
 }
 
+LogicalResult ScaledDowncastFp6Op::verify() {
+  RankedTensorType inputTy = getInput().getType();
+  RankedTensorType outputTy = getOutput().getType();
+  RankedTensorType scaleTy = getScale().getType();
+  if (getFormat() != ScaleDotElemType::E2M3 &&
+      getFormat() != ScaleDotElemType::E3M2)
+    return emitError() << "format must be e2m3 or e3m2";
+  if (inputTy.getShape() != outputTy.getShape())
+    return emitError() << "input and output must have the same shape";
+  if (inputTy.getEncoding() != outputTy.getEncoding())
+    return emitError() << "input and output must have the same encoding";
+  if (failed(verifyScaledDowncastScaleShapeAndAxis(*this, outputTy, scaleTy)))
+    return failure();
+  // v_cvt_scalef32_2xpk16 converts 32 values.
+  return verifyScaledDowncastScaleLayout(*this, /*packFactor=*/1,
+                                         /*valueName=*/"fp6 value",
+                                         /*fixedGroupSize=*/32);
+}
+
+Attribute ScaledDowncastFp6Op::inferDstEncoding(unsigned opIdx,
+                                                Attribute srcEnc) {
+  if (opIdx == 1) {
+    if (auto scaleEnc = inferScaledDowncastScaleEncoding(*this, srcEnc))
+      return *scaleEnc;
+    return {};
+  }
+  return srcEnc;
+}
+
+Attribute ScaledDowncastFp6Op::inferSrcEncoding(unsigned opIdx,
+                                                Attribute dstEnc) {
+  if (opIdx == 1) {
+    if (auto scaleEnc = inferScaledDowncastScaleEncoding(*this, dstEnc))
+      return *scaleEnc;
+  }
+  return dstEnc;
+}
+
 Attribute ScaledDowncastFp8Op::inferDstEncoding(unsigned opIdx,
                                                 Attribute srcEnc) {
   if (opIdx == 1) {
@@ -1606,6 +1650,16 @@ LogicalResult BufferLoadOp::verify() {
   if (failed(
           verifyBufferScalarOffset(getOperation(), getSoffset(), getOffsets())))
     return failure();
+  if (getFp6Packed()) {
+    auto resultTy = cast<RankedTensorType>(getType());
+    if (!resultTy.getElementType().isInteger(8) || getOther() ||
+        (getSoffset() && isa<RankedTensorType>(getSoffset().getType())))
+      return emitOpError("fp6Packed requires an i8 result, no other value and "
+                         "a scalar soffset");
+    if (failed(verifyRegisterConsecutiveGroups(getOperation(), resultTy,
+                                               /*groupSize=*/32)))
+      return failure();
+  }
   return verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
                                   getScope(),
                                   triton::CachePolicyOperation::Load);
@@ -1616,6 +1670,14 @@ LogicalResult BufferLoadToLocalOp::verify() {
                                       getScope(),
                                       triton::CachePolicyOperation::Load)))
     return failure();
+  if (getFp6Packed()) {
+    auto dstTy = getDest().getType();
+    if (!dstTy.getElementType().isInteger(8) || getOther())
+      return emitOpError("fp6Packed requires i8 storage and no other value");
+    if (dstTy.getDimSize(triton::gpu::getOrder(dstTy).front()) % 32 != 0)
+      return emitOpError("fp6Packed requires whole 32-byte groups along the "
+                         "contiguous dimension");
+  }
 
   auto mod = getOperation()->getParentOfType<ModuleOp>();
   if (!mod)
