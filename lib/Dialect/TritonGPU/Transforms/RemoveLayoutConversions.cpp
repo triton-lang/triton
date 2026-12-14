@@ -1200,16 +1200,14 @@ bool isRematBeneficial(ConvertLayoutOp convertOp, const SetVector<Value> &slice,
 void LayoutRematerialization::rematConvertClosedSlices() {
   SmallVector<ConvertLayoutOp> convertOps;
   funcOp.walk([&](ConvertLayoutOp cvt) { convertOps.push_back(cvt); });
-  // Process wider converts first so when a shared unanchored slice feeds
-  // different target layouts (e.g. f32 and i8), the wider convert is removed.
-  std::stable_sort(convertOps.begin(), convertOps.end(),
-                   [](ConvertLayoutOp a, ConvertLayoutOp b) {
-                     return getByteCount(a.getSrc()) > getByteCount(b.getSrc());
-                   });
+  DenseSet<Operation *> erased;
 
   auto tryRemat = [&](ConvertLayoutOp convertOp) {
+    if (erased.contains(convertOp) || convertOp.use_empty() ||
+        convertOp.getForceWarpShuffle())
+      return;
     RankedTensorType targetType = convertOp.getType();
-    if (convertOp.use_empty() || convertOp.getSrc().getType() == targetType ||
+    if (convertOp.getSrc().getType() == targetType ||
         isa<DotOperandEncodingAttr>(targetType.getEncoding()))
       return;
 
@@ -1220,11 +1218,27 @@ void LayoutRematerialization::rematConvertClosedSlices() {
             layout)))
       return;
 
-    llvm::SmallMapVector<ConvertLayoutOp, Attribute, 4> exitConverts;
+    llvm::SmallSetVector<ConvertLayoutOp, 4> exitConverts;
     for (size_t i = 0; i < slice.size(); ++i) {
       Value v = slice[i];
       if (v.getDefiningOp<arith::ConstantOp>())
         continue;
+      if (Operation *defOp = v.getDefiningOp()) {
+        if (llvm::any_of(defOp->getResults(), [&](Value res) {
+              return !slice.contains(res) && !res.use_empty();
+            }))
+          return;
+      } else if (auto blockArg = dyn_cast<BlockArgument>(v)) {
+        auto forOp = dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp());
+        if (!forOp)
+          return;
+        Value tiedRes =
+            forOp.getTiedLoopResult(forOp.getTiedLoopInit(blockArg));
+        if (!slice.contains(tiedRes) && !tiedRes.use_empty())
+          return;
+      }
+
+      Attribute enc = layout.lookup(v);
       for (OpOperand &use : v.getUses()) {
         Operation *user = use.getOwner();
         if (user == convertOp || isRegionBranchUseInSlice(use, slice) ||
@@ -1233,21 +1247,20 @@ void LayoutRematerialization::rematConvertClosedSlices() {
           continue;
         if (auto extCvt = dyn_cast<ConvertLayoutOp>(user)) {
           if (layout.contains(extCvt.getResult()) ||
-              extCvt.getForceWarpShuffle())
+              extCvt.getForceWarpShuffle() ||
+              extCvt.getType().getEncoding() != enc)
             return;
-          exitConverts[extCvt] = layout.lookup(v);
+          exitConverts.insert(extCvt);
           continue;
         }
-        if (!isPure(user) || user->getNumRegions() != 0 ||
-            !canBeRematerialized(user) || isa<CastFpOpInterface>(user) ||
-            user->getNumResults() == 0 ||
-            !(user->hasTrait<OpTrait::Elementwise>() ||
-              user->hasTrait<OpTrait::SameOperandsAndResultEncoding>()) ||
+        if (!isPure(user) || !canBeRematerialized(user) ||
+            user->getNumRegions() != 0 ||
+            !user->hasTrait<OpTrait::Elementwise>() ||
+            isa<CastFpOpInterface>(user) ||
             !llvm::all_of(user->getResultTypes(),
                           [](Type t) { return isa<RankedTensorType>(t); }))
           return;
 
-        Attribute enc = layout.lookup(v);
         for (OpOperand &opnd : user->getOpOperands()) {
           if (!isa<RankedTensorType>(opnd.get().getType()) ||
               layout.lookup(opnd.get()) == enc)
@@ -1267,56 +1280,52 @@ void LayoutRematerialization::rematConvertClosedSlices() {
     if (exitConverts.empty())
       return;
 
-    // HistogramOp's src and mask must keep matching encodings after rewrite.
+    // Condition 3: do not increase the total number of distinct elements per
+    // thread across the slice's arithmetic ops. HistogramOp's src and mask
+    // must also keep matching encodings after rewrite.
     auto getPostEnc = [&](Value x) {
       return slice.contains(x)
                  ? layout.lookup(x)
                  : cast<RankedTensorType>(x.getType()).getEncoding();
     };
-    for (Value v : slice) {
-      auto hist = v.getDefiningOp<HistogramOp>();
-      if (hist && hist.getMask() &&
-          getPostEnc(hist.getSrc()) != getPostEnc(hist.getMask()))
-        return;
-    }
-
-    auto convertCost = [](Value val, Attribute dstEnc,
-                          Attribute srcEnc = {}) -> int64_t {
-      auto srcType = cast<RankedTensorType>(val.getType());
-      if (srcEnc)
-        srcType = srcType.cloneWithEncoding(srcEnc);
-      auto dstType = srcType.cloneWithEncoding(dstEnc);
-      if (cvtReordersRegisters(srcType, dstType))
-        return 0;
-      int64_t bytes = getByteCount(val, 32, 32);
-      if (!cvtNeedsSharedMemory(toLinearLayout(srcType),
-                                toLinearLayout(dstType)))
-        return 4 * bytes;
-      return 32 * bytes;
-    };
-
-    int64_t savedCost =
-        convertCost(convertOp.getSrc(), targetType.getEncoding());
-    for (auto [extCvt, enc] : exitConverts)
-      savedCost +=
-          convertCost(extCvt.getSrc(), extCvt.getType().getEncoding()) -
-          convertCost(extCvt.getSrc(), extCvt.getType().getEncoding(), enc);
+    uint64_t oldArithElems = 0;
+    uint64_t newArithElems = 0;
     for (Value v : slice) {
       Operation *op = v.getDefiningOp();
-      if (!op || isa<arith::ConstantOp>(op) ||
-          !isa<arith::ArithDialect, math::MathDialect>(op->getDialect()))
+      if (!op || isa<arith::ConstantOp>(op))
         continue;
-      if (unsigned extra = getCostFactor(v, layout.lookup(v)) - 1)
-        savedCost -= (isExpensiveMathOp(op) ? 8 : 1) * getByteCount(v) * extra;
+      if (auto upCvt = dyn_cast<ConvertLayoutOp>(op)) {
+        if (upCvt.getForceWarpShuffle() ||
+            upCvt.getSrc().getType().getEncoding() != layout.lookup(v))
+          return;
+        continue;
+      }
+      if (isa<LoadOp, LocalLoadOp>(op))
+        return;
+      if (auto hist = dyn_cast<HistogramOp>(op)) {
+        if (hist.getMask() &&
+            getPostEnc(hist.getSrc()) != getPostEnc(hist.getMask()))
+          return;
+      }
+      if (!op->hasTrait<OpTrait::Elementwise>())
+        continue;
+      auto oldType = cast<RankedTensorType>(v.getType());
+      oldArithElems += getUniqueElemsPerThread(oldType);
+      newArithElems +=
+          getUniqueElemsPerThread(layout.lookup(v), oldType.getShape());
     }
-    if (savedCost <= 0)
+    if (newArithElems > oldArithElems)
       return;
 
     rewriteSlice(slice, layout, {}, convertOp);
-    for (auto [extCvt, enc] : exitConverts) {
-      Value remat = getRematValue(extCvt.getSrc(), enc);
+    erased.insert(convertOp);
+    for (ConvertLayoutOp extCvt : exitConverts) {
+      Value remat =
+          getRematValue(extCvt.getSrc(), extCvt.getType().getEncoding());
       assert(remat && "expected rematerialized value for exit convert");
-      extCvt.getSrcMutable().set(remat);
+      extCvt.replaceAllUsesWith(remat);
+      extCvt.erase();
+      erased.insert(extCvt);
     }
     rematMapping.clear();
   };
