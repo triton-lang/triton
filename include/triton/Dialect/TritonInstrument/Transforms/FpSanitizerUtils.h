@@ -4,6 +4,7 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Tools/LinearLayout.h"
 #include <optional>
 
 // fpsan helpers exposed so backend-specific MMA/float ops outside
@@ -91,6 +92,8 @@ struct DotScaleConfig {
   triton::ScaleDotElemType aElemType;
   triton::ScaleDotElemType bElemType;
   FloatType computeElem;
+  const LinearLayout *aScaleOffsets = nullptr;
+  const LinearLayout *bScaleOffsets = nullptr;
 };
 
 FloatType getDotScaledComputeFloatType(PatternRewriter &rewriter,
