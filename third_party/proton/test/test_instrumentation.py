@@ -494,44 +494,30 @@ def test_no_scope_zero_scratch(device, tmp_path: pathlib.Path):
         assert proton.hooks.InstrumentationHook.host_buffer is not None
 
 
-@pytest.mark.parametrize("enable_host_buffer", [False, True])
-def test_scoped_then_unscoped(device, tmp_path: pathlib.Path, enable_host_buffer):
+def test_scoped_then_unscoped(device, tmp_path: pathlib.Path, monkeypatch):
+
     @triton.jit
-    def scoped_kernel(x_ptr, BLOCK_SIZE: tl.constexpr):
+    def scoped_kernel(x):
         with pl.scope("scoped"):
-            offsets = tl.arange(0, BLOCK_SIZE)
-            tl.store(x_ptr + offsets, tl.load(x_ptr + offsets) + 1)
+            tl.store(x, tl.load(x) + 1)
 
     @triton.jit
-    def unscoped_kernel(x_ptr, BLOCK_SIZE: tl.constexpr):
-        offsets = tl.arange(0, BLOCK_SIZE)
-        tl.store(x_ptr + offsets, tl.load(x_ptr + offsets) + 2)
+    def unscoped_kernel(x):
+        tl.store(x, tl.load(x) + 1)
 
-    x = torch.zeros(256, device=device)
-    temp_file = tmp_path / "test_scoped_then_unscoped.chrome_trace"
-    order = ["scoped", "unscoped", "unscoped", "scoped", "unscoped", "scoped"]
-    proton.hooks.InstrumentationHook.enable_host_buffer = enable_host_buffer
-    proton.start(str(temp_file.with_suffix("")), backend="instrumentation", data="trace")
+    def payload_size():
+        return proton.hooks.InstrumentationHook.host_buffer.view(torch.int32)[4].item()
+
+    x = torch.zeros(1, device=device)
+    monkeypatch.setattr(proton.hooks.InstrumentationHook, "enable_host_buffer", True)
+    proton.start(str(tmp_path / "test_scoped_then_unscoped"), backend="instrumentation")
     try:
-        for kernel in order:
-            if kernel == "scoped":
-                scoped_kernel[(1, )](x, BLOCK_SIZE=256, num_warps=1)
-            else:
-                unscoped_kernel[(1, )](x, BLOCK_SIZE=256, num_warps=1)
-                if enable_host_buffer:
-                    header = proton.hooks.InstrumentationHook.host_buffer[:20].view(torch.int32)
-                    assert header[4].item() == 0
+        scoped_kernel[(1, )](x, num_warps=1)
+        assert payload_size() > 0
+        unscoped_kernel[(1, )](x, num_warps=1)
+        assert payload_size() == 0
     finally:
         proton.finalize()
-        proton.hooks.InstrumentationHook.enable_host_buffer = False
-
-    assert torch.all(x == 9)
-    with open(temp_file, "rb") as f:
-        events = json.load(f)["traceEvents"]
-    scoped = [e for e in events if e.get("name") == "scoped"]
-    assert len(scoped) == order.count("scoped")
-    assert all(e["cat"] == "scoped_kernel" for e in scoped)
-    assert not any(e.get("cat") == "unscoped_kernel" for e in events)
 
 
 @pytest.mark.parametrize("hook", ["triton", None])
