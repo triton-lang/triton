@@ -95,6 +95,22 @@ def wait(mbarrier, phase, pred=True, deps=(), _semantic=None):
     """
     Wait until the mbarrier object completes its current phase.
 
+    The wait makes shared-memory writes from copies tracked by this phase
+    visible to the waiter. A software arrival can relay them to another
+    warp or CTA.
+
+    Across CTAs, you must explicitly synchronize conflicting global accesses,
+    including reads and writes by asynchronous copies. A wait may acquire
+    only shared memory, even if a later store overwrites a copy's global
+    source. A proxy fence cannot upgrade this wait to a global acquire.
+
+    If each CTA loads its own tile and the barriers receive only local
+    arrivals and completions, wait on each local barrier and execute
+    ``hopper.cluster.barrier()`` across the whole cluster before another
+    CTA in the cluster overwrites the source. With peer completions, one
+    safe option is to finish the copies and overwrite the source in a
+    subsequent kernel on the same CUDA stream.
+
     Args:
         mbarrier (shared_memory_descriptor): The barrier object to wait on.
         phase (int): The phase index to wait for.

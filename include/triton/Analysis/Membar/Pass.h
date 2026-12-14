@@ -14,6 +14,12 @@ LogicalResult placeProxyFences(ModuleOp module, BufferRegionAnalysis &regions);
 LogicalResult placeClusterBarriers(ModuleAllocation &allocation,
                                    BufferRegionAnalysis &regions);
 
+/// Run after Membar has placed the waits and chosen scalar or per-warp
+/// arrivals. Infer the cluster release for each software arrival and the
+/// acquire for each wait. Insert tcgen05 fences for tensor memory handoffs.
+void inferMBarrierOrdering(ModuleAllocation &allocation,
+                           BufferRegionAnalysis &regions, int ptxVersion);
+
 /// Place region-local synchronization after physical allocation and compulsory
 /// cluster rendezvous insertion. Run --convert-scf-to-cf before Membar so
 /// compiler-generated thread guards are visible as CFG branches.

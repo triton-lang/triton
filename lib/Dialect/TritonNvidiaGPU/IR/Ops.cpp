@@ -1617,6 +1617,36 @@ static bool isScaledMMATransposed(MemDescType type, bool isLhs) {
   return shared && (isLhs ? shared->transposed : !shared->transposed);
 }
 
+static bool isTransposed(TCGen5MMAScaledOp op) {
+  return isScaledMMATransposed(op.getA().getType(), /*isLhs=*/true) ||
+         isScaledMMATransposed(op.getB().getType(), /*isLhs=*/false);
+}
+
+TCGen5MMAScaledOp::Kind TCGen5MMAScaledOp::getKind() {
+  if (getAType() != ScaleDotElemType::E2M1 ||
+      getBType() != ScaleDotElemType::E2M1)
+    return Kind::mxf8f6f4;
+  auto a = getAScale().getType();
+  auto b = getBScale().getType();
+  bool ue4m3 = isa<Float8E4M3FNType>(a.getElementType()) &&
+               isa<Float8E4M3FNType>(b.getElementType());
+  bool ue5m3 = a.getElementType().isInteger(8) &&
+               b.getElementType().isInteger(8) &&
+               a.getShape().back() * 16 == getBlockK() &&
+               b.getShape().back() * 16 == getBlockK();
+  if (ue4m3 || ue5m3)
+    return Kind::mxf4nvf4;
+  // Only mxf8f6f4 supports transpose.
+  return isTransposed(*this) ? Kind::mxf8f6f4 : Kind::mxf4;
+}
+
+int TCGen5MMAScaledOp::getScaleVecSize() {
+  // Only mxf4nvf4 selects its block size from the scale descriptor.
+  if (getKind() != Kind::mxf4nvf4)
+    return 32;
+  return getAScale().getType().getShape().back() * 32 == getBlockK() ? 32 : 16;
+}
+
 static LogicalResult verifyScaledLHSOperand(Operation *op, Type elementType,
                                             TensorMemoryEncodingAttr encoding,
                                             ScaleDotElemType aType,
@@ -1723,22 +1753,10 @@ LogicalResult TCGen5MMAScaledOp::verify() {
   auto aScaleType = cast<MemDescType>(getAScale().getType());
   auto bScaleType = cast<MemDescType>(getBScale().getType());
   int64_t k = getBlockK();
-  int64_t minK = 32;
-  if (getAType() == ScaleDotElemType::E2M1 &&
-      getBType() == ScaleDotElemType::E2M1) {
-    // Match getMXFPKind in MMAv5.cpp: only mxf8f6f4 supports transpose.
-    bool transposed = isScaledMMATransposed(getA().getType(), /*isLhs=*/true) ||
-                      isScaledMMATransposed(getB().getType(), /*isLhs=*/false);
-    bool isUE4M3 = isa<Float8E4M3FNType>(aScaleType.getElementType()) &&
-                   isa<Float8E4M3FNType>(bScaleType.getElementType());
-    bool isUE5M3 = aScaleType.getElementType().isInteger(8) &&
-                   bScaleType.getElementType().isInteger(8) &&
-                   aScaleType.getShape().back() * 16 == k &&
-                   bScaleType.getShape().back() * 16 == k;
-    if (transposed && (isUE4M3 || isUE5M3))
-      return emitOpError("mxf4nvf4 does not support transposed operands");
-    minK = transposed ? 32 : 64;
-  }
+  auto kind = getKind();
+  if (kind == Kind::mxf4nvf4 && isTransposed(*this))
+    return emitOpError("mxf4nvf4 does not support transposed operands");
+  int64_t minK = kind == Kind::mxf8f6f4 ? 32 : 64;
   if (k < minK)
     return emitOpError("K dimension must be at least ")
            << minK << " for this scaled MMA, but got " << k;

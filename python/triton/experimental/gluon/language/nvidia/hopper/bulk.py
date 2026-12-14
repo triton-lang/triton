@@ -75,8 +75,9 @@ def async_load(smem, pointer, num_elements, barrier, pred=True, multicast=False,
     with the same predicate as the copy, where
     ``bytes_per_cta = num_elements * smem.nbytes_per_cta // smem.numel``.
     Wait on its current phase before reading or reusing the destination,
-    modifying the source, or invalidating
-    the barrier. This wait makes the copy visible to ordinary shared accesses.
+    modifying the source, or invalidating the barrier. This makes the copy
+    visible to ordinary shared accesses. Reusing the global source across
+    CTAs also requires explicit synchronization (see ``mbarrier.wait``).
     Before a multicast write, join the cluster after prior destination
     accesses, including other CTAs' reads from a previous iteration;
     per-CTA completion waits do not join those readers.

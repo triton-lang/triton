@@ -13,6 +13,7 @@
 //     │   └── [j]                    TMemAccess
 //     │       ├── footprint          const BufferRegionFootprint*
 //     │       ├── isWrite            bool                 True if the op may write
+//     │       ├── mmaOperandType     Type                 Pipelined accumulator or scales
 //     │       ├── pipeline           Pipeline             None | Conditional | Unconditional
 //     │       └── wordToWarp         const LinearLayout*  Issuing warp per word, if known
 //     ├── issue                      TMemData::Issue      None | RegionLocal | MayCrossRegions | Opaque
@@ -61,6 +62,8 @@ struct TMemAccess {
   const BufferRegionFootprint *footprint;
   // Overlapping accesses conflict when at least one writes.
   bool isWrite;
+  // Matching operands at the same address can pipeline in one issuing warp.
+  Type mmaOperandType;
   // Conditional transfers can be predicated off or optimized away. Only an
   // unconditional transfer can cover an earlier transfer's completion.
   enum class Pipeline : uint8_t { None, Conditional, Unconditional };
@@ -69,8 +72,9 @@ struct TMemAccess {
   // Null means that a unique warp per word could not be proven.
   const LinearLayout *wordToWarp = nullptr;
 
-  bool hasStorageHazard(const TMemAccess &other) const {
-    return (isWrite || other.isWrite) && mayOverlap(footprint, other.footprint);
+  bool hasStorageHazard(const TMemAccess &other, ViewFilter filter = {}) const {
+    return (isWrite || other.isWrite) &&
+           mayOverlap(footprint, other.footprint, filter);
   }
   bool sameWarp(const TMemAccess &other, bool sameBinding) const;
   bool operator==(const TMemAccess &) const = default;

@@ -1070,6 +1070,10 @@ def TTNG_TCGen5MMAScaledOp : TTNG_Op<"tc_gen5_mma_scaled", [
     int64_t getBlockM();
     int64_t getBlockN();
     int64_t getBlockK();
+    enum class Kind { mxf8f6f4, mxf4, mxf4nvf4 };
+    Kind getKind();
+    // Number of K elements per scale in the selected instruction.
+    int getScaleVecSize();
   }];
 
   let builders = [

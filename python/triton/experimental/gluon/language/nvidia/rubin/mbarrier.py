@@ -27,6 +27,10 @@ def wait(mbarrier, phase, pred=True, phase_type="primary", deps=(), _semantic=No
     """
     Wait until the mbarrier object completes the requested phase.
 
+    As with ``hopper.mbarrier.wait``, this wait makes the shared writes of
+    completed copies visible. Across CTAs, you must explicitly synchronize
+    conflicting global accesses, including those of asynchronous copies.
+
     Args:
         mbarrier (shared_memory_descriptor): The barrier object to wait on.
         phase (int): The phase/parity value to wait for.

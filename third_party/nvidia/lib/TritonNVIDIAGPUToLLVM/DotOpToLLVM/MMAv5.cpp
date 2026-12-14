@@ -77,18 +77,8 @@ private:
 // InstDescriptor
 //===----------------------------------------------------------------------===//
 
-enum class mxfpKind { mxf8f6f4 = 0, mxf4 = 1, mxf4nvf4 = 2 };
+using mxfpKind = ttng::TCGen5MMAScaledOp::Kind;
 enum class scaleKind : uint32_t { ue4m3 = 0, e8m0 = 1, ue5m3 = 2 };
-
-bool isTransposed(Value operand) {
-  auto tensorTy = cast<MemDescType>(operand.getType());
-  if (isa<ttng::TensorMemoryEncodingAttr>(tensorTy.getEncoding()))
-    return false;
-
-  auto attrs = ttng::getNvmmaSmemAttrs(tensorTy);
-  assert(attrs && "expected MMAv5 shared operand to have NVMMA SMEM attrs");
-  return attrs->transposed;
-}
 
 bool isFp4Padded(MemDescType operand) {
   // An fp4Padded TMEM descriptor keeps the packed Mx(K/2)xi8 shape. Allocate
@@ -102,42 +92,13 @@ bool isFp4Padded(MemDescType operand) {
   return attrs->fp4Padded;
 }
 
-static int getScaleVecSize(ttng::TCGen5MMAScaledOp op) {
-  int blockK = op.getBlockK();
-  int64_t scaleCols = op.getAScale().getType().getShape().back();
-  assert(blockK % scaleCols == 0);
-  return blockK / scaleCols;
-}
-
-static bool isBlock16Scale(MemDescType scaleType, int blockK) {
-  return scaleType.getShape().back() * 16 == blockK;
-}
-
-inline mxfpKind getMXFPKind(ScaleDotElemType typeA, ScaleDotElemType typeB,
-                            MemDescType scaleAType, MemDescType scaleBType,
-                            int blockK, bool transpose) {
-  if (typeA == ScaleDotElemType::E2M1 && typeB == ScaleDotElemType::E2M1) {
-    auto scaleAElemType = scaleAType.getElementType();
-    auto scaleBElemType = scaleBType.getElementType();
-    bool isUE4M3 = llvm::isa<Float8E4M3FNType>(scaleAElemType) &&
-                   llvm::isa<Float8E4M3FNType>(scaleBElemType);
-    bool isUE5M3 = scaleAElemType.isInteger(8) && scaleBElemType.isInteger(8) &&
-                   isBlock16Scale(scaleAType, blockK) &&
-                   isBlock16Scale(scaleBType, blockK);
-    if (isUE4M3 || isUE5M3)
-      return mxfpKind::mxf4nvf4;
-    if (!transpose)
-      return mxfpKind::mxf4;
-  }
-  return mxfpKind::mxf8f6f4;
-};
-
-static scaleKind getScaleKind(ttng::TCGen5MMAScaledOp op, int blockK) {
+static scaleKind getScaleKind(ttng::TCGen5MMAScaledOp op) {
   auto scaleType = op.getAScale().getType();
   Type elemType = scaleType.getElementType();
   if (llvm::isa<Float8E4M3FNType>(elemType))
     return scaleKind::ue4m3;
-  if (elemType.isInteger(8) && isBlock16Scale(scaleType, blockK))
+  if (elemType.isInteger(8) &&
+      scaleType.getShape().back() * 16 == op.getBlockK())
     return scaleKind::ue5m3;
   return scaleKind::e8m0;
 }
@@ -277,7 +238,8 @@ static Value createScaleInstDescriptorFp8(ConversionPatternRewriter &rewriter,
 static Value createScaleInstDescriptorFp4(
     ConversionPatternRewriter &rewriter, ttng::TCGen5MMAScaledOp op, int M,
     int N, bool transposeA, bool transposeB, int scaleFactorsubIdxA,
-    int scaleFactorsubIdxB, mxfpKind mxfpInstKind, int blockK, int kSize) {
+    int scaleFactorsubIdxB, mxfpKind mxfpInstKind, int scaleVecSize,
+    int kSize) {
   Location loc = op.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   struct TCGen5InstructionDescriptor {
@@ -310,7 +272,7 @@ static Value createScaleInstDescriptorFp4(
   desc.bType = 1;
   desc.AScaleFactor = scaleFactorsubIdxA;
   desc.BScaleFactor = scaleFactorsubIdxB;
-  desc.scaleType = static_cast<uint32_t>(getScaleKind(op, blockK));
+  desc.scaleType = static_cast<uint32_t>(getScaleKind(op));
 
   assert(kSize == 64 || kSize == 96 || kSize == 128);
   if (kSize == 96) {
@@ -329,7 +291,6 @@ static Value createScaleInstDescriptorFp4(
   assert(desc.transposeB == 0 &&
          "MMAv5 with kind=mxf4 does not support transpose");
 
-  int scaleVecSize = getScaleVecSize(op);
   if (mxfpInstKind == mxfpKind::mxf4 || (mxfpInstKind == mxfpKind::mxf4nvf4 &&
                                          scaleVecSize == 32 && kSize == 64)) {
     desc.AScaleFactor *= 2;
@@ -776,20 +737,6 @@ int64_t getFormatBitSize(ScaleDotElemType type) {
   }
 }
 
-int getScaleFactorColsPerSet(mxfpKind kind, ttng::TCGen5MMAScaledOp op,
-                             int kSize) {
-  switch (kind) {
-  case mxfpKind::mxf8f6f4:
-    return kSize == 32 ? 1 : 2;
-  case mxfpKind::mxf4:
-    return kSize == 64 ? 2 : 4;
-  case mxfpKind::mxf4nvf4:
-    return getScaleVecSize(op) == 32 && kSize == 64 ? 2 : 4;
-  default:
-    llvm_unreachable("Unsupported mxfp kind.");
-  }
-};
-
 int linearizeScaleBlockIdx(Value scale, int mnIdx, int wordIdx, int numRepMn,
                            int numRepKWords) {
   auto enc = cast<ttng::TensorMemoryScalesEncodingAttr>(
@@ -810,10 +757,8 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
   MemDescType dTensorTy = op.getD().getType();
   int blockK = op.getBlockK();
 
-  mxfpKind mxfpInstKind =
-      getMXFPKind(op.getAType(), op.getBType(), op.getAScale().getType(),
-                  op.getBScale().getType(), blockK,
-                  isTransposed(op.getA()) || !isTransposed(op.getB()));
+  mxfpKind mxfpInstKind = op.getKind();
+  int scaleVecSize = op.getScaleVecSize();
   bool opKindIsMXFP4 = mxfpInstKind != mxfpKind::mxf8f6f4;
 
   DotConversion dot;
@@ -825,8 +770,8 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     dot.kind = "mxf4.block_scale.block32";
     break;
   case mxfpKind::mxf4nvf4:
-    dot.kind = getScaleVecSize(op) == 32 ? "mxf4nvf4.block_scale.block32"
-                                         : "mxf4nvf4.block_scale.block16";
+    dot.kind = scaleVecSize == 32 ? "mxf4nvf4.block_scale.block32"
+                                  : "mxf4nvf4.block_scale.block16";
     break;
   }
 
@@ -883,8 +828,8 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     }
     dot.kOffsets.push_back(blockK);
   }
-  int mmasPerScaleWord =
-      4 / getScaleFactorColsPerSet(mxfpInstKind, op, dot.mmaSizeK);
+  // Four scale bytes fit in a word. A single MMA can consume multiple words.
+  int mmasPerScaleWord = std::max(1, 4 * scaleVecSize / dot.mmaSizeK);
 
   dot.getInstOperands = [&](const DotConversion::InstDesc &desc, int m, int n,
                             int k) -> MMAInstOperands {
@@ -928,11 +873,11 @@ LogicalResult convertScaledDot(const LLVMTypeConverter &typeConverter,
     } else {
       // K96 selectors address individual scale bytes rather than K64 sets.
       int scaleId = dot.getKSize(k) == 96
-                        ? (dot.getKOffset(k) / getScaleVecSize(op)) % 4
+                        ? (dot.getKOffset(k) / scaleVecSize) % 4
                         : subWordIdx;
       instDescriptor = createScaleInstDescriptorFp4(
           rewriter, op, desc.mmaSizeM, desc.mmaSizeN, desc.transA, desc.transB,
-          scaleId, scaleId, mxfpInstKind, blockK, dot.getKSize(k));
+          scaleId, scaleId, mxfpInstKind, scaleVecSize, dot.getKSize(k));
     }
 
     return {instDescriptor, scaleA, scaleB};

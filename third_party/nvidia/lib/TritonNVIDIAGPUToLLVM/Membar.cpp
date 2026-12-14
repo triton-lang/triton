@@ -46,7 +46,9 @@ struct TritonNvidiaGPUMembar
       return signalPassFailure();
     if (failed(membar::placeBarriersAndArrivals(
             allocation, *regions, NVIDIA::canSkipBarSync, computeCapability)))
-      signalPassFailure();
+      return signalPassFailure();
+    if (inferOrdering)
+      membar::inferMBarrierOrdering(allocation, *regions, ptxVersion);
   }
 };
 

@@ -1,7 +1,7 @@
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory-nv=compute-capability=90 --convert-triton-gpu-to-llvm=compute-capability=90 2>&1 | FileCheck %s --check-prefixes=CHECK-TTG2NVGPU,CHECK-COMMON
 // RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory-nv=compute-capability=90 --convert-triton-gpu-to-llvm=compute-capability=90 --convert-nv-gpu-to-llvm 2>&1 | FileCheck %s --check-prefixes=CHECK-NVGPU2LLVM,CHECK-COMMON
 // RUN: triton-opt %s -split-input-file --tritongpu-optimize-thread-regions | FileCheck %s --check-prefix=THREAD-REGIONS
-// RUN: triton-opt %s -split-input-file --tritongpu-optimize-thread-regions --convert-scf-to-cf --allocate-shared-memory-nv=compute-capability=90 --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=80' | FileCheck %s --check-prefix=THREAD-MEMBAR
+// RUN: triton-opt %s -split-input-file --tritongpu-optimize-thread-regions --convert-scf-to-cf --allocate-shared-memory-nv=compute-capability=90 --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=87 infer-ordering=true' | FileCheck %s --check-prefix=THREAD-MEMBAR
 // RUN: triton-opt %s -split-input-file --tritongpu-optimize-thread-regions --convert-scf-to-cf --cse --allocate-shared-memory-nv=compute-capability=90 --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=80' | FileCheck %s --check-prefix=CSE
 #blocked4 = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
@@ -731,7 +731,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 // -----
 
 #sharded = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[1]]}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!counter = !ttg.memdesc<2xi64, #barrier, #ttg.shared_memory, mutable>
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // The conditional release is in a nested block of the leader's warp
+  // scope. All warps rejoin before synchronizing and signaling the peer.
+  // THREAD-MEMBAR-LABEL: @guarded_release_before_peer_signal(
+  // THREAD-MEMBAR: %[[LEADER:.*]] = ttg.thread_predicate <3, 1>
+  // THREAD-MEMBAR-NEXT: cf.cond_br %[[LEADER]], {{.*}}, ^[[JOIN:bb[0-9]+]]
+  // THREAD-MEMBAR-NOT: barrier
+  // THREAD-MEMBAR: tt.atomic_store release
+  // THREAD-MEMBAR-NOT: barrier
+  // THREAD-MEMBAR: ttg.warp_scope_yield
+  // THREAD-MEMBAR-NOT: barrier
+  // THREAD-MEMBAR: ^[[JOIN]]:
+  // THREAD-MEMBAR-NEXT: ttg.barrier warp local
+  // THREAD-MEMBAR-NEXT: ttng.arrive_barrier {{.*}} cluster full
+  // THREAD-MEMBAR-NEXT: ttng.wait_barrier {{.*}} cluster full
+  tt.func public @guarded_release_before_peer_signal(%flag: !tt.ptr<i32>, %publish: i1) {
+    %zero = arith.constant 0 : i32
+    %done = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %done, 1 : !counter
+    scf.if %publish {
+      tt.atomic_store release, gpu, %flag, %zero : !tt.ptr<i32>
+    }
+    ttng.arrive_barrier %done, 1 {fromCTA = 0 : i32} : !counter
+    ttng.wait_barrier %done, %zero : !counter
+    tt.return
+  }
+
   // THREAD-REGIONS-LABEL: @thread_regions_multi_cta_loop(
   // THREAD-REGIONS-NOT: ttg.{{thread_|warp_scope}}
   // THREAD-REGIONS: scf.for

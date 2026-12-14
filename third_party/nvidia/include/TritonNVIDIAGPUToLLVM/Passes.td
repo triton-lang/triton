@@ -16,6 +16,8 @@ def TritonNvidiaGPUMembar : Pass<"triton-nvidia-gpu-membar", "mlir::ModuleOp"> {
         Option<"ptxVersion", "ptx-version",
                "int32_t", /*default*/"80",
                "PTX version">,
+        Option<"inferOrdering", "infer-ordering", "bool", /*default*/"false",
+               "Infer cluster mbarrier ordering after placing barriers">,
     ];
 }
 

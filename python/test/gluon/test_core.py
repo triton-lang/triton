@@ -1351,6 +1351,152 @@ def test_tcgen05_mma_multicast_commit(ctas_per_cga, two_ctas):
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("release", [False, True])
+def test_mbarrier_tma_global_ordering(release):
+
+    @gluon.jit
+    def publish(payload, flag, signal, RELEASE: ttgl.constexpr):
+        # Publish the payload through the flag, independently of the peer handoff.
+        if RELEASE:
+            ttgl.store(payload, 2)
+            ttgl.atomic_store(flag, 1, sem="release", scope="gpu")
+        else:
+            ttgl.store(flag, 1)
+        mbarrier.arrive(signal)
+
+    @gluon.jit
+    def transfer(desc, out, payload, flag, ready, signal, RELEASE: ttgl.constexpr):
+        tile = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 2], [4, 8], [4, 1], [1, 0], cga_layout=[[1, 0]])
+        row = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, layout))
+        col = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
+        # CTA 0 waits on its local signal and contributes to both CTAs' barriers.
+        mbarrier.wait(signal, 0)
+        mbarrier.expect(ready, desc.nbytes_per_cta, from_cta=0)
+        tma.async_load(desc, [0, 0], ready, tile)
+        mbarrier.wait(ready, 0)
+        if RELEASE:
+            while ttgl.atomic_load(flag, sem="acquire", scope="gpu") != 1:
+                pass
+        values = tile.load(layout) + ttgl.load(payload)
+        ttgl.store(out + row[:, None] * 32 + col[None, :], values)
+
+    @gluon.jit
+    def kernel(desc, out, payload, flag, RELEASE: ttgl.constexpr):
+        ready = mbarrier.allocate_mbarrier()
+        signal = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(signal, count=1)
+        ttgl.warp_specialize([(transfer, (desc, out, payload, flag, ready, signal, RELEASE)),
+                              (publish, (payload, flag, signal, RELEASE))], [1])
+
+    data = torch.arange(64 * 32, device="cuda", dtype=torch.int32).reshape(64, 32)
+    expected = data + (2 if release else 1)
+    layout = ttgl.NVMMASharedLayout(128, 32, rank=2, cga_layout=[[1, 0]])
+    desc = TensorDescriptor.from_tensor(data, [64, 32], layout)
+    payload = torch.ones(1, device="cuda", dtype=torch.int32)
+    flag = torch.zeros_like(payload)
+    # The output is disjoint from the TMA source. The compiler need not prove this.
+    out = torch.empty_like(data)
+    ptx = kernel[(1, )](desc, out, payload, flag, release, num_warps=4, num_ctas=2).asm["ptx"]
+    torch.testing.assert_close(out, expected)
+    # The software arrival relays explicit synchronization. Otherwise the
+    # TMA wait only needs to make the shared destination visible.
+    order = "release" if release else "relaxed"
+    assert f"mbarrier.arrive.expect_tx.{order}.cluster" in ptx
+    assert ("mbarrier.try_wait.parity.acquire.cluster" in ptx) == release
+    assert ("fence.acquire.sync_restrict::shared::cluster.cluster" in ptx) == (not release)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_mbarrier_tma_source_reuse_after_cluster_barrier():
+
+    @gluon.jit
+    def swap(desc, data):
+        tile = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
+        ready = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.expect(ready, desc.nbytes_per_cta)
+        tma.async_load(desc, [0, 0], ready, tile)
+        # Each CTA acquires its own copy. Join both before overwriting the peer's source.
+        mbarrier.wait(ready, 0)
+        hopper.cluster.barrier()
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 2], [4, 8], [4, 1], [1, 0], cga_layout=[[1, 0]])
+        row = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, layout)) ^ 32
+        col = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
+        ttgl.store(data + row[:, None] * 32 + col[None, :], tile.load(layout))
+
+    data = torch.arange(64 * 32, device="cuda", dtype=torch.int32).reshape(64, 32)
+    expected = data.roll(32, dims=0)
+    desc = TensorDescriptor.from_tensor(data, [64, 32], ttgl.NVMMASharedLayout(128, 32, cga_layout=[[1, 0]]))
+    ptx = swap[(1, )](desc, data, num_warps=4, num_ctas=2).asm["ptx"]
+    torch.testing.assert_close(data, expected)
+    # The unqualified wait defaults to acquire.cta.
+    assert ptx.index("mbarrier.try_wait.parity.shared::cta") < ptx.index("barrier.cluster.arrive.aligned")
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("relay", [False, True])
+def test_mbarrier_tma_shared_handoff_across_mma(relay):
+
+    @gluon.jit
+    def multiply(a_desc, b_desc, a, b, acc, loaded, done, RELAY: ttgl.constexpr):
+        mbarrier.expect(loaded, a_desc.nbytes_per_cta + b_desc.nbytes_per_cta)
+        tma.async_load(a_desc, [0, 0], loaded, a)
+        tma.async_load(b_desc, [0, 0], loaded, b)
+        mbarrier.wait(loaded, 0)
+        if RELAY:
+            # Only CTA 0 waits on loaded. Relay the shared writes to both epilogues.
+            mbarrier.arrive(done, from_cta=0)
+        tcgen05_mma(a, b, acc, use_acc=False)
+        tcgen05_commit(done)
+
+    @gluon.jit
+    def epilogue(acc, done, a, out, RELAY: ttgl.constexpr):
+        mbarrier.wait(done, 0)
+        row = ttgl.arange(0, 256, layout=ttgl.SliceLayout(1, acc.get_reg_layout()))
+        col = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, acc.get_reg_layout()))
+        values = acc.load()
+        if RELAY:
+            values += a.load(acc.get_reg_layout())
+        ttgl.store(out + row[:, None] * 128 + col[None, :], values)
+
+    @gluon.jit
+    def kernel(a_desc, b_desc, out, RELAY: ttgl.constexpr):
+        a = ttgl.allocate_shared_memory(a_desc.dtype, a_desc.block_shape, a_desc.layout)
+        b = ttgl.allocate_shared_memory(b_desc.dtype, b_desc.block_shape, b_desc.layout)
+        layout: ttgl.constexpr = TensorMemoryLayout([128, 128], 1, cga_layout=[[1, 0]], two_ctas=True)
+        acc = allocate_tensor_memory(ttgl.float32, [256, 128], layout)
+        loaded = mbarrier.allocate_mbarrier(two_ctas=True)
+        done = mbarrier.allocate_mbarrier()
+        mbarrier.init(loaded, count=1)
+        # Each CTA gets the MMA commit. Reading A in the epilogue also
+        # needs the software arrival that publishes the completed TMA writes.
+        mbarrier.init(done, count=2 if RELAY else 1)
+        ttgl.warp_specialize([(epilogue, (acc, done, a, out, RELAY)),
+                              (multiply, (a_desc, b_desc, a, b, acc, loaded, done, RELAY))], [1])
+
+    a = torch.randint(-3, 4, (256, 128), device="cuda").half()
+    b = torch.randint(-3, 4, (128, 128), device="cuda").half()
+    a_desc = TensorDescriptor.from_tensor(a, [256, 128], ttgl.NVMMASharedLayout(128, 16, cga_layout=[[1, 0]]))
+    b_desc = TensorDescriptor.from_tensor(b, [128, 128], ttgl.NVMMASharedLayout(128, 16, cga_layout=[[0, 1]]))
+    expected = a @ b
+    if relay:
+        expected += a
+    out = torch.empty_like(a)
+    ptx = kernel[(1, )](a_desc, b_desc, out, relay, num_warps=4, num_ctas=2).asm["ptx"]
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert "tcgen05.commit.cta_group::2" in ptx
+    assert "mbarrier.arrive.expect_tx.relaxed.cluster" in ptx
+    assert ptx.count("fence.acquire.sync_restrict::shared::cluster.cluster") == 1
+    if relay:
+        assert "mbarrier.arrive.release.cluster" in ptx
+        assert ptx.count("mbarrier.try_wait.parity.acquire.cluster") == 1
+    else:
+        assert ptx.count("mbarrier.try_wait.parity.relaxed.cluster") == 2
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 def test_tma_rejects_wrong_barrier_cga_layout_in_two_cta_kernel(capfd):
     ctas_per_cga = [2, 2]
     ctas_per_cga_b = [1, 4]
@@ -1654,7 +1800,7 @@ def _gsan_tma_completion_kernel(ptr, desc, out, ACCESS: ttgl.constexpr):
     offsets = rows[:, None] * 16 + cols[None, :]
     if ACCESS == "load":
         _gsan_tma_load(desc, out, offsets)
-        # The completed TMA read permits overwriting its global source.
+        # This single CTA acquires the TMA completion before overwriting its global source.
         ttgl.store(ptr + offsets, offsets + 17)
     else:
         smem = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout, offsets + 23)
@@ -2379,8 +2525,9 @@ def test_mbarrier_automatic_warp_arrivals_cross_cta(num_ctas, from_cta, two_ctas
     # Four warps per CTA contribute to the paired counter and to each ACK.
     assert sorted(map(int, init_counts)) == ([4, 8] if two_ctas else [1])
     arrive_counts = re.findall(
-        r"mbarrier\.arrive\.shared::cluster(?:\.multicast::cluster::32b)?\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?(?:,\s*%r\d+)?;",
-        ptx)
+        r"mbarrier\.arrive\.release\.cluster\.shared::cluster(?:\.multicast::cluster::32b)?\.b64"
+        r"\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?(?:,\s*%r\d+)?;", ptx)
+    assert "mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64" in ptx
     # Each scalar arrival or per-warp share contributes one.
     assert {int(count or 1) for count in arrive_counts} == {1}
     assert ("bar.warp.sync" in ptx) == two_ctas

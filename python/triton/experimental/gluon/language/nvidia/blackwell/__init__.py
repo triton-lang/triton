@@ -748,6 +748,12 @@ def tcgen05_commit(barrier, pred=True, descs=(), *, completion="all", _semantic=
     to track only the completion of the A operand read from shared memory for
     a tcgen05 MMA operation.
 
+    To forward the shared writes of an earlier TMA load to another CTA,
+    wait for the copy and signal the reader with ``mbarrier.arrive``.
+    If the arrival and commit share a phase, count both at initialization.
+    Neither an MMA commit nor this handoff guarantees that another CTA
+    can safely overwrite the copy's global source.
+
     If `descs` are provided, the commit will be multicast across the CTA cluster
     based on the shared layouts of those descriptors. This should be used when
     the inputs to the tcgen5 MMA come from TMA descriptors using multicast.

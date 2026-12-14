@@ -123,6 +123,19 @@ bool usesTensorMemory(ModuleOp module) {
       .wasInterrupted();
 }
 
+// PTX 9.7.18.6.2 pipelines same-warp accesses to accumulators and scales.
+// A merged A read and accumulator write still needs separate ordering.
+static Type getMMAOperandType(Operation *op, Value value) {
+  auto type = cast<gpu::MemDescType>(value.getType());
+  if (isa<TensorMemoryScalesEncodingAttr>(type.getEncoding()) &&
+      isa<TMEMCopyOp, TCGen5MMAScaledOp>(op))
+    return type;
+  if (auto mma = dyn_cast<MMAv5OpInterface>(op);
+      mma && value == mma.getAccumulator() && value != mma.getA())
+    return type;
+  return {};
+}
+
 TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
   // A wait observes a phase. Its dependencies only keep allocations live.
@@ -155,8 +168,9 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
     if (access.isShared(gpu::SharedKind::Barrier))
       data.boundary = Boundary::WaitNonLocal;
     else if (!access.isShared())
-      data.accesses.push_back(
-          {regions.getFootprint(access.value), access.isWrite});
+      data.accesses.push_back({regions.getFootprint(access.value),
+                               access.isWrite,
+                               getMMAOperandType(op, access.value)});
   if (data.accesses.empty() || isa<MMAv5OpInterface, TMEMCopyOp>(op))
     return data;
 

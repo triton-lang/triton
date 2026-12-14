@@ -8,6 +8,7 @@ add_triton_library(TritonAnalysis
   Membar/Solver.cpp
   Membar/Dependencies.cpp
   Membar/MBarrierArrivals.cpp
+  Membar/MBarrierOrdering.cpp
   Membar/Pass.cpp
   Membar/SmemModel.cpp
   Membar/TmemModel.cpp
