@@ -1107,11 +1107,14 @@ public:
 class ScaledBlockedToScaledWMMAF8F6F4 final
     : public OpRewritePattern<triton::DotScaledOp> {
   int wmmaVersion;
+  SmallVector<StringRef> unsupportedFeatures;
 
 public:
   ScaledBlockedToScaledWMMAF8F6F4(MLIRContext *context, int wmmaVersion,
+                                  ArrayRef<StringRef> unsupportedFeatures,
                                   PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), wmmaVersion(wmmaVersion) {}
+      : OpRewritePattern(context, benefit), wmmaVersion(wmmaVersion),
+        unsupportedFeatures(unsupportedFeatures) {}
 
   LogicalResult matchAndRewrite(triton::DotScaledOp dotOp,
                                 PatternRewriter &rewriter) const override {
@@ -1150,6 +1153,8 @@ public:
       return rewriter.notifyMatchFailure(dotOp, "Not supported yet mxfp type");
     }
 
+    bool isFp4xFp4 = aElemType == ScaleDotElemType::E2M1 &&
+                     bElemType == ScaleDotElemType::E2M1;
     unsigned scaleFactor = dotOp.deduceScaleFactor();
 
     MLIRContext *ctx = dotOp.getContext();
@@ -1160,12 +1165,31 @@ public:
     auto oldShapePerCTA =
         ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
 
-    constexpr unsigned mDim = 16;
+    unsigned mDim = 16;
     constexpr unsigned nDim = 16;
     constexpr unsigned kDim = 128;
-
     auto warpsPerTile =
-        planWarps(dotOp, oldShapePerCTA, numWarps, {mDim, nDim});
+        planWarps(dotOp, oldShapePerCTA, numWarps, {nDim, mDim});
+
+    // FP4 x FP4 uses the 32x16x128 f4 WMMA when the target has it and every
+    // warp gets its own instruction tile; smaller tiles keep the 16x16 WMMA.
+    if (isFp4xFp4) {
+      constexpr unsigned f4InstrM32 = 32;
+      FailureOr<WmmaScaleIntrinsic> f4Wmma = WmmaScaleIntrinsic::get(
+          wmmaVersion, f4InstrM32, nDim, Float4E2M1FNType::get(ctx),
+          Float4E2M1FNType::get(ctx), oldRetType.getElementType(),
+          scaleFactor == 16, /*isTransposed=*/true);
+      if (succeeded(f4Wmma) &&
+          !llvm::is_contained(unsupportedFeatures, f4Wmma->requiredFeature)) {
+        auto f4Warps =
+            planWarps(dotOp, oldShapePerCTA, numWarps, {nDim, f4InstrM32});
+        if (f4Warps[0] * nDim <= oldShapePerCTA[0] &&
+            f4Warps[1] * f4InstrM32 <= oldShapePerCTA[1]) {
+          mDim = f4InstrM32;
+          warpsPerTile = f4Warps;
+        }
+      }
+    }
     // TODO: Select tilesPerWarp in Triton
     SmallVector<unsigned> tilesPerWarp(rank, 1u);
 
@@ -1215,8 +1239,7 @@ public:
         return {i8_ty, rewriter.getIntegerAttr(i8_ty, 0x7F)};
       }
 
-      if (aElemType == ScaleDotElemType::E2M1 &&
-          bElemType == ScaleDotElemType::E2M1) {
+      if (isFp4xFp4) {
         // Fp4 x Fp4 requires to use the same scale dtype for both operands.
         TensorValue otherScale = idx == 0 ? bScale : aScale;
         Type scaleTy = otherScale.getType().getElementType();
@@ -1713,8 +1736,8 @@ struct TritonAMDGPUAccelerateMatmulPass
         targetFeatures.getUnsupportedWmmaFeatures();
     switch (isaFamily) {
     case ISAFamily::CDNA5:
-      mfmaPatterns.add<ScaledBlockedToScaledWMMAF8F6F4>(context, wmmaVersion,
-                                                        /*benefit=*/4);
+      mfmaPatterns.add<ScaledBlockedToScaledWMMAF8F6F4>(
+          context, wmmaVersion, unsupportedWmmaFeatures, /*benefit=*/4);
       mfmaPatterns.add<DecomposeAMDScaledBlocked>(context, targetFeatures,
                                                   /*benefit=*/3);
       mfmaPatterns.add<BlockedToWMMA>(context, wmmaVersion,

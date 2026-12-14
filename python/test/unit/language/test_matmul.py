@@ -1428,6 +1428,8 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
         return
     if is_hip_cdna5() and not pack_along_k:
         assert "ds_load_tr4_b64" in k.asm["amdgcn"]
+    if is_hip_cdna5() and triton.runtime.driver.active.get_current_target().arch != "gfx1250-strict":
+        assert "_f32_32x16x128_f4" in k.asm["amdgcn"]
     torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
     sm12_mn_packed_fallback = (is_cuda() and torch.cuda.get_device_capability()[0] == 12 and not pack_along_k)
     nvfp4_fallback = BLOCK_M < 128 or sm12_mn_packed_fallback

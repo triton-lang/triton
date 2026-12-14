@@ -1483,7 +1483,8 @@ LinearLayout chooseScaledWmmaScaleLayout(
   auto nonOpSelLayout =
       combineCtaCgaWithShape(ctaLayout, cgaLayout, dotOperandShape);
 
-  if (wmmaMDim > 16)
+  // Scales of a 32-row operand already fill all 32 lanes.
+  if (nonKDim >= 32)
     return nonOpSelLayout;
 
   // This is the tricky part. For a single tile, only 16 threads
