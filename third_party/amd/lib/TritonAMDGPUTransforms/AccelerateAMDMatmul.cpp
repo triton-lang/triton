@@ -1168,8 +1168,7 @@ public:
     unsigned mDim = 16;
     constexpr unsigned nDim = 16;
     constexpr unsigned kDim = 128;
-    auto warpsPerTile =
-        planWarps(dotOp, oldShapePerCTA, numWarps, {nDim, mDim});
+    SmallVector<unsigned, 3> warpsPerTile;
 
     // FP4 x FP4 uses the 32x16x128 f4 WMMA when the target has it and every
     // warp gets its own instruction tile; smaller tiles keep the 16x16 WMMA.
@@ -1190,6 +1189,9 @@ public:
         }
       }
     }
+    if (warpsPerTile.empty())
+      warpsPerTile = planWarps(dotOp, oldShapePerCTA, numWarps, {nDim, mDim});
+
     // TODO: Select tilesPerWarp in Triton
     SmallVector<unsigned> tilesPerWarp(rank, 1u);
 
