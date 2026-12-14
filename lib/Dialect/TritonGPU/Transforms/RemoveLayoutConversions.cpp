@@ -1280,9 +1280,9 @@ void LayoutRematerialization::rematConvertClosedSlices() {
     if (exitConverts.empty())
       return;
 
-    // Condition 3: do not increase the total number of distinct elements per
-    // thread across the slice's arithmetic ops. HistogramOp's src and mask
-    // must also keep matching encodings after rewrite.
+    // Do not increase the total number of distinct elements per thread across
+    // the slice's arithmetic ops. HistogramOp's src and mask must also keep
+    // matching encodings after rewrite.
     auto getPostEnc = [&](Value x) {
       return slice.contains(x)
                  ? layout.lookup(x)
@@ -1296,7 +1296,7 @@ void LayoutRematerialization::rematConvertClosedSlices() {
         continue;
       if (auto upCvt = dyn_cast<ConvertLayoutOp>(op)) {
         if (upCvt.getForceWarpShuffle() ||
-            upCvt.getSrc().getType().getEncoding() != layout.lookup(v))
+            getPostEnc(upCvt.getSrc()) != layout.lookup(v))
           return;
         continue;
       }
