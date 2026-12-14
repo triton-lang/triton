@@ -1054,9 +1054,9 @@ static bool isRegionBranchUseInSlice(OpOperand &use,
   Operation *user = use.getOwner();
   if (isa<RegionBranchTerminatorOpInterface>(user))
     user = user->getParentOp();
-  auto rbi = dyn_cast<RegionBranchOpInterface>(user);
-  if (!rbi)
+  if (!isa<scf::ForOp, scf::IfOp>(user))
     return false;
+  auto rbi = cast<RegionBranchOpInterface>(user);
   RegionBranchSuccessorMapping mapping;
   rbi.getSuccessorOperandInputMapping(mapping);
   auto it = mapping.find(&use);
@@ -1213,9 +1213,8 @@ void LayoutRematerialization::rematConvertClosedSlices() {
 
     SetVector<Value> slice;
     DenseMap<Value, Attribute> layout;
-    if (failed(mlir::getRematerializableSlice(
-            convertOp.getSrcMutable(), slice, targetType.getEncoding(),
-            layout)))
+    if (failed(mlir::getConvertBackwardSlice(convertOp.getSrcMutable(), slice,
+                                             targetType.getEncoding(), layout)))
       return;
 
     llvm::SmallSetVector<ConvertLayoutOp, 4> exitConverts;
@@ -1224,6 +1223,8 @@ void LayoutRematerialization::rematConvertClosedSlices() {
       if (v.getDefiningOp<arith::ConstantOp>())
         continue;
       if (Operation *defOp = v.getDefiningOp()) {
+        if (!canBeRematerialized(defOp) || isa<LoadOp, LocalLoadOp>(defOp))
+          return;
         if (llvm::any_of(defOp->getResults(), [&](Value res) {
               return !slice.contains(res) && !res.use_empty();
             }))
@@ -1265,7 +1266,7 @@ void LayoutRematerialization::rematConvertClosedSlices() {
           if (!isa<RankedTensorType>(opnd.get().getType()) ||
               layout.lookup(opnd.get()) == enc)
             continue;
-          if (failed(mlir::getRematerializableSlice(opnd, slice, enc, layout)))
+          if (failed(mlir::getConvertBackwardSlice(opnd, slice, enc, layout)))
             return;
         }
         for (Value res : user->getResults()) {
@@ -1280,9 +1281,9 @@ void LayoutRematerialization::rematConvertClosedSlices() {
     if (exitConverts.empty())
       return;
 
-    // Do not increase the total number of distinct elements per thread across
-    // the slice's arithmetic ops. HistogramOp's src and mask must also keep
-    // matching encodings after rewrite.
+    // Do not increase the weighted number of distinct elements per thread
+    // across the slice's arithmetic ops. HistogramOp's src and mask must also
+    // keep matching encodings after rewrite.
     auto getPostEnc = [&](Value x) {
       return slice.contains(x)
                  ? layout.lookup(x)
@@ -1300,8 +1301,6 @@ void LayoutRematerialization::rematConvertClosedSlices() {
           return;
         continue;
       }
-      if (isa<LoadOp, LocalLoadOp>(op))
-        return;
       if (auto hist = dyn_cast<HistogramOp>(op)) {
         if (hist.getMask() &&
             getPostEnc(hist.getSrc()) != getPostEnc(hist.getMask()))
@@ -1309,10 +1308,11 @@ void LayoutRematerialization::rematConvertClosedSlices() {
       }
       if (!op->hasTrait<OpTrait::Elementwise>())
         continue;
+      uint64_t weight = isExpensiveMathOp(op) ? 8 : 1;
       auto oldType = cast<RankedTensorType>(v.getType());
-      oldArithElems += getUniqueElemsPerThread(oldType);
-      newArithElems +=
-          getUniqueElemsPerThread(layout.lookup(v), oldType.getShape());
+      oldArithElems += weight * getUniqueElemsPerThread(oldType);
+      newArithElems += weight * getUniqueElemsPerThread(layout.lookup(v),
+                                                        oldType.getShape());
     }
     if (newArithElems > oldArithElems)
       return;
