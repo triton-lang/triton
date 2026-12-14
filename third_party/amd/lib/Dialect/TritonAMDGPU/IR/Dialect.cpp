@@ -232,6 +232,25 @@ bool isCanonicalRowMajor(gpu::PaddedSharedEncodingAttr layout) {
               .transposeOuts(dims));
 }
 
+// Whether `enc` over `shape` is row-major in the sense the TDM load and store
+// lowerings require: each CTA's tile is written as consecutive row-major
+// elements (see getTDMWriteLayout below), independently of `enc`'s declared
+// order, so a mismatched order silently produces the wrong result. A padded
+// layout must use the standard row-major offset mapping; any other shared
+// layout must order its dimensions from outermost to innermost, ignoring
+// dimensions that are degenerate per CTA (size 1 once CTA splitting via
+// `enc`'s CGA/CTA layout is accounted for), since such dimensions have
+// nothing to reorder within a single CTA's write regardless of their
+// position in `order`.
+bool isTDMRowMajorLayout(Attribute enc, ArrayRef<int64_t> shape) {
+  if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc))
+    return isCanonicalRowMajor(padded);
+  auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
+  auto shapePerCTA = gpu::getShapePerCTA(enc, shape);
+  llvm::erase_if(order, [&](unsigned dim) { return shapePerCTA[dim] == 1; });
+  return llvm::is_sorted(order, std::greater<unsigned>{});
+}
+
 // Verify the descriptor and allocation carry a consistent TDM shared layout
 LogicalResult verifyTDMLayoutConsistency(Operation *op,
                                          triton::TensorDescType descTy,
@@ -466,20 +485,8 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
     if (auto single = getSinglePieceView(smemTy)) {
       // The load lowering applies the layout only at each warp's start and
       // writes the rest of the warp's tile row-major, so it cannot place
-      // elements that the layout orders otherwise: a padded layout must be
-      // canonical row-major, any other layout must have row-major order over
-      // its non-unit dimensions.
-      auto enc = single.getEncoding();
-      bool rowMajor;
-      if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
-        rowMajor = isCanonicalRowMajor(padded);
-      } else {
-        auto shape = single.getShape();
-        auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
-        llvm::erase_if(order, [&](unsigned dim) { return shape[dim] == 1; });
-        rowMajor = llvm::is_sorted(order, std::greater<unsigned>{});
-      }
-      if (!rowMajor)
+      // elements that the layout orders otherwise.
+      if (!isTDMRowMajorLayout(single.getEncoding(), single.getShape()))
         return op->emitOpError(
             "TDM load into one piece of a partitioned buffer requires a "
             "row-major layout");
@@ -505,7 +512,41 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
   if (failed(verifyTDMLayoutConsistency(op, descTy, smemTy)))
     return failure();
 
-  return verifyTDMSharedMemorySubview(op, smemTy);
+  if (failed(verifyTDMSharedMemorySubview(op, smemTy)))
+    return failure();
+
+  // The load and store lowerings likewise write/read a plain (non-
+  // partitioned) buffer's whole region as consecutive row-major elements
+  // (see getTDMWriteLayout above), regardless of the declared shared
+  // layout's order -- this is actually the common case, since most TDM
+  // transfers fill an entire plain shared buffer rather than one piece of a
+  // partitioned one. `verifyTDMContiguousRegion` (used just above, by
+  // verifyTDMSharedMemorySubview, and by verifyTDMBlockFitsSharedMemory,
+  // called separately from each op's verify()) only compares the TDM write
+  // order against the declared layout when the transferred region is a
+  // *strict subset* of the allocation; when it covers the whole allocation
+  // (the common, plain-buffer case) that comparison is trivially skipped,
+  // so nothing else catches a non-row-major order there. Check it
+  // explicitly here, restricted to that same whole-allocation condition, for
+  // any remaining non-partitioned destination (a plain buffer, or the
+  // single piece already verified and rewritten above, for which this is a
+  // no-op). Subviews are unaffected: for them verifyTDMContiguousRegion
+  // above already runs its full check, which rejects a non-row-major order
+  // as "not contiguous in the allocation" (see e.g. the column-major-order
+  // subview test).
+  if (isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp,
+          AsyncTDMCopyLocalToGlobalOp>(op) &&
+      !isa<gpu::PartitionedSharedEncodingAttr>(smemTy.getEncoding())) {
+    Attribute enc = smemTy.getEncoding();
+    auto shape = gpu::dropPipeliningDim(smemTy.getShape(), enc);
+    auto allocShape = gpu::dropPipeliningDim(smemTy.getAllocShape(), enc);
+    if (shape == allocShape && !isTDMRowMajorLayout(enc, shape))
+      return op->emitOpError(
+          "TDM load/store into a non-partitioned shared memory buffer "
+          "requires a row-major layout");
+  }
+
+  return success();
 }
 
 LogicalResult verifyTDMGatherScatterLayout(Operation *op,
