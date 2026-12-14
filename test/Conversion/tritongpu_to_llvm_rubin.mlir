@@ -234,8 +234,19 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: nvvm.read.ptx.sreg.cluster.ctarank
     // CHECK-NOT: llvm.ptrtoint
     // CHECK-NOT: llvm.xor
-    // CHECK: @$0 mbarrier.arrive.shared::cluster.multicast::cluster::32b.b64 _, [$1], 2, $2;
-    ttng.arrive_barrier %barrier, 2, %pred {fromCTA = 0 : i32} : !ttg.memdesc<2xi64, #barrier, #smem, mutable>
+    // CHECK: @$0 mbarrier.arrive.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [$1], 2, $2;
+    ttng.arrive_barrier %barrier, 2, %pred cluster full {fromCTA = 0 : i32} : !ttg.memdesc<2xi64, #barrier, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: @shared_cluster_wait
+  tt.func @shared_cluster_wait(%bar: !ttg.memdesc<2xi64, #barrier, #smem, mutable>, %phase: i32, %pred: i1) {
+    // CHECK: @!$2 bra.uni skipWait
+    // CHECK: mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64
+    // CHECK: @!complete bra.uni waitLoop
+    // CHECK: fence.acquire.sync_restrict::shared::cluster.cluster
+    // CHECK: skipWait:
+    ttng.wait_barrier %bar, %phase, %pred cluster shared : !ttg.memdesc<2xi64, #barrier, #smem, mutable>
     tt.return
   }
 }
@@ -259,19 +270,19 @@ module attributes {"ttg.num-ctas" = 8 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[ROUTED_PRED:.*]] = llvm.and %[[LANE_ZERO]], %{{.*}} : i1
     // CHECK: %[[MASK_BASE:.*]] = llvm.and %[[CTA]], %[[C5]] : i32
     // CHECK: %[[MASK:.*]] = llvm.shl %[[C5]], %[[MASK_BASE]] : i32
-    // CHECK: @$0 mbarrier.arrive.shared::cluster.multicast::cluster::32b.b64 _, [$1], 2, $2;
+    // CHECK: @$0 mbarrier.arrive.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [$1], 2, $2;
     // CHECK-SAME: "b,r,r" %[[ROUTED_PRED]], %{{[^,]+}}, %[[MASK]]
     ttg.barrier warp local
-    ttng.arrive_barrier %barrier, 8 {fromCTA = 5 : i32, per_warp} : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
+    ttng.arrive_barrier %barrier, 8 cluster full {fromCTA = 5 : i32, per_warp} : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
     // CHECK: nvvm.barrier
     // CHECK-NOT: nvvm.bar.warp.sync
     // CHECK: %[[MULTICAST_CTA:.*]] = nvg.cluster_id
     // CHECK: %[[MULTICAST_BASE:.*]] = llvm.and %[[MULTICAST_CTA]], %[[C5]] : i32
     // CHECK: %[[MULTICAST_MASK:.*]] = llvm.shl %[[C5]], %[[MULTICAST_BASE]] : i32
-    // CHECK: @$0 mbarrier.arrive.shared::cluster.multicast::cluster::32b.b64 _, [$1], 12, $2;
+    // CHECK: @$0 mbarrier.arrive.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [$1], 12, $2;
     // CHECK-SAME: "b,r,r" %{{[^,]+}}, %{{[^,]+}}, %[[MULTICAST_MASK]]
     ttg.barrier local
-    ttng.arrive_barrier %barrier, 12 {multicastCTA = 2 : i32} : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
+    ttng.arrive_barrier %barrier, 12 cluster full {multicastCTA = 2 : i32} : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
     tt.return
   }
 
@@ -284,10 +295,10 @@ module attributes {"ttg.num-ctas" = 8 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[DIRECT_LANE:.*]] = llvm.urem %{{.*}}, %[[DIRECT_C32]] : i32
     // CHECK: %[[DIRECT_FIRST:.*]] = llvm.icmp "eq" %[[DIRECT_LANE]], %{{.*}} : i32
     // CHECK: %[[DIRECT_PRED:.*]] = llvm.and %[[DIRECT_FIRST]], %arg1 : i1
-    // CHECK: @$0 mbarrier.arrive.shared::cluster.multicast::cluster::32b.b64 _, [$1], 2, $2;
+    // CHECK: @$0 mbarrier.arrive.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [$1], 2, $2;
     // CHECK-SAME: "b,r,r" %[[DIRECT_PRED]],
     ttg.barrier warp local
-    ttng.arrive_barrier %barrier, 8, %pred {multicastCTA = 2 : i32, per_warp} : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
+    ttng.arrive_barrier %barrier, 8, %pred cluster full {multicastCTA = 2 : i32, per_warp} : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
     tt.return
   }
 
@@ -302,8 +313,8 @@ module attributes {"ttg.num-ctas" = 8 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: llvm.shl
     // CHECK-NOT: llvm.ptrtoint
     // CHECK-NOT: llvm.xor
-    // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cluster.multicast::cluster::32b.b64 _, [$1], 16384, $2;
-    ttng.barrier_expect %barrier, 16384 {fromCTA = 5 : i32}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
+    // CHECK: @$0 mbarrier.arrive.expect_tx.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [$1], 16384, $2;
+    ttng.barrier_expect %barrier, 16384 cluster full {fromCTA = 5 : i32}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
     tt.return
   }
 
@@ -316,8 +327,8 @@ module attributes {"ttg.num-ctas" = 8 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK-NOT: llvm.icmp "ult"
     // CHECK: nvvm.read.ptx.sreg.cluster.ctarank
     // CHECK: llvm.shl
-    // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cluster.multicast::cluster::32b.b64 _, [$1], 4096, $2;
-    ttng.barrier_expect %barrier, 16384 {fromCTA = 5 : i32, per_warp}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
+    // CHECK: @$0 mbarrier.arrive.expect_tx.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [$1], 4096, $2;
+    ttng.barrier_expect %barrier, 16384 cluster full {fromCTA = 5 : i32, per_warp}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
     tt.return
   }
 }

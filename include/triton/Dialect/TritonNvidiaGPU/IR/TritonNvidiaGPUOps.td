@@ -346,6 +346,12 @@ def TTNG_BarrierExpectOp : TTNG_Op<"barrier_expect", [
     prior effects and contributes one arrival and an equal share of the
     expected bytes. The barrier's initialization count must be scaled to match;
     `size` remains the byte count per contributing CTA and target barrier.
+
+    With `cluster full` the arrival releases all memory at cluster scope.
+    `cluster relaxed` only registers the bytes and arrival.
+    For a two-CTA broadcast barrier, `cluster leader` retains CTA release
+    on the leader and uses a relaxed cluster arrival on the peer.
+    `cluster shared` additionally releases the peer's local shared memory.
   }];
 
   let hasVerifier = 1;
@@ -355,7 +361,8 @@ def TTNG_BarrierExpectOp : TTNG_Op<"barrier_expect", [
     I32Attr:$size,
     I1:$pred,
     OptionalAttr<I32Attr>:$fromCTA,
-    UnitAttr:$per_warp
+    UnitAttr:$per_warp,
+    TTNG_ClusterOrdering:$cluster
   );
 
   let builders = [
@@ -366,7 +373,7 @@ def TTNG_BarrierExpectOp : TTNG_Op<"barrier_expect", [
   ];
 
   let assemblyFormat = [{
-    $alloc `,` $size attr-dict `,` $pred `:` qualified(type($alloc))
+    $alloc `,` $size (`cluster` $cluster^)? attr-dict `,` $pred `:` qualified(type($alloc))
   }];
 
 }
@@ -376,13 +383,15 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
     FoldTruePredicate, DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
   let summary = "wait until the mbarrier phase completes.";
   let hasCanonicalizeMethod = 1;
+  let hasVerifier = 1;
 
   let description = [{
     Blocks the program progress until the mbarrier object in `alloc` completes
     the requested phase.
 
-    This lowers a waitloop using PTX instruction
-    mbarrier.try_wait.parity.shared::cta.b64.
+    The compiler sets `cluster` to select the ordering of a successful
+    cluster wait. `full` acquires all memory, `shared` acquires only shared
+    memory and `relaxed` observes phase completion. The default is CTA acquire.
 
     `phase` is the phase/parity value to wait for. `phaseType` selects either
     the barrier's primary phase or its conditional phase. In particular, the latter
@@ -401,7 +410,8 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
     Optional<I1>:$pred,
     DefaultValuedAttr<TTNG_MBarrierPhaseTypeAttr,
                       "::mlir::triton::nvidia_gpu::MBarrierPhaseType::PRIMARY">:$phaseType,
-    Variadic<TTG_MemDescType>:$deps
+    Variadic<TTG_MemDescType>:$deps,
+    TTNG_ClusterOrdering:$cluster
   );
 
   let builders = [
@@ -425,7 +435,7 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
 
   let assemblyFormat = [{
     $alloc `,` $phase (`,` $pred^)? (`,` $phaseType^)? (`deps` $deps^)?
-    attr-dict `:` qualified(type($alloc)) (`,` type($deps)^)?
+    (`cluster` $cluster^)? attr-dict `:` qualified(type($alloc)) (`,` type($deps)^)?
   }];
 }
 
@@ -476,6 +486,13 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     inserts the required warp synchronization before each warp contributes its
     equal share to every routed target.
 
+    With `cluster full` the arrival releases all memory at cluster scope.
+    `cluster relaxed` provides cluster execution ordering.
+    For a two-CTA broadcast barrier, `cluster leader` retains CTA release
+    on the leader and uses a relaxed cluster arrival on the peer.
+    `cluster shared` additionally releases the peer's local shared memory.
+    Routing determines the address separately.
+
     When `multicastCTA` is non-zero, the arrive is multicast across the cluster.
     Each bit set in the mask identifies a CTA ID dimension to multicast
     along. CTA IDs `a` and `b` belong to the same equivalence class iff
@@ -505,11 +522,12 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     Optional<I1>:$pred,
     OptionalAttr<I32Attr>:$fromCTA,
     DefaultValuedOptionalAttr<I32Attr, "0">:$multicastCTA,
-    UnitAttr:$per_warp
+    UnitAttr:$per_warp,
+    TTNG_ClusterOrdering:$cluster
   );
 
   let assemblyFormat = [{
-    $alloc `,` $count (`,` $pred^)? attr-dict `:` qualified(type($alloc))
+    $alloc `,` $count (`,` $pred^)? (`cluster` $cluster^)? attr-dict `:` qualified(type($alloc))
   }];
 
   let builders = [
@@ -1132,6 +1150,18 @@ def TTNG_TCGen5CommitOp : TTNG_Op<"tc_gen5_commit", [AttrSizedOperandSegments,
     qualified(type($barrier)) (`,` qualified(type($descs))^)?
   }];
 
+  let hasVerifier = 1;
+}
+
+def TTNG_TCGen5FenceOp : TTNG_Op<"tc_gen5_fence"> {
+  let summary = "Order tcgen05 operations across thread synchronization";
+  let description = [{
+    When `before` is true, orders prior tcgen05 operations before subsequent
+    synchronization. Otherwise, orders subsequent tcgen05 operations after
+    prior synchronization. Completion waits are independent of these fences.
+  }];
+  let arguments = (ins BoolAttr:$before);
+  let assemblyFormat = "$before attr-dict";
   let hasVerifier = 1;
 }
 

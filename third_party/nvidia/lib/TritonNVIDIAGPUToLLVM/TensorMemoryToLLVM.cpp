@@ -406,6 +406,19 @@ static void combinePartialReductions(Location loc,
   }
 }
 
+struct TCGen5FenceOpConversion : public ConvertOpToLLVMPattern<TCGen5FenceOp> {
+  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(TCGen5FenceOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    auto kind = op.getBefore() ? NVVM::Tcgen05FenceKind::BEFORE_THREAD_SYNC
+                               : NVVM::Tcgen05FenceKind::AFTER_THREAD_SYNC;
+    rewriter.replaceOpWithNewOp<NVVM::Tcgen05FenceOp>(op, kind);
+    return success();
+  }
+};
+
 struct TensorMemoryWaitOpConversion
     : public ConvertOpToLLVMPattern<triton::nvidia_gpu::TMEMWaitOp> {
   using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
@@ -763,7 +776,8 @@ void mlir::triton::NVIDIA::populateTensorMemoryOpToLLVMPattern(
     PatternBenefit benefit) {
   patterns.add<TensorMemoryCopyOpConversion, TensorMemoryLoadOpConversion,
                TensorMemoryStoreOpConversion, TensorMemoryAllocOpConversion,
-               TensorMemoryWaitOpConversion>(typeConverter, benefit);
+               TensorMemoryWaitOpConversion, TCGen5FenceOpConversion>(
+      typeConverter, benefit);
 }
 
 void mlir::triton::NVIDIA::populateTensorMemorySubviewOpToLLVMPattern(

@@ -407,12 +407,19 @@ TypedValue<MemDescType> InitBarrierOp::getBarrier() { return getAlloc(); }
 // -- InvalBarrierOp --
 TypedValue<MemDescType> InvalBarrierOp::getBarrier() { return getAlloc(); }
 
-static LogicalResult verifyBarrierFromCTA(Operation *op, Value barrier,
-                                          std::optional<uint32_t> fromCTA) {
+static LogicalResult verifyBarrierRouting(Operation *op, Value barrier,
+                                          std::optional<uint32_t> fromCTA,
+                                          MBarrierOrdering ordering) {
+  auto barrierTy = cast<MemDescType>(barrier.getType());
+  if ((ordering == MBarrierOrdering::Leader ||
+       ordering == MBarrierOrdering::Shared) &&
+      (fromCTA || gpu::lookupNumCTAs(op) != 2 || !hasCGABroadcast(barrierTy)))
+    return op->emitOpError("cluster ")
+           << stringifyMBarrierOrdering(ordering)
+           << " requires a two-CTA broadcast barrier";
   if (!fromCTA)
     return success();
 
-  auto barrierTy = cast<MemDescType>(barrier.getType());
   uint32_t numCTAs = gpu::lookupNumCTAs(op);
   if (*fromCTA >= numCTAs)
     return op->emitOpError("fromCTA must be in the range [0, num_ctas - 1]");
@@ -437,7 +444,8 @@ static LogicalResult canonicalizeBarrierFromCTA(BarrierOp op,
 
 // -- BarrierExpectOp --
 LogicalResult BarrierExpectOp::verify() {
-  if (failed(verifyBarrierFromCTA(*this, getAlloc(), getFromCTA())))
+  if (failed(
+          verifyBarrierRouting(*this, getAlloc(), getFromCTA(), getCluster())))
     return failure();
   if (getPerWarp()) {
     int numWarps = gpu::lookupNumWarps(*this);
@@ -470,6 +478,12 @@ Type BarrierExpectOp::getPredicateOperandTypeLike() {
 }
 
 // -- WaitBarrierOp --
+LogicalResult WaitBarrierOp::verify() {
+  if (getCluster() == MBarrierOrdering::Leader)
+    return emitOpError("cluster leader requires an arrival");
+  return success();
+}
+
 LogicalResult WaitBarrierOp::canonicalize(WaitBarrierOp op,
                                           PatternRewriter &rewriter) {
   // Dependencies keep allocations live even when the wait is predicated off.
@@ -533,7 +547,8 @@ LogicalResult ArriveBarrierOp::verify() {
                                       "multicast barrier")))
       return failure();
   }
-  if (failed(verifyBarrierFromCTA(*this, getAlloc(), getFromCTA())))
+  if (failed(
+          verifyBarrierRouting(*this, getAlloc(), getFromCTA(), getCluster())))
     return failure();
   if (isMulticast() && getFromCTA() &&
       *getFromCTA() != gpu::lookupNumCTAs(getOperation()) - 1)
@@ -1906,6 +1921,10 @@ bool TCGen5MMAScaledOp::isAsync() { return getIsAsync(); }
 
 // -- TMEMWaitOp --
 LogicalResult TMEMWaitOp::verify() {
+  return verifyTcgen05Target(getOperation());
+}
+
+LogicalResult TCGen5FenceOp::verify() {
   return verifyTcgen05Target(getOperation());
 }
 

@@ -113,6 +113,80 @@ Value getElectWarp0OrThread0(const NVIDIA::TargetInfo &targetInfo,
   }
 }
 
+// All CTA bits set denotes identity routing, even before canonicalization.
+template <typename Op> std::optional<uint32_t> getPeerRouting(Op op) {
+  auto fromCTA = op.getFromCTA();
+  if (fromCTA && *fromCTA == ttg::lookupNumCTAs(op) - 1)
+    return std::nullopt;
+  return fromCTA;
+}
+
+bool isPeerArrival(triton::nvidia_gpu::ArriveBarrierOp op) {
+  return getPeerRouting(op) || op.isMulticast() ||
+         LLVM::NVIDIA::getCGABroadcastMask(op.getAlloc().getType()) != 0;
+}
+
+bool isPeerArrival(triton::nvidia_gpu::BarrierExpectOp op) {
+  return getPeerRouting(op) ||
+         LLVM::NVIDIA::getCGABroadcastMask(op.getAlloc().getType()) != 0;
+}
+
+template <typename Op>
+void emitArrival(Op op, ConversionPatternRewriter &rewriter, Value pred,
+                 Value barrierPtr, Value multicastMask, unsigned count) {
+  using nvidia_gpu::MBarrierOrdering;
+  constexpr bool expect = std::is_same_v<Op, nvidia_gpu::BarrierExpectOp>;
+  std::string mnemonic =
+      expect ? "mbarrier.arrive.expect_tx." : "mbarrier.arrive.";
+  std::string suffix = multicastMask ? ".multicast::cluster::32b" : "";
+  suffix += ".b64 _, [$1]";
+  if (expect || count > 1)
+    suffix += ", " + std::to_string(count);
+  if (multicastMask)
+    suffix += ", $2";
+  suffix += ";";
+
+  auto ordering = op.getCluster();
+  auto loc = op.getLoc();
+  std::string ptx;
+  if (ordering == MBarrierOrdering::Leader ||
+      ordering == MBarrierOrdering::Shared) {
+    // Keep the rank predicates local to the arrival so ptxas can rematerialize
+    // them. The leader's CTA release forwards accesses acquired from peers.
+    ptx = "{\n\t.reg .b32 ct;\n\t.reg .pred pl, pn, pf;\n\t"
+          "mov.b32 ct, %cluster_ctarank;\n\t"
+          "setp.eq.and.b32 pl|pn, ct, 0, $0;\n\t";
+    ptx += "@pl " + mnemonic + "shared::cta" + suffix + "\n\t";
+    if (ordering == MBarrierOrdering::Shared) {
+      // Fence the whole follower warp when the source signal is unconditional.
+      if (!op.getPred() || matchPattern(op.getPred(), m_NonZero()))
+        ptx += "setp.ne.b32 pf, ct, 0;\n\t@pf ";
+      else
+        ptx += "@pn ";
+      ptx += "fence.release.sync_restrict::shared::cta.cluster;\n\t";
+    }
+    ptx +=
+        "@pn " + mnemonic + "relaxed.cluster.shared::cluster" + suffix + "\n}";
+  } else {
+    ptx += "@$0 " + mnemonic;
+    if (ordering == MBarrierOrdering::Full)
+      ptx += "release.cluster.";
+    else if (ordering != MBarrierOrdering::Local)
+      ptx += "relaxed.cluster.";
+    ptx += isPeerArrival(op) ? "shared::cluster" : "shared::cta";
+    ptx += suffix;
+  }
+
+  PTXBuilder ptxBuilder;
+  SmallVector<PTXBuilder::Operand *, 3> operands = {
+      ptxBuilder.newOperand(pred, "b"), ptxBuilder.newOperand(barrierPtr, "r")};
+  if (multicastMask)
+    operands.push_back(ptxBuilder.newOperand(multicastMask, "r"));
+  auto &arrive = *ptxBuilder.create(ptx);
+  arrive(operands, /*onlyAttachMLIRArgs=*/true);
+  ptxBuilder.launch(rewriter, loc, void_ty(op.getContext()));
+}
+
 struct FromCTALowering {
   Value pred;
   Value barrierPtr;
@@ -329,8 +403,6 @@ struct BarrierExpectConversion
     unsigned size = op.getSize();
     if (op.getPerWarp())
       size /= ttg::lookupNumWarps(op);
-    bool isCrossClusterBarrier =
-        LLVM::NVIDIA::getCGABroadcastMask(barrierTy) != 0;
     Value barrierPtr = LLVM::NVIDIA::getLeaderAddress(
         loc, rewriter, smemObj.getBase(), barrierTy);
     Value multicastMask;
@@ -339,34 +411,17 @@ struct BarrierExpectConversion
     Value id =
         op.getPerWarp() ? getLaneId(rewriter, loc) : getThreadId(rewriter, loc);
     Value pred = b.icmp_eq(id, b.i32_val(0));
-    if (std::optional<uint32_t> fromCTA = op.getFromCTA()) {
+    if (auto fromCTA = getPeerRouting(op)) {
       FromCTALowering lowering =
           getFromCTALowering(loc, rewriter, smemObj.getBase(), id, *fromCTA,
                              supportsMBarrierMulticast);
       pred = lowering.pred;
       barrierPtr = lowering.barrierPtr;
       multicastMask = lowering.multicastMask;
-      isCrossClusterBarrier = true;
     }
     pred = b.and_(pred, adaptor.getPred());
 
-    ::mlir::triton::PTXBuilder expectPtxBuilder;
-    const std::string expectPtx =
-        "@$0 mbarrier.arrive.expect_tx." +
-        std::string(isCrossClusterBarrier ? "shared::cluster" : "shared::cta") +
-        std::string(multicastMask ? ".multicast::cluster::32b" : "") +
-        ".b64 _, [$1], " + std::to_string(size) +
-        std::string(multicastMask ? ", $2" : "") + ";";
-    auto &expectOp = *expectPtxBuilder.create(expectPtx);
-    SmallVector<PTXBuilder::Operand *, 3> operands = {
-        expectPtxBuilder.newOperand(pred, "b"),
-        expectPtxBuilder.newOperand(barrierPtr, "r")};
-    if (multicastMask)
-      operands.push_back(expectPtxBuilder.newOperand(multicastMask, "r"));
-    expectOp(operands, /*onlyAttachMLIRArgs=*/true);
-    auto voidTy = void_ty(op->getContext());
-    expectPtxBuilder.launch(rewriter, loc, voidTy);
-
+    emitArrival(op, rewriter, pred, barrierPtr, multicastMask, size);
     rewriter.eraseOp(op);
     return success();
   }
@@ -396,63 +451,33 @@ struct WaitBarrierOpConversion
             LLVM::NVIDIA::getLeaderCTAPredicate(loc, rewriter, barrierTy))
       pred = pred ? b.and_(pred, *leaderPred) : *leaderPred;
 
+    using nvidia_gpu::MBarrierOrdering;
+    auto order = op.getCluster();
     bool predicated = pred && !matchPattern(pred, m_NonZero());
-    std::string ptx;
+    std::string ptx = "\n{\n";
+    if (predicated)
+      ptx += "\t@!$2 bra.uni skipWait;\n";
+    ptx += "\t.reg .pred complete;\n\twaitLoop:\n";
     if (targetInfo->getComputeCapability() < 90) {
-      if (!predicated) {
-        ptx = R"(
-{
-	.reg .pred complete;
-	waitLoop:
-	mbarrier.test_wait.parity.shared::cta.b64 complete, [$0], $1;
-	@!complete nanosleep.u32 20;
-	@!complete bra.uni waitLoop;
-}
-)";
-      } else {
-        ptx = R"(
-{
-	@!$2 bra.uni skipWait;
-	.reg .pred complete;
-	waitLoop:
-	mbarrier.test_wait.parity.shared::cta.b64 complete, [$0], $1;
-	@!complete nanosleep.u32 20;
-	@!complete bra.uni waitLoop;
-	skipWait:
-}
-)";
-      }
+      ptx += "\tmbarrier.test_wait.parity.shared::cta.b64 complete, [$0], $1;\n"
+             "\t@!complete nanosleep.u32 20;\n";
     } else {
-      std::string phaseType;
+      ptx += "\tmbarrier.try_wait.parity";
       if (supportsMbarV1Layout(*targetInfo) &&
-          op.getPhaseType() ==
-              triton::nvidia_gpu::MBarrierPhaseType::CONDITIONAL)
-        phaseType = ".phase_type::conditional";
-
-      if (!predicated) {
-        ptx = R"(
-{
-	.reg .pred complete;
-	waitLoop:
-	mbarrier.try_wait.parity)" +
-              phaseType + R"(.shared::cta.b64 complete, [$0], $1;
-	@!complete bra.uni waitLoop;
-}
-)";
-      } else {
-        ptx = R"(
-{
-	@!$2 bra.uni skipWait;
-	.reg .pred complete;
-	waitLoop:
-	mbarrier.try_wait.parity)" +
-              phaseType + R"(.shared::cta.b64 complete, [$0], $1;
-	@!complete bra.uni waitLoop;
-	skipWait:
-}
-)";
-      }
+          op.getPhaseType() == nvidia_gpu::MBarrierPhaseType::CONDITIONAL)
+        ptx += ".phase_type::conditional";
+      if (order == MBarrierOrdering::Full)
+        ptx += ".acquire.cluster";
+      else if (order != MBarrierOrdering::Local)
+        ptx += ".relaxed.cluster";
+      ptx += ".shared::cta.b64 complete, [$0], $1;\n";
     }
+    ptx += "\t@!complete bra.uni waitLoop;\n";
+    if (order == MBarrierOrdering::Shared)
+      ptx += "\tfence.acquire.sync_restrict::shared::cluster.cluster;\n";
+    if (predicated)
+      ptx += "\tskipWait:\n";
+    ptx += "}\n";
     ::mlir::triton::PTXBuilder ptxBuilder;
     auto &waitLoop = *ptxBuilder.create(ptx);
     SmallVector<::mlir::triton::PTXBuilder::Operand *, 3> operands = {
@@ -567,8 +592,6 @@ struct ArriveBarrierOpConversion
         loc, adaptor.getAlloc(),
         typeConverter->convertType(barrierTy.getElementType()), rewriter);
 
-    bool isCrossClusterBarrier =
-        op.isMulticast() || LLVM::NVIDIA::getCGABroadcastMask(barrierTy) != 0;
     Value barrierPtr = LLVM::NVIDIA::getLeaderAddress(
         loc, rewriter, smemObj.getBase(), barrierTy);
     Value multicastMask;
@@ -576,15 +599,14 @@ struct ArriveBarrierOpConversion
     // Warp-aligned partition offsets preserve the lane ID.
     Value id =
         op.getPerWarp() ? getLaneId(rewriter, loc) : getThreadId(rewriter, loc);
-    if (std::optional<uint32_t> fromCTA = op.getFromCTA()) {
+    if (auto fromCTA = getPeerRouting(op)) {
       // Routing may use several lane IDs to address peer CTAs.
       FromCTALowering lowering =
           getFromCTALowering(loc, rewriter, smemObj.getBase(), id, *fromCTA,
-                             supportsMBarrierMulticast && !op.isMulticast());
+                             supportsMBarrierMulticast);
       pred = lowering.pred;
       barrierPtr = lowering.barrierPtr;
       multicastMask = lowering.multicastMask;
-      isCrossClusterBarrier = true;
     } else {
       pred = b.icmp_eq(id, b.i32_val(0));
     }
@@ -593,32 +615,7 @@ struct ArriveBarrierOpConversion
     if (op.isMulticast())
       multicastMask = LLVM::NVIDIA::createMulticastMask(
           loc, rewriter, static_cast<uint16_t>(op.getMulticastCTA()));
-    // TODO: Add phase result as needed.
-    std::stringstream ptxAsm;
-    ptxAsm << "@$0 mbarrier.arrive."
-           << (isCrossClusterBarrier ? "shared::cluster" : "shared::cta");
-    if (multicastMask)
-      ptxAsm << ".multicast::cluster::32b";
-    ptxAsm << ".b64 _, [$1]";
-    if (count > 1) {
-      ptxAsm << ", " << count;
-    }
-    if (multicastMask)
-      ptxAsm << ", $2";
-    ptxAsm << ";";
-
-    PTXBuilder ptxBuilder;
-    SmallVector<PTXBuilder::Operand *, 3> operands = {
-        ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(barrierPtr, "r")};
-    if (multicastMask)
-      operands.push_back(ptxBuilder.newOperand(multicastMask, "r"));
-
-    auto arriveOp = *ptxBuilder.create(ptxAsm.str());
-    arriveOp(operands, /*onlyAttachMLIRArgs=*/true);
-    auto voidTy = void_ty(getContext());
-    ptxBuilder.launch(rewriter, loc, voidTy);
-
+    emitArrival(op, rewriter, pred, barrierPtr, multicastMask, count);
     rewriter.eraseOp(op);
     return success();
   }

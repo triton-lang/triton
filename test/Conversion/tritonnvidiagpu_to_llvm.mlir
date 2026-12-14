@@ -149,11 +149,56 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.ptrtoint
     // CHECK: llvm.and
     // CHECK: llvm.inttoptr
-    // CHECK: mbarrier.arrive.shared::cluster.b64
+    // CHECK: mbarrier.arrive.release.cluster.shared::cluster.b64
     // CHECK-NOT: mbarrier.arrive.shared::cta.b64
-    ttng.arrive_barrier %alloc, 1 : !ttg.memdesc<1xi64, #shared0, #smem>
-    // CHECK: mbarrier.try_wait.parity.shared::cta.b64
-    ttng.wait_barrier %alloc, %phase : !ttg.memdesc<1xi64, #shared0, #smem>
+    ttng.arrive_barrier %alloc, 1 cluster full : !ttg.memdesc<1xi64, #shared0, #smem>
+    // CHECK: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64
+    ttng.wait_barrier %alloc, %phase cluster full : !ttg.memdesc<1xi64, #shared0, #smem>
+    tt.return
+  }
+
+  // PTX86-LABEL: @shared_cluster_publication
+  tt.func @shared_cluster_publication(%bar: !ttg.memdesc<1xi64, #shared0, #smem, mutable>, %pred: i1, %phase: i32) {
+    // An unconditional arrival fences the follower warp with its CTA predicate.
+    %true = arith.constant true
+    // PTX86: @pl mbarrier.arrive.shared::cta.b64 _, [$1];
+    // PTX86-SAME: setp.ne.b32 pf, ct, 0;
+    // PTX86-SAME: @pf fence.release.sync_restrict::shared::cta.cluster;
+    // PTX86-SAME: @pn mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [$1];
+    ttng.arrive_barrier %bar, 1 cluster shared : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    // PTX86: @pl mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], 128;
+    // PTX86-SAME: setp.ne.b32 pf, ct, 0;
+    // PTX86-SAME: @pf fence.release.sync_restrict::shared::cta.cluster;
+    // PTX86-SAME: @pn mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$1], 128;
+    ttng.barrier_expect %bar, 128 cluster shared, %true : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    // For conditional arrivals, only the signaling follower lanes execute the fence.
+    // PTX86: @pl mbarrier.arrive.shared::cta.b64 _, [$1];
+    // PTX86-SAME: @pn fence.release.sync_restrict::shared::cta.cluster;
+    // PTX86-SAME: @pn mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [$1];
+    ttng.arrive_barrier %bar, 1, %pred cluster shared : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    // PTX86: @pl mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], 128;
+    // PTX86-SAME: @pn fence.release.sync_restrict::shared::cta.cluster;
+    // PTX86-SAME: @pn mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$1], 128;
+    ttng.barrier_expect %bar, 128 cluster shared, %pred : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    // PTX86: @!$2 bra.uni skipWait;
+    // PTX86-SAME: mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64
+    // PTX86-SAME: @!complete bra.uni waitLoop;
+    // PTX86-SAME: fence.acquire.sync_restrict::shared::cluster.cluster;
+    // PTX86-SAME: skipWait:
+    ttng.wait_barrier %bar, %phase, %pred cluster shared : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    tt.return
+  }
+
+  // PTX86-LABEL: @leader_cluster_publication
+  tt.func @leader_cluster_publication(%bar: !ttg.memdesc<1xi64, #shared0, #smem, mutable>, %pred: i1) {
+    // PTX86: mov.b32 ct, %cluster_ctarank;
+    // PTX86-SAME: setp.eq.and.b32 pl|pn, ct, 0, $0;
+    // PTX86-SAME: @pl mbarrier.arrive.shared::cta.b64 _, [$1], 2;
+    // PTX86-SAME: @pn mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [$1], 2;
+    ttng.arrive_barrier %bar, 8, %pred cluster leader {per_warp} : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    // PTX86: @pl mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], 128;
+    // PTX86-SAME: @pn mbarrier.arrive.expect_tx.relaxed.cluster.shared::cluster.b64 _, [$1], 128;
+    ttng.barrier_expect %bar, 128 cluster leader, %pred : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
     tt.return
   }
 }
@@ -164,13 +209,16 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: arrive_barrier_fromCTA0
-  tt.func @arrive_barrier_fromCTA0(%alloc: !ttg.memdesc<2xi64, #barrier, #smem, mutable>, %pred: i1) {
+  tt.func @arrive_barrier_fromCTA0(%alloc: !ttg.memdesc<2xi64, #barrier, #smem, mutable>, %pred: i1, %phase: i32) {
     // CHECK: llvm.icmp "ult"
     // CHECK: nvvm.read.ptx.sreg.cluster.ctarank
     // CHECK: llvm.ptrtoint
     // CHECK: llvm.xor
-    // CHECK: mbarrier.arrive.shared::cluster.b64
-    ttng.arrive_barrier %alloc, 1, %pred {fromCTA = 0 : i32} : !ttg.memdesc<2xi64, #barrier, #smem, mutable>
+    // CHECK: mbarrier.arrive.release.cluster.shared::cluster.b64
+    ttng.arrive_barrier %alloc, 1, %pred cluster full {fromCTA = 0 : i32} : !ttg.memdesc<2xi64, #barrier, #smem, mutable>
+    // A non-broadcast barrier can still receive peer arrivals.
+    // CHECK: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64
+    ttng.wait_barrier %alloc, %phase, %pred cluster full : !ttg.memdesc<2xi64, #barrier, #smem, mutable>
     tt.return
   }
 }
@@ -182,11 +230,13 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: arrive_barrier_multicast_absent
-  tt.func @arrive_barrier_multicast_absent(%alloc: !ttg.memdesc<2xi64, #shared0, #smem, mutable>) {
+  tt.func @arrive_barrier_multicast_absent(%alloc: !ttg.memdesc<2xi64, #shared0, #smem, mutable>, %phase: i32) {
     // No multicastCTA → non-multicast path.
     // CHECK: mbarrier.arrive.shared::cta.b64
-    // CHECK-NOT: mbarrier.arrive.shared::cluster.multicast
+    // CHECK-NOT: mbarrier.arrive.release.cluster.shared::cluster.multicast
     ttng.arrive_barrier %alloc, 1 : !ttg.memdesc<2xi64, #shared0, #smem, mutable>
+    // CHECK: mbarrier.try_wait.parity.shared::cta.b64
+    ttng.wait_barrier %alloc, %phase : !ttg.memdesc<2xi64, #shared0, #smem, mutable>
     tt.return
   }
 }
@@ -197,10 +247,12 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: arrive_barrier_multicast
-  tt.func @arrive_barrier_multicast(%alloc: !ttg.memdesc<2xi64, #shared0, #smem, mutable>) {
-    // CHECK: mbarrier.arrive.shared::cluster.multicast::cluster::32b.b64 _, [${{.*}}], ${{.*}};
+  tt.func @arrive_barrier_multicast(%alloc: !ttg.memdesc<2xi64, #shared0, #smem, mutable>, %phase: i32) {
+    // CHECK: mbarrier.arrive.release.cluster.shared::cluster.multicast::cluster::32b.b64 _, [${{.*}}], ${{.*}};
     // CHECK-NOT: mbarrier.arrive.shared::cta.b64
-    ttng.arrive_barrier %alloc, 1 {multicastCTA = 1 : i32} : !ttg.memdesc<2xi64, #shared0, #smem, mutable>
+    ttng.arrive_barrier %alloc, 1 cluster full {multicastCTA = 1 : i32} : !ttg.memdesc<2xi64, #shared0, #smem, mutable>
+    // CHECK: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64
+    ttng.wait_barrier %alloc, %phase cluster full : !ttg.memdesc<2xi64, #shared0, #smem, mutable>
     tt.return
   }
 }
@@ -287,8 +339,8 @@ module attributes {"ttg.num-ctas" = 8 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.shl
     // CHECK: llvm.ptrtoint
     // CHECK: llvm.xor
-    // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cluster.b64 _, [$1], 16384;
-    ttng.barrier_expect %barrier, 16384 {fromCTA = 5 : i32}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
+    // CHECK: @$0 mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [$1], 16384;
+    ttng.barrier_expect %barrier, 16384 cluster full {fromCTA = 5 : i32}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
     tt.return
   }
 
@@ -300,8 +352,8 @@ module attributes {"ttg.num-ctas" = 8 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.icmp "ult" %[[EXPECT_LANE]],
     // CHECK: nvvm.read.ptx.sreg.cluster.ctarank
     // CHECK: llvm.xor
-    // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cluster.b64 _, [$1], 4096;
-    ttng.barrier_expect %barrier, 16384 {fromCTA = 5 : i32, per_warp}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
+    // CHECK: @$0 mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [$1], 4096;
+    ttng.barrier_expect %barrier, 16384 cluster full {fromCTA = 5 : i32, per_warp}, %pred : !ttg.memdesc<8xi64, #barrier, #smem, mutable>
     tt.return
   }
 }
@@ -597,7 +649,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-DAG: [[C32:%.*]] = llvm.mlir.constant(32 : i32)
   // CHECK: nvvm.read.ptx.sreg.tid.x
   // CHECK: llvm.urem {{.*}}, [[C32]] : i32
-  // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cluster.b64 _, [$1], 8192;
+  // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cta.b64 _, [$1], 8192;
   tt.func private @expect_barrier_distributed(%barrier: !ttg.memdesc<1xi64, #shared0, #smem, mutable>, %pred: i1) attributes {noinline = true, "ttg.num-warps" = 2 : i32} {
     ttng.barrier_expect %barrier, 16384 {fromCTA = 0 : i32, per_warp}, %pred : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
     tt.return
@@ -615,10 +667,10 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK: llvm.ptrtoint
   // CHECK: llvm.and
   // CHECK: llvm.inttoptr
-  // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cluster.b64 _, [$1], 16384;
-  // CHECK-NOT: mbarrier.arrive.shared::cluster.b64
+  // CHECK: @$0 mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [$1], 16384;
+  // CHECK-NOT: mbarrier.arrive.release.cluster.shared::cluster.b64
   tt.func @expect_barrier_cluster_broadcast(%barrier: !ttg.memdesc<1xi64, #shared0, #smem, mutable>, %pred: i1) {
-    ttng.barrier_expect %barrier, 16384, %pred : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    ttng.barrier_expect %barrier, 16384 cluster full, %pred : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
     tt.return
   }
 
@@ -631,9 +683,9 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: nvvm.read.ptx.sreg.tid.x
     // CHECK: %[[BROADCAST_LANE:.*]] = llvm.urem %{{.*}}, %[[BROADCAST_C32]] : i32
     // CHECK: llvm.icmp "eq" %[[BROADCAST_LANE]],
-    // CHECK: @$0 mbarrier.arrive.expect_tx.shared::cluster.b64 _, [$1], 4096;
+    // CHECK: @$0 mbarrier.arrive.expect_tx.release.cluster.shared::cluster.b64 _, [$1], 4096;
     // CHECK-SAME: "b,r" %{{[^,]+}}, %[[BROADCAST_PTR]]
-    ttng.barrier_expect %barrier, 16384 {per_warp}, %pred : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
+    ttng.barrier_expect %barrier, 16384 cluster full {per_warp}, %pred : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
     tt.return
   }
 }

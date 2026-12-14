@@ -3,6 +3,21 @@
 
 include "mlir/IR/EnumAttr.td"
 
+def TTNG_MBarrierOrderingAttr : I32EnumAttr<
+    "MBarrierOrdering", "cluster ordering for an mbarrier",
+    [
+        I32EnumAttrCase<"Local", 0, "local">,
+        I32EnumAttrCase<"Full", 1, "full">,
+        I32EnumAttrCase<"Shared", 2, "shared">,
+        I32EnumAttrCase<"Relaxed", 3, "relaxed">,
+        I32EnumAttrCase<"Leader", 4, "leader">,
+    ]> {
+    let cppNamespace = "::mlir::triton::nvidia_gpu";
+}
+
+def TTNG_ClusterOrdering : DefaultValuedAttr<TTNG_MBarrierOrderingAttr,
+    "::mlir::triton::nvidia_gpu::MBarrierOrdering::Local">;
+
 def TTNG_MBarrierPhaseTypeAttr : I32EnumAttr<
     "MBarrierPhaseType", "",
     [
