@@ -119,12 +119,10 @@ class InstrumentationHook(Hook):
     profile_buffer_alignment: int = 128
 
     def __init__(self, mode_obj: Union[None, str, mode.InstrumentationMode]):
-        # Mapping of function objects to their scope ID pairs
         self.mode: mode.InstrumentationMode = _interpret_mode(mode_obj)
 
         self.allocator = CudaAllocator(self)
         self.buffer = None
-        self.metadata_path: Dict[Any, Optional[str]] = {}
         self._instrumentation_backend: Optional[str] = None
 
     def activate(self):
@@ -209,7 +207,6 @@ class InstrumentationHook(Hook):
         # Find the IR path in metadata
         ir_path = next((path for key, path in metadata_group.items() if key.endswith(("ttgir"))), None)
         metadata_path = next((path for key, path in metadata_group.items() if key.endswith(("json"))), None)
-        self.metadata_path[function] = metadata_path
 
         if ir_path:
             context = triton_ir.context()
@@ -232,7 +229,6 @@ class InstrumentationHook(Hook):
     def destroy_handle(self, module: Any, function: Any, name: str, metadata_group: Dict[str, str], hash: str) -> None:
         if not function:
             return
-        self.metadata_path.pop(function, None)
         libproton.destroy_function_metadata(function)
 
     def _data_ptr(self) -> int:
@@ -256,28 +252,16 @@ class InstrumentationHook(Hook):
             self._populate_host_buffer(func)
 
     def _populate_host_buffer(self, function: Any) -> None:
-        if function and self.metadata_path[function]:
+        metadata = libproton.get_function_metadata(function) if function else None
+        if metadata is not None:
             import torch
             import struct
-            import json
-
-            def encode_target(target: Dict[str, Any]) -> int:
-                #TODO(fywkevin): also account for `arch`
-                if target["backend"] == "cuda":
-                    return 1
-                elif target["backend"] == "hip":
-                    return 2
-                return 0
 
             alloc_size = 0 if self.buffer is None else self.buffer.element_size() * self.buffer.numel()
             sampled_warps = self.mode.sampling_options.strip().split(",")
-            data = {}
-            with open(self.metadata_path[function], 'r') as file:
-                data = json.load(file)
-
-            device_type = encode_target(data["target"])
-            scratch_mem_size = data["profile_scratch_size"]
-            total_unit = data["num_warps"]
+            device_type = metadata.device_type
+            scratch_mem_size = metadata.profile_scratch_size
+            total_unit = metadata.num_warps
             uid_num = total_unit if self.mode.sampling_strategy == triton_proton.SAMPLING_STRATEGY.NONE else len(
                 sampled_warps)
             block_num = alloc_size // scratch_mem_size if scratch_mem_size else 0

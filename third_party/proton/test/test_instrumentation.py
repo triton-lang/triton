@@ -680,6 +680,38 @@ def test_multi_session(device, tmp_path: pathlib.Path):
         assert "cycles" in kernel_frame["children"][0]["metrics"]
 
 
+def test_host_buffer_cached_kernel(device, tmp_path: pathlib.Path, monkeypatch):
+
+    @triton.jit
+    def increment(x):
+        with pl.scope("increment"):
+            tl.store(x, tl.load(x) + 1)
+
+    x = torch.zeros(1, device=device)
+    proton.start(str(tmp_path / "first"), backend="instrumentation")
+    try:
+        kernel = increment[(1, )](x, num_warps=2)
+    finally:
+        proton.finalize()
+
+    # The second session reuses the kernel without calling init_handle again.
+    hook = proton.hooks.InstrumentationHook
+    monkeypatch.setattr(hook, "enable_host_buffer", True)
+    proton.start(str(tmp_path / "second"), backend="instrumentation")
+    try:
+        cached = increment[(1, )](x, num_warps=2)
+        assert cached is kernel
+        header = hook.host_buffer[:40].view(torch.int32).tolist()
+        # Payload size, device type, block count, warp count, scratch size.
+        assert header[4] > 0
+        assert header[5:9] == [
+            1 if is_cuda() else 2, 1, kernel.metadata.num_warps, kernel.metadata.profile_scratch_size
+        ]
+    finally:
+        proton.finalize()
+    assert x.item() == 2
+
+
 def test_autotune(device, tmp_path: pathlib.Path):
 
     def metadata_fn(

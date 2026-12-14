@@ -1,6 +1,7 @@
 #ifndef PROTON_CONTEXT_CONTEXT_H_
 #define PROTON_CONTEXT_CONTEXT_H_
 
+#include "DeviceType.h"
 #include <atomic>
 #include <limits>
 #include <map>
@@ -184,6 +185,12 @@ private:
   static thread_local std::map<OpInterface *, bool> opInProgress;
 };
 
+struct FunctionMetadata {
+  size_t scratchMemorySize;
+  size_t numWarps;
+  DeviceType deviceType;
+};
+
 class InstrumentationInterface {
 public:
   InstrumentationInterface() = default;
@@ -199,6 +206,10 @@ public:
                                    uint8_t *buffer, size_t size) = 0;
   virtual void exitInstrumentedOp(uint64_t streamId, uint64_t functionId,
                                   uint8_t *buffer, size_t size) = 0;
+  virtual std::optional<FunctionMetadata>
+  getFunctionMetadata(uint64_t functionId) const {
+    return std::nullopt;
+  }
 };
 
 } // namespace proton

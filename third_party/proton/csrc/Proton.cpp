@@ -12,6 +12,7 @@
 #include "Session/Session.h"
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/map.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/variant.h>
@@ -38,6 +39,18 @@ std::map<std::string, MetricValueType> convertPythonMetrics(
                                 value));
   }
   return converted;
+}
+
+// Binary trace IDs must match decodeDevice in CircularLayoutParser.
+uint32_t encodeDeviceType(DeviceType type) {
+  switch (type) {
+  case DeviceType::CUDA:
+    return 1;
+  case DeviceType::HIP:
+    return 2;
+  default:
+    return 0;
+  }
 }
 
 } // namespace
@@ -148,6 +161,17 @@ static void initProton(nanobind::module_ &m) {
         });
   m.def("destroy_function_metadata", [](uint64_t functionId) {
     SessionManager::instance().destroyFunctionMetadata(functionId);
+  });
+
+  nanobind::class_<FunctionMetadata>(m, "FunctionMetadata")
+      .def_ro("profile_scratch_size", &FunctionMetadata::scratchMemorySize)
+      .def_ro("num_warps", &FunctionMetadata::numWarps)
+      .def_prop_ro("device_type", [](const FunctionMetadata &metadata) {
+        return encodeDeviceType(metadata.deviceType);
+      });
+
+  m.def("get_function_metadata", [](uint64_t functionId) {
+    return SessionManager::instance().getFunctionMetadata(functionId);
   });
 
   m.def("enter_instrumented_op", [](uint64_t streamId, uint64_t functionId,

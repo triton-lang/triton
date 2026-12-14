@@ -197,6 +197,16 @@ void InstrumentationProfiler::destroyFunctionMetadata(uint64_t functionId) {
   functionMetadata.erase(functionId);
 }
 
+std::optional<FunctionMetadata>
+InstrumentationProfiler::getFunctionMetadata(uint64_t functionId) const {
+  auto it = functionMetadata.find(functionId);
+  if (it == functionMetadata.end())
+    return std::nullopt;
+  const auto &metadata = it->second;
+  return FunctionMetadata{metadata.getScratchMemorySize(),
+                          metadata.getNumWarps(), runtime->getDeviceType()};
+}
+
 void InstrumentationProfiler::enterInstrumentedOp(uint64_t streamId,
                                                   uint64_t functionId,
                                                   uint8_t *buffer,
