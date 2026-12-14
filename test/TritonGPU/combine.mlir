@@ -2314,6 +2314,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0], CGALayout = [[1, 0]]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 2, 16], warpsPerCTA = [1, 4, 1], order = [2, 1, 0], CGALayout = [[1, 0, 0]]}>
+
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @reshape_no_sink_convert_cta_split
+  tt.func public @reshape_no_sink_convert_cta_split(%arg0: tensor<32x64xf16, #blocked>) -> tensor<4x32x16xf16, #blocked2> {
+    // CHECK: ttg.convert_layout
+    // CHECK: tt.reshape
+    // CHECK-NOT: ttg.convert_layout
+    %a = ttg.convert_layout %arg0 : tensor<32x64xf16, #blocked> -> tensor<32x64xf16, #blocked1>
+    %b = tt.reshape %a : tensor<32x64xf16, #blocked1> -> tensor<4x32x16xf16, #blocked2>
+    tt.return %b : tensor<4x32x16xf16, #blocked2>
+  }
+}
+
+// -----
+
 // Preserve the logical order of the reshape while propagating the source's
 // column-major layout. No preceding triton-combine is needed.
 // CHECK: #[[$RESHAPE_LINEAR:.+]] = #ttg.linear<
