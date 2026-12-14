@@ -1373,9 +1373,11 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
     elif is_hip():
         if not (is_hip_cdna4() or is_hip_cdna5()):
             pytest.skip("Scaled fp4 matmul is only natively supported on CDNA4")
-        if scale_type != 'float8_e8m0fnu':
+        if is_hip_cdna4() and scale_type != 'float8_e8m0fnu':
             pytest.skip("CDNA4 only supports E8M0 scale")
-        if (nonKDim == 16 and BLOCK_K < 128) or (nonKDim == 32 and BLOCK_K < 64):
+        if not with_a_scale and not with_b_scale and scale_type != 'float8_e8m0fnu':
+            pytest.skip("Without scales the scale type is unused; covered by the E8M0 case")
+        if is_hip_cdna4() and ((nonKDim == 16 and BLOCK_K < 128) or (nonKDim == 32 and BLOCK_K < 64)):
             pytest.skip(f"CDNA4 does not support {BLOCK_K=} for scaled mfma {nonKDim=} variants")
 
     NUM_STAGES = 1
@@ -1426,10 +1428,14 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
                                      **kernel_kwargs)
     if is_compile_warmup():
         return
-    if is_hip_cdna5() and not pack_along_k:
-        assert "ds_load_tr4_b64" in k.asm["amdgcn"]
-    if is_hip_cdna5() and triton.runtime.driver.active.get_current_target().arch != "gfx1250-strict":
-        assert "_f32_32x16x128_f4" in k.asm["amdgcn"]
+    if is_hip_cdna5():
+        amdgcn = k.asm["amdgcn"]
+        if not pack_along_k:
+            assert "ds_load_tr4_b64" in amdgcn
+        if nonKDim == 16 or triton.runtime.driver.active.get_current_target().arch == "gfx1250-strict":
+            assert "_f32_16x16x128_f8f6f4" in amdgcn
+        else:
+            assert "_f32_32x16x128_f4" in amdgcn
     torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
     sm12_mn_packed_fallback = (is_cuda() and torch.cuda.get_device_capability()[0] == 12 and not pack_along_k)
     nvfp4_fallback = BLOCK_M < 128 or sm12_mn_packed_fallback
