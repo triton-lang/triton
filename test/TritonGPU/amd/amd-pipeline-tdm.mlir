@@ -931,3 +931,264 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %acc#0, %acc#1, %acc#2, %acc#3 : tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>
   }
 }
+
+// -----
+
+// A 2x2 M/N-sliced GEMM with K split in two, as above, but with the
+// descriptors built in the kernel and M1 = M0 + 64, N1 = N0 + 64, so the four
+// quarter loads of each operand tile one 128x128 tile. They share one
+// whole-tile TDM copy per operand, padded once per 128-element row of the whole
+// tile, and each quarter is read from a subslice of it. Both copies are issued
+// before the one wait for the next K's tiles, so they stay in flight across it.
+// LDS_PREFETCH: [[SHARED_A:#[a-z0-9]+]] = #ttg.padded_shared<[128:+8] {order = [1, 0], shape = [128, 128]}>
+// LDS_PREFETCH: tt.func @sliced_mn_split_k_fused
+// LDS_PREFETCH: ttg.local_alloc : () -> !ttg.memdesc<2x128x128xf16, [[SHARED_A]]
+// LDS_PREFETCH: ttg.local_alloc : () -> !ttg.memdesc<2x128x128xf16
+// LDS_PREFETCH-NOT: ttg.local_alloc
+// LDS_PREFETCH: scf.for
+// LDS_PREFETCH: ttg.memdesc_subslice %{{.+}}[64, 0]
+// LDS_PREFETCH: %[[A10:.+]] = ttg.local_load
+// LDS_PREFETCH: tt.dot %[[A10]]
+// LDS_PREFETCH: ttg.memdesc_subslice %{{.+}}[0, 64]
+// LDS_PREFETCH: %[[B01:.+]] = ttg.local_load
+// LDS_PREFETCH: tt.dot %{{.+}}, %[[B01]]
+// LDS_PREFETCH-NOT: tt.dot
+// LDS_PREFETCH: tt.dot %[[A10]], %[[B01]]
+// LDS_PREFETCH-NOT: amdg.async_tdm_wait
+// LDS_PREFETCH: amdg.async_tdm_copy_global_to_local {{.*}} -> !ttg.memdesc<128x128xf16
+// LDS_PREFETCH: amdg.async_tdm_copy_global_to_local {{.*}} -> !ttg.memdesc<128x128xf16
+// LDS_PREFETCH: %[[WAIT:.+]] = amdg.async_tdm_wait %{{[^,]+}}, %{{[^,]+}} {num = 0 : i32}
+// LDS_PREFETCH: ttg.local_load %{{.+}} token %[[WAIT]]
+// LDS_PREFETCH: scf.yield
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 32]}>
+#dot_op_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>
+#dot_op_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @sliced_mn_split_k_fused(%a_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %b_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %m0: i32, %n0: i32, %M: i32 {tt.divisibility = 16 : i32}, %N: i32 {tt.divisibility = 16 : i32}, %K: i32 {tt.divisibility = 16 : i32})
+      -> (tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c64_i32 = arith.constant 64 : i32
+    %c128_i32 = arith.constant 128 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %m1 = arith.addi %m0, %c64_i32 : i32
+    %n1 = arith.addi %n0, %c64_i32 : i32
+    %stride_a = arith.extsi %K : i32 to i64
+    %stride_b = arith.extsi %N : i32 to i64
+    %a_desc = tt.make_tensor_descriptor %a_ptr, [%M, %K], [%stride_a, %c1_i64] : <f16>, <64x64xf16>
+    %b_desc = tt.make_tensor_descriptor %b_ptr, [%K, %N], [%stride_b, %c1_i64] : <f16>, <64x64xf16>
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #mma>
+    %acc:4 = scf.for %k0 = %c0_i32 to %K step %c128_i32 iter_args(%acc00 = %cst, %acc10 = %cst, %acc01 = %cst, %acc11 = %cst)
+        -> (tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>) : i32 {
+      %k1 = arith.addi %k0, %c64_i32 : i32
+      %a00 = tt.descriptor_load %a_desc[%m0, %k0] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %a01 = tt.descriptor_load %a_desc[%m0, %k1] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %a10 = tt.descriptor_load %a_desc[%m1, %k0] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %a11 = tt.descriptor_load %a_desc[%m1, %k1] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %b00 = tt.descriptor_load %b_desc[%k0, %n0] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %b01 = tt.descriptor_load %b_desc[%k0, %n1] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %b10 = tt.descriptor_load %b_desc[%k1, %n0] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %b11 = tt.descriptor_load %b_desc[%k1, %n1] : !tt.tensordesc<64x64xf16> -> tensor<64x64xf16, #blocked>
+      %a00_op = ttg.convert_layout %a00 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_a>
+      %a01_op = ttg.convert_layout %a01 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_a>
+      %a10_op = ttg.convert_layout %a10 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_a>
+      %a11_op = ttg.convert_layout %a11 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_a>
+      %b00_op = ttg.convert_layout %b00 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_b>
+      %b01_op = ttg.convert_layout %b01 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_b>
+      %b10_op = ttg.convert_layout %b10 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_b>
+      %b11_op = ttg.convert_layout %b11 : tensor<64x64xf16, #blocked> -> tensor<64x64xf16, #dot_op_b>
+      %d0 = tt.dot %a00_op, %b00_op, %acc00 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      %d1 = tt.dot %a10_op, %b00_op, %acc10 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      %d2 = tt.dot %a00_op, %b01_op, %acc01 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      %d3 = tt.dot %a10_op, %b01_op, %acc11 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      %d4 = tt.dot %a01_op, %b10_op, %d0 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      %d5 = tt.dot %a11_op, %b10_op, %d1 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      %d6 = tt.dot %a01_op, %b11_op, %d2 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      %d7 = tt.dot %a11_op, %b11_op, %d3 : tensor<64x64xf16, #dot_op_a> * tensor<64x64xf16, #dot_op_b> -> tensor<64x64xf32, #mma>
+      scf.yield %d4, %d5, %d6, %d7 : tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>
+    }
+    tt.return %acc#0, %acc#1, %acc#2, %acc#3 : tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>, tensor<64x64xf32, #mma>
+  }
+}
+
+// -----
+
+// Four dots share a loop-invariant B: d0 = X0*B, d1 = X1*B, d2 = Y0*B and
+// d3 = Y1*B, where X0/X1 and Y0/Y1 each tile one fused 1024x32 parent. Y is
+// read only at the current K, in the groups before d2 and d3, so its wait
+// comes before Y0's read, right after d1.
+// LDS_PREFETCH-LABEL: tt.func @sliced_m_two_operands
+// LDS_PREFETCH-COUNT-2: ttg.local_alloc : () -> !ttg.memdesc<2x1024x32xf16
+// LDS_PREFETCH: scf.for
+// LDS_PREFETCH: tt.dot
+// LDS_PREFETCH: tt.dot
+// LDS_PREFETCH-NOT: tt.dot
+// LDS_PREFETCH: %[[WAIT:.+]] = amdg.async_tdm_wait
+// LDS_PREFETCH-NOT: tt.dot
+// LDS_PREFETCH: %[[Y0:.+]] = ttg.local_load %{{.+}} token %[[WAIT]]
+// LDS_PREFETCH: tt.dot %[[Y0]], %arg2
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0], [4, 0]]}, instrShape = [16, 16, 32]}>
+#dot_op_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>
+#dot_op_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @sliced_m_two_operands(%x_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %y_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32},
+      %B: tensor<32x64xf16, #dot_op_b>, %m0: i32, %M: i32 {tt.divisibility = 16 : i32}, %K: i32 {tt.divisibility = 16 : i32})
+      -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c512_i32 = arith.constant 512 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %cst = arith.constant dense<0.000000e+00> : tensor<512x64xf32, #mma>
+    %m1 = arith.addi %m0, %c512_i32 : i32
+    %stride = arith.extsi %K : i32 to i64
+    %x_desc = tt.make_tensor_descriptor %x_ptr, [%M, %K], [%stride, %c1_i64] : <f16>, <512x32xf16>
+    %y_desc = tt.make_tensor_descriptor %y_ptr, [%M, %K], [%stride, %c1_i64] : <f16>, <512x32xf16>
+    %acc:4 = scf.for %k = %c0_i32 to %K step %c32_i32 iter_args(%acc0 = %cst, %acc1 = %cst, %acc2 = %cst, %acc3 = %cst)
+        -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) : i32 {
+      %x0 = tt.descriptor_load %x_desc[%m0, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %x1 = tt.descriptor_load %x_desc[%m1, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %y0 = tt.descriptor_load %y_desc[%m0, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %y1 = tt.descriptor_load %y_desc[%m1, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %x0_op = ttg.convert_layout %x0 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %x1_op = ttg.convert_layout %x1 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %y0_op = ttg.convert_layout %y0 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %y1_op = ttg.convert_layout %y1 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %d0 = tt.dot %x0_op, %B, %acc0 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      %d1 = tt.dot %x1_op, %B, %acc1 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      %d2 = tt.dot %y0_op, %B, %acc2 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      %d3 = tt.dot %y1_op, %B, %acc3 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      scf.yield %d0, %d1, %d2, %d3 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+    }
+    tt.return %acc#0, %acc#1, %acc#2, %acc#3 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+  }
+}
+
+// -----
+
+// Three M-slices would tile a 1536-row parent, which is not a power of two, so
+// each slice keeps its own TDM copy and buffer.
+// CHECK-LABEL: tt.func @sliced_m_three_slices
+// CHECK-COUNT-3: ttg.local_alloc : () -> !ttg.memdesc<2x512x32xf16
+// CHECK-NOT: ttg.memdesc_subslice
+// CHECK: tt.return
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0], [4, 0]]}, instrShape = [16, 16, 32]}>
+#dot_op_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>
+#dot_op_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @sliced_m_three_slices(%a_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %B: tensor<32x64xf16, #dot_op_b>,
+      %m0: i32, %M: i32 {tt.divisibility = 16 : i32}, %K: i32 {tt.divisibility = 16 : i32})
+      -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c512_i32 = arith.constant 512 : i32
+    %c1024_i32 = arith.constant 1024 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %cst = arith.constant dense<0.000000e+00> : tensor<512x64xf32, #mma>
+    %m1 = arith.addi %m0, %c512_i32 : i32
+    %m2 = arith.addi %m0, %c1024_i32 : i32
+    %stride = arith.extsi %K : i32 to i64
+    %desc = tt.make_tensor_descriptor %a_ptr, [%M, %K], [%stride, %c1_i64] : <f16>, <512x32xf16>
+    %acc:3 = scf.for %k = %c0_i32 to %K step %c32_i32 iter_args(%acc0 = %cst, %acc1 = %cst, %acc2 = %cst)
+        -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) : i32 {
+      %a0 = tt.descriptor_load %desc[%m0, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %a1 = tt.descriptor_load %desc[%m1, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %a2 = tt.descriptor_load %desc[%m2, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %a0_op = ttg.convert_layout %a0 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %a1_op = ttg.convert_layout %a1 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %a2_op = ttg.convert_layout %a2 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %d0 = tt.dot %a0_op, %B, %acc0 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      %d1 = tt.dot %a1_op, %B, %acc1 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      %d2 = tt.dot %a2_op, %B, %acc2 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      scf.yield %d0, %d1, %d2 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+    }
+    tt.return %acc#0, %acc#1, %acc#2 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+  }
+}
+
+// -----
+
+// Rank-reducing loads drop the unit batch dimension of a 1x512x32 block, but
+// their indices still address all three descriptor dimensions. Two loads from
+// batches 512 apart must not be taken for adjacent 512-row M-slices.
+// CHECK-LABEL: tt.func @rank_reducing_loads_not_fused
+// CHECK-COUNT-2: ttg.local_alloc : () -> !ttg.memdesc<2x512x32xf16
+// CHECK-NOT: ttg.memdesc_subslice
+// CHECK: tt.return
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0], [4, 0]]}, instrShape = [16, 16, 32]}>
+#dot_op_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>
+#dot_op_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @rank_reducing_loads_not_fused(%a_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %B: tensor<32x64xf16, #dot_op_b>,
+      %b0: i32, %m0: i32, %NB: i32 {tt.divisibility = 16 : i32}, %M: i32 {tt.divisibility = 16 : i32}, %K: i32 {tt.divisibility = 16 : i32})
+      -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c512_i32 = arith.constant 512 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %cst = arith.constant dense<0.000000e+00> : tensor<512x64xf32, #mma>
+    %b1 = arith.addi %b0, %c512_i32 : i32
+    %stride_m = arith.extsi %K : i32 to i64
+    %M_i64 = arith.extsi %M : i32 to i64
+    %stride_b = arith.muli %M_i64, %stride_m : i64
+    %desc = tt.make_tensor_descriptor %a_ptr, [%NB, %M, %K], [%stride_b, %stride_m, %c1_i64] : <f16>, <1x512x32xf16>
+    %acc:2 = scf.for %k = %c0_i32 to %K step %c32_i32 iter_args(%acc0 = %cst, %acc1 = %cst)
+        -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) : i32 {
+      %a0 = tt.descriptor_load %desc[%b0, %m0, %k] : !tt.tensordesc<1x512x32xf16> -> tensor<512x32xf16, #blocked>
+      %a1 = tt.descriptor_load %desc[%b1, %m0, %k] : !tt.tensordesc<1x512x32xf16> -> tensor<512x32xf16, #blocked>
+      %a0_op = ttg.convert_layout %a0 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %a1_op = ttg.convert_layout %a1 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %d0 = tt.dot %a0_op, %B, %acc0 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      %d1 = tt.dot %a1_op, %B, %acc1 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      scf.yield %d0, %d1 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+    }
+    tt.return %acc#0, %acc#1 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+  }
+}
+
+// -----
+
+// Each 512x32 M-slice is split across two CTAs. A 1024x32 parent with the
+// same CGA layout would hold all of A0 in CTA0 and all of A1 in CTA1, so each
+// slice keeps its own TDM copy and buffer.
+// CHECK-LABEL: tt.func @cta_split_slices_not_fused
+// CHECK-COUNT-2: ttg.local_alloc : () -> !ttg.memdesc<2x512x32xf16
+// CHECK-NOT: ttg.memdesc_subslice
+// CHECK: tt.return
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [8, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0], [4, 0]]}, CGALayout = [[1, 0]], instrShape = [16, 16, 32]}>
+#dot_op_a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>
+#dot_op_b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @cta_split_slices_not_fused(%a_ptr: !tt.ptr<f16> {tt.divisibility = 16 : i32}, %B: tensor<32x64xf16, #dot_op_b>,
+      %m0: i32, %M: i32 {tt.divisibility = 16 : i32}, %K: i32 {tt.divisibility = 16 : i32})
+      -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) {
+    %c0_i32 = arith.constant 0 : i32
+    %c32_i32 = arith.constant 32 : i32
+    %c512_i32 = arith.constant 512 : i32
+    %c1_i64 = arith.constant 1 : i64
+    %cst = arith.constant dense<0.000000e+00> : tensor<512x64xf32, #mma>
+    %m1 = arith.addi %m0, %c512_i32 : i32
+    %stride = arith.extsi %K : i32 to i64
+    %desc = tt.make_tensor_descriptor %a_ptr, [%M, %K], [%stride, %c1_i64] : <f16>, <512x32xf16>
+    %acc:2 = scf.for %k = %c0_i32 to %K step %c32_i32 iter_args(%acc0 = %cst, %acc1 = %cst)
+        -> (tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>) : i32 {
+      %a0 = tt.descriptor_load %desc[%m0, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %a1 = tt.descriptor_load %desc[%m1, %k] : !tt.tensordesc<512x32xf16> -> tensor<512x32xf16, #blocked>
+      %a0_op = ttg.convert_layout %a0 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %a1_op = ttg.convert_layout %a1 : tensor<512x32xf16, #blocked> -> tensor<512x32xf16, #dot_op_a>
+      %d0 = tt.dot %a0_op, %B, %acc0 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      %d1 = tt.dot %a1_op, %B, %acc1 : tensor<512x32xf16, #dot_op_a> * tensor<32x64xf16, #dot_op_b> -> tensor<512x64xf32, #mma>
+      scf.yield %d0, %d1 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+    }
+    tt.return %acc#0, %acc#1 : tensor<512x64xf32, #mma>, tensor<512x64xf32, #mma>
+  }
+}
