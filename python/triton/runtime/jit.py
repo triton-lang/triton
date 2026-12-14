@@ -757,8 +757,10 @@ class JITFunction(JITCallable, KernelInterface[T]):
                 raise KeyError("Keyword argument %s was specified but unrecognised" % k)
         # constexprs
         constexpr_paths = find_paths_if(sigvals, lambda _, val: val == "constexpr")
-        flat_args = [_flatten_aggregates(v) for v in bound_args.values()]
-        bound_values = tuple(flat_args) if constexpr_paths else ()
+        if constexpr_paths:
+            bound_values = tuple(_flatten_aggregates(v) for v in bound_args.values())
+        else:
+            bound_values = ()
         constexprs = {path: get_iterable_path(bound_values, path) for path in constexpr_paths}
         # attributes
         attrvals = ['' if x[0] == 'constexpr' else x[1] for x in specialization]

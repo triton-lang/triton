@@ -1115,7 +1115,7 @@ def _frontend_signature(kernel, args):
     binder = create_function_from_signature(kernel.signature, kernel.params, backend)
     kwargs = {"sanitize_overflow": False}
     bound_args, specialization, options = binder(*args, **kwargs)
-    _, signature, _, _ = kernel._pack_args(backend, kwargs, bound_args, specialization, options)
+    _, signature, _, _ = kernel._pack_args(backend, kwargs, bound_args, specialization)
     return signature
 
 
