@@ -2268,12 +2268,10 @@ def test_mbarrier_automatic_warp_arrivals(producer_warps, num_ctas):
 
     ptx = compiled.asm["ptx"]
     init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
-    # Each empty slot counts four consumer warps. Producers can signal per warp
-    # when each warp owns its writes. Replicated writes require a region join.
-    ready_count = producer_warps if block >= num_ctas * producer_warps * 32 else 1
+    # Each slot counts one contribution per warp in the signaling role.
     actual_inits = Counter(map(int, init_counts))
     # Warp-specialization cluster barriers can introduce additional mbarriers.
-    assert Counter([4, 4, ready_count, ready_count]) <= actual_inits
+    assert Counter([4, 4, producer_warps, producer_warps]) <= actual_inits
     arrive_counts = re.findall(r"mbarrier\.arrive\.shared::(?:cta|cluster)\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?;", ptx)
     # The launch rendezvous covers both scalar bootstrap arrivals. Each
     # contributes four credits. The two loop arrivals contribute one per issuer.
@@ -2378,7 +2376,8 @@ def test_mbarrier_automatic_warp_arrivals_cross_cta(num_ctas, from_cta, two_ctas
     compiled = kernel.warmup(out, from_cta, two_ctas, grid=(1, ), num_warps=4, num_ctas=num_ctas)
     ptx = compiled.asm["ptx"]
     init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
-    assert sorted(map(int, init_counts)) == ([2, 4] if two_ctas else [1])
+    # Four warps per CTA contribute to the paired counter and to each ACK.
+    assert sorted(map(int, init_counts)) == ([4, 8] if two_ctas else [1])
     arrive_counts = re.findall(
         r"mbarrier\.arrive\.shared::cluster(?:\.multicast::cluster::32b)?\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?(?:,\s*%r\d+)?;",
         ptx)

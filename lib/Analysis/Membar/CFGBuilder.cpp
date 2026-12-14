@@ -26,8 +26,14 @@ using mlir::presburger::Fraction;
 namespace ttg = mlir::triton::gpu;
 
 template <typename Model>
-MembarCFGBuilder<Model>::MembarCFGBuilder(Model &model, ModuleOp module)
-    : model(model), callbacks(getTensorCallbackOps(module)) {
+MembarCFGBuilder<Model>::MembarCFGBuilder(Model &model, ModuleOp module,
+                                          CFGMode mode)
+    : model(model), mode(mode) {
+  // Ordering runs after placement has checked the CFG. It needs neither
+  // insertion constraints nor the frequencies of calls to each helper.
+  if (mode == CFGMode::OrderingInference)
+    return;
+  callbacks = getTensorCallbackOps(module);
   SymbolTableCollection symbols;
   module.walk<WalkOrder::PreOrder>([&](Operation *op) {
     if (isa_and_nonnull<scf::SCFDialect>(op->getDialect()))
@@ -114,6 +120,30 @@ static Block *getThreadGuardThenBlock(Operation *op) {
   return nullptr;
 }
 
+// A guard represents its active arm, including atomics in a warp scope.
+// Impure assembly and externs can hide synchronization.
+bool mlir::triton::membar::mayRelaySynchronization(Operation *op) {
+  auto relays = [](Operation &nested) {
+    return mayRelaySynchronization(&nested);
+  };
+  if (Block *arm = getThreadGuardThenBlock(op))
+    return llvm::any_of(*arm, relays);
+  if (auto scope = dyn_cast<ttg::WarpScopeOp>(op))
+    return llvm::any_of(scope.getBody().getOps(), relays);
+  if (auto atomic = dyn_cast<AtomicOpInterface>(op))
+    return atomic.getMemSemantic() != MemSemantic::RELAXED;
+  return isa<GridDependencyWaitOp>(op) || isOpaqueCall(op);
+}
+
+// A guard arm can precede its branch in IR order. Check incoming edges and
+// exclude the common join, where all threads can synchronize again.
+static bool isThreadGuardArm(Block &block) {
+  return llvm::any_of(block.getUsers(), [&](Operation *branch) {
+    Block *arm = getThreadGuardThenBlock(branch);
+    return arm && arm->getSuccessor(0) != &block;
+  });
+}
+
 MembarModel::MembarModel(ModuleAllocation &allocation,
                          BufferRegionAnalysis &regions, SMemModel::Mode mode,
                          TMemModel *tmem)
@@ -193,28 +223,21 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
   // A helper called per element cannot execute a collective.
   bool callback = callbacks.contains(function);
   DenseMap<Block *, unsigned> entries;
-  SmallVector<std::pair<unsigned, Operation *>> exits;
-  // Build the CFG for one execution region:
-  //   - Insertion costs on retained ops
-  //   - One node per retained op via `describe`
-  //   - Numbers per node (to break equal-cost ties)
+  SmallVector<unsigned> exits;
+  // Keep nodes in IR order so placement can break ties between equal costs.
   for (Block &block : region) {
-    // A merged guard arm can precede its branch in IR order. The guard's
-    // incoming edge restricts the arm, but leaves the common join unrestricted.
-    bool arm = llvm::any_of(block.getUsers(), [&](Operation *branch) {
-      Block *thenBlock = getThreadGuardThenBlock(branch);
-      return thenBlock && thenBlock->getSuccessor(0) != &block;
-    });
-    if (arm && block.getSinglePredecessor())
+    // The branch summarizes its guarded arm. Other predecessors still
+    // need the block, though only some threads may reach it.
+    bool guarded = isThreadGuardArm(block);
+    if (guarded && block.getSinglePredecessor())
       continue;
-    entries.try_emplace(&block, cfg.nodes.size());
     unsigned depth = 0;
-    if (!arm && !callback) {
+    if (mode == CFGMode::BarrierPlacement && !guarded && !callback) {
       depth = getBlockWeight(&block).loopDepth;
       insertionCosts.try_emplace(&block);
     }
     Operation *term = block.getTerminator();
-    Block *thenBlock = getThreadGuardThenBlock(term);
+    entries.try_emplace(&block, cfg.nodes.size());
     for (Operation &op : block) {
       // A disabled wait only keeps its dependent allocations live.
       if (auto wait = dyn_cast<nvidia_gpu::WaitBarrierOp>(&op);
@@ -224,26 +247,33 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
       if (!isa<CallOpInterface>(&op)) {
         // Calls link to the callee's effects, including its scratch.
         model.describe(node);
+        // Keep control flow and modeled effects in both graphs. Ordering also
+        // needs explicit synchronization and cp.async group commits.
         if (&op != term && !isa<ttg::WarpSpecializeOp>(&op) &&
-            node.fixed == FixedSync{} && node.effects == Facts{})
+            node.fixed == FixedSync{} && node.effects == Facts{} &&
+            (mode == CFGMode::BarrierPlacement ||
+             !(isa<ttg::AsyncCommitGroupOp>(&op) ||
+               mayRelaySynchronization(&op))))
           continue;
       }
       unsigned id = cfg.nodes.size();
       cfg.nodes.push_back(std::move(node));
       if (&op == term)
-        exits.emplace_back(id, thenBlock ? thenBlock->getTerminator() : term);
+        exits.push_back(id);
       else
         cfg.nodes.back().next.push_back({id + 1});
     }
   }
 
-  // A folded thread guard takes its successors from the guarded arm.
-  // Test for a backedge from the branch that remains in the graph.
-  for (auto [id, term] : exits)
-    for (Block *succ : term->getSuccessors())
-      cfg.nodes[id].next.push_back(
-          {entries.at(succ),
-           indices.isBackedgeSuccessor(cfg.nodes[id].op, succ)});
+  // The inactive arm only supplies placeholder values. Follow the active
+  // arm to the join, checking for a backedge from the retained branch.
+  for (unsigned id : exits) {
+    auto &node = cfg.nodes[id];
+    Block *arm = getThreadGuardThenBlock(node.op);
+    for (Block *succ : (arm ? arm : node.op->getBlock())->getSuccessors())
+      node.next.push_back(
+          {entries.at(succ), indices.isBackedgeSuccessor(node.op, succ)});
+  }
 }
 
 template <typename Model>
@@ -311,6 +341,8 @@ auto MembarCFGBuilder<Model>::build(Region &root, bool expandWarpRoles)
     }
   }
 
+  if (mode == CFGMode::OrderingInference)
+    return cfg;
   normalizeCosts();
   DenseMap<Operation *, unsigned> insertionPointIds;
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {

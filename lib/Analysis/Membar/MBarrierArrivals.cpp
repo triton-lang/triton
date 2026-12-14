@@ -5,6 +5,7 @@
 #include "triton/Analysis/Membar/TmemModel.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/MBarrierUtilities.h"
 #include "llvm/ADT/DenseSet.h"
 
 #include <numeric>

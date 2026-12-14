@@ -24,6 +24,11 @@ struct MembarDemands {
   SmallVector<Demand> optional;
 };
 
+// Group an access's possible views by allocation. A zero frame means several
+// views or unknown storage. A null key means the origin itself is unknown.
+llvm::SmallDenseMap<Operation *, unsigned>
+getAllocationFrames(const SMemAccess &access);
+
 // Start after the producer and visit each (point, state) once before internal
 // sync. The visitor returns the next state or std::nullopt to stop the path.
 // onEdge sees the fixed synchronization between visits.

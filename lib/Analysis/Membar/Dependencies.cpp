@@ -97,6 +97,21 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
   return demands;
 }
 
+llvm::SmallDenseMap<Operation *, unsigned>
+getAllocationFrames(const SMemAccess &access) {
+  llvm::SmallDenseMap<Operation *, unsigned> frames;
+  if (access.footprint)
+    for (const auto &view : access.footprint->regionInfo.views) {
+      auto [it, inserted] =
+          frames.try_emplace(view.allocation, view.allocationFrame);
+      if (!inserted)
+        it->second = 0;
+    }
+  if (frames.empty())
+    frames[nullptr] = 0;
+  return frames;
+}
+
 namespace {
 
 // Publish peer-visible counters independently of storage reuse. Solving
@@ -138,22 +153,10 @@ void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
   // An outstanding asynchronous access can complete at a later wait and
   // require another barrier before a peer reuses the storage.
   bool trackWait = access.completion != SMemAccess::Completion::Synchronous;
-  // Track each allocation separately across backedges. A zero frame
-  // denotes multiple possible views or unknown storage.
-  llvm::SmallDenseMap<Operation *, unsigned> frames;
-  if (access.footprint)
-    for (const auto &view : access.footprint->regionInfo.views) {
-      auto [it, inserted] =
-          frames.try_emplace(view.allocation, view.allocationFrame);
-      if (!inserted)
-        it->second = 0;
-    }
-  if (frames.empty())
-    frames[nullptr] = 0;
-
+  // Track each allocation separately across backedges.
   using State = std::pair<unsigned, unsigned>; // Last access or wait, flags.
   const unsigned ordered = cfg.nodes.size();
-  for (auto [allocation, frame] : frames)
+  for (auto [allocation, frame] : getAllocationFrames(access))
     walkEdges<State>(
         cfg, cfg.nodes[source], {source, 0},
         [&](unsigned sink, State state,

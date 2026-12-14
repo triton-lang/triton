@@ -69,6 +69,9 @@ struct TMemAccess {
   // Null means that a unique warp per word could not be proven.
   const LinearLayout *wordToWarp = nullptr;
 
+  bool hasStorageHazard(const TMemAccess &other) const {
+    return (isWrite || other.isWrite) && mayOverlap(footprint, other.footprint);
+  }
   bool sameWarp(const TMemAccess &other, bool sameBinding) const;
   bool operator==(const TMemAccess &) const = default;
 };

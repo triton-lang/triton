@@ -17,6 +17,7 @@
 //     │       ├── exit               Kind          Exposed to later ops
 //     │       │                                    None | Read | Write
 //     │       ├── isMBarrier         bool          Mbarrier protocol access
+//     │       ├── isMMAOperandA      bool          Covered by early A release
 //     │       ├── completion         Completion    How the access finishes
 //     │       ├── warpLayout         const SMemWarpLayout*  Warp per element
 //     │       ├── issuer             Operation*    Op that issued this access
@@ -117,6 +118,8 @@ struct SMemAccess {
   bool exitCrossCTA = false;
   // A transfer can signal a counter and access a separate payload.
   bool isMBarrier = false;
+  // An early tcgen05 commit completes only the shared reads of A.
+  bool isMMAOperandA = false;
   // How the access finishes, independently of whether it touches a counter.
   enum class Completion : uint8_t { Synchronous, MBarrier, OtherAsync };
   Completion completion = Completion::Synchronous;
@@ -152,18 +155,32 @@ struct SMemData {
 
   // Keep even uninitialized local_alloc nodes to detect new lifetimes.
   bool allocates = false;
+  // An ordinary arrival may wake another warp role or CTA.
+  bool peerArrival = false;
   // GSan publishes the matching counter's global shadow.
   const BufferRegionFootprint *shadowCounter = nullptr;
 
   bool operator==(const SMemData &) const = default;
 };
 
+// A notification can target a peer through the op's routing or the layout
+// of the particular counter it signals.
+bool mayCrossCTABarrier(gpu::MBarrierOpInterface op, Value barrier);
 bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
 bool isOpaqueCall(Operation *op);
 
-/// Completion decrements the transaction count in bytes.
-bool completesTransactions(Operation *op);
+// Which pipeline receives new work from this op. Standalone commits and
+// waits refer to earlier work and return None.
+enum class AsyncPipeline {
+  None,
+  MBarrierTx, // TMA loads, st.async and CLC decrement the mbarrier byte count.
+  TCGen5,     // MMA and TMEM copies.
+  CpAsync,    // Global-to-shared copies issued by cp.async.
+  BulkStore,  // TMA and bulk stores share the same async group queue.
+  WGMMA,
+};
+AsyncPipeline getAsyncPipeline(Operation *op);
 
 /// Describes shared-memory accesses and synchronization for one operation.
 class SMemModel {

@@ -168,11 +168,23 @@ private:
   bool trackPairedTMem;
 };
 
+// A software handoff can relay explicit synchronization at a graph point,
+// including work folded into a thread guard.
+bool mayRelaySynchronization(Operation *op);
+
+enum class CFGMode {
+  // Compute costs at legal insertion sites.
+  BarrierPlacement,
+  // Keep explicit synchronization and group commits. Skip site costs.
+  OrderingInference,
+};
+
 template <typename Model> class MembarCFGBuilder {
   using Facts = typename Model::Facts;
 
 public:
-  MembarCFGBuilder(Model &model, ModuleOp module);
+  MembarCFGBuilder(Model &model, ModuleOp module,
+                   CFGMode mode = CFGMode::BarrierPlacement);
 
   /// Link reachable noinline callees and optionally expand warp-specialized
   /// roles.
@@ -190,6 +202,7 @@ private:
   void addRegion(MembarCFG<Facts> &cfg, Region &region);
 
   Model &model;
+  CFGMode mode;
   llvm::SetVector<Operation *> callbacks;
   DenseMap<Operation *, SmallVector<Block *, 1>> callers;
   DenseMap<Block *, BlockWeight> blockWeights;

@@ -323,6 +323,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !values = tensor<128xi32, #store>
 !result = tensor<128xi32, #load>
 !buffer = !ttg.memdesc<128xi32, #shared, #smem, mutable>
+!ready = !ttg.memdesc<1xi64, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // The CTA barrier before reading b also orders the overwrite of a.
   // The first read of a only needs a warp barrier.
@@ -388,6 +389,47 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %loaded = ttg.local_load %mem : !ttg.memdesc<512xi32, #shared, #smem, mutable> -> tensor<512xi32, #load>
     ttng.wait_barrier %bar, %phase : !ttg.memdesc<1xi64, #shared, #smem, mutable>
     tt.return %loaded : tensor<512xi32, #load>
+  }
+
+  // One warp barrier covers both signals and the same-warp load. The
+  // worker can read the tile while the default warps join for the next load.
+  // FOLD-LABEL: @publish_tile_before_cross_warp_load
+  // FOLD: ttng.init_barrier {{.*}}, 8 :
+  // FOLD: default {
+  // FOLD: ttg.local_store
+  // FOLD-NEXT: ttg.barrier warp local
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
+  // FOLD-NEXT: {{.*}}ttg.local_load
+  // FOLD-NEXT: ttg.barrier local
+  // FOLD-NEXT: {{.*}}ttg.local_load
+  // FOLD: partition0(
+  // FOLD: ttng.wait_barrier
+  // FOLD: ttg.local_load
+  tt.func @publish_tile_before_cross_warp_load(%data: !values, %out: !tt.ptr<i32>) -> (!values, !result) {
+    %bar = ttg.local_alloc : () -> !ready
+    %tile = ttg.local_alloc : () -> !buffer
+    ttng.init_barrier %bar, 2 : !ready
+    %result:2 = ttg.warp_specialize(%bar, %tile, %out)
+    default {
+      ttg.local_store %data, %tile : !values -> !buffer
+      ttng.arrive_barrier %bar, 1 : !ready
+      ttng.arrive_barrier %bar, 1 : !ready
+      %same = ttg.local_load %tile : !buffer -> !values
+      %loaded = ttg.local_load %tile : !buffer -> !result
+      ttg.warp_yield %same, %loaded : !values, !result
+    }
+    partition0(%ready: !ready, %src: !buffer, %dst: !tt.ptr<i32>) num_warps(4) {
+      %phase = arith.constant 0 : i32
+      ttng.wait_barrier %ready, %phase : !ready
+      %value = ttg.local_load %src : !buffer -> !values
+      %i = tt.make_range {start = 0 : i32, end = 128 : i32} : !values
+      %base = tt.splat %dst : !tt.ptr<i32> -> tensor<128x!tt.ptr<i32>, #store>
+      %ptrs = tt.addptr %base, %i : tensor<128x!tt.ptr<i32>, #store>, !values
+      tt.store %ptrs, %value : tensor<128x!tt.ptr<i32>, #store>
+      ttg.warp_return
+    } : (!ready, !buffer, !tt.ptr<i32>) -> (!values, !result)
+    tt.return %result#0, %result#1 : !values, !result
   }
 
   // Initialized allocations still write shared memory before publication.

@@ -55,10 +55,12 @@ static bool isCrossCTA(AsyncSharedStoreOp store) {
 }
 
 bool mayHaveCrossCTAAccess(Operation *op) {
+  // Init and inval operate on the CTA that owns the counter.
   // tc_gen5_commit uses descriptor layouts only to route mbarrier arrivals.
-  if (isa<TCGen5CommitOp, TMEMAllocOp, TMEMLoadOp, TMEMStoreOp, WarpGroupDotOp,
-          AsyncStoreOpInterface, CLCLoadResultOp, ttg::AsyncCopyGlobalToLocalOp,
-          ttg::LocalDeallocOp>(op))
+  if (isa<InitBarrierOp, InvalBarrierOp, TCGen5CommitOp, TMEMAllocOp,
+          TMEMLoadOp, TMEMStoreOp, WarpGroupDotOp, AsyncStoreOpInterface,
+          CLCLoadResultOp, ttg::AsyncCopyGlobalToLocalOp, ttg::LocalDeallocOp>(
+          op))
     return false;
   // The instruction's CTA group covers both its shared and tensor operands.
   if (auto mma = dyn_cast<MMAv5OpInterface>(op))
@@ -67,14 +69,12 @@ bool mayHaveCrossCTAAccess(Operation *op) {
     return getModuleTwoCTAs(op);
   if (auto store = dyn_cast<AsyncSharedStoreOp>(op))
     return isCrossCTA(store);
-  if (auto bulk = dyn_cast<AsyncBulkCopyGlobalToLocalOp>(op))
-    return bulk.getMulticast();
   if (isa<CLCTryCancelOp>(op))
     return ttg::lookupNumCTAs(op) > 1;
-  if (auto tma = dyn_cast<TMALoadLikeOpInterface>(op)) {
-    auto type = cast<ttg::MemDescType>(tma.getResult().getType());
+  if (auto load = dyn_cast<AsyncLoadOpInterface>(op)) {
+    auto type = cast<ttg::MemDescType>(load.getResult().getType());
     return ttg::lookupNumCTAs(op) > 1 &&
-           (tma.getMulticast() || ttg::getSharedSubviewMasks(type).block);
+           (load.getMulticast() || ttg::getSharedSubviewMasks(type).block);
   }
   if (auto transfer = ttg::LocalLoadStore::create(op))
     return isCrossCTALoadStore(transfer->memTy, transfer->regTy,
@@ -95,7 +95,11 @@ bool mayHaveCrossCTAAccess(Operation *op) {
   return true;
 }
 
-bool hasTCGen5CommitCrossCTA(Operation *op) {
+bool completesTransactions(Operation *op) {
+  return isa<AsyncLoadOpInterface, AsyncSharedStoreOp, CLCTryCancelOp>(op);
+}
+
+static bool hasTCGen5CommitCrossCTA(Operation *op) {
   SmallVector<Value> descs;
   if (auto mma = dyn_cast<ttng::MMAv5OpInterface>(op))
     descs = mma.getCompletionDescs();

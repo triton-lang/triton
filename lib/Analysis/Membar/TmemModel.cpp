@@ -209,7 +209,7 @@ TMemData::Dependency TMemData::observe(const TMemData &sink,
   using Pipeline = TMemAccess::Pipeline;
   for (const auto &a : accesses)
     for (const auto &b : sink.accesses) {
-      if ((!a.isWrite && !b.isWrite) || !mayOverlap(a.footprint, b.footprint))
+      if (!a.hasStorageHazard(b))
         continue;
       // getFootprint gives each SSA descriptor a distinct identity when its
       // geometry is known. A backedge or call can rebind it to another view.

@@ -20,7 +20,8 @@ bool isCrossCTAGatherScatter(::mlir::triton::gpu::MemDescType memDescTy,
 // own routing.
 bool mayHaveCrossCTAAccess(Operation *op);
 
-bool hasTCGen5CommitCrossCTA(Operation *op);
+/// Completion decrements the transaction count in bytes.
+bool completesTransactions(Operation *op);
 
 // Checks routing of explicit mbarrier operands; callers check barrier-layout
 // broadcast separately. Requires the module's two-CTA mode to be resolved.

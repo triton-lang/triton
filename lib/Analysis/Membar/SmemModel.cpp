@@ -20,16 +20,21 @@ namespace ttng = mlir::triton::nvidia_gpu;
 
 namespace mlir::triton::membar {
 
+bool mayCrossCTABarrier(gpu::MBarrierOpInterface op, Value barrier) {
+  // Only the owner initializes, invalidates and waits on a broadcast counter.
+  if (isa<ttng::InitBarrierOp, ttng::InvalBarrierOp, ttng::WaitBarrierOp>(
+          op.getOperation()))
+    return false;
+  return ttng::hasCrossCTAMBarrierUse(op) ||
+         ttng::hasCGABroadcast(cast<gpu::MemDescType>(barrier.getType()));
+}
+
 bool mayCrossCTA(Operation *op, const MemoryAccess &access) {
-  using namespace nvidia_gpu;
-  // Init, inval and wait execute on the CTA that owns the mbarrier.
-  if (gpu::lookupNumCTAs(op) == 1 ||
-      isa<InitBarrierOp, InvalBarrierOp, WaitBarrierOp>(op))
+  if (gpu::lookupNumCTAs(op) == 1)
     return false;
   if (access.isShared(gpu::SharedKind::Barrier))
-    return hasCrossCTAMBarrierUse(cast<gpu::MBarrierOpInterface>(op)) ||
-           hasCGABroadcast(cast<gpu::MemDescType>(access.value.getType()));
-  return mayHaveCrossCTAAccess(op);
+    return mayCrossCTABarrier(cast<gpu::MBarrierOpInterface>(op), access.value);
+  return ttng::mayHaveCrossCTAAccess(op);
 }
 
 bool SMemAccess::sameWarp(const SMemAccess &sink, bool rebound) const {
@@ -63,22 +68,36 @@ const SMemWarpLayout *SMemModel::getWarpLayout(Operation *op) {
   return it->second.get();
 }
 
-static SMemAccess::Completion getCompletion(Operation *op) {
+AsyncPipeline getAsyncPipeline(Operation *op) {
+  using namespace nvidia_gpu;
+  if (auto mma = dyn_cast<MMAv5OpInterface>(op))
+    return mma.isAsync() ? AsyncPipeline::TCGen5 : AsyncPipeline::None;
+  if (isa<TMEMCopyOp>(op))
+    return AsyncPipeline::TCGen5;
+  if (isa<gpu::AsyncCopyGlobalToLocalOp>(op))
+    return AsyncPipeline::CpAsync;
+  if (isa<AsyncStoreOpInterface>(op))
+    return AsyncPipeline::BulkStore;
+  if (auto dot = dyn_cast<WarpGroupDotOp>(op); dot && dot.getIsAsync())
+    return AsyncPipeline::WGMMA;
+  return completesTransactions(op) ? AsyncPipeline::MBarrierTx
+                                   : AsyncPipeline::None;
+}
+
+static SMemAccess::Completion getAccessCompletion(Operation *op) {
   using namespace nvidia_gpu;
   using Completion = SMemAccess::Completion;
-  // A separate tcgen05.commit can cover both MMA and TMEM copy reads.
-  if (auto mma = dyn_cast<MMAv5OpInterface>(op))
-    return mma.isAsync() ? Completion::MBarrier : Completion::Synchronous;
-  // Include asynchronous arrivals even when the only access is to the counter.
-  if (completesTransactions(op) ||
-      isa<TMEMCopyOp, TCGen5CommitOp, AsyncCopyMbarrierArriveOp>(op))
+  // Standalone commits access only the counter. The payload accesses belong
+  // to the instructions they commit.
+  auto pipeline = getAsyncPipeline(op);
+  if (pipeline == AsyncPipeline::MBarrierTx ||
+      pipeline == AsyncPipeline::TCGen5 ||
+      isa<TCGen5CommitOp, AsyncCopyMbarrierArriveOp>(op))
     return Completion::MBarrier;
   // Group waits can leave other threads' accesses outstanding. A cp.async
   // can also signal an mbarrier, but the copy alone gives no such guarantee.
-  if (auto dot = dyn_cast<WarpGroupDotOp>(op))
-    return dot.getIsAsync() ? Completion::OtherAsync : Completion::Synchronous;
-  if (op->hasTrait<OpTrait::GlobalToLocalCopyTrait>() ||
-      isa<AsyncStoreOpInterface>(op) || isOpaqueCall(op))
+  if (pipeline != AsyncPipeline::None ||
+      op->hasTrait<OpTrait::GlobalToLocalCopyTrait>() || isOpaqueCall(op))
     return Completion::OtherAsync;
   return Completion::Synchronous;
 }
@@ -86,10 +105,12 @@ static SMemAccess::Completion getCompletion(Operation *op) {
 SMemAccess SMemAccess::fromDescriptor(Operation *op, const MemoryAccess &effect,
                                       RelativeAddress relative) {
   Kind kind = effect.isWrite ? Write : Read;
+  auto mma = dyn_cast<ttng::MMAv5OpInterface>(op);
   return {.entry = kind,
           .exit = kind,
           .isMBarrier = effect.isShared(gpu::SharedKind::Barrier),
-          .completion = getCompletion(op),
+          .isMMAOperandA = mma && effect.value == mma.getA(),
+          .completion = getAccessCompletion(op),
           .issuer = op,
           .relative = relative};
 }
@@ -235,11 +256,6 @@ bool isOpaqueCall(Operation *op) {
          !isMemoryEffectFree(op);
 }
 
-bool completesTransactions(Operation *op) {
-  using namespace nvidia_gpu;
-  return isa<AsyncLoadOpInterface, CLCTryCancelOp, AsyncSharedStoreOp>(op);
-}
-
 // A peer can advance the phase of a counter we are still waiting on.
 // Even a notification through a different counter or a global atomic can
 // tell the peer to proceed.
@@ -314,13 +330,13 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
   return stages;
 }
 
-// Join pending completions in the memory spaces the operation can observe.
+// Intra-CTA placement joins pending completions in the memory spaces the
+// operation can observe. It collects region children separately.
 static uint8_t joinedCompletions(Operation *op) {
-  // Region children contribute their own effects. A thread handoff only
-  // accesses private scratch, which is accounted for separately. Cluster
-  // barriers provide fixed synchronization. Assumptions access no memory.
-  if (isa<RegionBranchOpInterface, ttng::ClusterBarrierOp,
-          triton::gpu::ThreadHandoffOp, LLVM::AssumeOp>(op))
+  // Thread handoffs only use private scratch. Cluster barriers provide
+  // fixed synchronization. Assumptions access no memory.
+  if (isa<RegionBranchOpInterface, ttng::ClusterBarrierOp, gpu::ThreadHandoffOp,
+          LLVM::AssumeOp>(op))
     return 0;
   // Bulk prefetch has opaque effects but only reads global memory.
   if (isa<ttng::PrefetchBulkOp>(op))
@@ -338,14 +354,16 @@ static uint8_t joinedCompletions(Operation *op) {
       continue;
     if (isa<gpu::SharedMemory>(resource)) {
       joins |= ThreadEffects::SharedCompletion;
-    } else if (isa<GlobalMemory>(resource) &&
-               isa<MemoryEffects::Read>(effect.getEffect())) {
-      joins |= ThreadEffects::GlobalCompletion;
-    } else {
-      // Opaque effects can touch either space. A global write can overwrite
-      // the source of a pending global-to-shared copy.
-      return ThreadEffects::Completions;
+      continue;
     }
+    // A global write can overwrite a pending copy's source. Atomics and
+    // grid waits can relay writes. Warp scopes preserve the operand owner.
+    auto *operand = effect.getEffectValue<OpOperand *>();
+    if (!isa<GlobalMemory>(resource) || !operand ||
+        isa<AtomicOpInterface>(operand->getOwner()) ||
+        !isa<MemoryEffects::Read>(effect.getEffect()))
+      return ThreadEffects::Completions;
+    joins |= ThreadEffects::GlobalCompletion;
   }
   return joins;
 }
@@ -465,8 +483,11 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
   SMemData data;
   if (cluster)
     describeClusterEffects(op, data, regions);
-  else
+  else {
     data.threads = getThreadEffects(op, hasScratch, accesses);
+    if (auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op))
+      data.peerArrival = !isRegionLocal(arrive.getAlloc());
+  }
   // Only the lead CTA waits on a paired load. Its peer must rendezvous
   // before reusing even a CTA-local destination.
   auto tma = dyn_cast<ttng::AsyncLoadOpInterface>(op);

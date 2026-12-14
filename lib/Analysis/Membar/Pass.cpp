@@ -5,9 +5,13 @@
 #include "triton/Analysis/Membar/Dependencies.h"
 #include "triton/Analysis/Membar/Solver.h"
 #include "triton/Analysis/Membar/TmemModel.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Debug.h"
+
+#include <algorithm>
 
 #define DEBUG_TYPE "membar-placement"
 
@@ -72,6 +76,23 @@ placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
   return std::move(cut->sites);
 }
 
+// Invalidation is required before reusing a counter's bytes. Views, constants
+// and deallocations in the return block's cleanup sequence cannot reuse them.
+void eraseTerminalInvalidations(FunctionOpInterface kernel) {
+  for (auto ret : kernel.getFunctionBody().getOps<triton::ReturnOp>()) {
+    for (Operation *op = ret->getPrevNode(); op;) {
+      Operation *prev = op->getPrevNode();
+      if (isa<nvidia_gpu::InvalBarrierOp>(op))
+        op->erase();
+      else if (!isa<gpu::LocalDeallocOp>(op) &&
+               !op->hasTrait<OpTrait::MemDescViewTrait>() &&
+               !op->hasTrait<OpTrait::ConstantLike>())
+        break;
+      op = prev;
+    }
+  }
+}
+
 template <typename T, typename Model, typename Discover>
 LogicalResult placeAcrossRoles(const CallGraph<T> &calls, Model &model,
                                Discover discover, ArrayRef<SyncKind> actions) {
@@ -99,6 +120,14 @@ LogicalResult placeClusterBarriers(ModuleAllocation &allocation,
   ModuleOp module = allocation.getModuleOp();
   if (gpu::TritonGPUDialect::getNumCTAs(module) == 1)
     return success();
+
+  // Once shared memory is allocated, paired kernels can keep their final
+  // counters live through the TMEM exit barrier. Worker dispatch has separate
+  // scratch for the lifetime of the kernel.
+  if (module->hasAttr("ttg.shared") && nvidia_gpu::getModuleTwoCTAs(module))
+    for (auto function : allocation.getRoots())
+      if (isKernel(function))
+        eraseTerminalInvalidations(function);
 
   MembarModel model(allocation, regions, SMemModel::Mode::Cluster);
   return placeAcrossRoles(
@@ -136,17 +165,48 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
       for (auto &node : cfg.nodes)
         if (distributable.erase(node.op))
           node.effects.arrivalMode = ArrivalMode::Either;
-      auto [required, optional] =
-          discoverDemands(cfg, allocation, sharedFilter);
-      auto sites = placeRequired(function, cfg, required, ACTIONS);
+      auto demands = discoverDemands(cfg, allocation, sharedFilter);
+      // A later region barrier can cover an arrival's warp barrier by
+      // moving ahead of the signal. Place independent demands first so
+      // each warp can signal before the region joins to reuse storage.
+      auto split = llvm::partition(demands.required, [&](const Demand &d) {
+        const auto &sink = cfg.nodes[d.sink].effects;
+        return d.first == SyncKind::WarpBarrier && sink.shared.peerArrival &&
+               sink.arrivalMode == ArrivalMode::Either;
+      });
+      // A store's warp barrier can cover both a peer arrival and the next
+      // access to the same bytes. Let the second cut place them together.
+      if (split != demands.required.begin())
+        split = std::partition(
+            split, demands.required.end(), [&](const Demand &d) {
+              return d.first == SyncKind::WarpBarrier &&
+                     !isa<gpu::MBarrierOpInterface>(cfg.nodes[d.sink].op);
+            });
+      ArrayRef<Demand> warpDemands(demands.required.begin(), split);
+      ArrayRef<Demand> independent(split, demands.required.end());
+      auto sites = placeRequired(function, cfg, independent, ACTIONS);
       if (failed(sites))
         return failure();
-      for (unsigned sink : findUncoveredSinks(cfg, optional, ACTIONS, *sites)) {
+
+      // Without a region barrier, each warp must contribute its own arrival.
+      for (unsigned sink :
+           findUncoveredSinks(cfg, demands.optional, ACTIONS, *sites)) {
         Operation *op = cfg.nodes[sink].op;
         if (auto arrive = dyn_cast<nvidia_gpu::ArriveBarrierOp>(op))
           arrive.setPerWarp(true);
         else
           cast<nvidia_gpu::BarrierExpectOp>(op).setPerWarp(true);
+      }
+
+      // Keep the first cut fixed. The second can share warp barriers among
+      // arrivals and place them only on paths that need them.
+      if (!warpDemands.empty()) {
+        for (unsigned site : sites->set_bits())
+          cfg.nodes[site / ACTIONS.size()].fixed.before |=
+              coverage(ACTIONS[site % ACTIONS.size()]);
+        if (failed(placeRequired(function, cfg, warpDemands,
+                                 {SyncKind::WarpBarrier})))
+          return failure();
       }
     }
   }
