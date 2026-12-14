@@ -496,10 +496,6 @@ def test_no_scope_zero_scratch(device, tmp_path: pathlib.Path):
 
 @pytest.mark.parametrize("enable_host_buffer", [False, True])
 def test_scoped_then_unscoped(device, tmp_path: pathlib.Path, enable_host_buffer):
-    # A kernel without `pl.scope` launched after a scoped kernel in the same session
-    # used to receive the scoped kernel's profiling buffer and crash with SIGFPE
-    # (zero profile scratch size) in InstrumentationProfiler::getParserConfig.
-
     @triton.jit
     def scoped_kernel(x_ptr, BLOCK_SIZE: tl.constexpr):
         with pl.scope("scoped"):
@@ -523,7 +519,6 @@ def test_scoped_then_unscoped(device, tmp_path: pathlib.Path, enable_host_buffer
             else:
                 unscoped_kernel[(1, )](x, BLOCK_SIZE=256, num_warps=1)
                 if enable_host_buffer:
-                    # payload_size (header word 4) must not describe the previous kernel's buffer
                     header = proton.hooks.InstrumentationHook.host_buffer[:20].view(torch.int32)
                     assert header[4].item() == 0
     finally:
