@@ -24,8 +24,6 @@
 #ifndef TRITON_DIALECT_TRITONNVIDIAGPU_IR_DIALECT_H_
 #define TRITON_DIALECT_TRITONNVIDIAGPU_IR_DIALECT_H_
 
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -58,6 +56,15 @@ LogicalResult verifyMMAv5Op(Operation *op);
 #include "triton/Dialect/TritonNvidiaGPU/IR/Ops.h.inc"
 
 namespace mlir::triton::nvidia_gpu {
+
+// Physical ranges of a linear bulk copy, derived from the canonical layout.
+// Source ranges are packed by increasing CTA id, omitting broadcast bits.
+struct BulkCopyLayout {
+  unsigned bytesPerCTA;
+  unsigned splitMask;
+  unsigned broadcastMask;
+};
+BulkCopyLayout getBulkCopyLayout(gpu::MemDescType type);
 
 struct PackedArithTypeInfo {
   llvm::StringLiteral suffix;
@@ -147,6 +154,11 @@ LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
                            bool withWarp);
 
 TMemAllocation getTmemAllocSizes(gpu::MemDescType memDescType);
+
+constexpr unsigned kMaxTMemBlockN = 512;
+
+// Check the relative TMEM rows of A and D across MMA tiles.
+bool areTMemRowsAligned(gpu::MemDescType lhs, gpu::MemDescType acc);
 
 uint32_t getTMemSubSliceOffset(gpu::MemDescType memDescType, int32_t offset,
                                int32_t dim);

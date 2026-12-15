@@ -95,7 +95,8 @@ std::pair<Operation *, int64_t> getDefiningOpAndDistance(scf::ForOp forOp,
                                                          Value value);
 
 // Return maximum length of the vectorized copy between registers and shared
-// memory for the given tensor type and shared encoding.
+// memory for the given tensor type and shared encoding. Returns zero if the
+// copy would require communication between CTAs.
 int getCopyVecBytes(RankedTensorType registerTy,
                     gpu::SharedEncodingTrait sharedEnc);
 

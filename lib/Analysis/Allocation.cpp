@@ -102,11 +102,8 @@ unsigned getAtomicResultScratchSize(Value result) {
 }
 
 unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
-  if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op)) {
-    if (handoff.getSource().hasSameWarpAndBlock(handoff.getDestination()))
-      return 0;
+  if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
     return gpu::getSharedMemorySize(handoff.getType());
-  }
   if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
     return ReduceOpHelper(reduceOp).getScratchSizeInBytes();
   }
@@ -160,9 +157,8 @@ unsigned defaultAllocationAnalysisScratchSizeFn(Operation *op) {
 
 std::optional<uint16_t> getResultScratchBroadcastMask(Operation *op) {
   if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
-    return handoff.getSource().getBlock() &
-           ~handoff.getDestination().getBlock();
-  if (!isa<AtomicOpInterface, AtomicPollOp, gpu::LocalAtomicScatterRMWOp>(op))
+    return handoff.getSource().getBlock();
+  if (!isa<AtomicOpInterface, gpu::LocalAtomicScatterRMWOp>(op))
     return std::nullopt;
   if (op->getNumResults() == 0)
     return std::nullopt;
@@ -179,8 +175,7 @@ bool hasCrossCTAScratch(Operation *op) {
   if (gpu::lookupNumCTAs(op) == 1)
     return false;
   if (auto handoff = dyn_cast<gpu::ThreadHandoffOp>(op))
-    return handoff.getSource().getBlock() !=
-           handoff.getDestination().getBlock();
+    return handoff.getSource().getBlock() != 0;
   if (auto cvt = dyn_cast<gpu::ConvertLayoutOp>(op)) {
     auto block = StringAttr::get(op->getContext(), "block");
     return !isCvtDimSync(gpu::toLinearLayout(cvt.getSrc().getType()),
@@ -188,6 +183,11 @@ bool hasCrossCTAScratch(Operation *op) {
   }
   if (auto reduce = dyn_cast<ReduceOp>(op))
     return !ReduceOpHelper(reduce).isReduceWithinCTA();
+  if (auto scan = dyn_cast<ScanOp>(op)) {
+    auto ty = scan.getInputTypes().front();
+    return gpu::getCTASplitNum(ty.getEncoding(),
+                               ty.getShape())[scan.getAxis()] > 1;
+  }
   if (auto histogram = dyn_cast<HistogramOp>(op)) {
     auto block = StringAttr::get(op->getContext(), "block");
     auto layout = gpu::toLinearLayout(histogram.getSrc().getType());
@@ -342,9 +342,6 @@ private:
         for (auto alloc : info.getAllocs()) {
           if (allocation->valueBuffer.contains(alloc))
             allocation->addAlias(value, alloc);
-          else if (auto argument = dyn_cast<BlockArgument>(alloc);
-                   argument && argument.getOwner()->getParentOp() == operation)
-            allocation->argumentAliases[value].insert(argument.getArgNumber());
         }
       }
     }

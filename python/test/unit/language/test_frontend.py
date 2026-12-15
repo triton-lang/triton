@@ -170,7 +170,7 @@ def test_function_argument_hints_scalar_and_pointer():
     module = run_parser(kernel, args=(MockTensor(tl.int32), 40))
     assert module.verify()
     assert module.str_nodebug().count("tt.annotate") == 2
-    run_filecheck("kernel", module.str_nodebug(), inspect.getsource(kernel.fn))
+    run_filecheck(module.str_nodebug(), inspect.getsource(kernel.fn))
 
 
 def test_function_argument_hints_tensor():
@@ -194,7 +194,7 @@ def test_function_argument_hints_tensor():
 
     module = run_parser(kernel, args=(MockTensor(tl.int32), ))
     assert module.verify()
-    run_filecheck("helper", module.str_nodebug(), inspect.getsource(helper.fn))
+    run_filecheck(module.str_nodebug(), inspect.getsource(helper.fn))
 
 
 @pytest.mark.parametrize("op", ["min", "max"])
@@ -247,6 +247,17 @@ def test_fp16_bf16_cast(scalar, src_dtype, dst_dtype):
         anchor(y)
 
     run_filecheck_test(kernel, args=(MockTensor(src_dtype), scalar, dst_dtype))
+
+
+@pytest.mark.parametrize("dst_dtype", [tl.float4e2m1x2, tl.float8e8m0fnu])
+def test_fp8e4b15_unsupported_cast(dst_dtype):
+
+    @triton.jit
+    def kernel(X, DTYPE: tl.constexpr):
+        tl.load(X + tl.arange(0, 32)).to(DTYPE)
+
+    with pytest.raises(CompilationError, match=f"Cannot cast fp8e4b15 to {dst_dtype}"):
+        run_parser(kernel, args=(MockTensor(tl.float8e4b15), dst_dtype))
 
 
 @pytest.mark.parametrize("dtype, ir_type", [(tl.float4e2m1x2, "!tt.fp4e2m1x2"), (tl.float8e8m0fnu, "f8E8M0FNU")])
@@ -309,6 +320,20 @@ def test_scalar_constant_preserves_signed_zero(dtype):
     run_filecheck_test(kernel, args=(dtype, ))
 
 
+def test_16bit_float_constant_rounded_once():
+
+    @triton.jit
+    def kernel():
+        # Just above a tie between two 16-bit values: rounding to fp32 first
+        # drops the 2**-30 that breaks the tie, and the tie rounds down.
+        # CHECK: arith.constant 1.000980e+00 : f16
+        anchor(tl.full((), 1 + 2**-11 + 2**-30, tl.float16))
+        # CHECK: arith.constant 1.007810e+00 : bf16
+        anchor(tl.full((), 1 + 2**-8 + 2**-30, tl.bfloat16))
+
+    run_filecheck_test(kernel)
+
+
 @pytest.mark.parametrize("dtype",
                          [tl.int1, tl.int8, tl.int16, tl.int32, tl.int64, tl.uint8, tl.uint16, tl.uint32, tl.uint64],
                          ids=str)
@@ -348,20 +373,29 @@ def test_minimum_maximum_scalar_promotion(op, dtype, value, expected_dtype):
     run_parser(kernel, args=(op, dtype, value, expected_dtype))
 
 
-@pytest.mark.parametrize("op", [tl.minimum, tl.maximum])
-@pytest.mark.parametrize("other_dtype, expected_dtype", [(tl.float32, tl.float32), (tl.bfloat16, tl.float16)])
-def test_minimum_maximum_tensor_promotion(op, other_dtype, expected_dtype):
+@pytest.mark.parametrize("op, lhs_dtype, rhs_dtype, expected_dtype", [
+    (tl.minimum, tl.float16, tl.float32, tl.float32),
+    (tl.minimum, tl.float16, tl.bfloat16, tl.float16),
+    (tl.maximum, tl.float16, tl.float32, tl.float32),
+    (tl.maximum, tl.float16, tl.bfloat16, tl.float16),
+    (tl.clmul, tl.int8, tl.uint8, tl.uint8),
+    (tl.clmul, tl.int16, tl.int32, tl.int32),
+    (tl.clmul, tl.uint32, tl.int64, tl.int64),
+    (tl.clmul, tl.int64, tl.uint64, tl.uint64),
+    (tl.clmul, tl.int1, tl.int1, tl.int1),
+])
+def test_binary_math_tensor_promotion(op, lhs_dtype, rhs_dtype, expected_dtype):
 
     @triton.jit
-    def kernel(op: tl.constexpr, other_dtype: tl.constexpr, expected_dtype: tl.constexpr):
-        x = tl.full((8, ), 1, tl.float16)
-        y = tl.full((), 0.0, other_dtype)
+    def kernel(op: tl.constexpr, lhs_dtype: tl.constexpr, rhs_dtype: tl.constexpr, expected_dtype: tl.constexpr):
+        x = tl.full((8, ), 1, lhs_dtype)
+        y = tl.full((), 0, rhs_dtype)
         lhs = op(x, y)
         rhs = op(y, x)
         tl.static_assert(lhs.dtype == expected_dtype)
         tl.static_assert(rhs.dtype == expected_dtype)
 
-    run_parser(kernel, args=(op, other_dtype, expected_dtype))
+    run_parser(kernel, args=(op, lhs_dtype, rhs_dtype, expected_dtype))
 
 
 @pytest.mark.parametrize("scalar", [False, True])
@@ -513,6 +547,10 @@ def test_comparison_scalar_out_of_range(op, reverse, dtype, value):
     (tl.fdiv, tl.float16, 2.0, tl.float32),
     (tl.fdiv, tl.bfloat16, 2.0, tl.float32),
     (tl.fdiv, tl.float64, 2.0, tl.float64),
+    (tl.clmul, tl.int8, 3, tl.int8),
+    (tl.clmul, tl.uint16, 3, tl.uint16),
+    (tl.clmul, tl.int32, 3, tl.int32),
+    (tl.clmul, tl.uint64, 3, tl.uint64),
 ])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_binary_math_scalar_promotion(op, dtype, value, expected_dtype, reverse):
@@ -559,6 +597,22 @@ def test_fdiv_type_promotion(lhs_dtype, rhs_dtype, expected_dtype, scalar_rhs, i
             run_parser(kernel, args=args)
     else:
         run_parser(kernel, args=args)
+
+
+@pytest.mark.parametrize("dtype, value", [(tl.float16, 1), (tl.float32, 1), (tl.float64, 1), (tl.int32, 0.5)])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_clmul_invalid_dtype(dtype, value, reverse):
+
+    @triton.jit
+    def kernel(X, VALUE: tl.constexpr, REVERSE: tl.constexpr):
+        x = tl.load(X)
+        if REVERSE:
+            tl.clmul(VALUE, x)
+        else:
+            tl.clmul(x, VALUE)
+
+    with pytest.raises(CompilationError, match="clmul requires integer operands"):
+        run_parser(kernel, args=(MockTensor(dtype), value, reverse))
 
 
 def test_umulhi_scalar_out_of_range():
@@ -629,6 +683,31 @@ def test_ternary_math_mixed_scalar_kinds(op, order):
         anchor(result)
 
     run_parser(kernel, args=(MockTensor(tl.int16), op, order))
+
+
+@pytest.mark.parametrize("op", [tl.fma, tl.clamp])
+@pytest.mark.parametrize("dtypes", [(tl.float16, tl.bfloat16, tl.int32), (tl.float16, tl.bfloat16, tl.float8e5),
+                                    (tl.float16, tl.float8e5, tl.int32)])
+@pytest.mark.parametrize("order", list(itertools.permutations(range(3))))
+def test_ternary_math_tensor_promotion(op, dtypes, order):
+
+    @triton.jit
+    def kernel(X, Y, Z, op: tl.constexpr):
+        offsets = tl.arange(0, 8)
+        x = tl.load(X + offsets[:, None])
+        y = tl.load(Y + offsets[None, :])
+        z = tl.load(Z)
+        result = op(x, y, z)
+        tl.static_assert(result.dtype == tl.float32)
+        tl.static_assert(result.shape == [8, 8])
+        anchor(result)
+
+    args = tuple(MockTensor(dtypes[i]) for i in order) + (op, )
+    if tl.float8e5 in dtypes and tl.int32 in dtypes:
+        with pytest.raises(CompilationError, match="unexpected type"):
+            run_parser(kernel, args=args)
+    else:
+        run_parser(kernel, args=args)
 
 
 @pytest.mark.parametrize("op", ["minimum", "maximum", "clamp", "cumsum", "cumprod"])
@@ -887,6 +966,23 @@ def test_starred_varargs():
     # CHECK: call @{{.*}}consume_varargs
     dims: tl.constexpr = (1, 0)
     consume_varargs(*dims)
+
+
+@filecheck_test
+@triton.jit
+def test_static_range_for_else():
+    # The else clause of a static_range loop runs once, after the loop.
+    # CHECK-LABEL: test_static_range_for_else
+    # CHECK-COUNT-3: call @{{.*}}anchor{{.*}}(tensor<4xi32>) -> ()
+    # CHECK-NOT: call
+    # CHECK: call @{{.*}}anchor{{.*}}(tensor<8xi32>) -> ()
+    # CHECK-NOT: call
+    # CHECK: tt.return
+    for i in tl.static_range(3):
+        anchor(tl.arange(0, 4))
+    else:
+        x = tl.arange(0, 8)
+        anchor(x)
 
 
 @triton.jit
@@ -2099,6 +2195,29 @@ def test_dot_acc_dtype_mismatch():
 
     with pytest.raises(CompilationError, match="expected accumulator dtype int32"):
         run_parser(kernel)
+
+
+@pytest.mark.parametrize("fmt,k,scale_dtype", [
+    ("e5m2", 16, tl.uint8),
+    ("e5m2", 32, tl.uint8),
+    ("e2m1", 32, tl.uint8),
+    ("e2m1", 16, tl.float8e4nv),
+])
+def test_dot_scaled_min_k(fmt, k, scale_dtype):
+
+    @triton.jit
+    def kernel(FMT: tl.constexpr, K: tl.constexpr, SCALE_DTYPE: tl.constexpr):
+        packed_k: tl.constexpr = K // 2 if FMT == "e2m1" else K
+        a = tl.full((16, packed_k), 0, tl.uint8)
+        b = tl.full((packed_k, 16), 0, tl.uint8)
+        scale = tl.full((16, 1), 1, SCALE_DTYPE)
+        tl.dot_scaled(a, scale, FMT, b, scale, FMT)
+
+    if k == 16 and scale_dtype == tl.uint8:
+        with pytest.raises(CompilationError, match="dot_scaled with E8M0 scales requires K >= 32, got K=16"):
+            run_parser(kernel, args=(fmt, k, scale_dtype))
+    else:
+        assert run_parser(kernel, args=(fmt, k, scale_dtype)).verify()
 
 
 # ===-----------------------------------------------------------------------===#

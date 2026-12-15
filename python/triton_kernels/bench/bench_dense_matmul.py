@@ -92,7 +92,8 @@ def read_proton_matmul_avg_ms(profile_path: Path) -> float:
     def collect(node: dict) -> None:
         frame = node.get("frame", {})
         metrics = node.get("metrics", {})
-        if "_p_matmul" in frame.get("name", ""):
+        # matmul dispatches to _p_matmul (persistent) or _matmul depending on opt_flags.
+        if frame.get("name", "").startswith(("_p_matmul", "_matmul")):
             candidates.append(metrics)
         for child in node.get("children", []):
             collect(child)

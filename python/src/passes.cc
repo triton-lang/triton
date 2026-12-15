@@ -1,10 +1,14 @@
 #include "mlir/Transforms/Passes.h"
-#include "mlir/Conversion/Passes.h"
+#include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
+#include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
+#include "mlir/Conversion/IndexToLLVM/IndexToLLVM.h"
+#include "mlir/Conversion/NVVMToLLVM/NVVMToLLVM.h"
+#include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
+#include "mlir/Conversion/SCFToControlFlow/SCFToControlFlow.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassManager.h"
 #include "passes.h"
-#include "triton/Analysis/Allocation.h"
-#include "triton/Analysis/Membar.h"
 #include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Conversion/TritonToTritonGPU/Passes.h"
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
@@ -22,14 +26,6 @@
 namespace py = nanobind;
 
 namespace {
-
-void init_triton_analysis(py::module_ &m) {
-  py::class_<mlir::ModuleAllocation>(m, "allocation")
-      .def(py::init<mlir::ModuleOp>());
-  py::class_<mlir::ModuleMembarAnalysis>(m, "membar")
-      .def(py::init<mlir::ModuleAllocation &>())
-      .def("run", [](mlir::ModuleMembarAnalysis &analysis) { analysis.run(); });
-}
 
 void init_triton_passes_common(py::module_ &m) {
   using namespace mlir;
@@ -114,9 +110,13 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
                             createTritonInstrumentFpSanitizer, bool);
   ADD_PASS_WRAPPER_0("add_optimize_partition_warps",
                      createTritonGPUOptimizePartitionWarps);
-  m.def("add_canonicalize_llvm_ir", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::LLVM::LLVMFuncOp>(createCanonicalizeLLVMIR());
-  });
+  m.def(
+      "add_canonicalize_llvm_ir",
+      [](mlir::PassManager &pm, bool conSan) {
+        pm.addNestedPass<mlir::LLVM::LLVMFuncOp>(
+            createCanonicalizeLLVMIR(CanonicalizeLLVMIROptions{conSan}));
+      },
+      py::arg("pm"), py::arg("consan") = false);
 }
 
 void init_plugin_passes(py::module_ &m) {
@@ -179,8 +179,6 @@ void init_gluon_passes(py::module_ &m) {
 } // namespace
 
 void init_triton_passes(py::module_ &m) {
-  auto analysis_m = m.def_submodule("analysis");
-  init_triton_analysis(analysis_m);
   auto common_m = m.def_submodule("common");
   init_triton_passes_common(common_m);
   auto convert_m = m.def_submodule("convert");

@@ -1,3 +1,4 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
@@ -127,7 +128,8 @@ static void accumulateSharedHistogram(
       offset = b.urem(offset, b.i32_val(numBins));
     Value sharedMemPtr =
         b.gep(baseSharedMemPtr.getType(), i32_ty, baseSharedMemPtr, offset);
-    targetInfo.storeShared(rewriter, loc, sharedMemPtr, zeros, b.true_val());
+    targetInfo.storeShared(rewriter, loc, sharedMemPtr, zeros, b.true_val(),
+                           /*mayBeRedundant=*/numBins < numThreads);
   }
   b.barrier(triton::gpu::AddrSpace::Local);
 
