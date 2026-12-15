@@ -7043,10 +7043,10 @@ def test_shared_subslice_two_ctas(op, skewed):
         expected = inp.clone()
         if op == "store":
             expected[2:4] = values
-            assert "st.shared::cluster" in ptx
+            assert ("st.shared::cluster" if skewed else "st.relaxed.cluster.shared::cluster") in ptx
         elif op == "scatter":
             expected[2:4] = values.reshape(2, 16, 2).flip(-1).reshape(2, 32)
-            assert "st.shared::cluster" in ptx
+            assert "st.relaxed.cluster.shared::cluster" in ptx
         else:
             expected[2:4] += values + 1
             assert re.search(r"\batom\.[^;]*shared::cluster\.[^;]*add\.u32", ptx)
@@ -7746,6 +7746,22 @@ def scatter_2d_kernel(
     # Read back the result
     result = smem.load(layout=layout_2d)
     ttgl.store(output_ptr + offsets_2d, result)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Requires CUDA PTX")
+@pytest.mark.parametrize("axis", [0, 1])
+def test_shared_scatter_writer_layout(axis, device):
+    # Each lane owns a row. Dynamic column indices stay within that row,
+    # whereas dynamic row indices can send two lanes to the same address.
+    layout = ttgl.BlockedLayout([1, 1], [32, 1], [1, 1], [1, 0])
+    shared = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    values = torch.arange(128, dtype=torch.float32, device=device).reshape(32, 4)
+    indices = torch.arange(values.size(axis), dtype=torch.int32, device=device).flip(0)
+    indices = (indices[:, None] if axis == 0 else indices).expand_as(values).contiguous()
+    output = torch.empty_like(values)
+    compiled = scatter_2d_kernel[(1, )](indices, values, output, 32, 4, axis, layout, shared, num_warps=1)
+    torch.testing.assert_close(output, values.flip(axis))
+    assert ("st.relaxed.cta.shared" in compiled.asm["ptx"]) == (axis == 0)
 
 
 @pytest.mark.parametrize("N,M,axis", [(32, 32, 0), (32, 32, 1)])

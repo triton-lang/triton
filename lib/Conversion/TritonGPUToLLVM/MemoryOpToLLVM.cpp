@@ -29,8 +29,10 @@ SmallVector<Value> lowerLocalScGt(Location loc, MemDescType memDescTy,
                                   const TargetInfoBase &targetInfo) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   bool isScatter = !storeVals.empty();
+  bool mayBeRedundant = false;
   auto offsetAndBlock = computeBlockLocalOffsets(
-      loc, memDescTy, regLayout, idxValues, axis, rewriter, targetInfo);
+      loc, memDescTy, regLayout, idxValues, axis, rewriter, targetInfo,
+      isScatter ? &mayBeRedundant : nullptr);
   SmallVector<LocalSharedMemoryAddress> addrs = materializeLocalAddrs(
       loc, memDescTy, smemObj, llvmElemTy, offsetAndBlock, rewriter);
 
@@ -41,7 +43,7 @@ SmallVector<Value> lowerLocalScGt(Location loc, MemDescType memDescTy,
   for (auto [i, addr] : llvm::enumerate(addrs)) {
     if (isScatter) {
       targetInfo.storeDShared(rewriter, loc, addr.ptr, addr.ctaId, storeVals[i],
-                              b.true_val());
+                              b.true_val(), mayBeRedundant);
     } else {
       results[i] = targetInfo.loadDShared(rewriter, loc, addr.ptr, addr.ctaId,
                                           llvmElemTy, b.true_val());
@@ -75,7 +77,8 @@ LogicalResult lowerLocalStore(Location loc, MLIRContext *ctx,
 
   lowerLocalLdSt(loc, ctx, cvt, inVals, llvmElemTy, memDescTy, smemObj,
                  rewriter, targetInfo,
-                 makeSharedStoreEmitter(targetInfo, b.true_val()));
+                 makeSharedStoreEmitter(targetInfo, b.true_val(),
+                                        mayHaveRedundantWriters(cvt)));
 
   return success();
 }
@@ -186,32 +189,13 @@ public:
   LogicalResult
   matchAndRewrite(LocalLoadOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    auto loc = op.getLoc();
-    auto *ctx = op.getContext();
-    auto memDescVal = op.getSrc();
-    auto regVal = op.getResult();
-    auto memDescTy = cast<MemDescType>(memDescVal.getType());
-    auto regTy = cast<RankedTensorType>(regVal.getType());
-    auto typeConverter = getTypeConverter();
-
-    auto llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
-    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
-                                                         llvmElemTy, rewriter);
-
-    auto regLayout =
-        toLinearLayout(regTy).removeZeroBasesAlongDim(str_attr("register"));
-    auto sharedLayout = toLinearLayoutIgnoringPadding(memDescTy);
-    auto kBlock = str_attr("block");
-    auto cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
-
-    auto outVals = lowerLocalLdSt(loc, ctx, cvt, {}, llvmElemTy, memDescTy,
-                                  smemObj, rewriter, targetInfo,
-                                  makeSharedLoadEmitter(targetInfo, op));
-
-    Value result =
-        packUniqueTensorElements(loc, typeConverter, outVals, rewriter, regTy);
-    rewriter.replaceOp(op, result);
-
+    auto srcTy = op.getSrc().getType();
+    auto elemTy = getTypeConverter()->convertType(srcTy.getElementType());
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
+        op.getLoc(), adaptor.getSrc(), elemTy, rewriter);
+    rewriter.replaceOp(op,
+                       lowerLocalLoad(op, srcTy, smemObj, getTypeConverter(),
+                                      rewriter, targetInfo));
     return success();
   }
 

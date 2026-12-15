@@ -1222,11 +1222,11 @@ def test_within_2gb(device, fresh_triton_cache) -> None:
             # In warmup we assume that the pointer range is 32 bits
             kernel_add.warmup(torch.float32, grid=(1, ))
             assert pointer_range_32 == pointer_range
-            # Torch tensor > 2GB
+            # Exactly 2 GiB exceeds the default buffer descriptor's byte bound.
             kernel_add[(1, 0)](torch.empty(2**31, dtype=torch.int8, device=device))
             assert len(pointer_range_32) == 0
-            # Torch tensor <= 2GB
-            kernel_add[(1, 0)](torch.empty(2**31 - 1, dtype=torch.int8, device=device))
+            # The largest storage that fits in the default descriptor.
+            kernel_add[(1, 0)](torch.empty(2**31 - 2, dtype=torch.int8, device=device))
             assert pointer_range_32 == pointer_range
     finally:
         if default_buffer_ops is None:

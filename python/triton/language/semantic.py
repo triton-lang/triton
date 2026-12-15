@@ -1725,6 +1725,8 @@ class TritonSemantic(Generic[TensorTy]):
                                       self._str_to_fp_type(rhs_format), rhs_k_pack)
 
     def verify_scaled_shape(self, M, N, K, lhs_scale, rhs_scale, scale_factor):
+        if any(scale is not None and scale.dtype == tl.uint8 for scale in (lhs_scale, rhs_scale)):
+            assert K >= 32, f"dot_scaled with E8M0 scales requires K >= 32, got K={K}"
         if lhs_scale is not None:
             lhs_scale_shape = lhs_scale.type.shape
             assert lhs_scale_shape[-2:] == [
@@ -1763,7 +1765,6 @@ class TritonSemantic(Generic[TensorTy]):
         PACKED_A_DIM = PACKED_A * K_LHS if lhs_k_pack else K_LHS
         PACKED_B_DIM = PACKED_B * K_RHS if rhs_k_pack else K_RHS
         assert PACKED_B_DIM == PACKED_A_DIM, f"Reduction dimension should pack the same number of elements; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
-        #assert K * PACKED_B >= 64, f"scaled_dot NYI for K < 64. Got {K=}"
         B = lhs.type.shape[0] if lhs_rank == 3 else None
         K = K_LHS
         if not lhs_k_pack:

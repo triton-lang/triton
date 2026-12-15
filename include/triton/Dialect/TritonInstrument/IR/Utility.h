@@ -114,7 +114,8 @@ TypedValue<RankedTensorType> createConstIntTensor(OpBuilder &builder,
                                                   Location loc, int64_t val,
                                                   RankedTensorType tensorType,
                                                   bool isSigned = false);
-uint32_t getMemDescLength(Value buf);
+// Logical bytes per CTA, excluding allocation padding.
+uint32_t getSharedBytesPerCTA(Value buf);
 // Permute a CTA bitset by XORing each CTA ID with the translation.
 uint32_t translateXorMask(uint32_t mask, uint32_t translation, int numCTAs);
 FuncOp getEntryPoint(ModuleOp module);

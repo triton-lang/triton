@@ -81,6 +81,9 @@ Attribute getTDMPrefetchIssueEncoding(MLIRContext *ctx,
 #include "amd/include/Dialect/TritonAMDGPU/IR/TritonAMDGPUTypes.h.inc"
 
 namespace mlir::triton::amdgpu {
+/// Byte bound of the default descriptor used by pointer-based buffer ops.
+inline constexpr int64_t kDefaultBufferSizeBytes = (1LL << 31) - 2;
+
 /// The element type accessed through the base of a buffer op: the pointee of
 /// a scalar pointer or the element type of a buffer descriptor.
 Type getBufferElementType(Type base);

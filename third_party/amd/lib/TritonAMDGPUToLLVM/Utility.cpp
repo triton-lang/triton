@@ -271,7 +271,12 @@ Value permute(Location loc, RewriterBase &rewriter, Value x, Value y,
   prmt_mask =
       b.or_(b.and_(prmt_mask, b.i32_val(0x000f000f)),
             b.shl(b.and_(prmt_mask, b.i32_val(0x00f000f0)), b.i32_val(4)));
-  Value args[] = {x, y, prmt_mask};
+  return permuteBytes(loc, rewriter, x, y, prmt_mask);
+}
+
+Value permuteBytes(Location loc, RewriterBase &rewriter, Value x, Value y,
+                   Value selector) {
+  Value args[] = {x, y, selector};
   auto op = createLLVMIntrinsicCallOp(rewriter, loc, "llvm.amdgcn.perm", i32_ty,
                                       args);
   return op.getResult(0);

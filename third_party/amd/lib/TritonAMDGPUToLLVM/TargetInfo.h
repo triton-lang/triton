@@ -54,8 +54,8 @@ public:
     return targetFeatures.supportMaximumMinimum();
   }
 
-  bool supportDppBroadcast() const {
-    return targetFeatures.supportDppBroadcast();
+  bool supportDppCrossRow() const {
+    return targetFeatures.supportDppCrossRow();
   }
 
   bool isGFX1250Strict() const { return targetFeatures.isGFX1250Strict(); }
@@ -88,7 +88,8 @@ public:
   void warpSync(Location loc, RewriterBase &rewriter) const override;
 
   void storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                    Value ctaId, Value val, Value pred) const override;
+                    Value ctaId, Value val, Value pred,
+                    bool mayBeRedundant = false) const override;
   Value loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
                     Value ctaId, Type elemTy, Value pred,
                     Operation *localLoadOp = nullptr) const override;
@@ -237,9 +238,6 @@ public:
   }
   bool supportsCvtPkScalePk2() const {
     return targetFeatures.supportsCvtPkScalePk2();
-  }
-  bool supportsHwScaledUpcast() const {
-    return targetFeatures.supportsHwScaledUpcast();
   }
   bool supportsHwScaledDowncast() const {
     return targetFeatures.supportsHwScaledDowncast();

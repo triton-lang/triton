@@ -1445,6 +1445,29 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
+  // The cluster barrier orders both the peer reads and the direct arrivals.
+  // Neither can complete asynchronously at the subsequent wait.
+  // CHECK-LABEL: @ordered_peer_load_before_wait
+  // CHECK: ttg.local_load
+  // CHECK: ttng.arrive_barrier
+  // CHECK: ttng.cluster_barrier{{$}}
+  // CHECK: ttng.wait_barrier
+  // CHECK-NOT: ttng.cluster_barrier
+  // CHECK: tt.return
+  tt.func @ordered_peer_load_before_wait(%src: tensor<128xi32, #blockedStoreOwner>) -> tensor<128xi32, #blockedStore> {
+    %zero = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !ttg.memdesc<2xi64, #barrierStore, #smem, mutable>
+    ttng.init_barrier %bar, 1 : !ttg.memdesc<2xi64, #barrierStore, #smem, mutable>
+    %tile = ttg.local_alloc %src : (tensor<128xi32, #blockedStoreOwner>) -> !ttg.memdesc<128xi32, #sharedStoreRemote, #smem, mutable>
+    ttng.cluster_barrier
+    %result = ttg.local_load %tile : !ttg.memdesc<128xi32, #sharedStoreRemote, #smem, mutable> -> tensor<128xi32, #blockedStore>
+    ttng.arrive_barrier %bar, 1 {fromCTA = 0 : i32} : !ttg.memdesc<2xi64, #barrierStore, #smem, mutable>
+    ttng.cluster_barrier
+    ttng.wait_barrier %bar, %zero : !ttg.memdesc<2xi64, #barrierStore, #smem, mutable>
+    ttng.inval_barrier %bar : !ttg.memdesc<2xi64, #barrierStore, #smem, mutable>
+    tt.return %result : tensor<128xi32, #blockedStore>
+  }
+
   // A block-distributed async shared store can complete another CTA's barrier,
   // so its initialization must be visible throughout the cluster first.
   // CHECK-LABEL: @cluster_async_shared_store_with_per_cta_barrier

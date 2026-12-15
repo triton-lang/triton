@@ -95,16 +95,19 @@ public:
   // A target that does not support cross-CTA transfers will assert if ctaId is
   // non-null.
   //
-  // Assumes the address is aligned to the width of `val`.
+  // Assumes the address is aligned to the width of `val`. Set mayBeRedundant
+  // unless at most one participating thread writes each physical address.
   virtual void storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                            Value ctaId, Value val, Value pred) const = 0;
+                            Value ctaId, Value val, Value pred,
+                            bool mayBeRedundant = false) const = 0;
   virtual Value loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
                             Value ctaId, Type elemTy, Value pred,
                             Operation *localLoadOp = nullptr) const = 0;
 
   void storeShared(RewriterBase &rewriter, Location loc, Value ptr, Value val,
-                   Value pred) const {
-    storeDShared(rewriter, loc, ptr, /*ctaId=*/Value(), val, pred);
+                   Value pred, bool mayBeRedundant = false) const {
+    storeDShared(rewriter, loc, ptr, /*ctaId=*/Value(), val, pred,
+                 mayBeRedundant);
   }
   Value loadShared(RewriterBase &rewriter, Location loc, Value ptr, Type elemTy,
                    Value pred) const {

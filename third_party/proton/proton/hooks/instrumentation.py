@@ -255,6 +255,8 @@ class InstrumentationHook(Hook):
         if InstrumentationHook.enable_host_buffer:
             self._populate_host_buffer(func)
 
+        self.buffer = None
+
     def _populate_host_buffer(self, function: Any) -> None:
         if function and self.metadata_path[function]:
             import torch
