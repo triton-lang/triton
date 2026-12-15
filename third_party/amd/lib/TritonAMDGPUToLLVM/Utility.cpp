@@ -1009,12 +1009,12 @@ static bool headFeedsDotOperand(Operation *head, Operation *operandDef) {
 }
 
 bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {
-  auto isInSameRegion = [&dotOp](Operation *op) {
+  auto isInSameOrAcrossOneIf = [&dotOp](Operation *op) {
     return isSameOrAcrossOneIfLevel(op->getParentRegion(),
                                     dotOp->getParentRegion());
   };
   ForwardSliceOptions fwdOpt;
-  fwdOpt.filter = isInSameRegion;
+  fwdOpt.filter = isInSameOrAcrossOneIf;
   SetVector<mlir::Operation *> fwdSlices;
   getForwardSlice(dotOp, &fwdSlices, fwdOpt);
   for (Operation *op : fwdSlices) {
@@ -1065,13 +1065,13 @@ bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {
 }
 
 bool isChainDotTail(tt::DotOpInterface dotOp) {
-  auto isInSameRegion = [&dotOp](Operation *op) {
+  auto isInSameOrAcrossOneIf = [&dotOp](Operation *op) {
     return isSameOrAcrossOneIfLevel(op->getParentRegion(),
                                     dotOp->getParentRegion());
   };
   BackwardSliceOptions bwdOpt;
   bwdOpt.omitBlockArguments = true;
-  bwdOpt.filter = isInSameRegion;
+  bwdOpt.filter = isInSameOrAcrossOneIf;
   SetVector<Operation *> bwdSlices;
   Operation *opA = dotOp.getA().getDefiningOp();
   if (opA) {
