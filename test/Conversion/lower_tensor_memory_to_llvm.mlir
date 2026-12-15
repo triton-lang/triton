@@ -48,15 +48,15 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
 
 module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.tensor_memory_size = 64 : i32} {
-  // Disjoint stores to %a, %b, and %c share a wait before overwriting %a,
-  // even when %c's predicate is false.
+  // Each warp overwrites its own words of %a. One wait drains the chain
+  // even when the store to %c is predicated off.
   // CHECK-LABEL: @tmem_store_wait_chain
   // CHECK: tcgen05.st.sync.aligned
   // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK: tcgen05.st.sync.aligned
   // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK: tcgen05.st.sync.aligned
-  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK: tcgen05.st.sync.aligned
   // CHECK-NEXT: nvvm.tcgen05.wait <store>
   tt.func @tmem_store_wait_chain() {
@@ -151,9 +151,8 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
 
 module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.tensor_memory_size = 64 : i32} {
-  // The private stores complete after the arrival, before overwriting %b.
-  // The load from %b needs a store wait; the disjoint store to %c needs no
-  // load wait. Both accesses complete after the acquire, before invalidation.
+  // The counter cannot publish these private tiles. Each warp pipelines
+  // its stores and load of %b and drains both kinds of transfer at exit.
   // CHECK-LABEL: @tmem_store_wait_publication
   // CHECK: tcgen05.st.sync.aligned
   // CHECK-NEXT: nvvm.barrier
@@ -163,9 +162,9 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
   // CHECK-NOT: nvvm.bar.warp.sync
   // CHECK-NOT: nvvm.barrier
   // CHECK: mbarrier.arrive.shared::cta
-  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait
   // CHECK: tcgen05.st.sync.aligned
-  // CHECK-NEXT: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait
   // CHECK: nvvm.tcgen05.ld
   // CHECK-NOT: nvvm.tcgen05.wait
   // CHECK: tcgen05.st.sync.aligned

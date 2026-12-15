@@ -160,18 +160,6 @@ def TritonAMDGPUCanonicalizePointers : Pass<"tritonamdgpu-canonicalize-pointers"
   ];
 }
 
-def TritonAMDGPUMoveUpPrologueLoads
-    : Pass<"tritonamdgpu-move-up-prologue-loads", "mlir::triton::FuncOp"> {
-  let summary = "Move up global loads in prologue for better GEMM performance";
-
-  let description =
-      "This pass moves global load ops early to prefetch in the prologue. "
-      "This may increase register pressure but it enables issuing global loads "
-      "early.";
-
-  let dependentDialects = [];
-}
-
 def TritonAMDGPUConvertToBufferOps : Pass<"tritonamdgpu-convert-buffer-ops", "mlir::ModuleOp"> {
   let summary = "Convert memory operations to buffer operations";
 
@@ -305,12 +293,11 @@ def TritonAMDGPUUpdateAsyncWaitCount: Pass<"tritonamdgpu-update-async-wait-count
     token dependencies or outstanding operation counts. On asyncmark targets,
     preserve ordinary commit-group counts for LLVM lowering.
 
-    Annotate waits with amdg.completion_scope for AMD Membar. Targets without
-    async stores use Shared directly. Otherwise, track pending async global
-    writes separately for ordinary and TDM queues through control flow. Full
-    hardware waits clear their queue's state after classifying the wait;
-    partial waits retain it. Unknown producers and unsupported control flow
-    retain All scope.
+    Set may_complete_global_writes on each wait for Membar. On targets with
+    async stores, track pending global writes separately for ordinary and TDM
+    queues through control flow. Full waits clear their queue's state after
+    classification. Partial waits retain it. Unknown producers and unsupported
+    control flow may have pending global writes.
   }];
 
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];

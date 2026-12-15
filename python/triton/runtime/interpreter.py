@@ -761,15 +761,17 @@ class InterpreterBuilder:
 
     create_select = lambda self, cond, lhs, rhs: self.ternary_op(cond, lhs, rhs, np.where)
 
-    def create_fma(self, x, y, z):
+    def create_fma(self, x, y, z, rounding_mode="rn"):
         # An fma rounds once, but multiplying and then adding rounds twice.
         # float64 intermediate rounding is safe for float16, but not float32.
+        rounding = {"rn": 0, "rz": 1, "rd": 2, "ru": 3}[rounding_mode]
         dtype = z.data.dtype
         if dtype == np.float64:
-            ret = _interpreter.fma_fp64(*np.broadcast_arrays(x.data, y.data, z.data))
+            ret = _interpreter.fma_fp64(*np.broadcast_arrays(x.data, y.data, z.data), rounding)
         elif dtype == np.float32:
-            ret = _interpreter.fma_fp32(*np.broadcast_arrays(x.data, y.data, z.data))
+            ret = _interpreter.fma_fp32(*np.broadcast_arrays(x.data, y.data, z.data), rounding)
         else:
+            assert rounding == 0, "directed fma rounding is only supported for fp32/fp64"
             product = np.multiply(x.data, y.data, dtype=np.float64)
             ret = np.add(product, z.data, dtype=np.float64).astype(dtype)
         return TensorHandle(ret, z.dtype.scalar)
@@ -786,6 +788,9 @@ class InterpreterBuilder:
         data = arg.data.view(np_uint_dtype)
         mask = (1 << mask_bitwidth) - 1
         ret = (data & mask).view(_get_np_dtype(dtype_tt))
+        if dtype_tt in (tl.float8e4b8, tl.float8e5b16):
+            # FNUZ encodes NaN as the sign bit alone.
+            ret = np.where(data == 0x80, data, ret)
         return TensorHandle(ret, arg.dtype.scalar)
 
     create_cos = lambda self, arg: self.unary_op(arg, np.cos)

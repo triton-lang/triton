@@ -96,6 +96,17 @@ using LinearEncodingCache = Cache<CacheKey, LinearEncodingAttr>;
 #include "triton/Dialect/TritonGPU/IR/Ops.h.inc"
 
 namespace mlir::triton::gpu {
+// A synchronous transfer preserves logical coordinates between registers
+// and shared memory. Stores can also write replicas in other CTAs.
+struct LocalLoadStore {
+  MemDescType memTy;
+  RankedTensorType regTy;
+  bool isStore;
+
+  static std::optional<LocalLoadStore> create(Operation *op);
+  bool operator==(const LocalLoadStore &) const = default;
+};
+
 struct SharedMemory : public SideEffects::Resource::Base<SharedMemory> {
   StringRef getName() const final { return "<SharedMemory>"; }
   SideEffects::Resource *getParent() const override { return nullptr; }
@@ -425,6 +436,9 @@ SmallVector<int64_t> getTMABlockShape(ArrayRef<int64_t> shapePerCTA,
 // Verify the types of operations that operate on memory.
 LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
                                   ShapedType dstTy);
+// For shared-memory operands, check that the subview origin cannot change CTAs.
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role);
 // Verify a memory allocation operation.
 LogicalResult verifyAllocOp(Operation *op, Value src, MemDescType dstTy);
 /// Returns the size in bytes of a scalar type when stored in shared memory.

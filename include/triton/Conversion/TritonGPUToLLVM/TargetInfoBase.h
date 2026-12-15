@@ -69,6 +69,12 @@ public:
   // writes at `scope` here.
   virtual void releaseBeforeAtomicBarrier(Location loc, RewriterBase &rewriter,
                                           MemSyncScope scope) const {}
+  // Acquire in every thread/warp after the CTA or cluster barrier that follows
+  // an acquire atomic, or that hands out its result; the atomic itself may run
+  // in a single thread before that barrier. Targets whose acquire by one thread
+  // does not cover later global reads by other warps must acquire here.
+  virtual void acquireAfterAtomicBarrier(Location loc,
+                                         RewriterBase &rewriter) const {}
 
   // Emit a block/CTA level barrier that guarantees visibility for the
   // target address space
@@ -89,16 +95,19 @@ public:
   // A target that does not support cross-CTA transfers will assert if ctaId is
   // non-null.
   //
-  // Assumes the address is aligned to the width of `val`.
+  // Assumes the address is aligned to the width of `val`. Set mayBeRedundant
+  // unless at most one participating thread writes each physical address.
   virtual void storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                            Value ctaId, Value val, Value pred) const = 0;
+                            Value ctaId, Value val, Value pred,
+                            bool mayBeRedundant = false) const = 0;
   virtual Value loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
                             Value ctaId, Type elemTy, Value pred,
                             Operation *localLoadOp = nullptr) const = 0;
 
   void storeShared(RewriterBase &rewriter, Location loc, Value ptr, Value val,
-                   Value pred) const {
-    storeDShared(rewriter, loc, ptr, /*ctaId=*/Value(), val, pred);
+                   Value pred, bool mayBeRedundant = false) const {
+    storeDShared(rewriter, loc, ptr, /*ctaId=*/Value(), val, pred,
+                 mayBeRedundant);
   }
   Value loadShared(RewriterBase &rewriter, Location loc, Value ptr, Type elemTy,
                    Value pred) const {

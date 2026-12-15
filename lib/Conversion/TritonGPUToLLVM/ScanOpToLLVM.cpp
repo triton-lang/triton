@@ -3,6 +3,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/SmallSet.h"
 
@@ -141,13 +142,14 @@ private:
   void convertScanValues(triton::ScanOp op, ScanValues &values,
                          const LinearLayout &src, const LinearLayout &dst,
                          ConversionPatternRewriter &rewriter,
-                         bool forceWarpShuffle = true,
-                         Value storePred = {}) const {
+                         bool forceWarpShuffle = true, Value storePred = {},
+                         unsigned fixedLaneMask = 0) const {
     if (src == dst)
       return;
     auto operands = convertLayoutValues(
         op.getLoc(), rewriter, op, src, dst, transposeValues(values),
-        getTypeConverter(), targetInfo, forceWarpShuffle, storePred);
+        getTypeConverter(), targetInfo, forceWarpShuffle, storePred,
+        fixedLaneMask);
     values = transposeValues(operands);
   }
 
@@ -306,7 +308,7 @@ private:
     // scan, then compute carries of each warp through shuffles. It enjoys fewer
     // arith instructions and more parallelism.
     convertScanValues(op, totals, interWarpTotalsLayout, totalsLayout, rewriter,
-                      /*forceWarpShuffle=*/false, storePred);
+                      /*forceWarpShuffle=*/false, storePred, segmentLaneMask);
 
     ScanLoweringHelper totalsHelper(totalsLayout, op.getAxis());
     emitScan(op, totalsHelper, totals, laneId, warpId, rewriter);
@@ -315,10 +317,22 @@ private:
                              warpId, rewriter);
   }
 
-  // The general conversion materializes the replicated totals in registers.
-  // For long, wide tuples this can keep many registers live at once. Grouped
-  // traversal loads one group at a time and maintains a running prefix and
-  // the carries.
+  // An unfused scan saves the running prefix acc for each segment s, then
+  // looks it up per local slot. prev(s) is the preceding segment in scan order.
+  //
+  //   for s in scan order:
+  //     acc = total[s] if s is first else combine(acc, total[s])
+  //     prefix[s] = acc
+  //   for each local segment slot r:
+  //     s = source(r, lane, warp)[axis]
+  //     if segmentRegs == 1: values[r] = prefix[s]
+  //     else if s is not first: apply prefix[prev(s)] to each local value in r
+  //
+  // We fuse the lookup into the scan to avoid keeping every prefix live.
+  // Every thread uses the source layout to select a prefix for carries[r].
+  // For example, with one value per segment and segment index s = 4*r + warp,
+  // the segment offset is warp. For slot 1, all lanes in warp 0 take prefix[4]
+  // of their own column and all lanes in warp 1 take prefix[5].
   void scanInterWarpGroups(triton::ScanOp op, const ScanLoweringHelper &helper,
                            const ScanValues &totals, ScanValues &values,
                            Value laneId, Value warpId,
@@ -336,77 +350,133 @@ private:
     unsigned numTotals = scan.getOutDimSize(axis);
     bool reverse = op.getReverse();
 
-    // Factor the contiguous scan axis out of the register layout. The
-    // quotient maps each independent scan to its shared-memory base.
-    // e.g., R = [[0, 1], [0, 2], [0, 4], [32, 0]] -> R = [[32, 0]]
+    // Order the load registers by scan, then by segment within that scan.
     auto scanAxis = LinearLayout::identity1D(numTotals, kReg, axis);
     scan = regPermForDivide(scan, scanAxis, /*left=*/true)->apply(scan);
-    auto independentScans = divideLeft(scan, scanAxis).value();
+    unsigned numScans = scan.getInDimSize(kReg) / numTotals;
     auto dims = llvm::to_vector(scan.getOutDimNames());
     llvm::erase(dims, axis);
     dims.push_back(axis);
-    auto storeLayout = source.transposeOuts(dims).flattenOuts();
-    auto loadLayout = independentScans.transposeOuts(dims).flattenOuts();
-    unsigned stride = independentScans.getTotalOutDimSize();
     auto scratch = helper.getGroupedInterWarpScratchConfig();
     Value smem = LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op);
-    SmallVector<Value> bases;
-    SmallVector<Type> types;
-    for (auto [i, type] : llvm::enumerate(op.getElementTypes())) {
-      bases.push_back(
-          b.gep(smem.getType(), i8_ty, smem, b.i32_val(scratch.offsets[i])));
-      types.push_back(getTypeConverter()->convertType(type));
+    auto types = llvm::map_to_vector(op.getElementTypes(), [&](Type ty) {
+      return getTypeConverter()->convertType(ty);
+    });
+    // Load one total at a time, so the full vector width is available to
+    // its fields regardless of how many independent scans a thread owns.
+    auto packs = getSharedMemoryPacks(b, smem, types, scratch.offsets);
+    auto src = source.transposeOuts(dims);
+    auto dst = scan.transposeOuts(dims);
+
+    // One instruction transfers one pack per lane. Fix the register, warp
+    // and CTA, but keep the full output shape so all totals fit in scratch.
+    auto lanes = [&](const LinearLayout &layout) {
+      return layout.resizeInDim(kReg, 1).resizeInDim(kWarp, 1).resizeInDim(
+          kBlock, 1);
+    };
+    auto storeLanes = lanes(src);
+    auto loadLanes = lanes(dst);
+    auto kOffset = StringAttr::get(ctx, "offset");
+    int size = src.getTotalOutDimSize();
+    int numBanks = targetInfo.getSharedMemoryBanks();
+    SmallVector<LinearLayout> layouts;
+    SmallVector<unsigned> packLayouts;
+    for (const auto &pack : packs) {
+      int bits =
+          pack.type.getNumElements() * pack.type.getElementTypeBitWidth();
+      auto [loadTile, storeTile] = targetInfo.getSharedLdStTiles(bits);
+      auto layout = gpu::optimalSwizzlingLdSt(storeLanes, loadLanes, bits,
+                                              numBanks, storeTile, loadTile)
+                        .reshapeIns({{kOffset, size}});
+      auto it = llvm::find(layouts, layout);
+      packLayouts.push_back(it - layouts.begin());
+      if (it == layouts.end())
+        layouts.push_back(std::move(layout));
     }
-    auto getOffset = [&](const LinearLayout &layout, unsigned reg) {
-      return applyLinearLayout(loc, rewriter, layout,
-                               {{kReg, b.i32_val(reg)},
-                                {kLane, laneId},
-                                {kWarp, warpId},
-                                {kBlock, b.i32_val(0)}})
-          .front()
-          .second;
+    auto getOffsets = [&](const LinearLayout &layout) {
+      auto regs =
+          llvm::to_vector(llvm::seq<uint32_t>(layout.getInDimSize(kReg)));
+      return llvm::map_to_vector(layouts, [&](const LinearLayout &shared) {
+        auto offsets =
+            applyLinearLayoutVec(loc, rewriter, layout.invertAndCompose(shared),
+                                 {{kReg, b.i32_val(0)},
+                                  {kLane, laneId},
+                                  {kWarp, warpId},
+                                  {kBlock, b.i32_val(0)}},
+                                 regs);
+        return llvm::map_to_vector(
+            offsets, [](const auto &v) { return v.front().second; });
+      });
     };
     auto free = source.getFreeVariableMasks();
+    free.erase(kBlock);
     Value storePred =
-        b.and_(b.icmp_eq(b.and_(laneId, b.i32_val(free[kLane])), b.i32_val(0)),
-               b.icmp_eq(b.and_(warpId, b.i32_val(free[kWarp])), b.i32_val(0)));
+        gpu::emitRedundantThreadPredicate(free, rewriter, loc, targetInfo);
+    if (!storePred)
+      storePred = b.true_val();
+    auto storeOffsets = getOffsets(src);
     for (auto [r, total] : llvm::enumerate(totals)) {
-      Value offset = getOffset(storeLayout, r);
-      for (unsigned i = 0; i < total.size(); ++i) {
-        Value ptr = b.gep(smem.getType(), types[i], bases[i], offset);
-        targetInfo.storeDShared(rewriter, loc, ptr, Value(), total[i],
-                                storePred);
+      for (auto [pack, layout] : llvm::zip_equal(packs, packLayouts)) {
+        Value offset = storeOffsets[layout][r];
+        SmallVector<Value> words;
+        for (const auto &field : pack.fields)
+          llvm::append_range(
+              words, pack.encode(loc, rewriter, field, total[field.index]));
+        Value packed = packLLVector(loc, words, rewriter);
+        Value ptr = b.gep(smem.getType(), pack.type, pack.base, offset);
+        targetInfo.storeDShared(rewriter, loc, ptr, Value(), packed, storePred);
       }
     }
     targetInfo.barrier(loc, rewriter, triton::gpu::AddrSpace::Local);
 
-    // All segment bits are in scan registers. Each segment maps to one
-    // destination register, shared by the lanes and warps of this scan.
-    auto dstReg = scan.invertAndCompose(source).sublayout({kReg}, {kReg});
-    auto threadLayout = source.sublayout({kLane, kWarp}, {axis});
-    unsigned threadBits = getOutputBasisMask(source, {kLane, kWarp}, axis);
-    Value threadSegment = applyLinearLayout(loc, rewriter, threadLayout,
-                                            {{kLane, laneId}, {kWarp, warpId}})
-                              .front()
-                              .second;
+    // location in scan -> location of the same segment in source.
+    auto route = scan.invertAndCompose(source);
+    // scan register -> consumer's register slot in source.
+    auto dstReg = route.sublayout({kReg}, {kReg});
+    // (lane, warp) in source -> segment offset in source.
+    auto laneWarpToSegmentOffset = source.sublayout({kLane, kWarp}, {axis});
+    // scan register -> consumer's segment offset in source.
+    auto scanRegToOffset = route.sublayout({kReg}, {kLane, kWarp})
+                               .compose(laneWarpToSegmentOffset);
+    auto getConsumerOffset = [&](unsigned scanReg) {
+      return scanRegToOffset.apply({{kReg, scanReg}}).front().second;
+    };
+    Value segmentOffset =
+        applyLinearLayout(loc, rewriter, laneWarpToSegmentOffset,
+                          {{kLane, laneId}, {kWarp, warpId}})
+            .front()
+            .second;
     unsigned segmentRegs = values.size() / totals.size();
     bool inclusive = segmentRegs == 1;
     unsigned boundary = reverse ? numTotals - 1 : 0;
+    unsigned lastConsumerOffset =
+        getConsumerOffset(reverse ? 0 : numTotals - 1);
+    // Only the boundary register needs this check.
+    //   Boundary offset -> skip the combine (no preceding segment).
+    //   Other offset    -> apply the carry.
+    Value isNonBoundaryOffset =
+        b.icmp_ne(segmentOffset, b.i32_val(getConsumerOffset(boundary)));
     ScanValues carries(totals.size());
 
-    unsigned numScans = independentScans.getInDimSize(kReg);
+    auto loadOffsets = getOffsets(dst);
     for (unsigned n = 0; n < numScans; ++n) {
       unsigned scanIndex = reverse ? numScans - 1 - n : n;
-      Value base = getOffset(loadLayout, scanIndex);
+      unsigned boundaryReg =
+          dstReg.apply({{kReg, scanIndex * numTotals + boundary}})
+              .front()
+              .second;
       SmallVector<Value> acc;
       for (unsigned i = 0; i < numTotals; ++i) {
         unsigned segment = reverse ? numTotals - 1 - i : i;
-        Value index = b.add(base, b.i32_val(segment * stride));
-        SmallVector<Value> current;
-        for (unsigned i = 0; i < types.size(); ++i) {
-          Value ptr = b.gep(smem.getType(), types[i], bases[i], index);
-          current.push_back(targetInfo.loadDShared(rewriter, loc, ptr, Value(),
-                                                   types[i], b.true_val()));
+        SmallVector<Value> current(types.size());
+        for (auto [pack, layout] : llvm::zip_equal(packs, packLayouts)) {
+          Value index = loadOffsets[layout][scanIndex * numTotals + segment];
+          Value ptr = b.gep(smem.getType(), pack.type, pack.base, index);
+          Value packed = targetInfo.loadDShared(rewriter, loc, ptr, Value(),
+                                                pack.type, b.true_val());
+          auto words = unpackLLVector(loc, packed, rewriter);
+          for (const auto &field : pack.fields)
+            current[field.index] = pack.decode(loc, rewriter, field, words);
         }
         acc = applyCombineOp(loc, rewriter, op.getCombineOp(), acc, current);
         // A one-value segment takes its own prefix. Otherwise, pass the
@@ -418,18 +488,16 @@ private:
         unsigned scanReg = scanIndex * numTotals + consumer;
         unsigned r = dstReg.apply({{kReg, scanReg}}).front().second;
         auto &carry = carries[r];
-        unsigned owner = consumer & threadBits;
-        carry = selectPrefix(b, carry, acc, threadSegment, owner);
+        unsigned consumerOffset = getConsumerOffset(scanReg);
+        carry = selectPrefix(b, carry, acc, segmentOffset, consumerOffset);
 
-        // The register fixes the other segment bits. Apply its carry as
-        // soon as we visit the last lane/warp bit pattern in scan order.
-        if (owner != (reverse ? 0 : threadBits))
+        // After the last consumer offset, the carry is ready for this slot.
+        if (consumerOffset != lastConsumerOffset)
           continue;
         if (inclusive) {
           values[r] = carry;
         } else {
-          Value index = b.or_(threadSegment, b.i32_val(consumer & ~threadBits));
-          Value pred = b.icmp_ne(index, b.i32_val(boundary));
+          Value pred = r == boundaryReg ? isNonBoundaryOffset : b.true_val();
           for (unsigned j = 0; j < segmentRegs; ++j) {
             auto &value = values[r * segmentRegs + j];
             value = combineWithPrefix(op, carry, value, rewriter, pred);
@@ -516,11 +584,11 @@ private:
     return distance > 0 ? int(stride) : -int(stride);
   }
 
-  // The first prefix is the default, so a single candidate needs no select.
   static SmallVector<Value> selectPrefix(TritonLLVMOpBuilder &b,
                                          ArrayRef<Value> carry,
                                          ArrayRef<Value> prefix, Value index,
                                          unsigned candidate) {
+    // The first prefix is the default, so a single candidate needs no select.
     if (carry.empty())
       return llvm::to_vector(prefix);
     Value selected = b.icmp_eq(index, b.i32_val(candidate));

@@ -15,6 +15,11 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 
 @triton.jit
+def nop_arg(x):
+    pass
+
+
+@triton.jit
 def nop_args(
     t1,
     t2,
@@ -56,11 +61,11 @@ def do_bench_walltime(fn):
         print("Running %d benchmarking iterations..." % n_repeat)
         # Benchmark
         torch.cuda.synchronize()
-        start_time = time.time()
+        start_time = time.perf_counter()
         for _ in range(n_repeat):
             fn()
         torch.cuda.synchronize()
-        end_time = time.time()
+        end_time = time.perf_counter()
         wall_time_ms = (end_time - start_time) * 1e3 / n_repeat
         mses.append(wall_time_ms)
 
@@ -95,7 +100,16 @@ def main(use_tensor_desc: bool):
     print(sorted(usecs)[len(usecs) >> 1])
 
 
+def bench_single_arg():
+    launch = nop_arg[(1, )]
+    usecs = do_bench_walltime(lambda: launch(6)) * 1000.0
+    print(usecs)
+    print(sorted(usecs)[len(usecs) >> 1])
+
+
 if __name__ == "__main__":
+    print("launch overhead of kernel with a single scalar argument")
+    bench_single_arg()
     print("launch overhead of kernel with Tensor inputs")
     main(use_tensor_desc=False)
     print("launch overhead of kernel with TensorDescriptor inputs")

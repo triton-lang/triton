@@ -377,6 +377,59 @@ module attributes {"ttg.num-warps" = 4 : i32} {
 
 // -----
 
+// Three loops bounded by 2^22 give 2^66 total trips, which must saturate rather
+// than wrap to 0, so the loop-carried value widens to the full range.
+// CHECK-LABEL:   tt.func @forNestedTripCountOverflow
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @forNestedTripCountOverflow(%arg0: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c4194304_i32 = arith.constant 4194304 : i32
+    %cmpule = arith.cmpi ule, %arg0, %c4194304_i32 : i32
+    llvm.intr.assume %cmpule : i1
+    scf.for %arg1 = %c0 to %arg0 step %c1 : i32 {
+      scf.for %arg2 = %c0 to %arg0 step %c1 : i32 {
+        // expected-remark@+2 {{unsigned : [0, 4294967295] signed : [-2147483648, 2147483647]}}
+        // expected-remark@+1 {{inferred total trip count: 9223372036854775807}}
+        %0 = scf.for %arg3 = %c0 to %arg0 step %c1 iter_args(%arg4 = %c0) -> (i32) : i32 {
+          %1 = arith.addi %arg4, %c1 : i32
+          scf.yield %1 : i32
+        }
+      }
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// A zero-trip outer loop makes the total 0 even if the inner loops overflow.
+// CHECK-LABEL:   tt.func @forNestedTripCountOverflowZeroTripOuter
+module attributes {"ttg.num-warps" = 4 : i32} {
+  tt.func @forNestedTripCountOverflowZeroTripOuter(%arg0: i32) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c4194304_i32 = arith.constant 4194304 : i32
+    %cmpule = arith.cmpi ule, %arg0, %c4194304_i32 : i32
+    llvm.intr.assume %cmpule : i1
+    // expected-remark@+1 {{inferred total trip count: 0}}
+    scf.for %arg1 = %c0 to %c0 step %c1 : i32 {
+      // expected-remark@+1 {{inferred total trip count: 0}}
+      scf.for %arg2 = %c0 to %arg0 step %c1 : i32 {
+        // expected-remark@+1 {{inferred total trip count: 0}}
+        scf.for %arg3 = %c0 to %arg0 step %c1 : i32 {
+          // expected-remark@+1 {{inferred total trip count: 0}}
+          scf.for %arg4 = %c0 to %arg0 step %c1 : i32 {
+          }
+        }
+      }
+    }
+    tt.return
+  }
+}
+
+// -----
+
 // CHECK-LABEL:   tt.func @ifOp
 module attributes {"ttg.num-warps" = 4 : i32} {
   // expected-remark@+1 {{arg 2: unsigned : [0, 1] signed : [-1, 0]}}

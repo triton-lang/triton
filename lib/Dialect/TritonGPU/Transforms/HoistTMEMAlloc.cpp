@@ -3,6 +3,7 @@
 #include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "mlir/Transforms/RegionUtils.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/MMAv5PipelineUtility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
@@ -624,6 +625,13 @@ static void hoistInvariantInputs(Operation *mmaOp, scf::ForOp forOp) {
       if (forOp.isDefinedOutsideOfLoop(src))
         break;
       if (!(isPure(defOp) && defOp->getNumOperands() == 1))
+        break;
+      bool hasLoopVariantInRegion = false;
+      visitUsedValuesDefinedAbove(defOp->getRegions(), [&](OpOperand *operand) {
+        if (!forOp.isDefinedOutsideOfLoop(operand->get()))
+          hasLoopVariantInRegion = true;
+      });
+      if (hasLoopVariantInRegion)
         break;
       opToHoist.push_back(defOp);
       src = defOp->getOperand(0);

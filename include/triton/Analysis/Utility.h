@@ -364,6 +364,10 @@ bool isCvtDimSync(const triton::LinearLayout &srcLayout,
 
 namespace triton {
 
+// Map each output coordinate of a register layout to its unique issuing
+// warp. Return nullopt if multiple warps can access the same coordinate.
+std::optional<LinearLayout> getWarpOwners(const LinearLayout &accesses);
+
 bool canUseWarpBallotHistogram(HistogramOp op);
 
 struct BarrierStages {

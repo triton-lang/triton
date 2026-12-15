@@ -1,5 +1,6 @@
 from __future__ import annotations  # remove after python 3.11
 import builtins
+import itertools
 import warnings
 
 from typing import List, Optional, Sequence, Tuple, TypeVar, Generic, Type
@@ -215,15 +216,21 @@ class TritonSemantic(Generic[TensorTy]):
         args = (a, b, c)
         # Combine the tensor and scalar types separately so every scalar is
         # compared with the actual tensor kind, independently of operand order.
-        tensor_dtype = scalar_dtype = None
+        tensor_dtypes = []
+        scalar_dtype = None
         for arg in args:
             if isinstance(arg, numbers.Number):
                 arg_dtype = self.to_tensor_type(arg)
                 scalar_dtype = arg_dtype if scalar_dtype is None else self.computation_type_impl(
                     scalar_dtype, True, arg_dtype, True, False)
             else:
-                tensor_dtype = arg.dtype if tensor_dtype is None else self.computation_type_impl(
-                    tensor_dtype, False, arg.dtype, False, False)
+                tensor_dtypes.append(arg.dtype)
+        # Promotion is not associative, so consider every original tensor pair.
+        tensor_dtype = tensor_dtypes[0] if len(tensor_dtypes) == 1 else None
+        for lhs, rhs in itertools.combinations(tensor_dtypes, 2):
+            pair_dtype = self.computation_type_impl(lhs, False, rhs, False, False)
+            tensor_dtype = pair_dtype if tensor_dtype is None else self.computation_type_impl(
+                tensor_dtype, False, pair_dtype, False, False)
         if tensor_dtype is None:
             dtype = scalar_dtype
         elif scalar_dtype is None:
@@ -1007,6 +1014,23 @@ class TritonSemantic(Generic[TensorTy]):
                 raise ValueError(f"Eviction policy {eviction_policy} not supported")
         return eviction
 
+    def _str_to_report_validity(self, report_validity, dtype):
+        if report_validity == "none":
+            return ir.REPORT_VALIDITY.NONE
+        if report_validity == "full":
+            return ir.REPORT_VALIDITY.PER_ELEM_1B
+        if report_validity != "auto":
+            raise ValueError(f'Unsupported report_validity {report_validity!r}; expected "none", "auto", or "full"')
+        if dtype == tl.float4e2m1x2:
+            return ir.REPORT_VALIDITY.PER_16B_FP4
+        if dtype.is_fp8() and dtype != tl.float8e8m0fnu:
+            return ir.REPORT_VALIDITY.PER_16B_FP8
+        if dtype.is_fp16() or dtype.is_bf16():
+            return ir.REPORT_VALIDITY.PER_16B_FP16
+        if dtype.is_fp32():
+            return ir.REPORT_VALIDITY.PER_16B_FP32
+        raise ValueError(f'report_validity="auto" does not support descriptor dtype {dtype}')
+
     def _str_to_padding_option(self, padding_option):
         padding = None  # default
         if padding_option:
@@ -1701,6 +1725,8 @@ class TritonSemantic(Generic[TensorTy]):
                                       self._str_to_fp_type(rhs_format), rhs_k_pack)
 
     def verify_scaled_shape(self, M, N, K, lhs_scale, rhs_scale, scale_factor):
+        if any(scale is not None and scale.dtype == tl.uint8 for scale in (lhs_scale, rhs_scale)):
+            assert K >= 32, f"dot_scaled with E8M0 scales requires K >= 32, got K={K}"
         if lhs_scale is not None:
             lhs_scale_shape = lhs_scale.type.shape
             assert lhs_scale_shape[-2:] == [
@@ -1739,7 +1765,6 @@ class TritonSemantic(Generic[TensorTy]):
         PACKED_A_DIM = PACKED_A * K_LHS if lhs_k_pack else K_LHS
         PACKED_B_DIM = PACKED_B * K_RHS if rhs_k_pack else K_RHS
         assert PACKED_B_DIM == PACKED_A_DIM, f"Reduction dimension should pack the same number of elements; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
-        #assert K * PACKED_B >= 64, f"scaled_dot NYI for K < 64. Got {K=}"
         B = lhs.type.shape[0] if lhs_rank == 3 else None
         K = K_LHS
         if not lhs_k_pack:

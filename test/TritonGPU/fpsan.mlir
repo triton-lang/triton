@@ -6,6 +6,42 @@
 
 //--- success.mlir
 
+// CHECK-LABEL: @reduce_payload
+tt.func public @reduce_payload(%arg: tensor<128xf32>) -> f32 {
+  // CHECK: %[[PAYLOAD:.*]] = tti.experimental_fpsan_embed %arg0
+  // CHECK: %[[R:.*]] = "tt.reduce"(%[[PAYLOAD]])
+  // CHECK: ^bb0(%[[A:.*]]: i32, %[[B:.*]]: i32):
+  // CHECK-NEXT: %[[SUM:.*]] = arith.addi %[[A]], %[[B]] : i32
+  // CHECK-NEXT: tt.reduce.return %[[SUM]] : i32
+  // CHECK: tti.experimental_fpsan_unembed %[[R]] : (i32) -> f32
+  %r = "tt.reduce"(%arg) <{axis = 0 : i32}> ({
+  ^bb0(%a: f32, %b: f32):
+    %sum = arith.addf %a, %b : f32
+    tt.reduce.return %sum : f32
+  }) : (tensor<128xf32>) -> f32
+  tt.return %r : f32
+}
+
+// -----
+
+// CHECK-LABEL: @reduce_float_observer
+tt.func public @reduce_float_observer(%arg: tensor<128xf32>) -> f32 {
+  // The comparison observes the floating value. Keep the original boundary.
+  // CHECK: "tt.reduce"(%arg0)
+  // CHECK: ^bb0(%[[A:.*]]: f32, %[[B:.*]]: f32):
+  // CHECK: arith.cmpf
+  %r = "tt.reduce"(%arg) <{axis = 0 : i32}> ({
+  ^bb0(%a: f32, %b: f32):
+    %pred = arith.cmpf ogt, %a, %b : f32
+    %selected = arith.select %pred, %a, %b : f32
+    %sum = arith.addf %selected, %b : f32
+    tt.reduce.return %sum : f32
+  }) : (tensor<128xf32>) -> f32
+  tt.return %r : f32
+}
+
+// -----
+
 // CHECK-LABEL: @fpsan_barrier_mul_add
 tt.func public @fpsan_barrier_mul_add(%a: f32, %b: f32, %c: f32) -> f32 {
   // CHECK-DAG: %[[SHIFT:.*]] = arith.constant 16 : i32
@@ -242,11 +278,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #dot_operand_a = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
 #dot_operand_b = #ttg.dot_op<{opIdx = 1, parent = #blocked}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @dot_i8_k16
+  tt.func public @dot_i8_k16(%a: tensor<32x16xf16, #dot_operand_a>,
+                             %b: tensor<16x32xf16, #dot_operand_b>) -> tensor<32x32xf32, #blocked> {
+    // The operands keep their true K extent all the way to the byte dots.
+    // CHECK: tt.load {{.*}}tensor<32x16x!tt.ptr<i16>
+    // CHECK: tt.load {{.*}}tensor<16x32x!tt.ptr<i16>
+    // CHECK: tti.dot_i16 {{.*}}tensor<{{[0-9]+}}x16xi16, {{.*}} * tensor<16x{{[0-9]+}}xi16,
+    %zero = arith.constant dense<0.0> : tensor<32x32xf32, #blocked>
+    %out = tt.dot %a, %b, %zero : tensor<32x16xf16, #dot_operand_a> * tensor<16x32xf16, #dot_operand_b> -> tensor<32x32xf32, #blocked>
+    tt.return %out : tensor<32x32xf32, #blocked>
+  }
+
   // CHECK-LABEL: @dot_i8_decomposition
   tt.func public @dot_i8_decomposition() -> tensor<32x32xf32, #blocked> {
     // CHECK: scf.for
-    // CHECK-COUNT-8: tti.dot_i8
-    // CHECK-NOT: tti.dot_i8
+    // CHECK: tti.dot_i16
+    // CHECK-NOT: tti.dot_i16
     %one = arith.constant 1.000000e+00 : f16
     %zero = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
     %a = tt.splat %one : f16 -> tensor<32x32xf16, #dot_operand_a>
@@ -302,11 +350,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
 
   // CHECK-LABEL: @dot_i16_to_i32_decomposition
   tt.func public @dot_i16_to_i32_decomposition() -> tensor<16x8xf32, #blocked> {
-    // CHECK: tti.dot_i8 {{.*}} aSigned = false, bSigned = false
-    // CHECK: tti.dot_i8 {{.*}} aSigned = false, bSigned = true
-    // CHECK: tti.dot_i8 {{.*}} aSigned = true, bSigned = false
-    // CHECK: tti.dot_i8 {{.*}} aSigned = true, bSigned = true
-    // CHECK-NOT: tti.dot_i8
+    // CHECK: tti.dot_i16
+    // CHECK-NOT: tti.dot_i16
     %one = arith.constant 1.000000e+00 : f16
     %zero = arith.constant dense<0.000000e+00> : tensor<16x8xf32, #blocked>
     %a = tt.splat %one : f16 -> tensor<16x32xf16, #dot_operand_a>
@@ -447,8 +492,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-LABEL: @dot_scaled_i8_decomposition
   tt.func public @dot_scaled_i8_decomposition() -> tensor<32x32xf32, #blocked> {
     // CHECK: scf.for
-    // CHECK-COUNT-8: tti.dot_i8
-    // CHECK-NOT: tti.dot_i8
+    // CHECK: tti.dot_i16
+    // CHECK-NOT: tti.dot_i16
     // CHECK-NOT: ttg.dot_scaled
     %one = arith.constant 1.000000e+00 : f16
     %zero = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
@@ -474,7 +519,7 @@ module attributes {"ttg.target" = "cuda:107", "ttg.num-ctas" = 1 : i32, "ttg.num
     // CHECK-NEXT: %[[SCALE:.*]] = tt.bitcast %[[SCALE_BITS]] : {{.*}} -> tensor<{{.*}}xbf16,
     // CHECK-NEXT: {{.*}}tti.experimental_fpsan_embed %[[SCALE]]
     // CHECK: arith.maxui
-    // CHECK: tti.dot_i8
+    // CHECK: tti.dot_i16
     // CHECK: tt.return
     %zero = arith.constant dense<0.000000e+00> : tensor<32x32xf32, #blocked>
     %out = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %zero lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<32x32xi8, #dot_A>, tensor<32x2xi8, #blocked> * tensor<32x32xi8, #dot_B>, tensor<32x2xi8, #blocked> -> tensor<32x32xf32, #blocked>
@@ -1059,6 +1104,15 @@ tt.func public @inline_asm_multi_result(%a: tensor<4xi64>) -> (tensor<4xf32>, te
 //--- canonicalize.mlir
 
 module {
+  // CHECK-LABEL: @embed_compact_broadcast
+  tt.func public @embed_compact_broadcast(%arg: tensor<1x32xf32>) -> tensor<64x32xi32> {
+    // CHECK: %[[SMALL:.*]] = tti.experimental_fpsan_embed %arg0 : (tensor<1x32xf32>) -> tensor<1x32xi32>
+    // CHECK-NEXT: tt.broadcast %[[SMALL]] : tensor<1x32xi32> -> tensor<64x32xi32>
+    %b = tt.broadcast %arg : tensor<1x32xf32> -> tensor<64x32xf32>
+    %e = tti.experimental_fpsan_embed %b : (tensor<64x32xf32>) -> tensor<64x32xi32>
+    tt.return %e : tensor<64x32xi32>
+  }
+
   // CHECK-LABEL: @fold_fpsan_embedding_roundtrips
   tt.func public @fold_fpsan_embedding_roundtrips(%arg0: tensor<4xi32>, %arg1: tensor<4xf32>) -> (tensor<4xi32>, tensor<4xf32>) {
     // CHECK-NOT: tti.experimental_fpsan

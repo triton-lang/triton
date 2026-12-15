@@ -13,6 +13,8 @@
 #include "llvm/CodeGen/SelectionDAGISel.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/DebugInfo.h"
+#include "llvm/IR/DiagnosticInfo.h"
+#include "llvm/IR/DiagnosticPrinter.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/InstIterator.h"
@@ -65,6 +67,27 @@ namespace py = nanobind;
 using namespace llvm;
 
 namespace {
+
+struct CodeGenErrors {
+  unsigned count = 0;
+  std::string messages;
+};
+
+void handleCodeGenDiagnostic(const llvm::DiagnosticInfo *diagnostic,
+                             void *opaqueErrors) {
+  auto &errors = *static_cast<CodeGenErrors *>(opaqueErrors);
+  llvm::raw_string_ostream errorStream(errors.messages);
+  auto severity = diagnostic->getSeverity();
+  llvm::raw_ostream *output = &llvm::errs();
+  if (severity == llvm::DS_Error) {
+    ++errors.count;
+    output = &errorStream;
+  }
+  *output << llvm::LLVMContext::getDiagnosticMessagePrefix(severity) << ": ";
+  llvm::DiagnosticPrinterRawOStream printer(*output);
+  diagnostic->print(printer);
+  *output << '\n';
+}
 
 void enableFPContraction(llvm::Module &module) {
   for (llvm::Function &function : module)
@@ -400,7 +423,8 @@ translateLLVMIRToASM(llvm::Module &module, const std::string &triple,
     // emit
     auto fileType = isObject ? llvm::CodeGenFileType::ObjectFile
                              : llvm::CodeGenFileType::AssemblyFile;
-    machine->addPassesToEmitFile(pass, pstream, nullptr, fileType);
+    if (machine->addPassesToEmitFile(pass, pstream, nullptr, fileType))
+      throw std::runtime_error("target cannot emit the requested file type");
     pass.run(module);
 
     if (enabledTiming) {
@@ -486,6 +510,16 @@ void init_triton_llvm(py::module_ &m) {
               fn->addFnAttr(name, val);
           },
           py::arg("name"), py::arg("val") = "")
+      .def(
+          "get_fn_attr",
+          [](llvm::Function *fn,
+             const std::string &name) -> std::optional<std::string> {
+            auto attr = fn->getFnAttribute(name);
+            if (!attr.isValid())
+              return std::nullopt;
+            return attr.getValueAsString().str();
+          },
+          py::arg("name"))
       .def("remove_fn_attr", [](llvm::Function *fn,
                                 std::string &name) { fn->removeFnAttr(name); })
       .def("add_fn_asan_attr",
@@ -765,7 +799,10 @@ void init_triton_llvm(py::module_ &m) {
           llvm::SaveAndRestore schedulingPolicy(scheduleForRegisters,
                                                 sched4reg);
           // create LLVM module from C++
+          CodeGenErrors codeGenErrors;
           llvm::LLVMContext context;
+          context.setDiagnosticHandlerCallBack(handleCodeGenDiagnostic,
+                                               &codeGenErrors, true);
           ScopedLSRPassGate lsrGate(context, disableLSR);
           std::unique_ptr<llvm::MemoryBuffer> buffer =
               llvm::MemoryBuffer::getMemBuffer(llvmIR.c_str());
@@ -780,6 +817,12 @@ void init_triton_llvm(py::module_ &m) {
           obj = translateLLVMIRToASM(*module, triple, proc, features, flags,
                                      enable_fp_fusion, isObject,
                                      canonicalizeGEP, enableFpSan, abi);
+          if (codeGenErrors.count) {
+            std::string noun = codeGenErrors.count == 1 ? "Error" : "Errors";
+            throw std::runtime_error(noun +
+                                     " encountered during llvm codegen:\n" +
+                                     codeGenErrors.messages);
+          }
         }
         if (isObject)
           return py::object(py::bytes(obj.c_str(), obj.size()));
@@ -819,44 +862,72 @@ void init_triton_llvm(py::module_ &m) {
     llvm::parallel::strategy = llvm::hardware_concurrency(1);
   });
 
-  m.def("link_extern_libs", [](llvm::Module *dstMod,
-                               const std::vector<std::string> &paths) {
-    if (paths.empty())
-      return;
+  m.def(
+      "link_extern_libs",
+      [](llvm::Module *dstMod, const std::vector<std::string> &paths,
+         const std::string &targetCPU, const std::string &targetFeatures) {
+        if (paths.empty())
+          return;
 
-    LLVMContext &ctx = dstMod->getContext();
-    llvm::Linker linker(*dstMod);
-    for (const std::string &path : paths) {
-      llvm::SMDiagnostic err;
-      std::unique_ptr<llvm::Module> libMod = llvm::parseIRFile(path, err, ctx);
-      if (!libMod) {
-        std::string message = "Failed to parse library at " + path;
-        throw std::invalid_argument(message);
-      }
-      libMod->setTargetTriple(Triple(dstMod->getTargetTriple()));
-      libMod->setDataLayout(dstMod->getDataLayout());
+        LLVMContext &ctx = dstMod->getContext();
+        llvm::Linker linker(*dstMod);
+        for (const std::string &path : paths) {
+          llvm::SMDiagnostic err;
+          std::unique_ptr<llvm::Module> libMod =
+              llvm::parseIRFile(path, err, ctx);
+          if (!libMod) {
+            std::string message = "Failed to parse library at " + path;
+            throw std::invalid_argument(message);
+          }
+          libMod->setTargetTriple(Triple(dstMod->getTargetTriple()));
+          libMod->setDataLayout(dstMod->getDataLayout());
 
-      std::unordered_set<std::string> externalFns;
-      for (llvm::Function &fn : libMod->functions()) {
-        if (!fn.isDeclaration())
-          externalFns.insert(fn.getName().str());
-      }
+          for (llvm::Function &fn : libMod->functions()) {
+            if (fn.isIntrinsic())
+              continue;
+            if (!targetCPU.empty())
+              fn.addFnAttr("target-cpu", targetCPU);
+            if (targetFeatures.empty())
+              continue;
 
-      if (linker.linkInModule(std::move(libMod),
-                              llvm::Linker::Flags::LinkOnlyNeeded)) {
-        std::string message = "Failed to link library at " + path;
-        throw std::invalid_argument(message);
-      }
+            // LLVM applies features in order, including their dependencies.
+            // Append library settings last so they override destination
+            // defaults.
+            std::string merged = targetFeatures;
+            auto libraryFeatures = fn.getFnAttribute("target-features");
+            if (libraryFeatures.isValid() &&
+                !libraryFeatures.getValueAsString().empty()) {
+              merged += ',';
+              merged += libraryFeatures.getValueAsString().str();
+            }
+            fn.addFnAttr("target-features", merged);
+          }
 
-      // Mark linked-in functions as internal because backends use external
-      // linkage as a signifier of kernel functions.
-      for (llvm::Function &fn : dstMod->functions()) {
-        if (externalFns.contains(fn.getName().str())) {
-          fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+          std::unordered_set<std::string> externalFns;
+          for (llvm::Function &fn : libMod->functions()) {
+            if (!fn.isDeclaration())
+              externalFns.insert(fn.getName().str());
+          }
+
+          if (linker.linkInModule(std::move(libMod),
+                                  llvm::Linker::Flags::LinkOnlyNeeded)) {
+            std::string message = "Failed to link library at " + path;
+            throw std::invalid_argument(message);
+          }
+
+          // Mark linked-in functions as internal because backends use external
+          // linkage as a signifier of kernel functions.
+          for (llvm::Function &fn : dstMod->functions()) {
+            if (externalFns.contains(fn.getName().str())) {
+              fn.setLinkage(llvm::GlobalValue::InternalLinkage);
+            }
+          }
         }
-      }
-    }
-  });
+      },
+      py::arg("module"), py::arg("paths"), py::kw_only(),
+      py::arg("target_cpu") = "", py::arg("target_features") = "",
+      "Link external libraries, optionally preparing generic library functions "
+      "with target settings. Explicit library features take precedence.");
 }
 
 static void triton_stacktrace_signal_handler(void *) {

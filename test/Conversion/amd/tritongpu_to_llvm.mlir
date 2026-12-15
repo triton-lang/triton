@@ -631,18 +631,26 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
   // CHECK-LABEL: atomic_runtime_lds_reduction
   tt.func @atomic_runtime_lds_reduction(%arg0 : tensor<64x!tt.ptr<f32>, #blocked5>, %arg2 : tensor<64xf32, #blocked5>) {
 
-    // CHECK-COUNT-7: rocdl.update.dpp
+    // compaction:
+    // CHECK: rocdl.ballot
+    // CHECK-NOT: rocdl.update.dpp
+    // CHECK: rocdl.mbcnt.lo
+    // CHECK: rocdl.mbcnt.hi
     // CHECK: llvm.bitcast
-    // CHECK-COUNT: llvm.amdgcqn.ds.permute
+    // CHECK: llvm.amdgcn.ds.permute
     // CHECK: llvm.bitcast
     // CHECK: llvm.ptrtoint
     // CHECK: llvm.bitcast
     // CHECK-COUNT-2: llvm.amdgcn.ds.permute
     // CHECK: llvm.bitcast
     // CHECK: llvm.inttoptr
-    // CHECK: rocdl.ballot
+    // CHECK: llvm.intr.ctpop
+
+    // neighbour check (wave_shl:1 on each address half):
     // CHECK: llvm.ptrtoint
+    // CHECK-COUNT-2: rocdl.update.dpp {{.*}} with 304, 15, 15, false : i32
     // CHECK: rocdl.ballot
+    // CHECK: llvm.intr.ctpop
 
     // loop body:
     // CHECK: llvm.bitcast
@@ -673,6 +681,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK: inttoptr
     // CHECK: llvm.atomicrmw
     %0 = tt.atomic_rmw fadd, relaxed, gpu, %arg0, %arg2 {allocation.offset = 0 : i32} : (tensor<64x!tt.ptr<f32>, #blocked5>, tensor<64xf32, #blocked5>) -> tensor<64xf32, #blocked5>
+    tt.return
+  }
+
+  // CHECK-LABEL: atomic_runtime_lds_reduction_signed_max
+  tt.func @atomic_runtime_lds_reduction_signed_max(%arg0 : tensor<64x!tt.ptr<i32>, #blocked5>, %arg2 : tensor<64xi32, #blocked5>) {
+    // CHECK: llvm.intr.smax
+    // CHECK: llvm.atomicrmw max
+    %0 = tt.atomic_rmw max, relaxed, gpu, %arg0, %arg2 {allocation.offset = 0 : i32} : (tensor<64x!tt.ptr<i32>, #blocked5>, tensor<64xi32, #blocked5>) -> tensor<64xi32, #blocked5>
+    tt.return
+  }
+
+  // CHECK-LABEL: atomic_runtime_lds_reduction_signed_min
+  tt.func @atomic_runtime_lds_reduction_signed_min(%arg0 : tensor<64x!tt.ptr<i32>, #blocked5>, %arg2 : tensor<64xi32, #blocked5>) {
+    // CHECK: llvm.intr.smin
+    // CHECK: llvm.atomicrmw min
+    %0 = tt.atomic_rmw min, relaxed, gpu, %arg0, %arg2 {allocation.offset = 0 : i32} : (tensor<64x!tt.ptr<i32>, #blocked5>, tensor<64xi32, #blocked5>) -> tensor<64xi32, #blocked5>
     tt.return
   }
 }

@@ -3,19 +3,33 @@ Descriptor-based buffer memory ops for CDNA3.
 
 These access global memory through an explicit buffer resource descriptor (:func:`make_buffer_descriptor`)
 instead of a base pointer, with explicit bounds, a scalar offset and per-access coherence scope. They
-replace the deprecated pointer-based ``buffer_load`` / ``buffer_store`` in the parent module.
+replace the deprecated pointer-based ``buffer_load``, ``buffer_store`` and ``buffer_atomic_*`` ops in the parent
+module.
 """
 
 from __future__ import annotations
 
 from ..._core import builtin
 from .. import _buffer
-from .._buffer import buffer_descriptor, buffer_descriptor_type
+from .._buffer import (
+    _format_doc,
+    atomic_add,
+    atomic_and,
+    atomic_cas,
+    atomic_max,
+    atomic_min,
+    atomic_or,
+    atomic_xchg,
+    atomic_xor,
+    buffer_descriptor,
+    buffer_descriptor_type,
+)
 from ._cache_policy import CachePolicy as _CachePolicy
 
 __all__ = [
     "buffer_descriptor", "buffer_descriptor_type", "make_buffer_descriptor", "load", "store", "atomic_load",
-    "atomic_store"
+    "atomic_store", "atomic_add", "atomic_min", "atomic_max", "atomic_and", "atomic_or", "atomic_xor", "atomic_xchg",
+    "atomic_cas"
 ]
 
 
@@ -47,20 +61,6 @@ def make_buffer_descriptor(base, num_records, _semantic=None) -> buffer_descript
         buffer_descriptor: the descriptor.
     """
     return _buffer.make_buffer_descriptor(base, num_records, _semantic)
-
-
-_SOFFSET_ARG_DOC = """soffset (int32 scalar or tensor, optional): Offset, in elements, added to every element's
-            offset and counted by the bounds check. It is held in the instruction's scalar offset
-            register, so a uniform advance costs no per-lane arithmetic. A tensor gives each wave its
-            own value: it broadcasts to ``offsets`` and must have size 1 in every dimension the lanes
-            of the offsets' layout span, e.g. shape ``[M, 1]`` for ``[M, N]`` offsets whose rows each
-            sit in one wave. Defaults to None (0)."""
-
-
-def _format_doc(fn):
-    """Fill the shared argument descriptions into `fn`'s docstring."""
-    fn.__doc__ = fn.__doc__.format(soffset_arg=_SOFFSET_ARG_DOC)
-    return fn
 
 
 @builtin

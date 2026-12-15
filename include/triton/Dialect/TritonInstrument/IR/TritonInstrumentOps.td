@@ -93,25 +93,41 @@ def TTI_ExperimentalClusterCTAIdOp
   let assemblyFormat = "attr-dict `:` type($result)";
 }
 
-def TTI_ExperimentalLocalGatherOp
-    : TTI_Op<"experimental_local_gather"> {
-  let summary = "Gather elements from shared memory with logical base offsets";
+def TTI_ExperimentalGatherScatterCTAMasksOp
+    : TTI_Op<"experimental_gather_scatter_cta_masks", [Pure]> {
+  let summary = "Compute per-thread CTA masks for a shared-memory gather or scatter";
   let description = [{
-    Gather elements from a shared memory descriptor using an index tensor along
-    one axis, after shifting the logical source coordinates by rank-sized scalar
-    offsets. This is intentionally private to instrumentation passes.
+    For each element of `indices`, replace its coordinate along `axis` with
+    the index value. The shared layout in `memdesc` gives the target CTA
+    for those coordinates. Skip elements where the optional `mask` is false.
+
+    The result is an i32 tensor indexed by [warp, lane] in the issuing
+    partition. Bit k is set if any active element of that thread targets
+    CTA k, before applying the descriptor's affine CTA offset.
+  }];
+  let arguments = (ins TypeAttrOf<TTG_MemDescType>:$memdesc, TT_IntTensor:$indices,
+                       Optional<TT_BoolTensor>:$mask, I32Attr:$axis);
+  let results = (outs I32Tensor:$result);
+  let assemblyFormat = [{
+    $indices (`,` $mask^)? attr-dict `:` type($indices) (`,` type($mask)^)? `->` type($result)
+  }];
+}
+
+def TTI_ExperimentalLocalLoadTileOp
+    : TTI_Op<"experimental_local_load_tile"> {
+  let summary = "Load an aligned tile from shared memory";
+  let description = [{
+    Load the tile at the given tile indices. In dimension d, result coordinate
+    i reads source coordinate tiles[d] * resultShape[d] + i. The caller must
+    supply in-bounds tile indices. Private to MMA instrumentation.
   }];
   let arguments = (ins
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
-    TT_IntTensor:$indices,
-    Variadic<I32>:$offsets,
-    I32Attr:$axis
+    Variadic<I32>:$tiles
   );
   let results = (outs TT_Tensor:$result);
-
   let assemblyFormat = [{
-    $src `[` $indices `]` `offsets` `=` `[` $offsets `]`
-    attr-dict `:` qualified(type($src)) `,` type($indices) `->` type($result)
+    $src `[` $tiles `]` attr-dict `:` qualified(type($src)) `->` type($result)
   }];
   let hasVerifier = 1;
 }
@@ -127,6 +143,13 @@ def TTI_ExperimentalGSanKernelExitOp
     : TTI_Op<"experimental_gsan_kernel_exit", [MemoryEffects<[MemWrite<GlobalMemory>]>]> {
   let summary = "Publish a completed GSan thread clock to its launch";
   let arguments = (ins);
+  let assemblyFormat = "attr-dict";
+}
+
+def TTI_ExperimentalGSanFenceAsyncGlobalOp
+    : TTI_Op<"experimental_gsan_fence_async_global",
+             [MemoryEffects<[MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>]> {
+  let summary = "Copy the generic vector clock into this CTA's async proxy vector clock";
   let assemblyFormat = "attr-dict";
 }
 
@@ -245,11 +268,15 @@ def TTI_ExperimentalGSanTensorDescAccessOp
   let description = [{
     Passes the native tensor descriptor and its coordinates directly to the
     GSan runtime, which decodes the descriptor and iterates over the tile.
+    Im2col loads also carry the spatial offsets and destination memdesc.
   }];
   let arguments = (ins TT_AnyTensorDescType:$desc, Variadic<I32>:$coords,
+                   Variadic<I16>:$offsets, Optional<TTG_MemDescType>:$result,
                    Optional<I1>:$pred, BoolAttr:$isStore);
   let assemblyFormat = [{
-    $desc `[` $coords `]` `,` $isStore (`,` $pred^)? attr-dict `:`
+    $desc `[` $coords `]` (`offsets` `=` `[` $offsets^ `]`)?
+    `,` $isStore (`,` $pred^)? (`into` $result^ `:` qualified(type($result)))?
+    attr-dict `:`
     qualified(type($desc))
   }];
 }
@@ -521,6 +548,24 @@ def TTI_DotI8Op : TTI_Op<"dot_i8", [
     $a `,` $b `,` $c `,` `aSigned` `=` $aSigned `,` `bSigned` `=` $bSigned
     attr-dict `:` type($a) `*` type($b) `->` type($d)
   }];
+  let hasVerifier = 1;
+}
+
+def TTI_DotI16Op : TTI_Op<"dot_i16", [
+  Pure,
+  DeclareOpInterfaceMethods<DotOpInterface>,
+  TypesMatchWith<"result's type matches accumulator's type", "d", "c", "$_self">
+]> {
+  let summary = "wrapping signed i16 dot with an i32 accumulator";
+  let description = [{
+    Multiplies signed i16 elements and accumulates modulo 2^32. Operands use
+    the K-width of an i8 MMAv2 dot so both bytes stay in the same thread.
+    The lowering reconstructs one accumulator fragment at a time.
+  }];
+  let arguments = (ins RankedTensorOf<[I16]>:$a, RankedTensorOf<[I16]>:$b,
+                       RankedTensorOf<[I32]>:$c);
+  let results = (outs RankedTensorOf<[I32]>:$d);
+  let assemblyFormat = "$a `,` $b `,` $c attr-dict `:` type($a) `*` type($b) `->` type($d)";
   let hasVerifier = 1;
 }
 

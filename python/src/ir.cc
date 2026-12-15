@@ -273,6 +273,15 @@ void init_triton_ir(py::module_ &m) {
   using ret = py::rv_policy;
   using namespace nanobind::literals;
 
+  py::enum_<ReportValidity>(m, "REPORT_VALIDITY")
+      .value("NONE", ReportValidity::NONE)
+      .value("PER_16B_FP32", ReportValidity::PER_16B_FP32)
+      .value("PER_16B_FP16", ReportValidity::PER_16B_FP16)
+      .value("PER_16B_FP8", ReportValidity::PER_16B_FP8)
+      .value("PER_16B_FP4", ReportValidity::PER_16B_FP4)
+      .value("PER_ELEM_1B", ReportValidity::PER_ELEM_1B)
+      .export_values();
+
   py::enum_<PaddingOption>(m, "PADDING_OPTION")
       .value("PAD_ZERO", PaddingOption::PAD_ZERO)
       .value("PAD_NAN", PaddingOption::PAD_NAN)
@@ -1455,10 +1464,32 @@ void init_triton_ir(py::module_ &m) {
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
              return Value(self.create<arith::SubIOp>(lhs, rhs));
            })
-      .def("create_fma",
-           [](TritonOpBuilder &self, Value &a, Value &b, Value &c) -> Value {
-             return Value(self.create<math::FmaOp>(a, b, c));
-           })
+      .def(
+          "create_fma",
+          [](TritonOpBuilder &self, Value &a, Value &b, Value &c,
+             std::string roundingMode) -> Value {
+            if (roundingMode == "rn")
+              return Value(self.create<math::FmaOp>(a, b, c));
+            arith::RoundingMode mode;
+            if (roundingMode == "rz")
+              mode = arith::RoundingMode::toward_zero;
+            else if (roundingMode == "rd")
+              mode = arith::RoundingMode::downward;
+            else if (roundingMode == "ru")
+              mode = arith::RoundingMode::upward;
+            else
+              throw std::invalid_argument("Invalid fma rounding mode: " +
+                                          roundingMode);
+            auto roundingAttr = arith::RoundingModeAttr::get(
+                self.getBuilder().getContext(), mode);
+            auto fastMathAttr = arith::FastMathFlagsAttr::get(
+                self.getBuilder().getContext(), arith::FastMathFlags::none);
+            return Value(math::FmaOp::create(self.getBuilder(),
+                                             self.getLastLoc(), a.getType(), a,
+                                             b, c, fastMathAttr, roundingAttr));
+          },
+          py::arg("a"), py::arg("b"), py::arg("c"),
+          py::arg("roundingMode") = "rn")
       .def("create_shl",
            [](TritonOpBuilder &self, Value &lhs, Value &rhs) -> Value {
              return Value(self.create<arith::ShLIOp>(lhs, rhs));
@@ -1895,9 +1926,22 @@ void init_triton_ir(py::module_ &m) {
            [](TritonOpBuilder &self, Value &val) -> Value {
              return self.create<math::AbsIOp>(val);
            })
-      .def("create_reduce",
-           [](TritonOpBuilder &self, std::vector<Value> operands, int axis)
-               -> OpState { return self.create<ReduceOp>(operands, axis); })
+      .def(
+          "create_reduce",
+          [](TritonOpBuilder &self, std::vector<Value> operands, int axis,
+             const std::string &inThreadReduction) -> OpState {
+            auto mode = symbolizeInThreadReduction(inThreadReduction);
+            if (!mode)
+              throw py::value_error(
+                  "in_thread_reduction must be 'tree' or 'sequential'");
+            auto policy =
+                *mode == InThreadReduction::TREE
+                    ? InThreadReductionAttr{}
+                    : InThreadReductionAttr::get(self.getContext(), *mode);
+            return self.create<ReduceOp>(operands, axis, policy);
+          },
+          py::arg("operands"), py::arg("axis"),
+          py::arg("in_thread_reduction") = "tree")
       .def("create_reduce_ret",
            [](TritonOpBuilder &self, py::args args) -> OpState {
              llvm::SmallVector<Value> return_values;
