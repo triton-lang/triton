@@ -332,7 +332,7 @@ static triton::BarrierStages getLocalBarrierStages(Operation *op,
 
 // Intra-CTA placement joins pending completions in the memory spaces the
 // operation can observe. It collects region children separately.
-static uint8_t joinedCompletions(Operation *op) {
+uint8_t joinedCompletions(Operation *op) {
   // Thread handoffs only use private scratch. Cluster barriers provide
   // fixed synchronization. Assumptions access no memory.
   if (isa<RegionBranchOpInterface, ttng::ClusterBarrierOp, gpu::ThreadHandoffOp,

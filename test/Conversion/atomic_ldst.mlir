@@ -748,7 +748,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // THREAD-MEMBAR-NEXT: ttg.barrier warp local
   // THREAD-MEMBAR-NEXT: ttng.arrive_barrier {{.*}} cluster full
   // THREAD-MEMBAR-NEXT: ttng.wait_barrier {{.*}} cluster full
-  tt.func public @guarded_release_before_peer_signal(%flag: !tt.ptr<i32>, %publish: i1) {
+  tt.func public @guarded_release_before_peer_signal(%flag: !tt.ptr<i32>, %publish: i1, %out: !tt.ptr<i32>) {
     %zero = arith.constant 0 : i32
     %done = ttg.local_alloc : () -> !counter
     ttng.init_barrier %done, 1 : !counter
@@ -757,6 +757,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     }
     ttng.arrive_barrier %done, 1 {fromCTA = 0 : i32} : !counter
     ttng.wait_barrier %done, %zero : !counter
+    %observed = tt.load %flag : !tt.ptr<i32>
+    tt.store %out, %observed : !tt.ptr<i32>
     tt.return
   }
 

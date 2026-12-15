@@ -235,12 +235,12 @@ bool needsClusterRelease(const SMemAccess &access) {
   return getAsyncPipeline(access.issuer) == AsyncPipeline::None;
 }
 
-// A software arrival can relay explicit synchronization even without a
-// storage hazard. Otherwise a split release orders the leader locally and
-// publishes the follower's shard only when needed by a remote consumer.
+// Relay explicit synchronization only if work after the wait can observe it.
+// For shared hazards, release locally on the leader and publish the
+// follower's shard only when a remote consumer needs it.
 Ordering softwareRelease(const AccessSummary &before,
-                         const AccessSummary &after) {
-  if (before.relaysSync)
+                         const AccessSummary &after, bool observesSync) {
+  if (before.relaysSync && observesSync)
     return Ordering::Full;
   Ordering order = Ordering::Relaxed;
   for (auto [producer, perCTA] : before.shared)
@@ -267,10 +267,11 @@ public:
       : cfg(cfg), plan(plan), successors(cfg.nodes.size()),
         predecessors(cfg.nodes.size()), kernelBarriers(cfg.nodes.size()),
         tensorHandoffs(cfg.nodes.size()), effects(cfg.nodes.size()) {
+    SmallVector<unsigned> observers;
     for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
       auto &info = effects[id];
       info.pipeline = getAsyncPipeline(node.op);
-      info.relaysSync = mayRelaySynchronization(node.op);
+      info.relaysSync = node.globalUse == GlobalUse::Synchronize;
       if (auto cluster = dyn_cast<ClusterBarrierOp>(node.op)) {
         // Only a strong barrier in the root body joins every warp role.
         // A helper or partition can relay work to nonparticipating roles.
@@ -279,6 +280,8 @@ public:
         info.relaysSync = info.strongClusterBarrier && node.body;
         kernelBarriers[id] = info.strongClusterBarrier && !node.body;
       }
+      if (node.globalUse != GlobalUse::None || info.relaysSync)
+        observers.push_back(id);
       for (auto edge : node.next)
         connect(id, edge.to);
       recordBarrierUses(id);
@@ -291,6 +294,9 @@ public:
       for (unsigned wait : counter.waits)
         for (unsigned arrival : counter.arrivals)
           connect(arrival, wait);
+    // A worker can forward acquired work through later arrivals, its
+    // return or a rendezvous. Follow these paths across kernel barriers.
+    reachesObserver = reachable(predecessors, observers);
     for (auto [id, info] : llvm::enumerate(effects))
       if (info.pipeline != AsyncPipeline::None)
         traceAccess(id);
@@ -503,7 +509,8 @@ private:
           ordersTensor = true;
         }
         if (inferOrder) {
-          Ordering order = softwareRelease(before, after);
+          Ordering order =
+              softwareRelease(before, after, reachesObserver.test(wait));
           plan.require(cfg.nodes[wait].op, order);
           if (effects[arrival].peerPublisher)
             plan.require(signal, order);
@@ -596,7 +603,7 @@ private:
   const Graph &cfg;
   OrderingPlan &plan;
   Edges successors, predecessors;
-  llvm::BitVector kernelBarriers, tensorHandoffs;
+  llvm::BitVector kernelBarriers, tensorHandoffs, reachesObserver;
   SmallVector<NodeEffects, 0> effects;
   DenseMap<Operation *, Counter> counters;
 };

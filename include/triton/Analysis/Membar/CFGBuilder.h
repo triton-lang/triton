@@ -83,6 +83,10 @@ struct FixedSync {
   bool operator==(const FixedSync &) const = default;
 };
 
+// Global accesses can observe explicit synchronization. Only synchronization
+// can start a relay through software mbarrier arrivals.
+enum class GlobalUse : uint8_t { None, Access, Synchronize };
+
 // Graph point for regional barrier placement. The fixed masks below show
 // shared-memory coverage. A fullBarrier covers every warp in the region.
 //
@@ -124,6 +128,7 @@ template <typename Facts> struct Node {
   // Index of the first CFG node for op, shared across warp roles.
   unsigned insertionPointId = 0;
   bool inWorker = false;
+  GlobalUse globalUse = GlobalUse::None; // Ordering inference only.
 };
 
 template <typename Facts> struct MembarCFG {
@@ -168,14 +173,10 @@ private:
   bool trackPairedTMem;
 };
 
-// A software handoff can relay explicit synchronization at a graph point,
-// including work folded into a thread guard.
-bool mayRelaySynchronization(Operation *op);
-
 enum class CFGMode {
   // Compute costs at legal insertion sites.
   BarrierPlacement,
-  // Keep explicit synchronization and group commits. Skip site costs.
+  // Keep explicit synchronization, its possible observers and group commits.
   OrderingInference,
 };
 

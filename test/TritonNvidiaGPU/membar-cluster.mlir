@@ -1217,6 +1217,47 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
     tt.return
   }
 
+  // Only the producer accesses global memory after the grid wait. The
+  // paired MMA must acquire the shared writes to A and B. Its completion
+  // cannot relay the grid wait to the default role.
+  // ORDER-LABEL: @grid_wait_before_terminal_mma
+  // ORDER: tt.grid_dependency_wait
+  // ORDER: ttng.barrier_expect {{.*}} cluster shared
+  // ORDER: partition0
+  // ORDER: ttng.wait_barrier {{.*}} cluster shared
+  // ORDER: ttng.tc_gen5_mma
+  tt.func @grid_wait_before_terminal_mma(%src: !tt.tensordesc<256x32xf16, #sharedA>, %rhs: tensor<32x128xf16, #bRegs>) {
+    %zero = arith.constant 0 : i32
+    %true = arith.constant true
+    %a = ttg.local_alloc : () -> !aTile
+    %b = ttg.local_alloc : () -> !bTile
+    %acc = ttng.tmem_alloc : () -> !accTile
+    %ready = ttg.local_alloc : () -> !ready
+    %done = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %ready, 1 : !ready
+    ttng.init_barrier %done, 1 : !counter
+    ttng.cluster_barrier
+    ttg.warp_specialize(%a, %b, %acc, %ready, %done)
+    default {
+      tt.grid_dependency_wait
+      ttg.local_store %rhs, %b : tensor<32x128xf16, #bRegs> -> !bTile
+      ttng.fence_async_shared {bCluster = true}
+      ttng.barrier_expect %ready, 8192, %true : !ready
+      ttng.async_tma_copy_global_to_local %src[%zero, %zero] %a, %ready, %true : !tt.tensordesc<256x32xf16, #sharedA>, !ready -> !aTile
+      ttng.wait_barrier %done, %zero : !counter
+      ttg.warp_yield
+    }
+    partition0(%left: !aTile, %right: !bTile, %dst: !accTile, %full: !ready, %complete: !counter) num_warps(1) {
+      %phase = arith.constant 0 : i32
+      %yes = arith.constant true
+      %no = arith.constant false
+      ttng.wait_barrier %full, %phase : !ready
+      %tok = ttng.tc_gen5_mma %left, %right, %dst[], %no, %yes, %complete[%yes] {is_async, two_ctas, multicast} : !aTile, !bTile, !accTile, !counter
+      ttg.warp_return
+    } : (!aTile, !bTile, !accTile, !ready, !counter) -> ()
+    tt.return
+  }
+
   // Both CTAs write into CTA 0's half of A and wait on their own counters.
   // CTA 1 must publish its remote write before the leader issues the MMA.
   // ORDER-LABEL: @paired_mma_consumes_remote_tma_subslice
@@ -1843,6 +1884,33 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.grid_dependency_wait
     ttng.arrive_barrier %done, 1 {fromCTA = 0 : i32} : !bulkBar
     ttng.wait_barrier %done, %zero : !bulkBar
+    %data = tt.load %src : !pointers
+    tt.return %data : !offsets
+  }
+
+  // The worker can pass synchronization to a later global load at the join.
+  // ORDER-LABEL: @grid_wait_before_worker_join
+  // ORDER: tt.grid_dependency_wait
+  // ORDER: ttng.arrive_barrier {{.*}} cluster full
+  // ORDER: partition0
+  // ORDER: ttng.wait_barrier {{.*}} cluster full
+  // ORDER: tt.load
+  tt.func @grid_wait_before_worker_join(%src: !pointers) -> !offsets {
+    %done = ttg.local_alloc : () -> !leaderBar
+    ttng.init_barrier %done, 1 : !leaderBar
+    ttng.cluster_barrier
+    ttg.warp_specialize(%done)
+    default {
+      tt.grid_dependency_wait
+      ttng.arrive_barrier %done, 1 : !leaderBar
+      ttg.warp_yield
+    }
+    partition0(%bar: !leaderBar) num_warps(1) {
+      %zero = arith.constant 0 : i32
+      ttng.wait_barrier %bar, %zero : !leaderBar
+      ttg.warp_return
+    } : (!leaderBar) -> ()
+    ttng.cluster_barrier
     %data = tt.load %src : !pointers
     tt.return %data : !offsets
   }

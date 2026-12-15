@@ -122,17 +122,31 @@ static Block *getThreadGuardThenBlock(Operation *op) {
 
 // A guard represents its active arm, including atomics in a warp scope.
 // Impure assembly and externs can hide synchronization.
-bool mlir::triton::membar::mayRelaySynchronization(Operation *op) {
-  auto relays = [](Operation &nested) {
-    return mayRelaySynchronization(&nested);
+static GlobalUse getGlobalUse(Operation *op) {
+  auto summarize = [](auto &&ops) {
+    auto use = GlobalUse::None;
+    for (Operation &nested : ops)
+      use = std::max(use, getGlobalUse(&nested));
+    return use;
   };
   if (Block *arm = getThreadGuardThenBlock(op))
-    return llvm::any_of(*arm, relays);
+    return summarize(*arm);
   if (auto scope = dyn_cast<ttg::WarpScopeOp>(op))
-    return llvm::any_of(scope.getBody().getOps(), relays);
+    return summarize(scope.getBody().getOps());
   if (auto atomic = dyn_cast<AtomicOpInterface>(op))
-    return atomic.getMemSemantic() != MemSemantic::RELAXED;
-  return isa<GridDependencyWaitOp>(op) || isOpaqueCall(op);
+    return atomic.getMemSemantic() == MemSemantic::RELAXED
+               ? GlobalUse::Access
+               : GlobalUse::Synchronize;
+  if (isa<GridDependencyWaitOp>(op) || isOpaqueCall(op))
+    return GlobalUse::Synchronize;
+  // The graph follows calls, warp roles and their continuations. Local
+  // barriers and TMEM waits have no independent memory effects.
+  if (isa<CallOpInterface, ttg::WarpSpecializeOp, triton::ReturnOp,
+          ttg::BarrierOp, nvidia_gpu::TMEMWaitOp>(op))
+    return GlobalUse::None;
+  return joinedCompletions(op) & ThreadEffects::GlobalCompletion
+             ? GlobalUse::Access
+             : GlobalUse::None;
 }
 
 // A guard arm can precede its branch in IR order. Check incoming edges and
@@ -247,13 +261,15 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
       if (!isa<CallOpInterface>(&op)) {
         // Calls link to the callee's effects, including its scratch.
         model.describe(node);
+        if (mode == CFGMode::OrderingInference)
+          node.globalUse = getGlobalUse(&op);
         // Keep control flow and modeled effects in both graphs. Ordering also
-        // needs explicit synchronization and cp.async group commits.
+        // needs explicit synchronization, its observers and group commits.
         if (&op != term && !isa<ttg::WarpSpecializeOp>(&op) &&
             node.fixed == FixedSync{} && node.effects == Facts{} &&
+            node.globalUse == GlobalUse::None &&
             (mode == CFGMode::BarrierPlacement ||
-             !(isa<ttg::AsyncCommitGroupOp>(&op) ||
-               mayRelaySynchronization(&op))))
+             !isa<ttg::AsyncCommitGroupOp>(&op)))
           continue;
       }
       unsigned id = cfg.nodes.size();

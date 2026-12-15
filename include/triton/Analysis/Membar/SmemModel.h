@@ -170,6 +170,9 @@ bool mayCrossCTA(Operation *op, const MemoryAccess &access);
 bool hasRegionLocalUses(Value root);
 bool isOpaqueCall(Operation *op);
 
+// Memory spaces in which this operation can observe pending completions.
+uint8_t joinedCompletions(Operation *op);
+
 // Which pipeline receives new work from this op. Standalone commits and
 // waits refer to earlier work and return None.
 enum class AsyncPipeline {
