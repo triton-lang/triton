@@ -181,6 +181,18 @@ def TT_FpSanBarrierOp : TT_Op<"fpsan_barrier", [Elementwise,
     let assemblyFormat = "$input attr-dict `:` type($input)";
 }
 
+def TT_FpSanCompactExp2Op : TT_Op<"fpsan_compact_exp2", [Elementwise,
+                                         SameOperandsAndResultType, Pure]> {
+    let summary = "Compute a base-2 exponential with 128 distinct FPSan payloads";
+    let description = [{
+        Raise 1 + 2^25 to the input payload modulo 2^32. The 128 powers
+        can be encoded exactly by an FPSan probability cast.
+    }];
+    let arguments = (ins AnyTypeOf<[F32, RankedTensorOf<[F32]>]>:$input);
+    let results = (outs AnyTypeOf<[F32, RankedTensorOf<[F32]>]>:$result);
+    let assemblyFormat = "$input attr-dict `:` type($input)";
+}
+
 def TT_FpSanHomomorphicCastOp : TT_Op<"fpsan_homomorphic_cast", [Elementwise,
                                       SameOperandsAndResultShape,
                                       SameOperandsAndResultEncoding, Pure]> {
@@ -920,10 +932,22 @@ def TT_ReduceOp: TT_Op<"reduce",
       The combiner and its callees may contain memory-effect-free operations,
       `llvm.intr.assume`, `tt.assert`, and `tt.print`.
       These operations must lower without shared-memory scratch.
+
+      `in_thread_reduction` selects how register-resident values are combined
+      for each independent result during lowering. `tree` (the default)
+      preserves the target's existing tree-based lowering; `sequential` uses
+      one accumulator chain.
     }];
-    let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis);
+    let arguments = (ins Variadic<TT_Tensor>:$srcs, I32Attr:$axis,
+                        OptionalAttr<TT_InThreadReductionAttr>:$in_thread_reduction);
     let results = (outs Variadic<TT_Type>:$result);
     let regions = (region SizedRegion<1>:$combineOp);
+    let builders = [
+      OpBuilder<(ins "ValueRange":$srcs, "int":$axis), [{
+        build($_builder, $_state, srcs, $_builder.getI32IntegerAttr(axis),
+              ::mlir::triton::InThreadReductionAttr{});
+      }]>,
+    ];
     let hasVerifier = 1;
     let hasRegionVerifier = 1;
     let extraClassDeclaration = [{

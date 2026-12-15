@@ -1271,8 +1271,8 @@ class CodeGenerator(ast.NodeVisitor):
             for i in static_range:
                 self.lscope[node.target.id] = constexpr(i)
                 self.visit_compound_statement(node.body)
-                for stmt in node.orelse:
-                    ast.NodeVisitor.generic_visit(self, stmt)
+            # Triton has no `break`, so the `else` clause runs exactly once, after the loop.
+            self.visit_compound_statement(node.orelse)
             return
         num_stages = None
         loop_unroll_factor = None
@@ -1303,6 +1303,9 @@ class CodeGenerator(ast.NodeVisitor):
             step = iter_args[2] if len(iter_args) > 2 else self.visit(ast.Constant(1))
         else:
             raise RuntimeError('Only `range` and `static_range` iterators are currently supported')
+
+        if _is_constexpr(step) and step.value == 0:
+            raise ValueError("range() arg 3 (step) must not be zero")
         # handle negative constant step (not supported by scf.for in MLIR).
         # Only a constexpr step can be normalized here; a runtime step must be positive.
         negative_step = False

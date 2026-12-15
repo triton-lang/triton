@@ -35,6 +35,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/TMAUtils.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TargetFeatures.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/TritonNvidiaGPUOpInterfaces.cpp.inc"
@@ -304,6 +305,9 @@ LogicalResult WarpGroupDotOp::verify() {
   if (!isa<NVMMASharedEncodingAttr, SharedLinearEncodingAttr>(
           getB().getType().getEncoding()))
     return emitOpError("WGMMA B operand must have NVMMA shared layout");
+  if (failed(verifyLocalSharedSubview(*this, getA().getType(), "A")) ||
+      failed(verifyLocalSharedSubview(*this, getB().getType(), "B")))
+    return failure();
 
   auto numWarps = gpu::lookupNumWarps(getOperation());
   if (numWarps % 4)
@@ -486,6 +490,27 @@ Type WaitBarrierOp::getPredicateOperandTypeLike() {
   return IntegerType::get(getContext(), 1);
 }
 
+// -- BarrierTestWaitReportOp --
+LogicalResult BarrierTestWaitReportOp::verify() {
+  if (gpu::lookupNumCTAs(*this) != 1)
+    return emitOpError("is only supported when ttg.num-ctas is 1");
+  return success();
+}
+
+TypedValue<MemDescType> BarrierTestWaitReportOp::getBarrier() {
+  return getAlloc();
+}
+
+Value BarrierTestWaitReportOp::getPredicateOperand() { return getPred(); }
+
+void BarrierTestWaitReportOp::setPredicateOperand(Value pred) {
+  getPredMutable().assign(pred);
+}
+
+Type BarrierTestWaitReportOp::getPredicateOperandTypeLike() {
+  return IntegerType::get(getContext(), 1);
+}
+
 static LogicalResult verifyBarrierCGALayout(Operation *op, Value barrier,
                                             CGAEncodingAttr expectedCGALayout,
                                             StringRef barrierName);
@@ -586,21 +611,7 @@ LogicalResult FenceMBarrierInitReleaseClusterOp::verify() {
 
 // -- ClusterBarrierOp --
 LogicalResult ClusterBarrierOp::verify() {
-  if (failed(verifyClusterIsMultiCTA(getOperation())))
-    return failure();
-  auto func = getOperation()->getParentOfType<FunctionOpInterface>();
-  if (!func)
-    return emitOpError("must be inside a kernel function");
-  if (triton::isKernel(func))
-    return success();
-  // Inlineable Triton helpers are verified before the inliner moves their
-  // bodies into the kernel.
-  if (auto tritonFunc = dyn_cast<triton::FuncOp>(func.getOperation())) {
-    auto noinline = tritonFunc->getAttrOfType<BoolAttr>("noinline");
-    if (!noinline || !noinline.getValue())
-      return success();
-  }
-  return emitOpError("must be inside a kernel function");
+  return verifyClusterIsMultiCTA(getOperation());
 }
 
 // -- TMA operation verifiers --
@@ -742,18 +753,16 @@ static LogicalResult verifyAsyncTMALoadOp(Operation *op,
     return op->emitOpError("cannot store into immutable memory");
   if (failed(verifyTMAEncoding(op, desc, resultType)))
     return failure();
+  uint32_t subviewMask = getSharedSubviewMasks(resultType).block;
+  if (!subviewMask)
+    return success();
   auto block = StringAttr::get(op->getContext(), "block");
   uint32_t barrierMask =
       toLinearLayout(barrier.getType()).getFreeVariableMasks().lookup(block);
-  auto shape =
-      dropPipeliningDim(resultType.getShape(), resultType.getEncoding());
-  auto allocation = toLinearLayoutIgnoringPadding(resultType);
-  for (auto [bit, basis] : llvm::enumerate(allocation.getBases().lookup(block)))
-    for (auto [component, size] : llvm::zip_equal(basis, shape))
-      if (component >= size && (bit || barrierMask > 1))
-        return op->emitOpError(
-            "TMA destination and completion barrier must belong to the same "
-            "CTA or a CTA pair");
+  if (subviewMask > 1 || barrierMask > 1)
+    return op->emitOpError(
+        "TMA destination and completion barrier must belong to the same "
+        "CTA or a CTA pair");
   return success();
 }
 
@@ -765,15 +774,9 @@ static LogicalResult verifyAsyncTMAStoreOp(Operation *op,
   // do not support fp4_padded operands.
   if (isFp4Padded(srcEnc))
     return op->emitOpError("does not support fp4_padded operands");
-  auto shape = dropPipeliningDim(srcType.getShape(), srcEnc);
-  auto allocation = toLinearLayoutIgnoringPadding(srcType);
-  auto block = StringAttr::get(op->getContext(), "block");
-  for (const auto &basis : allocation.getBases().lookup(block))
-    for (auto [component, size] : llvm::zip_equal(basis, shape))
-      if (component >= size)
-        return op->emitOpError(
-            "source subview may have an origin in another CTA");
-  return verifyTMAEncoding(op, desc.getType(), srcType);
+  if (failed(verifyTMAEncoding(op, desc.getType(), srcType)))
+    return failure();
+  return verifyLocalSharedSubview(op, srcType, "source");
 }
 
 static LogicalResult verifyAsyncTMAGatherScatterOp(Operation *op,
@@ -938,6 +941,18 @@ int64_t AsyncBulkCopyGlobalToLocalOp::getNumBytesPerCTA() {
   return getNumBytes() / (1u << llvm::popcount(layout.splitMask));
 }
 
+LogicalResult PrefetchBulkOp::verify() {
+  auto space = cast<PointerType>(getElementTypeOrSelf(getPtr().getType()))
+                   .getAddressSpace();
+  if (space != PtrAddrSpace::Global && space != PtrAddrSpace::Constant)
+    return emitOpError("requires a global-memory source pointer");
+  APInt numBytes;
+  if (matchPattern(getNumBytes(), m_ConstantInt(&numBytes)) &&
+      numBytes.getZExtValue() % 16 != 0)
+    return emitOpError("byte count must be a multiple of 16");
+  return success();
+}
+
 static LogicalResult verifyBulkCopy(Operation *op, gpu::MemDescType sharedTy,
                                     PointerType ptrTy, int64_t numBytes,
                                     bool isStore) {
@@ -973,6 +988,8 @@ static LogicalResult verifyBulkCopy(Operation *op, gpu::MemDescType sharedTy,
   auto block = StringAttr::get(op->getContext(), "block");
   if (!llvm::all_of(linear.getBases().lookup(block), withinView))
     return emitOpError(role + " view must not slice across CTAs");
+  if (failed(verifyLocalSharedSubview(op, sharedTy, role)))
+    return failure();
   auto layout = getBulkCopyLayout(sharedTy);
   unsigned elements = layout.bytesPerCTA / elementBytes;
   auto offset = StringAttr::get(op->getContext(), "offset");
@@ -1066,6 +1083,10 @@ AsyncTMACopyGlobalToLocalOp::canonicalize(AsyncTMACopyGlobalToLocalOp op,
 }
 
 LogicalResult AsyncTMACopyGlobalToLocalOp::verify() {
+  if (getReportValidity() != triton::ReportValidity::NONE &&
+      getModuleTwoCTAs(getOperation()))
+    return emitOpError("reportValidity does not support two-CTA TMA mode");
+
   // Do not silently accept obsolete attributes in generic textual IR.
   if ((*this)->hasAttr("cache") || (*this)->hasAttr("evict"))
     return emitOpError(
@@ -2041,6 +2062,8 @@ LogicalResult TMEMCopyOp::verify() {
     return emitOpError("The source must be a shared memory buffer");
 
   auto srcTy = cast<triton::gpu::MemDescType>(getSrc().getType());
+  if (failed(verifyLocalSharedSubview(*this, srcTy, "source")))
+    return failure();
   auto dstTy = cast<triton::gpu::MemDescType>(getDst().getType());
   if (srcTy.getShape() != dstTy.getShape())
     return emitOpError("source shape ")

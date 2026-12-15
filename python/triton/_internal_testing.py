@@ -21,6 +21,7 @@ from triton._compile_warmup_state import is_compile_warmup
 from numpy.random import RandomState
 from triton.backends import backends
 from triton.runtime.jit import TensorWrapper, reinterpret, type_canonicalisation_dict
+from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 
 int_dtypes = ['int8', 'int16', 'int32', 'int64']
 uint_dtypes = ['uint8', 'uint16', 'uint32', 'uint64']
@@ -300,6 +301,35 @@ def tma_skip_msg(byval_only=False):
 requires_tma = pytest.mark.skipif("not __import__('triton')._internal_testing.supports_tma()", reason=tma_skip_msg())
 
 
+def create_mxfp_operand(operand: int, m: int, n: int, dtype: str):
+    size = (m, n)
+    if dtype == 'e4m3':
+        v = torch.randint(20, 40, size, dtype=torch.uint8)
+        v_ref = v.view(torch.float8_e4m3fn).to(torch.float32)
+    elif dtype == 'e5m2':
+        v = torch.randint(20, 40, size, dtype=torch.uint8)
+        v_ref = v.view(torch.float8_e5m2).to(torch.float32)
+    else:
+        assert dtype == 'e2m1'
+        pack_dim = 1 if operand == 0 else 0
+        v_mxfp4 = MXFP4Tensor(size=size).random()
+        v = v_mxfp4.to_packed_tensor(pack_dim)
+        v_ref = v_mxfp4.to(torch.float32)
+    return v, v_ref
+
+
+def create_mxfp_scale(operand: int, m: int, n: int, scale_dtype: str, scale_factor: int):
+    pack_dim = 1 if operand == 0 else 0
+    size = (m, n // scale_factor) if pack_dim == 1 else (m // scale_factor, n)
+    if scale_dtype == "e8m0":
+        scale = MXScaleTensor(size=tuple(size)).random(low=1.0, high=scale_factor)
+    else:
+        assert scale_dtype == "e4m3"
+        scale = torch.randint(20, 40, size, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    scale_ref = scale.to(torch.float32).repeat_interleave(scale_factor, dim=pack_dim)
+    return scale.data, scale_ref
+
+
 def default_alloc_fn(size: int, align: int, _):
     return torch.empty(size, dtype=torch.int8, device="cuda")
 
@@ -544,7 +574,7 @@ def _fresh_knobs_impl(skipped_attr: Optional[Set[str]] = None):
     return fresh_function, reset_function
 
 
-def assert_no_collectives_in_ptx_loop(ptx):
+def count_ptx_loop_instructions(ptx, *ops):
     # Block order does not imply a loop: LLVM may place the exit before the
     # header. Follow branches and fallthroughs to identify actual cycles.
     lines = [line.partition("//")[0].strip() for line in ptx.splitlines()]
@@ -572,7 +602,12 @@ def assert_no_collectives_in_ptx_loop(ptx):
         return False
 
     assert any(on_cycle(branch) for branch in branches), "Expected a polling loop"
-    for i, line in enumerate(lines):
-        if any(op in line for op in ("bar.sync", "barrier.sync", "barrier.cluster", "bar.warp.sync", "bar.red",
-                                     "barrier.red", "shfl.sync", "vote.sync")):
-            assert not on_cycle(i), "Collective instruction inside a polling loop"
+    return sum(on_cycle(i) for i, line in enumerate(lines) if any(op in line for op in ops))
+
+
+def assert_no_collectives_in_ptx_loop(ptx, *, allow_shuffle=False):
+    collectives = ("bar.sync", "barrier.sync", "barrier.cluster", "bar.warp.sync", "bar.red", "barrier.red",
+                   "vote.sync")
+    if not allow_shuffle:
+        collectives += ("shfl.sync", )
+    assert not count_ptx_loop_instructions(ptx, *collectives), "Collective instruction inside a polling loop"

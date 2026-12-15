@@ -104,8 +104,7 @@ bool canCross(Operation *op) {
 bool isCompletionBoundary(Operation *op) {
   // Crossing a TDM or non-TDM wait could change which completion a later
   // barrier synchronizes.
-  return isa<gpu::AsyncWaitOp, gpu::AsyncCommitGroupOp>(op) ||
-         op->hasTrait<OpTrait::MemWaitOpTrait>();
+  return isa<gpu::MemWaitOpInterface, gpu::AsyncCommitGroupOp>(op);
 }
 
 bool isLocalBarrier(Operation *op) {

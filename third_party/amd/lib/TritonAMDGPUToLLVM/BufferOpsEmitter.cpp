@@ -4,6 +4,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/PatternMatch.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "BufferOpsEmitter.h"
@@ -32,8 +33,10 @@ bool isZero(Value v) {
 } // namespace
 
 namespace mlir::LLVM::AMD {
-BufferEmitter::BufferEmitter(RewriterBase &rw, Location loc, TargetInfo ti)
-    : rewriter(rw), loc(loc), targetInfo(ti) {}
+BufferEmitter::BufferEmitter(RewriterBase &rw, Location loc, TargetInfo ti,
+                             bool usesDefaultDescriptor)
+    : rewriter(rw), loc(loc), targetInfo(ti),
+      usesDefaultDescriptor(usesDefaultDescriptor) {}
 
 Value BufferEmitter::createResourceDescriptor(Value basePtr, Value numRecords) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -79,9 +82,9 @@ Value BufferEmitter::createResourceDescriptor(Value basePtr, Value numRecords) {
   Value stride = b.int_val(16, 0);
   Value flagsConst = b.int_val(32, flags);
   Type rsrcType = LLVM::LLVMPointerType::get(rewriter.getContext(), 8);
-  Value numRecords64 = numRecords
-                           ? b.zext(i64_ty, numRecords)
-                           : b.int_val(64, std::numeric_limits<int>::max() - 1);
+  Value numRecords64 =
+      numRecords ? b.zext(i64_ty, numRecords)
+                 : b.int_val(64, triton::amdgpu::kDefaultBufferSizeBytes);
 
   Value resource = rewriter.createOrFold<ROCDL::MakeBufferRsrcOp>(
       loc, rsrcType, basePtr, stride, numRecords64, flagsConst);
@@ -156,7 +159,8 @@ BufferEmitter::emitLoadToLds(Type type, Value byteWidth, Value rsrcDesc,
 
 Value BufferEmitter::emitAtomicCAS(Type type, Value rsrcDesc, Value offset,
                                    Value casCmpVal, Value casStoreVal,
-                                   Value pred, bool hasUsers) {
+                                   Value pred, bool hasUsers,
+                                   Value soffsetBytes) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   VectorType storeVecTy = cast<VectorType>(casStoreVal.getType());
   VectorType cmpVecTy = cast<VectorType>(casCmpVal.getType());
@@ -170,7 +174,7 @@ Value BufferEmitter::emitAtomicCAS(Type type, Value rsrcDesc, Value offset,
   // the opposite of the order in tl.atomic_cmpxchg
   // and amdg.buffer_atomic_cas
   SmallVector<Value, 6> args{casStoreVal, casCmpVal};
-  fillCommonArgs(type, rsrcDesc, offset, /*soffsetBytes=*/Value(), pred,
+  fillCommonArgs(type, rsrcDesc, offset, soffsetBytes, pred,
                  /*isAtomicRMW=*/true, args);
   int32_t aux = targetInfo.getBufferAtomicCachePolicy(hasUsers);
 
@@ -184,7 +188,7 @@ Value BufferEmitter::emitAtomicCAS(Type type, Value rsrcDesc, Value offset,
 
 Value BufferEmitter::emitAtomicRMW(RMWOp rmwType, Type type, Value rsrcDesc,
                                    Value offset, Value data, Value pred,
-                                   bool hasUsers) {
+                                   bool hasUsers, Value soffsetBytes) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   VectorType vecTy = cast<VectorType>(data.getType());
   Type bufferType = getBufferOpType(type, true);
@@ -198,7 +202,7 @@ Value BufferEmitter::emitAtomicRMW(RMWOp rmwType, Type type, Value rsrcDesc,
     data = b.bitcast(data, bufferType);
 
   SmallVector<Value, 6> args{data};
-  fillCommonArgs(type, rsrcDesc, offset, /*soffsetBytes=*/Value(), pred,
+  fillCommonArgs(type, rsrcDesc, offset, soffsetBytes, pred,
                  /*isAtomicRMW=*/true, args);
   int32_t aux = targetInfo.getBufferAtomicCachePolicy(hasUsers);
 
@@ -308,8 +312,12 @@ void BufferEmitter::fillCommonArgs(Type type, Value rsrcDesc,
   int64_t accessBytes = elementByteWidth;
   if (auto vecTy = dyn_cast<VectorType>(type))
     accessBytes *= vecTy.getNumElements();
-  Value vOffsetOutOfBounds =
-      b.int_val(32, isAtomicRMW ? static_cast<int32_t>(-accessBytes) : -1);
+  int32_t outOfBounds = isAtomicRMW ? static_cast<int32_t>(-accessBytes) : -1;
+  // The default descriptor's 2^31 - 2 byte bound leaves the aligned 0x80000000
+  // out of bounds, and masked lanes are cheaper with it than with -1.
+  if (!isAtomicRMW && usesDefaultDescriptor)
+    outOfBounds = std::numeric_limits<int32_t>::min();
+  Value vOffsetOutOfBounds = b.int_val(32, outOfBounds);
   // Please note: the index passed is not in bytes, but in number of elements
   // In order to pass the index to the buffer operation, we need to convert in
   // bytes (i.e., we need to multiply by `elementByteWidth`)

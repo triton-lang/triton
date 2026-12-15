@@ -65,3 +65,18 @@ tt.func @test_broadcast_mix_type_op_pattern(%arg0: tensor<128x1xf32>, %arg1: f32
 
     tt.return %sel : tensor<128x128xf32>
 }
+
+// CHECK-LABEL: @test_reorder_axis_hints
+tt.func @test_reorder_axis_hints(%x: i32, %y: i32, %row: tensor<4x1xi32>) -> (tensor<4x8xi1>, tensor<4x8xi1>) {
+    %a = tt.splat %x : i32 -> tensor<4x8xi32>
+    %b = tt.splat %y : i32 -> tensor<4x8xi32>
+    // CHECK: %[[SCALAR:.*]] = arith.cmpi slt, %{{[^,]+}}, %{{[^ ]+}} : i32
+    // CHECK-NEXT: tt.splat %[[SCALAR]] {tt.constancy = dense<[4, 8]>
+    %s = arith.cmpi slt, %a, %b {tt.constancy = dense<[4, 8]> : tensor<2xi32>} : tensor<4x8xi32>
+
+    %c = tt.broadcast %row : tensor<4x1xi32> -> tensor<4x8xi32>
+    // CHECK: %[[ROW:.*]] = arith.cmpi sgt, %{{[^,]+}}, %{{[^ ]+}} : tensor<4x1xi32>
+    // CHECK-NEXT: tt.broadcast %[[ROW]] {tt.constancy = dense<[1, 8]>
+    %r = arith.cmpi sgt, %c, %b {tt.constancy = dense<[1, 8]> : tensor<2xi32>} : tensor<4x8xi32>
+    tt.return %s, %r : tensor<4x8xi1>, tensor<4x8xi1>
+}

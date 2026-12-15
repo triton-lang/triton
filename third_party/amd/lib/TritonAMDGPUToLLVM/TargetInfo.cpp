@@ -6,6 +6,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/IRMapping.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 
@@ -131,20 +132,6 @@ Value printfPromoteValue(RewriterBase &rewriter, Value value, bool isSigned) {
 }
 } // namespace
 
-llvm::AMDGPU::GPUKind TargetInfo::getGPUKind() const {
-  return llvm::AMDGPU::parseArchAMDGCN(getArch());
-}
-
-int TargetInfo::getSharedMemoryBanks() const {
-  switch (getISAFamily()) {
-  case ISAFamily::CDNA5:
-  case ISAFamily::CDNA4:
-    return 64;
-  default:
-    return 32;
-  }
-}
-
 Value TargetInfo::getClusterCTAId(RewriterBase &rewriter, Location loc) const {
   if (triton::gpu::lookupNumCTAs(&rewriter.getInsertionBlock()->front()) == 1)
     return arith::ConstantIntOp::create(rewriter, loc, 0, 32);
@@ -239,8 +226,9 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
   // writes: within a workgroup they are already ordered (the waves share one
   // L1, or one L0 in CU mode). The release fence of a GPU or system scope
   // atomic waits only for the issuing wave's writes, so writes other waves
-  // still have in flight could become visible after the atomic.
-  if (scope == MemSyncScope::CTA)
+  // still have in flight could become visible after the atomic. In WGP mode
+  // the waves sit on two CUs, so even a workgroup-scope release must wait.
+  if (scope == MemSyncScope::CTA && !isWgpMode())
     return;
   switch (getISAFamily()) {
   case ISAFamily::CDNA2:
@@ -285,6 +273,23 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
   }
 }
 
+void TargetInfo::acquireAfterAtomicBarrier(Location loc,
+                                           RewriterBase &rewriter) const {
+  // The atomic's acquire invalidated only the issuing wave's L0. In WGP mode
+  // the other waves may run on the other CU, whose L0 can still hold stale
+  // lines; a workgroup acquire invalidates it (buffer_gl0_inv on gfx10/11,
+  // global_inv scope:SCOPE_SE on gfx12). With one L0 per workgroup the
+  // issuing wave's invalidate already covers every wave.
+  if (!isWgpMode())
+    return;
+  auto fence =
+      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
+                            /*syncscope=*/"workgroup");
+  Attribute globalMMRA =
+      rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
+  fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
+}
+
 void TargetInfo::clusterBarrier(Location loc, RewriterBase &rewriter,
                                 Operation * /*sourceOp*/) const {
   // Always insert a workgroup barrier before each cluster barrier. In the case
@@ -313,7 +318,8 @@ void TargetInfo::warpSync(Location loc, RewriterBase &rewriter) const {
 }
 
 void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                              Value ctaId, Value val, Value pred) const {
+                              Value ctaId, Value val, Value pred,
+                              bool mayBeRedundant) const {
   if (ctaId) {
     llvm::report_fatal_error(
         "AMDGPU does not support cross-CTA shared memory transfers");
@@ -645,7 +651,7 @@ bool TargetInfo::warpReduce(RewriterBase &rewriter, Location loc,
     buf = createDppReduxOpWithBoundCtrl(valType, buf, 1 + dppCtrlRowShr,
                                         allRows, allBanks);
 
-    if (supportDppBroadcast()) {
+    if (supportDppCrossRow()) {
       // row_bcast:15 row_mask:0xa
       buf = createDppReduxOpWithBoundCtrl(
           valType, buf, static_cast<uint32_t>(DppCtrl::BCAST15), 0xa, allBanks);

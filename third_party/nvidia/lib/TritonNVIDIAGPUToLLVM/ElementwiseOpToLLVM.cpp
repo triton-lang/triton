@@ -3,8 +3,10 @@
 #include "TritonNVIDIAGPUToLLVM/AtomicPTXBuilder.h"
 #include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "Utility.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/ElementwiseOpToLLVMBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
@@ -367,8 +369,15 @@ struct FpToFpOpConversion
       // NVPTX can select a direct f16 <-> bf16 conversion when supported.
       if (srcWidth == dstWidth)
         value = LLVM::FPExtOp::create(rewriter, loc, f32_ty, value);
-      return {convertFpTrunc(loc, rewriter, elemTy, value,
-                             roundingMode.value_or(RoundingMode::RTNE))};
+      RoundingMode rounding = roundingMode.value_or(RoundingMode::RTNE);
+      // PTX has no f64 -> bf16 conversion before SM90. Truncating toward zero
+      // through f32 gives the same result because every bf16 value is exact
+      // in f32. Rounding to nearest through f32 would round twice; NVPTX
+      // already expands that mode without double rounding.
+      if (computeCapability < 90 && srcElementType.isF64() &&
+          dstElementType.isBF16() && rounding == RoundingMode::RTZ)
+        value = convertFpTrunc(loc, rewriter, f32_ty, value, rounding);
+      return {convertFpTrunc(loc, rewriter, elemTy, value, rounding)};
     }
 
     bool useSoftwareFp8 = computeCapability < 89 &&
@@ -467,6 +476,44 @@ struct FDivOpConversion
   }
 };
 
+struct FmaOpConversion
+    : ElementwiseOpConversionBase<math::FmaOp, FmaOpConversion> {
+  using Base = ElementwiseOpConversionBase<math::FmaOp, FmaOpConversion>;
+  using Base::Base;
+  using Adaptor = typename Base::OpAdaptor;
+
+  SmallVector<Value> createDestOps(math::FmaOp op, OpAdaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    std::optional<arith::RoundingMode> rounding = op.getRoundingmode();
+    if (!rounding.has_value() ||
+        rounding.value() == arith::RoundingMode::to_nearest_even) {
+      return {LLVM::FMAOp::create(rewriter, loc, elemTy, operands[0][0],
+                                  operands[0][1], operands[0][2])};
+    }
+    // The NVPTX backend ignores the rounding mode of the constrained FMA
+    // intrinsic (it always emits fma.rn), so use the NVVM operation, which
+    // carries the rounding mode into PTX (fma.rz/fma.rm/fma.rp).
+    NVVM::FPRoundingMode nvvmRounding;
+    switch (rounding.value()) {
+    case arith::RoundingMode::toward_zero:
+      nvvmRounding = NVVM::FPRoundingMode::RZ;
+      break;
+    case arith::RoundingMode::downward:
+      nvvmRounding = NVVM::FPRoundingMode::RM;
+      break;
+    case arith::RoundingMode::upward:
+      nvvmRounding = NVVM::FPRoundingMode::RP;
+      break;
+    default:
+      return {};
+    }
+    return {NVVM::FmaOp::create(rewriter, loc, elemTy, operands[0][0],
+                                operands[0][1], operands[0][2], nvvmRounding)};
+  }
+};
+
 template <typename SourceOp>
 struct IntToFPOpConversion
     : ElementwiseOpConversionBase<SourceOp, IntToFPOpConversion<SourceOp>> {
@@ -523,6 +570,34 @@ struct IntToFPOpConversion
     if constexpr (!isSigned)
       result.setNonNeg(adaptor.getNonNeg());
     return {result};
+  }
+
+private:
+  int computeCapability;
+};
+
+// Preserve native narrow EX2 operations as scalar LLVM intrinsics. Let the
+// target-aware LLVM vectorizer decide whether pairing them is profitable.
+struct Exp2OpConversion
+    : ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversion> {
+  using Base = ElementwiseOpConversionBase<math::Exp2Op, Exp2OpConversion>;
+  using Adaptor = typename Base::OpAdaptor;
+
+  Exp2OpConversion(LLVMTypeConverter &typeConverter,
+                   ModuleAxisInfoAnalysis &axisAnalysisPass,
+                   int computeCapability, PatternBenefit benefit)
+      : Base(typeConverter, axisAnalysisPass, benefit),
+        computeCapability(computeCapability) {}
+
+  SmallVector<Value> createDestOps(math::Exp2Op op, Adaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elementType,
+                                   MultipleOperandsRange operands,
+                                   Location loc) const {
+    if ((!elementType.isF16() || computeCapability < 75) &&
+        (!elementType.isBF16() || computeCapability < 90))
+      return {};
+    return {LLVM::Exp2Op::create(rewriter, loc, elementType, operands[0][0])};
   }
 
 private:
@@ -680,9 +755,10 @@ struct ClampFOpConversion
       : ElementwiseOpConversionBase(typeConverter, axisAnalysisPass, benefit),
         computeCapability(computeCapability) {}
 
-  bool isClipPattern(ClampFOp op) const {
-    // min.xorsign.abs requires hopper or newer
-    if (computeCapability < 90) {
+  bool isClipPattern(ClampFOp op, Type elemTy) const {
+    // Use min.xorsign.abs for f16, bf16, and f32 on SM90+.
+    if (computeCapability < 90 ||
+        !(elemTy.isF32() || elemTy.isF16() || elemTy.isBF16())) {
       return false;
     }
 
@@ -777,7 +853,7 @@ struct ClampFOpConversion
                                    ConversionPatternRewriter &rewriter,
                                    Type elemTy, MultipleOperandsRange operands,
                                    Location loc) const {
-    if (isClipPattern(op)) {
+    if (isClipPattern(op, elemTy)) {
       return emitOptimization(op, rewriter, elemTy, operands, loc);
     }
     return {};
@@ -838,6 +914,10 @@ void mlir::triton::NVIDIA::populateElementwiseOpToLLVMPatterns(
   patterns.add<ElementwiseOpConversion<MulhiUIOp, LLVM::UMulHOp>>(
       typeConverter, axisInfoAnalysis, benefit.getBenefit() + 1);
 
+  patterns.add<Exp2OpConversion>(typeConverter, axisInfoAnalysis,
+                                 computeCapability,
+                                 PatternBenefit(benefit.getBenefit() + 1));
+
 #define POPULATE_OP(SRC_OP, DST_OP, ...)                                       \
   patterns.add<                                                                \
       ElementwiseOpConversion<SRC_OP, DST_OP __VA_OPT__(, ) __VA_ARGS__>>(     \
@@ -862,6 +942,8 @@ void mlir::triton::NVIDIA::populateElementwiseOpToLLVMPatterns(
 #undef POPULATE_OP
 
   patterns.add<FDivOpConversion>(typeConverter, axisInfoAnalysis, benefit);
+  patterns.add<FmaOpConversion>(typeConverter, axisInfoAnalysis,
+                                benefit.getBenefit() + 1);
   patterns.add<ExtFOpConversion>(typeConverter, axisInfoAnalysis,
                                  computeCapability, benefit);
   patterns.add<IntToFPOpConversion<arith::SIToFPOp>,
