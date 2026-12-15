@@ -98,7 +98,9 @@ public:
   int32_t getBufferAtomicCachePolicy(bool hasUsers) const;
 
   bool supportMaximumMinimum() const;
-  bool supportDppBroadcast() const;
+  // DPP controls that move data across 16-lane rows: row_bcast:15/31 and
+  // wave_shl/wave_rol/wave_shr/wave_ror. GFX10+ removed them.
+  bool supportDppCrossRow() const;
   bool supportsPermlaneSwap() const;
   bool supportsCvtPkScalePk2() const;
   bool supportsCvtPkScalePk8() const;
