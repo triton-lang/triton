@@ -132,9 +132,9 @@ private:
 //
 // #padded is the same encoding the operand gets when the transposed tile is
 // loaded directly instead of via tl.trans (see Pipeliner/LDSEncoding.cpp).
-// The AMD pipeliner respects
-// the encoding of a local_alloc that directly consumes the load and folds the
-// alloc into the pipeline buffer when it multibuffers the load.
+// The AMD pipeliner respects the encoding of a local_alloc that directly
+// consumes the load and folds the alloc into the pipeline buffer when it
+// multibuffers the load.
 class FoldTransOfLoadIntoSharedEncoding : public OpRewritePattern<tt::TransOp> {
 public:
   FoldTransOfLoadIntoSharedEncoding(

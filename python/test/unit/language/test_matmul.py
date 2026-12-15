@@ -1220,7 +1220,7 @@ def test_trans_dot_operand_folds_into_lds_cdna4(BLOCK_M, BLOCK_N, BLOCK_K, NUM_S
     # C = A^T @ B where the A tile is loaded as stored and transposed with
     # tl.trans before tl.dot. The transpose must fold into the shared-memory
     # layout so the operand is read with ds_read_b64_tr_b16 instead of being
-    # transposed in registers with v_perm_b32 (issue #13219).
+    # transposed in registers with v_perm_b32.
     M, N, K = 512, 256, 256
     torch.manual_seed(0)
     a_km = torch.randn(K, M, dtype=torch.bfloat16, device=device)  # A stored K-major
