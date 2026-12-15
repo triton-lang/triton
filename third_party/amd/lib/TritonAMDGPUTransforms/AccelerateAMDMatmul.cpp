@@ -869,7 +869,7 @@ public:
       reshapeScale = broadcastScale(rewriter, dotOp, scale, kDim,
                                     newScaleType.getEncoding());
     } else {
-      // This is an exponent carrier; restore NaNs after the native upcast.
+      // This is an exponent carrier; the upcast itself turns 0xFF into NaN.
       FloatType bf16Type = rewriter.getBF16Type();
       reshapeScale = extendAndBroadcastScale(rewriter, dotOp, scale, bf16Type,
                                              resultType.clone(bf16Type), opIdx,
@@ -886,17 +886,14 @@ public:
           rewriter, loc, resultType, v, reshapeScale);
     }
 
-    // The hardware scaled-upcast conversions take the scale from the carrier's
-    // exponent byte and already return NaN for the E8M0 NaN byte 0xFF
-    // (verified on gfx950), so the per-element select is redundant there. The
-    // software-emulation path (used where there is no hardware upcast, e.g.
-    // gfx942) multiplies by scaleToF32(scale), which maps 0xFF to NaN, so it
-    // needs no select either. TODO: Test on gfx1250.
-    if (!targetFeatures.supportsCvtPkScalePk8())
-      return result;
-
-    // If the scale is NaN, return NaN, else return the scaled value.
-    return maskNan(rewriter, dotOp, result, scale, kDim);
+    // No per-element NaN select is needed: every lowering of the scaled upcast
+    // already returns NaN for the E8M0 NaN byte 0xFF. The hardware conversions
+    // do so for every element value (v_cvt_scalef32_pk_* on gfx950, which reads
+    // the scale from the carrier's exponent byte, and v_cvt_scale_pk8_* on
+    // gfx1250, which reads the raw E8M0 byte). The software-emulation path
+    // (gfx942, and FP8 Block16 scales on gfx1250-strict) multiplies by
+    // scaleToF32(scale), which maps 0xFF to NaN.
+    return result;
   }
 
 private:
