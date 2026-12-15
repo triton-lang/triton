@@ -177,8 +177,8 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
       // A store's warp barrier can cover both a peer arrival and the next
       // access to the same bytes. Let the second cut place them together.
       if (split != demands.required.begin())
-        split = std::partition(
-            split, demands.required.end(), [&](const Demand &d) {
+        split =
+            std::partition(split, demands.required.end(), [&](const Demand &d) {
               return d.first == SyncKind::WarpBarrier &&
                      !isa<gpu::MBarrierOpInterface>(cfg.nodes[d.sink].op);
             });
