@@ -313,6 +313,7 @@ def MakeBufferDescOp : TT_AMDGPU_Op<"make_buffer_desc", [
 
 def CooperativeAtomicLoadOp : TT_AMDGPU_Op<"cooperative_atomic_load", [
   AtomicOpInterface,
+  FoldTruePredicate,
   AttrSizedOperandSegments,
   SameLoadStoreOperandsAndResultEncoding,
   TypesMatchWith<"result element type matches the pointed type of ptr", "result", "ptr", "$_self", "::mlir::triton::elementTypeMatchesPointee">,
@@ -367,6 +368,7 @@ def CooperativeAtomicLoadOp : TT_AMDGPU_Op<"cooperative_atomic_load", [
 
 def CooperativeAtomicStoreOp : TT_AMDGPU_Op<"cooperative_atomic_store", [
   AtomicOpInterface,
+  FoldTruePredicate,
   SameLoadStoreOperandsEncoding,
   TypesMatchWith<"value element type matches the pointed type of ptr", "value", "ptr", "$_self", "::mlir::triton::elementTypeMatchesPointee">,
   TypesMatchWith<"value and offsets have the same shape", "value", "offsets", "getI32SameShape($_self)">,
