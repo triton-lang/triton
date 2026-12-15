@@ -17,6 +17,9 @@ struct DotIntrinsic {
   // No int8 dot instruction on this target: widen to i32 and use mul + add,
   // which stays exact (converting to fp32 would round sums above 2^24).
   bool integerMulAdd = false;
+  // No fp16 dot instruction on this target: widen each element to fp32 right
+  // before its fmuladd (selected as v_fma_mix_f32).
+  bool floatWiden = false;
 };
 
 class AMDFMAVectorMultiplier : public FMAVectorMultiplier {
@@ -35,6 +38,13 @@ class AMDFMAVectorMultiplier : public FMAVectorMultiplier {
     DotIntrinsic chosenOp;
 
     auto b = TritonLLVMOpBuilder(loc, rewriter);
+    if (aElemTy.isF16() && dElemTy.isF32() && !hasVDot) {
+      chosenOp.vectorSize = 1;
+      chosenOp.outElemTy = f32_ty;
+      chosenOp.intrinsicName = "llvm.fmuladd.f32";
+      chosenOp.floatWiden = true;
+      return chosenOp;
+    }
     if ((aElemTy.isF16() || aElemTy.isBF16()) && dElemTy.isF32()) {
       chosenOp.vectorSize = 2;
       chosenOp.outElemTy = f32_ty;
@@ -104,6 +114,11 @@ class AMDFMAVectorMultiplier : public FMAVectorMultiplier {
     if (intrinsic.integerMulAdd) {
       auto tb = TritonLLVMOpBuilder(loc, rewriter);
       return tb.add(c, tb.mul(tb.sext(i32_ty, a), tb.sext(i32_ty, b)));
+    }
+    if (intrinsic.floatWiden) {
+      auto tb = TritonLLVMOpBuilder(loc, rewriter);
+      a = tb.fpext(f32_ty, a);
+      b = tb.fpext(f32_ty, b);
     }
     SmallVector<Value> args{a, b, c};
     args.append(intrinsic.additionalArgs.begin(),

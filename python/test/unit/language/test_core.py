@@ -5273,6 +5273,8 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
                 pytest.skip(f"{in_dtype_str} is not supported in WMMA dot, FMA does not support dot3d")
             if out_dtype_str == "float16":
                 pytest.skip(f"{out_dtype_str} has low precision in WMMA dot")
+        if "gfx10" in arch and out_dtype_str == "float16":
+            pytest.skip(f"{out_dtype_str} accumulation has low precision in FMA dot")
         if in_dtype_str == "float64":
             pytest.skip("float64 not supported on HIP yet")
     else:

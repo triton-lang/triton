@@ -1511,6 +1511,14 @@ public:
       return true;
     }
 
+    // No v_dot2 (gfx1010): keep fp16 operands and let the FMA lowering widen
+    // each element right before its FMA (v_fma_mix_f32). Widening the whole
+    // operand tensors here keeps both copies live and spills registers.
+    if (!targetFeatures.hasVDotInsts() && dotTypes.a.isF16() &&
+        dotTypes.b.isF16() && dotTypes.c.isF32() && dotTypes.d.isF32()) {
+      return true;
+    }
+
     // TODO: enable this condition, when fp32 -> fp16 cast works correctly
     // Consider this case as non legal, despite this case is covered by fp16
     // FMA. Because v_dot expected to give both better performance and
