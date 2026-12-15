@@ -6,8 +6,13 @@
 #include "llvm/TargetParser/AMDGPUTargetParser.h"
 #include <optional>
 
+namespace mlir {
+class DialectRegistry;
+} // namespace mlir
+
 namespace mlir::triton::AMD {
 void registerTargetInfo();
+void registerROCDLDialect(DialectRegistry &registry);
 
 class TargetInfo : public mlir::triton::TargetInfoBase {
 public:
@@ -21,8 +26,15 @@ public:
   }
 
   bool isCuMode() const { return cuMode; }
+  // Whether a workgroup's waves may run on both CUs of an RDNA WGP, each with
+  // its own L0 cache.
+  bool isWgpMode() const {
+    return mlir::triton::amdgpu::isRDNA(getISAFamily()) && !cuMode;
+  }
 
-  llvm::AMDGPU::GPUKind getGPUKind() const;
+  llvm::AMDGPU::GPUKind getGPUKind() const {
+    return targetFeatures.getGPUKind();
+  }
 
   int getWarpSize() const { return targetFeatures.getWarpSize(); }
 
@@ -30,7 +42,9 @@ public:
     return targetFeatures.getSharedMemorySize();
   }
 
-  int getSharedMemoryBanks() const override;
+  int getSharedMemoryBanks() const override {
+    return targetFeatures.getSharedMemoryBanks();
+  }
 
   size_t getSharedMemoryPartitionSize() const override {
     return targetFeatures.getSharedMemoryPartitionSize();
@@ -40,8 +54,8 @@ public:
     return targetFeatures.supportMaximumMinimum();
   }
 
-  bool supportDppBroadcast() const {
-    return targetFeatures.supportDppBroadcast();
+  bool supportDppCrossRow() const {
+    return targetFeatures.supportDppCrossRow();
   }
 
   bool isGFX1250Strict() const { return targetFeatures.isGFX1250Strict(); }
@@ -64,13 +78,18 @@ public:
 
   void barrier(Location loc, RewriterBase &rewriter,
                triton::gpu::AddrSpace targets) const override;
+  void releaseBeforeAtomicBarrier(Location loc, RewriterBase &rewriter,
+                                  MemSyncScope scope) const override;
+  void acquireAfterAtomicBarrier(Location loc,
+                                 RewriterBase &rewriter) const override;
   void clusterBarrier(Location loc, RewriterBase &rewriter,
                       Operation *sourceOp) const override;
 
   void warpSync(Location loc, RewriterBase &rewriter) const override;
 
   void storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                    Value ctaId, Value val, Value pred) const override;
+                    Value ctaId, Value val, Value pred,
+                    bool mayBeRedundant = false) const override;
   Value loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
                     Value ctaId, Type elemTy, Value pred,
                     Operation *localLoadOp = nullptr) const override;
@@ -85,8 +104,10 @@ public:
 
   Value shuffleXor(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
-  Value shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                  int i) const override;
+  std::pair<Value, Value> shuffleUp(RewriterBase &rewriter, Location loc,
+                                    Value val, int delta) const override;
+  std::pair<Value, Value> shuffleDown(RewriterBase &rewriter, Location loc,
+                                      Value val, int delta) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
                    int i) const override;
   Value shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
@@ -189,6 +210,9 @@ public:
   bool supportsBufferAtomicFadd(mlir::Type elementType) const {
     return targetFeatures.supportsBufferAtomicFadd(elementType);
   }
+  bool supportsBufferAtomicFMinMax(mlir::Type elementType) const {
+    return targetFeatures.supportsBufferAtomicFMinMax(elementType);
+  }
   // Returns the cache policy (cpol) immediate for buffer atomic instructions.
   // When hasUsers is true, sets SC0/TH_ATOMIC_RETURN to return pre-op value.
   // On CDNA5, also sets SCOPE_DEV for device-wide visibility.
@@ -209,8 +233,11 @@ public:
   bool supportsCvtPkScalePk8Block16() const {
     return targetFeatures.supportsCvtPkScalePk8Block16();
   }
-  bool supportsHwScaledUpcast() const {
-    return targetFeatures.supportsHwScaledUpcast();
+  bool supportsCvtFp8Fnuz() const {
+    return targetFeatures.supportsCvtFp8Fnuz();
+  }
+  bool supportsCvtPkScalePk2() const {
+    return targetFeatures.supportsCvtPkScalePk2();
   }
   bool supportsHwScaledDowncast() const {
     return targetFeatures.supportsHwScaledDowncast();

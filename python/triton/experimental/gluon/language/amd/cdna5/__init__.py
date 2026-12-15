@@ -1,6 +1,7 @@
 from triton.runtime.jit import constexpr_function
 from triton._C.libtriton.gluon_ir import get_amd_wmma_scale_layout as _get_wmma_scale_layout
 
+from triton.language.core import _shape_check_impl
 from ..._core import builtin, int8, uint8, int32, float8e4nv, float8e8m0fnu, tensor, _unwrap_if_constexpr
 from .._ops import (_load_shared_fp4_repacked, _wmma, _verify_wmma, _mma_scaled, _scaled_upcast, scaled_downcast,
                     get_scaled_upcast_fp4_scale_layout)
@@ -159,8 +160,8 @@ def load_shared_fp4_repacked(mem_desc, layout, _semantic=None):
     return _load_shared_fp4_repacked(mem_desc, layout, _semantic, parent_type=AMDWMMALayout)
 
 
-def _get_wmma_scale_layout_impl(*args, **kwargs):
-    return _get_wmma_scale_layout(*args, **kwargs)
+def _get_wmma_scale_layout_impl(op_idx, shape, *args):
+    return _get_wmma_scale_layout(op_idx, _shape_check_impl(shape), *args)
 
 
 _get_wmma_scale_layout_impl.__triton_builtin__ = True

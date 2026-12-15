@@ -1,6 +1,8 @@
 #include "Utility.h"
 #include "AsyncUtility.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -29,7 +31,6 @@ namespace {
 
 enum class ShflKind : uint32_t {
   bfly = 0,
-  up = 1,
   idx = 2,
 };
 
@@ -121,12 +122,6 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     return b.bitcast(vec, val.getType());
   }
 
-  auto mod = rewriter.getBlock()->getParent()->getParentOfType<ModuleOp>();
-  Value threadId = getThreadId(rewriter, loc);
-
-  unsigned iWarpSize = triton::gpu::TritonGPUDialect::getThreadsPerWarp(mod);
-  Value warpSize = b.i32_val(iWarpSize);
-  Value laneId = b.urem(threadId, warpSize);
   auto bpermute = [&](Value lane) {
     // Multiple lineId by 4. (More on permute instruction semantics:
     // https://www.amd.com/content/dam/amd/en/documents/instinct-tech-docs/instruction-set-architectures/instinct-mi200-cdna2-instruction-set-architecture.pdf#page=180
@@ -154,7 +149,7 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
     uint32_t mask = strideInt;
     if (mask == 0)
       return val;
-    assert(mask < iWarpSize &&
+    assert(mask < triton::gpu::lookupThreadsPerWarp(rewriter) &&
            "shuffle_xor expects a mask within the wave size");
 
     auto makeDppCtrl = [](DppCtrl base, uint32_t arg) {
@@ -216,14 +211,8 @@ Value shuffleCommonImpl(Location loc, RewriterBase &rewriter,
       }
       return result;
     } else {
-      return bpermute(b.xor_(laneId, b.i32_val(mask)));
+      return bpermute(b.xor_(getLaneId(rewriter, loc), b.i32_val(mask)));
     }
-  }
-  case ShflKind::up: {
-    Value mask = b.icmp_slt(laneId, i);
-    Value delta = b.sub(laneId, i);
-    Value index = b.select(mask, laneId, delta);
-    return bpermute(index);
   }
   case ShflKind::idx:
     return bpermute(i);
@@ -258,13 +247,6 @@ Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                        ShflKind::bfly, b.i32_val(0x1f));
 }
 
-Value shuffleUp(Location loc, RewriterBase &rewriter, Value val, int i,
-                ISAFamily isaFamily) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  return shuffleCommon(loc, rewriter, isaFamily, val, b.i32_val(i), i,
-                       ShflKind::up, b.i32_val(0x0));
-}
-
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, int i,
                  ISAFamily isaFamily) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -289,7 +271,12 @@ Value permute(Location loc, RewriterBase &rewriter, Value x, Value y,
   prmt_mask =
       b.or_(b.and_(prmt_mask, b.i32_val(0x000f000f)),
             b.shl(b.and_(prmt_mask, b.i32_val(0x00f000f0)), b.i32_val(4)));
-  Value args[] = {x, y, prmt_mask};
+  return permuteBytes(loc, rewriter, x, y, prmt_mask);
+}
+
+Value permuteBytes(Location loc, RewriterBase &rewriter, Value x, Value y,
+                   Value selector) {
+  Value args[] = {x, y, selector};
   auto op = createLLVMIntrinsicCallOp(rewriter, loc, "llvm.amdgcn.perm", i32_ty,
                                       args);
   return op.getResult(0);
@@ -1188,7 +1175,7 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
 
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
                                     bool toFp16, Value packedVec,
-                                    ISAFamily isaFamily) {
+                                    const triton::AMD::TargetInfo &targetInfo) {
   assert((isa<triton::gpu::Fp4ToFpOp, triton::amdgpu::ScaledUpcastFp4Op>(op)) &&
          "Expected Fp4ToFpOp or ScaledUpcastFp4Op");
   Location loc = op->getLoc();
@@ -1202,8 +1189,8 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
   // | e7e6 | e5e4 | e3e2 | e1e0 |
   Value input = b.bitcast(packedVec, i32_ty);
 
-  // fp4 to bf16 for cdna3: fp4->fp8->fp32
-  if (isaFamily == ISAFamily::CDNA3 && !toFp16) {
+  // fp4 to bf16 with the FNUZ fp8 cvt: fp4->fp8->fp32
+  if (targetInfo.supportsCvtFp8Fnuz() && !toFp16) {
     // Step 1: extract EM bits for elements 0,2,4,6 and 1,3,5,7 respectively.
     // e2m1_6420_idx = | 0[0e6EM] | 0[0e4EM] | 0[0e2EM] | 0[0e0EM] |
     Value e2m1_6420_idx = b.and_(input, b.i32_val(0x07070707));

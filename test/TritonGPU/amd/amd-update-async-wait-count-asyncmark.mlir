@@ -5,8 +5,8 @@
 //   - By block-pingpong, num computed within the pass.
 //   - By gluon, num filled by user.
 //
-// On CDNA3/CDNA4, since PR #9883, UpdateAsyncWaitCount stays no-op for all 3
-// cases, which is checked by this test.
+// On CDNA3/CDNA4, UpdateAsyncWaitCount preserves the counts for all three
+// sources and annotates waits as Shared because these targets have no async stores.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 #shared = #ttg.swizzled_shared<{vec = 8, perPhase = 8, maxPhase = 2, order = [1, 0]}>

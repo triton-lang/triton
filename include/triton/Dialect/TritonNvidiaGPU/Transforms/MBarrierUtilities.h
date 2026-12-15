@@ -6,8 +6,6 @@
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 
-#include <optional>
-
 namespace mlir::triton::nvidia_gpu {
 
 // Synchronous stores and allocation initializers use the replica store layout.
@@ -17,9 +15,10 @@ bool isCrossCTALoadStore(::mlir::triton::gpu::MemDescType memDescTy,
 bool isCrossCTAGatherScatter(::mlir::triton::gpu::MemDescType memDescTy,
                              ::mlir::RankedTensorType regTy, unsigned axis);
 
-// Checks shared-memory payload accesses, including allocation initializers.
-// Returns nullopt for unsupported accesses or unknown CTA routing.
-std::optional<bool> hasCrossCTASharedAccess(Operation *op);
+// Return false only for known CTA-local shared or tensor memory accesses.
+// Unknown users can forward a descriptor. Completion mbarriers have their
+// own routing.
+bool mayHaveCrossCTAAccess(Operation *op);
 
 bool hasTCGen5CommitCrossCTA(Operation *op);
 

@@ -2,6 +2,7 @@
 ; RUN: triton-llvm-opt -nvptx-vectorize -nvptx-compute-capability=100 %s | FileCheck %s --check-prefixes=CHECK,HOPPER,BLACKWELL
 ; RUN: sed '/^target triple =/d' %s | triton-llvm-opt -nvptx-vectorize -nvptx-compute-capability=90 | FileCheck %s --check-prefixes=CHECK,HOPPER,HOPPER-ONLY
 ; RUN: triton-llvm-opt -nvptx-vectorize -nvptx-compute-capability=80 %s | FileCheck %s --check-prefixes=CHECK,AMPERE
+; RUN: triton-llvm-opt -nvptx-vectorize -nvptx-compute-capability=70 %s | FileCheck %s --check-prefix=PRE-EXP2
 ; RUN: triton-llvm-opt -nvptx-vectorize -mtriple=amdgcn-amd-amdhsa %s | FileCheck %s --check-prefix=OTHER
 ; RUN: triton-llvm-opt -nvptx-vectorize -nvptx-compute-capability=100 %s | llc -mtriple=nvptx64 -mcpu=sm_100 | FileCheck %s --check-prefix=PTX
 
@@ -1877,3 +1878,109 @@ define void @unprofitable_bf16_negation_store(<2 x bfloat> %src, ptr addrspace(1
 declare bfloat @llvm.fabs.bf16(bfloat)
 declare i16 @llvm.umax.i16(i16, i16)
 declare i16 @llvm.smax.i16(i16, i16)
+
+; The generic exp2 intrinsic retains the narrow type. Pack profitable pairs
+; here rather than forcing adjacent values into EX2 pairs in MLIR lowering.
+; CHECK-LABEL: define <2 x half> @packed_half_exp2(
+; CHECK: call <2 x half> @llvm.exp2.v2f16(<2 x half> %src)
+; CHECK-NOT: call half @llvm.exp2.f16
+; CHECK: ret <2 x half>
+; PRE-EXP2-LABEL: define <2 x half> @packed_half_exp2(
+; PRE-EXP2-COUNT-2: call half @llvm.exp2.f16
+; OTHER-LABEL: define <2 x half> @packed_half_exp2(
+; OTHER-COUNT-2: call half @llvm.exp2.f16
+; PTX-LABEL: packed_half_exp2(
+; PTX: ex2.approx.f16x2
+define <2 x half> @packed_half_exp2(<2 x half> %src) {
+  %a = extractelement <2 x half> %src, i64 0
+  %b = extractelement <2 x half> %src, i64 1
+  %x = call half @llvm.exp2.f16(half %a)
+  %y = call half @llvm.exp2.f16(half %b)
+  %out0 = insertelement <2 x half> poison, half %x, i64 0
+  %out1 = insertelement <2 x half> %out0, half %y, i64 1
+  ret <2 x half> %out1
+}
+
+; BF16 EX2 requires SM90 and keeps the backend's FTZ instruction semantics.
+; HOPPER-LABEL: define <2 x bfloat> @packed_bf16_exp2(
+; HOPPER: call <2 x bfloat> @llvm.exp2.v2bf16(<2 x bfloat> %src)
+; AMPERE-LABEL: define <2 x bfloat> @packed_bf16_exp2(
+; AMPERE-COUNT-2: call bfloat @llvm.exp2.bf16
+; PRE-EXP2-LABEL: define <2 x bfloat> @packed_bf16_exp2(
+; PRE-EXP2-COUNT-2: call bfloat @llvm.exp2.bf16
+; PTX-LABEL: packed_bf16_exp2(
+; PTX: ex2.approx.ftz.bf16x2
+define <2 x bfloat> @packed_bf16_exp2(<2 x bfloat> %src) {
+  %a = extractelement <2 x bfloat> %src, i64 0
+  %b = extractelement <2 x bfloat> %src, i64 1
+  %x = call bfloat @llvm.exp2.bf16(bfloat %a)
+  %y = call bfloat @llvm.exp2.bf16(bfloat %b)
+  %out0 = insertelement <2 x bfloat> poison, bfloat %x, i64 0
+  %out1 = insertelement <2 x bfloat> %out0, bfloat %y, i64 1
+  ret <2 x bfloat> %out1
+}
+
+; Include the FP32-to-FP16 conversions in a profitable packed EX2 region.
+; CHECK-LABEL: define <2 x half> @packed_exp2_narrow_input(
+; CHECK: fptrunc <2 x float> %src to <2 x half>
+; CHECK: call <2 x half> @llvm.exp2.v2f16
+; CHECK: ret <2 x half>
+; PTX-LABEL: packed_exp2_narrow_input(
+; PTX: ex2.approx.f16x2
+define <2 x half> @packed_exp2_narrow_input(<2 x float> %src) {
+  %a = extractelement <2 x float> %src, i64 0
+  %b = extractelement <2 x float> %src, i64 1
+  %lo = fptrunc float %a to half
+  %hi = fptrunc float %b to half
+  %x = call half @llvm.exp2.f16(half %lo)
+  %y = call half @llvm.exp2.f16(half %hi)
+  %out0 = insertelement <2 x half> poison, half %x, i64 0
+  %out1 = insertelement <2 x half> %out0, half %y, i64 1
+  ret <2 x half> %out1
+}
+
+; Scalar boundaries make packing two otherwise independent EX2s unprofitable.
+; CHECK-LABEL: define { half, half } @unprofitable_half_exp2(
+; CHECK-NOT: @llvm.exp2.v2f16
+; CHECK-COUNT-2: call half @llvm.exp2.f16
+; CHECK-NOT: @llvm.exp2.v2f16
+; CHECK: ret { half, half }
+define { half, half } @unprofitable_half_exp2(half %a, half %b) {
+  %x = call half @llvm.exp2.f16(half %a)
+  %y = call half @llvm.exp2.f16(half %b)
+  %out0 = insertvalue { half, half } poison, half %x, 0
+  %out1 = insertvalue { half, half } %out0, half %y, 1
+  ret { half, half } %out1
+}
+
+; Leave an unmatched scalar EX2 alone, without computing a duplicate lane.
+; CHECK-LABEL: define half @scalar_exp2_tail(
+; CHECK-NEXT: %x = call half @llvm.exp2.f16(half %a)
+; CHECK-NEXT: ret half %x
+; PTX-LABEL: scalar_exp2_tail(
+; PTX-NOT: ex2.approx.f16x2
+; PTX: ex2.approx.f16
+; PTX-NOT: ex2.approx.f16x2
+; PTX: ret;
+define half @scalar_exp2_tail(half %a) {
+  %x = call half @llvm.exp2.f16(half %a)
+  ret half %x
+}
+
+; FP32 has no native packed EX2, even on targets with packed FP32 arithmetic.
+; CHECK-LABEL: define <2 x float> @scalar_float_exp2(
+; CHECK-COUNT-2: call float @llvm.exp2.f32
+; CHECK: ret <2 x float>
+define <2 x float> @scalar_float_exp2(<2 x float> %src) {
+  %a = extractelement <2 x float> %src, i64 0
+  %b = extractelement <2 x float> %src, i64 1
+  %x = call float @llvm.exp2.f32(float %a)
+  %y = call float @llvm.exp2.f32(float %b)
+  %out0 = insertelement <2 x float> poison, float %x, i64 0
+  %out1 = insertelement <2 x float> %out0, float %y, i64 1
+  ret <2 x float> %out1
+}
+
+declare half @llvm.exp2.f16(half)
+declare bfloat @llvm.exp2.bf16(bfloat)
+declare float @llvm.exp2.f32(float)

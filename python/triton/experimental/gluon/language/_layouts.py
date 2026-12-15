@@ -3,7 +3,7 @@ import itertools
 import math
 from typing import List
 
-from triton.language.core import _unwrap_if_constexpr, _unwrap_shape, constexpr_type
+from triton.language.core import _shape_check_impl, _unwrap_if_constexpr, _unwrap_shape, constexpr_type
 from triton.runtime.jit import constexpr_function
 from triton._C.libtriton import gluon_ir
 
@@ -22,10 +22,12 @@ class DistributedLayout:
         raise NotImplementedError("DistributedLayout subclasses must define rank")
 
     def format_tensor_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], False)
+        shape = _shape_check_impl(shape)
+        return gluon_ir.get_layout_view(self, shape, False)
 
     def format_hardware_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], True)
+        shape = _shape_check_impl(shape)
+        return gluon_ir.get_layout_view(self, shape, True)
 
 
 @dataclass(frozen=True)
@@ -185,7 +187,7 @@ class DistributedLinearLayout(DistributedLayout):
         super().__setattr__("lane_bases", _unwrap_shape(self.lane_bases))
         super().__setattr__("warp_bases", _unwrap_shape(self.warp_bases))
         super().__setattr__("block_bases", _unwrap_shape(self.block_bases))
-        super().__setattr__("shape", _unwrap_shape(self.shape))
+        super().__setattr__("shape", _shape_check_impl(self.shape))
 
         rank = len(self.shape)
 
@@ -324,10 +326,12 @@ class SharedLayout:
         return constexpr_type(self)
 
     def format_tensor_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], False)
+        shape = _shape_check_impl(shape)
+        return gluon_ir.get_layout_view(self, shape, False)
 
     def format_hardware_view(self, shape: list[int]) -> str:
-        return gluon_ir.get_layout_view(self, [_unwrap_if_constexpr(s) for s in shape], True)
+        shape = _shape_check_impl(shape)
+        return gluon_ir.get_layout_view(self, shape, True)
 
 
 @constexpr_function

@@ -8,6 +8,7 @@ The following compatibility matrix reflects the CPython wheels published on PyPI
 
 | Triton version | Python version | Manylinux version |
 | --- | --- | --- |
+| 3.9.0 | >=3.11, <=3.15 | glibc 2.27+ x86-64, AArch64 |
 | 3.8.0 | >=3.10, <=3.14 | glibc 2.27+ x86-64, AArch64 |
 | 3.7.1 | >=3.10, <=3.14 | glibc 2.27+ x86-64, AArch64 |
 | 3.7.0 | >=3.10, <=3.14 | glibc 2.27+ x86-64, AArch64 |
@@ -39,8 +40,12 @@ Each Triton target date is one week before the corresponding PyTorch release dat
 
 | PyTorch version | Triton release options | Release decision date | Target release date |
 | --- | --- | --- | --- |
-| 2.15 | 3.9 | --- | Oct 21, 2026 |
-| 2.16 | 3.9.1 or 3.10 | Nov 10, 2026 | Dec 15, 2026 |
+| 2.17 | 3.10.0 | --- | Feb 17, 2027 |
+| 2.18 | 3.10.1 | Mar 24, 2027 | Apr 14, 2027 |
+| 2.19 | 3.11.0 | --- | Jun 9, 2027 |
+| 2.20 | 3.11.1 | Jul 14, 2027 | Aug 4, 2027 |
+| 2.21 | 3.12.0 | --- | Sep 29, 2027 |
+| 2.22 | 3.12.1 | Nov 10, 2027 | Dec 1, 2027 |
 
 Patch releases (`X.Y.1`) are optional and are only published if major regressions are found in the corresponding minor release.
 
@@ -50,6 +55,7 @@ The following timeline records release branch cuts and the first publication of 
 
 | Minor Version | Release branch cut | Release date | Patch Release date |
 | --- | --- | --- | --- |
+| 3.9.0 | Oct 2026 | Oct 27, 2026 | --- |
 | 3.8.0 | Jun 2026 | Aug 28, 2026 | --- |
 | 3.7.0 | Feb 2026 | May 7, 2026 | Jun 17, 2026 (3.7.1) |
 | 3.6.0 | Nov 2025 | Jan 20, 2026 | --- |

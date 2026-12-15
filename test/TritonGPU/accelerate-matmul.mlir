@@ -1051,6 +1051,20 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
         -> tensor<128x128xf32, #blocked2>
     tt.return %d : tensor<128x128xf32, #blocked2>
   }
+
+  // CHECK-LABEL: @sm120_dot_scaled_fp4_k32
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot {{.*}} : tensor<16x32xbf16,
+  tt.func public @sm120_dot_scaled_fp4_k32(
+    %a: tensor<16x16xi8, #blocked2_k>, %b: tensor<16x16xi8, #blocked2>,
+    %s: tensor<16x1xi8, #blocked2>, %c: tensor<16x16xf32, #blocked2>
+  ) -> tensor<16x16xf32, #blocked2> {
+    %d = tt.dot_scaled %a scale %s, %b scale %s, %c lhs = e2m1 rhs = e2m1 {fastMath = false}
+      : tensor<16x16xi8, #blocked2_k>, tensor<16x1xi8, #blocked2>
+        * tensor<16x16xi8, #blocked2>, tensor<16x1xi8, #blocked2>
+        -> tensor<16x16xf32, #blocked2>
+    tt.return %d : tensor<16x16xf32, #blocked2>
+  }
 }
 
 // -----

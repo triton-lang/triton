@@ -118,11 +118,9 @@ Value inverseXorShiftRight(ConversionPatternRewriter &rewriter, Location loc,
 }
 
 Value mixFloatToInt(ConversionPatternRewriter &rewriter, Location loc, Value u,
-                    FloatType floatTy) {
+                    FloatType floatTy, FpSanCopySign copySign) {
   TritonLLVMOpBuilder b(loc, rewriter);
   PayloadMixConfig cfg = getPayloadMixConfig(floatTy);
-  Value signFlip =
-      selectUIntConstantOnSign(rewriter, loc, u, cfg.signMask, 0, cfg.signMask);
   Value mulA = createUIntConstant(rewriter, loc, u.getType(), cfg.mulA);
   Value magMask = createUIntConstant(rewriter, loc, u.getType(), cfg.magMask);
   // Avoid patterns that InstCombine rewrites to `llvm.fabs`. LLVM specifies
@@ -133,19 +131,26 @@ Value mixFloatToInt(ConversionPatternRewriter &rewriter, Location loc, Value u,
   Value yMul = b.mul(u, mulA);
   Value y = b.and_(yMul, magMask);
   Value z = xorShiftRight(rewriter, loc, y, cfg.shift);
+  if (copySign && cfg.bitWidth == 32) {
+    // The negative multiplier equals -mulBPos modulo the magnitude mask.
+    Value sign = LLVM::AShrOp::create(rewriter, loc, u, b.i32_val(31));
+    Value factor =
+        b.add(b.mul(sign, b.i32_val(2 * cfg.mulBPos)), b.i32_val(cfg.mulBPos));
+    return copySign(rewriter, loc, b.mul(z, factor), u);
+  }
   Value mulB = selectUIntConstantOnSign(rewriter, loc, u, cfg.signMask,
                                         cfg.mulBPos, cfg.mulBNeg);
   Value wMul = b.mul(z, mulB);
+  Value signFlip =
+      selectUIntConstantOnSign(rewriter, loc, u, cfg.signMask, 0, cfg.signMask);
   Value w = b.and_(wMul, magMask);
   return b.xor_(w, signFlip);
 }
 
 Value unmixIntToFloat(ConversionPatternRewriter &rewriter, Location loc,
-                      Value v, FloatType floatTy) {
+                      Value v, FloatType floatTy, FpSanCopySign copySign) {
   TritonLLVMOpBuilder b(loc, rewriter);
   PayloadMixConfig cfg = getPayloadMixConfig(floatTy);
-  Value signFlip =
-      selectUIntConstantOnSign(rewriter, loc, v, cfg.signMask, 0, cfg.signMask);
   Value magMask = createUIntConstant(rewriter, loc, v.getType(), cfg.magMask);
   Value mulBInv = selectUIntConstantOnSign(rewriter, loc, v, cfg.signMask,
                                            cfg.mulBPosInv, cfg.mulBNegInv);
@@ -154,6 +159,10 @@ Value unmixIntToFloat(ConversionPatternRewriter &rewriter, Location loc,
   Value y = inverseXorShiftRight(rewriter, loc, z, cfg);
   Value mulAInv = createUIntConstant(rewriter, loc, v.getType(), cfg.mulAInv);
   Value xMul = b.mul(y, mulAInv);
+  if (copySign && cfg.bitWidth == 32)
+    return copySign(rewriter, loc, xMul, v);
+  Value signFlip =
+      selectUIntConstantOnSign(rewriter, loc, v, cfg.signMask, 0, cfg.signMask);
   Value x = b.and_(xMul, magMask);
   return b.xor_(x, signFlip);
 }
@@ -166,9 +175,99 @@ Value bitcastIfNeeded(ConversionPatternRewriter &rewriter, Location loc,
   return b.bitcast(value, dstTy);
 }
 
+// Mix four byte payloads in parallel, with each byte's sign bit as a
+// guard against carries from addition/subtraction in the adjacent byte.
+Value mixBytes(ConversionPatternRewriter &rw, Location loc, Value x,
+               const PayloadMixConfig &cfg) {
+  TritonLLVMOpBuilder b(loc, rw);
+  auto c = [&](uint32_t v) { return b.i32_val(v); };
+  auto mag = c(0x7f7f7f7f), sign = c(0x80808080);
+  Value s = b.and_(x, sign);
+  // mulA is 9 modulo 128. The masked shift implements 8*x per byte.
+  Value y = b.add(b.and_(x, mag), b.and_(b.shl(x, c(3)), c(0x78787878)));
+  y = b.and_(y, mag);
+  Value z = b.xor_(
+      y, b.and_(b.lshr(y, c(cfg.shift)), c(0x01010101u * (0x7f >> cfg.shift))));
+  Value one = b.lshr(s, c(7));
+  Value v = b.add(b.xor_(z, b.sub(s, one)), one);
+  // Multiply alternating bytes in 16-bit lanes to contain the products.
+  auto pairs = [&](Value v) -> Value {
+    return b.and_(b.mul(b.and_(v, c(0x00ff00ff)), c(cfg.mulBPos)),
+                  c(0x007f007f));
+  };
+  Value out = b.or_(pairs(v), b.shl(pairs(b.lshr(v, c(8))), c(8)));
+  return b.or_(out, s);
+}
+
+// Each 16-bit lane is mixed independently. Use the high bit of each
+// halfword as a guard when conditionally negating modulo 2^15.
+Value mixHalfwords(ConversionPatternRewriter &rw, Location loc, Value input,
+                   const PayloadMixConfig &cfg, bool inverse) {
+  TritonLLVMOpBuilder b(loc, rw);
+  auto c = [&](uint32_t v) { return b.i32_val(v); };
+  Value mag = c(0x7fff7fff), sign = c(0x80008000);
+  auto multiply = [&](Value x, uint32_t factor) -> Value {
+    Value lo = b.mul(x, c(factor));
+    Value hi = b.mul(b.lshr(x, c(16)), c(factor));
+    return b.or_(b.and_(lo, c(0xffff)), b.shl(hi, c(16)));
+  };
+  auto applySign = [&](Value x) -> Value {
+    Value s = b.and_(input, sign);
+    Value one = b.lshr(s, c(15));
+    return b.add(b.xor_(b.and_(x, mag), b.sub(s, one)), one);
+  };
+  auto shiftXor = [&](Value x, unsigned shift) -> Value {
+    return b.xor_(x,
+                  b.and_(b.lshr(x, c(shift)), c((0x7fff >> shift) * 0x10001u)));
+  };
+  Value result;
+  if (!inverse) {
+    Value y = multiply(input, cfg.mulA);
+    result = multiply(applySign(shiftXor(y, cfg.shift)), cfg.mulBPos);
+  } else {
+    Value z = multiply(applySign(input), cfg.mulBPosInv);
+    for (unsigned shift = cfg.shift; shift < 15; shift *= 2)
+      z = shiftXor(z, shift);
+    result = multiply(z, cfg.mulAInv);
+  }
+  return b.or_(b.and_(result, mag), b.and_(input, sign));
+}
+
+// Process complete words, leaving any scalar suffix to the original mixer.
+// Freeze per element before the bitcast. A masked-out poison lane must not
+// poison its neighbours when they share a word.
+unsigned mixPacked(ConversionPatternRewriter &rw, Location loc,
+                   ArrayRef<Value> inputs, FloatType ty, Type dstElem,
+                   bool inverse, SmallVectorImpl<Value> &out) {
+  unsigned width = ty.getWidth();
+  if (width != 16 && (width != 8 || inverse))
+    return 0;
+  auto cfg = getPayloadMixConfig(ty);
+  if (width == 8 && cfg.mulA != 9)
+    return 0;
+  TritonLLVMOpBuilder b(loc, rw);
+  int lanes = 32 / width;
+  auto vecTy = VectorType::get({lanes}, dstElem);
+  unsigned i = 0;
+  for (; i + lanes <= inputs.size(); i += lanes) {
+    SmallVector<Value, 4> elems;
+    for (Value x : inputs.slice(i, lanes))
+      elems.push_back(LLVM::FreezeOp::create(rw, loc, x.getType(), x));
+    Value word = b.bitcast(packLLVector(loc, elems, rw), rw.getI32Type());
+    Value result = width == 8 ? mixBytes(rw, loc, word, cfg)
+                              : mixHalfwords(rw, loc, word, cfg, inverse);
+    llvm::append_range(out, unpackLLVector(loc, b.bitcast(result, vecTy), rw));
+  }
+  return i;
+}
+
 struct ExperimentalFPSanEmbedOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalFPSanEmbedOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  ExperimentalFPSanEmbedOpConversion(LLVMTypeConverter &converter,
+                                     FpSanLoweringOptions options)
+      : ConvertOpToLLVMPattern<tti::ExperimentalFPSanEmbedOp>(converter),
+        options(options) {}
+  FpSanLoweringOptions options;
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalFPSanEmbedOp op, OpAdaptor adaptor,
@@ -178,10 +277,15 @@ struct ExperimentalFPSanEmbedOpConversion
     Type intTy = rewriter.getIntegerType(floatTy.getWidth());
 
     SmallVector<Value> resultVals;
-    for (Value elem :
-         unpackUniqueTensorElements(loc, adaptor.getVal(), rewriter)) {
+    auto inputs = unpackUniqueTensorElements(loc, adaptor.getVal(), rewriter);
+    unsigned first = options.packNarrowPayloads
+                         ? mixPacked(rewriter, loc, inputs, floatTy, intTy,
+                                     false, resultVals)
+                         : 0;
+    for (Value elem : ArrayRef<Value>(inputs).drop_front(first)) {
       Value raw = bitcastIfNeeded(rewriter, loc, elem, intTy);
-      resultVals.push_back(mixFloatToInt(rewriter, loc, raw, floatTy));
+      resultVals.push_back(
+          mixFloatToInt(rewriter, loc, raw, floatTy, options.copySign));
     }
 
     Value result = packUniqueTensorElements(loc, getTypeConverter(), resultVals,
@@ -193,7 +297,11 @@ struct ExperimentalFPSanEmbedOpConversion
 
 struct ExperimentalFPSanUnembedOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalFPSanUnembedOp> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  ExperimentalFPSanUnembedOpConversion(LLVMTypeConverter &converter,
+                                       FpSanLoweringOptions options)
+      : ConvertOpToLLVMPattern<tti::ExperimentalFPSanUnembedOp>(converter),
+        options(options) {}
+  FpSanLoweringOptions options;
 
   LogicalResult
   matchAndRewrite(tti::ExperimentalFPSanUnembedOp op, OpAdaptor adaptor,
@@ -203,9 +311,14 @@ struct ExperimentalFPSanUnembedOpConversion
     Type resultElemTy = getTypeConverter()->convertType(floatTy);
 
     SmallVector<Value> resultVals;
-    for (Value elem :
-         unpackUniqueTensorElements(loc, adaptor.getVal(), rewriter)) {
-      Value raw = unmixIntToFloat(rewriter, loc, elem, floatTy);
+    auto inputs = unpackUniqueTensorElements(loc, adaptor.getVal(), rewriter);
+    unsigned first = options.packNarrowPayloads
+                         ? mixPacked(rewriter, loc, inputs, floatTy,
+                                     resultElemTy, true, resultVals)
+                         : 0;
+    for (Value elem : ArrayRef<Value>(inputs).drop_front(first)) {
+      Value raw =
+          unmixIntToFloat(rewriter, loc, elem, floatTy, options.copySign);
       resultVals.push_back(bitcastIfNeeded(rewriter, loc, raw, resultElemTy));
     }
 
@@ -219,7 +332,8 @@ struct ExperimentalFPSanUnembedOpConversion
 } // namespace
 
 void mlir::triton::populateFpSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
-                                               RewritePatternSet &patterns) {
+                                               RewritePatternSet &patterns,
+                                               FpSanLoweringOptions options) {
   patterns.add<ExperimentalFPSanEmbedOpConversion,
-               ExperimentalFPSanUnembedOpConversion>(typeConverter);
+               ExperimentalFPSanUnembedOpConversion>(typeConverter, options);
 }

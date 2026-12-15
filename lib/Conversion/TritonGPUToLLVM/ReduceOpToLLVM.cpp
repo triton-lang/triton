@@ -312,7 +312,24 @@ private:
     unsigned arity =
         combinerOp ? targetInfo.getReductionTreeArity(combinerOp) : 2;
 
-    // Perform a tree reduction
+    // Extra operations in the combiner region may have observable effects.
+    bool isPureBooleanCombiner =
+        isa_and_nonnull<arith::AndIOp, arith::OrIOp, arith::XOrIOp,
+                        arith::MinSIOp, arith::MaxSIOp, arith::MinUIOp,
+                        arith::MaxUIOp>(combinerOp) &&
+        combinerOp->getResult(0).getType().isInteger(1) &&
+        llvm::hasSingleElement(combineRegion.front().without_terminator());
+    bool sequential =
+        op.getInThreadReduction() == InThreadReduction::SEQUENTIAL;
+    bool usePredicateChains = !sequential && isPureBooleanCombiner &&
+                              targetInfo.preferThreePredicateChains();
+    // Keep the narrow-origin operand on the left for mixed-precision op
+    // folding when possible. When lower-precision values are cast to higher
+    // precision and then reduced, an LLVM backend may optimize cast -> binary
+    // op into an optimized instruction.
+    bool swapSequentialOperands = sequential && op.isCommutative();
+
+    // Reduce register-resident values for each independent result.
     unsigned numOperands = accs.size();
     SmallVector<SmallVector<Value>> reduced(numOperands);
     unsigned regs = accs.front().size();
@@ -324,10 +341,25 @@ private:
         for (unsigned opIdx = 0; opIdx < numOperands; ++opIdx) {
           cur[opIdx] = accs[opIdx][regBase + i];
         }
-        vals.push_back(std::move(cur));
+        if (usePredicateChains && i >= 3)
+          accumulate(loc, rewriter, combineRegion, vals[i % 3], cur);
+        else
+          vals.push_back(std::move(cur));
       }
-      auto acc =
-          treeReduce(loc, rewriter, combineRegion, std::move(vals), arity);
+      SmallVector<Value> acc;
+      if (sequential) {
+        acc = std::move(vals.front());
+        for (unsigned i = 1; i < vals.size(); ++i) {
+          if (swapSequentialOperands) {
+            accumulate(loc, rewriter, combineRegion, vals[i], acc);
+            acc = std::move(vals[i]);
+          } else {
+            accumulate(loc, rewriter, combineRegion, acc, vals[i]);
+          }
+        }
+      } else {
+        acc = treeReduce(loc, rewriter, combineRegion, std::move(vals), arity);
+      }
       for (unsigned opIdx = 0; opIdx < numOperands; ++opIdx) {
         reduced[opIdx].push_back(acc[opIdx]);
       }
@@ -367,12 +399,12 @@ private:
         broadcastLaneIdMask |= 1u << bit;
       }
     }
-    if (reduceLaneIdMask == 0) {
-      return {std::move(layout), std::move(accs)};
-    }
+    if (reduceLaneIdMask != 0)
+      warpReduce(op, reduceLaneIdMask, broadcastLaneIdMask, accs, rewriter);
 
-    warpReduce(op, reduceLaneIdMask, broadcastLaneIdMask, accs, rewriter);
-
+    // Reorder even when the reduction-axis coordinate is broadcast across
+    // lanes, so the warp and block bases along it are renumbered as in
+    // reducedRegLaneLayout.
     layout = ReduceOpHelper::zeroBasesAlongDimAndReorder(layout, op.getAxis(),
                                                          kLane);
     return {std::move(layout), std::move(accs)};

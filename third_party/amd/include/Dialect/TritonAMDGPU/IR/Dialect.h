@@ -24,8 +24,7 @@
 #ifndef TRITON_THIRD_PARTY_AMD_INCLUDE_DIALECT_TRITONAMDGPU_IR_DIALECT_H_
 #define TRITON_THIRD_PARTY_AMD_INCLUDE_DIALECT_TRITONAMDGPU_IR_DIALECT_H_
 
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/PatternMatch.h"
@@ -56,6 +55,18 @@ inline int getTensorDescNumDwords(triton::TensorDescType type) {
 FailureOr<triton::LinearLayout> inferScaledUpcastFp4ScaleLayout(
     const triton::LinearLayout &outputLL, ArrayRef<int64_t> scaleShape,
     int64_t axis, function_ref<InFlightDiagnostic()> emitError = nullptr);
+
+/// Number of elements of `elementType` in one 256-byte TDM prefetch.
+int getTDMPrefetchWidthInElem(Type elementType);
+
+/// Scales last dimension by prefetch width
+SmallVector<int64_t> getTDMPrefetchShape(triton::TensorDescType descType);
+
+/// Encoding that maps (register, lane, warp, block) to the prefetch chunk each
+/// thread issues.
+Attribute getTDMPrefetchIssueEncoding(MLIRContext *ctx,
+                                      triton::TensorDescType descType,
+                                      int numWarps, int numLanes, int numCTAs);
 } // namespace mlir::triton::amdgpu
 
 // clang-format off
@@ -70,6 +81,9 @@ FailureOr<triton::LinearLayout> inferScaledUpcastFp4ScaleLayout(
 #include "amd/include/Dialect/TritonAMDGPU/IR/TritonAMDGPUTypes.h.inc"
 
 namespace mlir::triton::amdgpu {
+/// Byte bound of the default descriptor used by pointer-based buffer ops.
+inline constexpr int64_t kDefaultBufferSizeBytes = (1LL << 31) - 2;
+
 /// The element type accessed through the base of a buffer op: the pointee of
 /// a scalar pointer or the element type of a buffer descriptor.
 Type getBufferElementType(Type base);
