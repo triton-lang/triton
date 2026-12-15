@@ -18,7 +18,8 @@ from __future__ import annotations
 from triton._C.libtriton import ir
 from ..._core import builtin, tensor, _unwrap_if_constexpr
 from ..._semantic import _check
-from .._buffer import _atomic_scope, _atomic_semantic, _broadcast_mask_other, _verify_offsets
+from .._buffer import (_atomic_scope, _atomic_semantic, _broadcast_atomic_operands, _broadcast_mask_other,
+                       _verify_offsets)
 
 __all__ = ["load", "store"]
 
@@ -107,19 +108,10 @@ def store(value, ptr, offsets, mask=None, *, sem=None, scope=None, _semantic=Non
             :func:`~triton.language.atomic_store`. Defaults to None (``"release"``).
         scope (str, optional): ``"cta"``, ``"gpu"`` or ``"sys"``. Defaults to None (``"gpu"``).
     """
-    mask = _unwrap_if_constexpr(mask)
     _verify(ptr, offsets)
     _check(not ptr.dtype.is_const(), lambda: "cannot store through a constant pointer")
     sem = _atomic_semantic(sem, ir.MEM_SEMANTIC.RELEASE, ("release", "relaxed"), "cooperative.store", _semantic)
     scope = _atomic_scope(scope, _semantic)
-    offsets_shape = offsets.shape
-    value = _semantic.to_tensor(value)
-    if mask is None:
-        offsets, value = _semantic.broadcast_tensors(offsets, value)
-    else:
-        offsets, value, mask = _semantic.broadcast_tensors(offsets, value, _semantic.to_tensor(mask))
-    _check(offsets_shape == offsets.shape,
-           lambda: f"Expected `offsets` argument to have shape {offsets.shape} but got {offsets_shape}")
-    value = _semantic.cast(value, ptr.dtype.element_ty)
+    offsets, (value, ), mask = _broadcast_atomic_operands(offsets, [value], mask, ptr.dtype.element_ty, _semantic)
     _semantic.builder.create_cooperative_atomic_store(value.handle, ptr.handle, offsets.handle,
                                                       mask.handle if mask is not None else ir.value(), sem, scope)

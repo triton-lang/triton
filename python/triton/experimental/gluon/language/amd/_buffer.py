@@ -219,11 +219,10 @@ def _atomic_scope(scope, semantic, allowed=("cta", "gpu", "sys")):
     return semantic._str_to_scope(scope)
 
 
-def _atomic_operands(desc, offsets, values, mask, semantic):
+def _broadcast_atomic_operands(offsets, values, mask, dtype, semantic):
     """Broadcast atomic operands without expanding the addressed offsets."""
-    _verify(desc, offsets)
     offsets_shape = offsets.shape
-    values = [semantic.cast(semantic.to_tensor(value), desc.dtype) for value in values]
+    values = [semantic.cast(semantic.to_tensor(value), dtype) for value in values]
     mask = _unwrap_if_constexpr(mask)
     if mask is not None:
         mask = semantic.to_tensor(mask)
@@ -234,6 +233,11 @@ def _atomic_operands(desc, offsets, values, mask, semantic):
     _check(offsets_shape == offsets.shape,
            lambda: f"atomic operands must broadcast to the offsets shape {offsets_shape}, got {offsets.shape}")
     return offsets, values, mask
+
+
+def _atomic_operands(desc, offsets, values, mask, semantic):
+    _verify(desc, offsets)
+    return _broadcast_atomic_operands(offsets, values, mask, desc.dtype, semantic)
 
 
 _ATOMIC_INT_TYPES = (ttgl.int32, ttgl.uint32, ttgl.int64, ttgl.uint64)
