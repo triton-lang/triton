@@ -14,6 +14,15 @@
 
 // RUN: triton-opt %t/mixed-reduce.mlir --allocate-shared-memory-nv='compute-capability=107 ptx-version=94' --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=94' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_107a -mattr=+ptx94 | FileCheck %s --check-prefix=SM107
 
+// DEFINE: %{tmem_ptx} = triton-opt --tritongpu-allocate-warp-groups --allocate-shared-memory-nv='compute-capability=100 ptx-version=87' --triton-tensor-memory-allocation --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=87' --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' --canonicalize-llvm-ir --convert-warp-specialize-to-llvm --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_100a -mattr=+ptx87
+// RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-cta.mlir | %{tmem_ptx} | FileCheck %s --check-prefix=FENCE
+// RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | %{tmem_ptx} > %t/handoff4.ptx
+// RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | sed 's/num_warps(4)/num_warps(8)/; /!producer =/s/#blocked4/#blocked8/' | %{tmem_ptx} > %t/handoff8.ptx
+// RUN: FileCheck %s --check-prefixes=PRODUCER,WARPS4 < %t/handoff4.ptx
+// RUN: FileCheck %s --check-prefixes=PRODUCER,WARPS8 < %t/handoff8.ptx
+// RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff4.ptx
+// RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff8.ptx
+
 //--- mma-partition.mlir
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
@@ -34,6 +43,83 @@ module attributes {"ttg.num-warps" = 4 : i32} {
       ttng.tc_gen5_mma %lhs, %rhs, %dst, %false, %issue {is_async} : !operand, !operand, !acc
       ttg.warp_return
     } : (!operand, !operand, !acc, i1) -> ()
+    tt.return
+  }
+}
+
+//--- tcgen05-layouts.mlir
+#blocked4 = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#blocked8 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [4, 2], order = [0, 1]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!data = tensor<128x64xi32, #blocked4>
+!ptrs = tensor<128x64x!tt.ptr<i32>, #blocked4>
+!tile = !ttg.memdesc<128x64xi32, #tmem, #ttng.tensor_memory, mutable>
+!bar = !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+
+//--- tcgen05-cta.mlir
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // FENCE-LABEL: .entry tcgen05_fence_cta(
+  // FENCE: tcgen05.st.sync.aligned
+  // FENCE: tcgen05.wait::st.sync.aligned
+  // FENCE: tcgen05.fence::before_thread_sync
+  // FENCE: bar{{(rier)?}}.sync
+  // FENCE: tcgen05.fence::after_thread_sync
+  // FENCE: tcgen05.ld.sync.aligned
+  // FENCE: tcgen05.wait::ld.sync.aligned
+  // FENCE: tcgen05.fence::before_thread_sync
+  tt.func public @tcgen05_fence_cta(%src: !data, %dst: !ptrs) {
+    %tile = ttng.tmem_alloc %src : (!data) -> !tile
+    ttng.tc_gen5_fence {before = true}
+    ttg.barrier all
+    ttng.tc_gen5_fence {before = false}
+    %value = ttng.tmem_load %tile : !tile -> !data
+    ttng.tc_gen5_fence {before = true}
+    tt.store %dst, %value : !ptrs
+    tt.return
+  }
+}
+
+//--- tcgen05-handoff.mlir
+!producer = tensor<128x64xi32, #blocked4>
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // Use register-only producers so no global load forces a warp barrier.
+  // Check each partition independently of its position in the PTX.
+  // PRODUCER-LABEL: .entry tcgen05_fence_handoff(
+  // WARPS4: mbarrier.init.{{.*}}, 4;
+  // WARPS8: mbarrier.init.{{.*}}, 8;
+  // PRODUCER: tcgen05.st.sync.aligned
+  // PRODUCER: tcgen05.wait::st.sync.aligned
+  // PRODUCER: tcgen05.fence::before_thread_sync
+  // PRODUCER: bar.warp.sync
+  // PRODUCER-NOT: bar.warp.sync
+  // PRODUCER: mbarrier.arrive.
+  // CONSUMER-LABEL: .entry tcgen05_fence_handoff(
+  // CONSUMER: mbarrier.try_wait.parity
+  // CONSUMER: tcgen05.fence::after_thread_sync
+  // CONSUMER: tcgen05.ld.sync.aligned
+  tt.func public @tcgen05_fence_handoff(%dst: !ptrs) {
+    %tile = ttng.tmem_alloc : () -> !tile
+    %ready = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %ready, 1 : !bar
+    ttg.warp_specialize(%tile, %ready)
+    default {
+      %zero = arith.constant 0 : i32
+      ttng.wait_barrier %ready, %zero : !bar
+      ttng.tc_gen5_fence {before = false}
+      %value = ttng.tmem_load %tile : !tile -> !data
+      tt.store %dst, %value : !ptrs
+      ttg.warp_yield
+    }
+    partition0(%mem: !tile, %bar: !bar) num_warps(4) {
+      %true = arith.constant true
+      %data = arith.constant dense<1> : !producer
+      ttng.tmem_store %data, %mem, %true : !producer -> !tile
+      ttng.tc_gen5_fence {before = true}
+      ttng.arrive_barrier %bar, 1 : !bar
+      ttg.warp_return
+    } : (!tile, !bar) -> ()
+    ttng.inval_barrier %ready : !bar
     tt.return
   }
 }
