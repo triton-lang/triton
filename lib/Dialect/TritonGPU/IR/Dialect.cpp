@@ -94,8 +94,15 @@ bool isGenericLinearEncoding(Attribute attr) {
     return true;
 
   // Unwrap wrapper encodings to find the root layout.
-  if (auto dotOp = dyn_cast<DotOperandEncodingAttr>(attr))
+  if (auto dotOp = dyn_cast<DotOperandEncodingAttr>(attr)) {
+    // kWarp adds K to the operands' warp bases, which the register bases
+    // already cover, so the operand layout is not a permutation. The WMMA
+    // result layout ignores kWarp and keeps its own check below.
+    if (auto wmma = dyn_cast<AMDWmmaEncodingAttr>(dotOp.getParent());
+        wmma && wmma.hasKWarp())
+      return true;
     return isGenericLinearEncoding(dotOp.getParent());
+  }
   if (auto slice = dyn_cast<SliceEncodingAttr>(attr))
     return isGenericLinearEncoding(slice.getParent());
   if (auto wmma = dyn_cast<AMDWmmaEncodingAttr>(attr))
