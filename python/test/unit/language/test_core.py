@@ -3953,6 +3953,7 @@ scan_configs = [(op, type, shape, axis, reverse, num_warps)
 negative_config = [('cumsum', 'float32', (32, 32), -1, False, 4)]
 
 
+@pytest.mark.interpreter
 def test_sum_dtype(device):
 
     @triton.jit
@@ -3960,6 +3961,22 @@ def test_sum_dtype(device):
         x = tl.full((32, 32), init, dtype=in_dtype)
         x = tl.sum(x, dtype=out_dtype)
         tl.store(out_ptr, x.to(tl.int32))
+
+    @triton.jit
+    def kernel_sum_axis_int1(in_ptr, out_ptr, keep_dims: tl.constexpr):
+        offs = tl.arange(0, 16)
+        x = tl.load(in_ptr + offs).to(tl.int1).reshape(4, 4)
+        y = tl.sum(x, axis=1, keep_dims=keep_dims, dtype=tl.int1)
+        if keep_dims:
+            y = y.reshape(4)
+        tl.store(out_ptr + tl.arange(0, 4), y.to(tl.int32))
+
+    @triton.jit
+    def kernel_cumsum_int1(in_ptr, out_ptr, reverse: tl.constexpr):
+        offs = tl.arange(0, 8)
+        x = tl.load(in_ptr + offs).to(tl.int1)
+        y = tl.cumsum(x, axis=0, reverse=reverse, dtype=tl.int1)
+        tl.store(out_ptr + offs, y.to(tl.int32))
 
     @triton.jit
     def kernel_default_int(out_ptr):
@@ -3980,6 +3997,19 @@ def test_sum_dtype(device):
     kernel_dtype[(1, )](out, init=1, in_dtype=tl.int1, out_dtype=tl.int1)
     assert out[0] == 0
 
+    inp = torch.tensor([1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0], dtype=torch.int32, device=device)
+    out4 = torch.empty(4, dtype=torch.int32, device=device)
+    for keep_dims in (False, True):
+        kernel_sum_axis_int1[(1, )](inp, out4, keep_dims=keep_dims)
+        torch.testing.assert_close(out4, torch.tensor([0, 1, 1, 0], dtype=torch.int32, device=device))
+
+    inp8 = torch.tensor([1, 1, 1, 0, 1, 1, 0, 1], dtype=torch.int32, device=device)
+    out8 = torch.empty(8, dtype=torch.int32, device=device)
+    kernel_cumsum_int1[(1, )](inp8, out8, reverse=False)
+    torch.testing.assert_close(out8, torch.tensor([1, 0, 1, 1, 0, 1, 1, 0], dtype=torch.int32, device=device))
+    kernel_cumsum_int1[(1, )](inp8, out8, reverse=True)
+    torch.testing.assert_close(out8, torch.tensor([0, 1, 0, 1, 1, 0, 1, 1], dtype=torch.int32, device=device))
+
     kernel_dtype[(1, )](out, init=7, in_dtype=tl.int8, out_dtype=tl.int8)
     assert out[0] == (7 * 32 * 32) % 256
 
@@ -3989,9 +4019,10 @@ def test_sum_dtype(device):
     kernel_default_int[(1, )](out)
     assert out[0] == 32 * 32
 
-    out = torch.empty(1, dtype=torch.bfloat16, device=device)
-    kernel_default_float[(1, )](out)
-    torch.testing.assert_close(out[0], torch.tensor(32 * 32, dtype=torch.bfloat16, device=device))
+    if not is_interpreter():
+        out = torch.empty(1, dtype=torch.bfloat16, device=device)
+        kernel_default_float[(1, )](out)
+        torch.testing.assert_close(out[0], torch.tensor(32 * 32, dtype=torch.bfloat16, device=device))
 
 
 # trivial associative but not commutative function
