@@ -773,6 +773,10 @@ def tcgen05_commit(barrier, pred=True, descs=(), *, completion="all", _semantic=
 def tcgen05_fence(*, sem, _semantic=None):
     """Order tcgen05 operations across an explicit thread synchronization.
 
+    The compiler inserts fences for cross-thread dependencies it can infer
+    from TMEM loads and stores and from MMA and copy completion signaled
+    through mbarriers. Use explicit fences for handoffs it cannot infer.
+
     Use ``sem="release"`` before signaling other threads. The compiler waits
     for pending TMEM loads and stores before issuing the fence.
     Use ``sem="acquire"`` after waiting for the signal.

@@ -21,12 +21,14 @@ struct TMemBarrierInsertionPass
     ModuleOp mod = getOperation();
     if (!membar::usesTensorMemory(mod))
       return;
+    // Completion waits need the shared mbarrier identities even when only
+    // placing tensor-memory synchronization.
+    ModuleAllocation allocation(mod);
     auto solver = createDataFlowSolver();
     auto *regions = solver->load<BufferRegionAnalysis>(
-        BufferRegionAnalysis::Mode::TensorMemoryOnly);
+        BufferRegionAnalysis::Mode::AllMemory, &allocation);
     if (failed(solver->initializeAndRun(mod)))
       return signalPassFailure();
-    ModuleAllocation allocation(mod);
     if (failed(membar::placeBarriers(allocation, *regions, {},
                                      membar::PlacementMode::TensorMemory)))
       signalPassFailure();

@@ -10,6 +10,7 @@
 #shared_padded_b = #ttg.shared_linear<{offset = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 0], [0, 0], [0, 0], [16, 0], [32, 0]]}, alignment = 16>
 #shared_padded_b32 = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [128, 0]]}, alignment = 16>
 #shared_scales = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0]]}, alignment = 128>
+#wide_scales = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [0, 4]]}, alignment = 128>
 #blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #blocked_broadcast_warps = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 2], order = [0, 1]}>
@@ -28,6 +29,12 @@
 !publish_smem = !ttg.memdesc<128x8xi32, #publish_shared, #ttg.shared_memory, mutable>
 !publish_tmem = !ttg.memdesc<128x8xi32, #tmem8, #ttng.tensor_memory, mutable>
 !publish_bar = !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
+!acc = !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
+!fp8 = !ttg.memdesc<128x128xf8E5M2, #shared_fp8, #ttg.shared_memory>
+!scale_src = !ttg.memdesc<128x4xi8, #shared_scales, #ttg.shared_memory>
+!scales = !ttg.memdesc<128x4xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+!wide_src = !ttg.memdesc<128x8xi8, #wide_scales, #ttg.shared_memory>
+!wide = !ttg.memdesc<128x8xi8, #tmem_scales, #ttng.tensor_memory, mutable>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @alloc_then_alloc
@@ -83,7 +90,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // TMEM-LABEL: @alloc_then_mma
   // TMEM: ttng.tmem_alloc
   // TMEM-NEXT: ttng.tmem_wait store
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = true}
   // TMEM-NEXT: ttg.barrier local
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = false}
   // TMEM-NEXT: ttng.tc_gen5_mma
   tt.func @alloc_then_mma(%arg0: tensor<128x128xf32, #blocked>,
                           %arg1: !ttg.memdesc<128x128xf16, #shared_a, #ttg.shared_memory>,
@@ -104,7 +113,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-NEXT: ttng.fence_async_shared
   // CHECK-NEXT: {{.*}} = ttng.tmem_alloc
   // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma
   tt.func @shared_copy_and_accumulator_before_mma(%src: tensor<128x128x!tt.ptr<f16>, #blocked>,
                                                  %b: !ttg.memdesc<128x128xf16, #shared_b, #ttg.shared_memory>,
@@ -128,7 +139,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK: ttng.tmem_alloc
   // CHECK-NEXT: llvm.intr.assume
   // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma
   tt.func @alloc_assume_then_mma(%data: tensor<128x128xf32, #blocked>, %condition: i1,
                                 %a: !ttg.memdesc<128x128xf16, #shared_a, #ttg.shared_memory>,
@@ -238,7 +251,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-LABEL: @ld_then_st_broadcast_warps
   // WAIT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: ttng.tmem_store
   tt.func @ld_then_st_broadcast_warps(%data: tensor<128x1xf32, #blocked_broadcast_warps>) -> tensor<128x1xf32, #blocked_broadcast_warps> attributes {"ttg.num-warps" = 8 : i32} {
     %true = arith.constant true
@@ -289,8 +304,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
-  // WAIT: ttng.tmem_copy
+  // WAIT-NEXT: cf.cond_br
+  // WAIT: ttng.tc_gen5_fence {before = false}
+  // WAIT-NEXT: ttng.tmem_copy
   // WAIT-NOT: ttg.barrier local
   // WAIT: tt.call @tmem_opaque_handoff
   // WAIT-NEXT: tt.return
@@ -315,7 +333,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @ld_then_mma
   // CHECK: ttng.tmem_load
   // CHECK-NEXT: ttng.tmem_wait load
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma
   tt.func @ld_then_mma(%arg0: !ttg.memdesc<128x128xf16, #shared_a, #ttg.shared_memory>,
                        %arg1: !ttg.memdesc<128x128xf16, #shared_b, #ttg.shared_memory>) {
@@ -336,7 +356,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-LABEL: @load_before_padded_tmem_store
   // WAIT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: ttng.tmem_store
   tt.func @load_before_padded_tmem_store(%init: tensor<128x8xf32, #blocked_broadcast_warps>, %data: tensor<128x1xf32, #blocked_broadcast_warps>) -> tensor<128x1xf32, #blocked_broadcast_warps> attributes {"ttg.num-warps" = 8 : i32} {
     %true = arith.constant true
@@ -352,7 +374,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-LABEL: @padded_tmem_load_then_mma
   // WAIT: ttng.tmem_load
   // WAIT: ttng.tmem_wait load
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: ttng.tc_gen5_mma
   tt.func @padded_tmem_load_then_mma(
       %a: !ttg.memdesc<128x64xf8E4M3FN, #shared_fp8, #ttg.shared_memory>,
@@ -474,7 +498,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @st_then_mma
   // CHECK: ttng.tmem_store
   // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma
   // CHECK-NOT: ttng.tmem_wait
   // CHECK: tt.return
@@ -612,7 +638,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @ld_unknown_then_st
   // CHECK: ttng.tmem_load
   // CHECK-NEXT: ttng.tmem_wait load
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tmem_store
   tt.func @ld_unknown_then_st(%unknown: !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory>, %data: tensor<128x128xf32, #blocked>) {
     %true = arith.constant true
@@ -640,7 +668,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @ld_packed_then_st_overlap
   // CHECK: ttng.tmem_load
   // CHECK-NEXT: ttng.tmem_wait load
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tmem_store
   tt.func @ld_packed_then_st_overlap(%init: tensor<128x128xf32, #cols64>, %data: tensor<128x64xf32, #cols32>) -> tensor<128x128xf16, #cols64> attributes {"ttg.num-warps" = 8 : i32} {
     %true = arith.constant true
@@ -700,7 +730,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @st_then_mma_scaled_scale_operand
   // CHECK: ttng.tmem_store
   // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma_scaled
   tt.func @st_then_mma_scaled_scale_operand(
       %arg0: tensor<128x1xi8, #blocked_scales>,
@@ -749,6 +781,72 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
+  // An unconditional MMA connects the two copies through its scale reads.
+  // If the MMA is predicated off the two copies can still conflict.
+  // TMEM-LABEL: @reuse_mma_scales
+  // TMEM: ttng.tc_gen5_mma_scaled
+  // TMEM: ttng.wait_barrier
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: cf.br
+  // TMEM: ttng.tc_gen5_mma_scaled
+  // TMEM: ttng.wait_barrier
+  // TMEM: ttng.tc_gen5_fence {before = false}
+  // TMEM: cf.br
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttng.tmem_copy
+  tt.func @reuse_mma_scales(%x: !fp8, %src: !scale_src, %branch: i1, %pred: i1) {
+    %true = arith.constant true
+    %false = arith.constant false
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %s = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !scales
+    %d = ttng.tmem_alloc {tensor_memory_col_offset = 8 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %done = ttg.local_alloc : () -> !publish_bar
+    ttng.init_barrier %done, 1 : !publish_bar
+    scf.if %branch {
+      ttng.tmem_copy %src, %s : !scale_src, !scales
+      ttng.tc_gen5_mma_scaled %x, %x, %d, %s, %s, %false, %true lhs = e5m2 rhs = e5m2 {is_async} : !fp8, !fp8, !acc, !scales, !scales
+      ttng.tc_gen5_commit %done : !publish_bar
+      ttng.wait_barrier %done, %zero : !publish_bar
+    } else {
+      ttng.tmem_copy %src, %s : !scale_src, !scales
+      ttng.tc_gen5_mma_scaled %x, %x, %d, %s, %s, %false, %pred lhs = e5m2 rhs = e5m2 {is_async} : !fp8, !fp8, !acc, !scales, !scales
+      ttng.tc_gen5_commit %done : !publish_bar
+      ttng.wait_barrier %done, %zero : !publish_bar
+    }
+    ttng.tmem_copy %src, %s : !scale_src, !scales
+    ttng.tc_gen5_commit %done : !publish_bar
+    ttng.wait_barrier %done, %one : !publish_bar
+    tt.return
+  }
+
+  // K=128 reads only four of the eight scale columns copied here.
+  // TMEM-LABEL: @reuse_partial_mma_scales
+  // TMEM: ttng.tc_gen5_mma_scaled
+  // TMEM: ttng.wait_barrier
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = false}
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttng.tmem_copy
+  // TMEM: ttng.wait_barrier
+  // TMEM-NEXT: tt.return
+  tt.func @reuse_partial_mma_scales(%x: !fp8, %src: !wide_src) {
+    %true = arith.constant true
+    %false = arith.constant false
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %s = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !wide
+    %d = ttng.tmem_alloc {tensor_memory_col_offset = 8 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %done = ttg.local_alloc : () -> !publish_bar
+    ttng.init_barrier %done, 1 : !publish_bar
+    ttng.tmem_copy %src, %s : !wide_src, !wide
+    ttng.tc_gen5_mma_scaled %x, %x, %d, %s, %s, %false, %true lhs = e5m2 rhs = e5m2, %done[%true] {is_async} : !fp8, !fp8, !acc, !wide, !wide, !publish_bar
+    ttng.wait_barrier %done, %zero : !publish_bar
+    ttng.tmem_copy %src, %s : !wide_src, !wide
+    ttng.tc_gen5_commit %done : !publish_bar
+    ttng.wait_barrier %done, %one : !publish_bar
+    tt.return
+  }
+
   // The same-warp store to %a can pass both loads. Join before copying to %0.
   // CHECK-LABEL: @ld_then_tmem_copy
   // CHECK: ttng.tmem_load
@@ -757,7 +855,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-NEXT: ttng.tmem_store
   // CHECK-NEXT: ttng.tmem_wait load
   // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tmem_copy
   // CHECK-NOT: ttng.tmem_wait load
   // CHECK: tt.return
@@ -779,7 +879,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @st_then_tmem_copy
   // CHECK: ttng.tmem_store
   // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tmem_copy
   // CHECK-NOT: ttng.tmem_wait
   // CHECK: tt.return
@@ -836,7 +938,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: @wait_disjoint_mma_publication
   // CHECK: ttng.tmem_store
   // CHECK-NEXT: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma
   // CHECK: ttng.wait_barrier
   // CHECK-NEXT: tt.return
@@ -869,6 +973,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.arrive_barrier
   // WAIT-NEXT: tt.return
@@ -932,6 +1037,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.arrive_barrier
   tt.func @wait_disjoint_corrections(%data: tensor<128x64xf32, #blocked>, %bar: !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>) {
@@ -1132,6 +1238,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: %{{.*}} = tt.load
   // WAIT-NEXT: tt.print
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: %{{.*}} = tt.elementwise_inline_asm
   // WAIT-NEXT: tt.return
@@ -1226,7 +1333,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-LABEL: @elementwise_inline_asm_tmem_effects
   // CHECK: ttng.tmem_alloc
   // WAIT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: {{.*}}tt.elementwise_inline_asm
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: {{.*}}ttng.tmem_load
@@ -1263,6 +1372,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT: tt.call @tmem_load_argument
   // WAIT-NEXT: tt.store
   // WAIT-NEXT: ttng.tmem_wait load
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: tt.call @tmem_opaque_handoff
   // WAIT-NEXT: tt.return
@@ -1355,23 +1465,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %out : !publish_data
   }
 
-  // Each warp reports its own completion when the full barrier precedes the
-  // wait. A full barrier after the wait lets one thread signal for all warps.
-  // CHECK-LABEL: @tmem_wait_after_cta_stays_distributed
-  // CHECK: ttng.init_barrier {{.*}}, 8 :
+  // Reuse the first CTA barrier to publish the store for both scalar signals.
+  // The reader has no barrier after its load, so each warp must join its own
+  // lanes after releasing the load and before signaling independently.
+  // CHECK-LABEL: @tmem_publication_reuses_cta_barrier
+  // CHECK: ttng.init_barrier {{.*}}, 2 :
   // CHECK-NEXT: ttng.init_barrier {{.*}}, 4 :
   // CHECK: default
   // CHECK: ttng.tmem_store
-  // CHECK-NEXT: ttg.barrier all
   // CHECK-NEXT: ttng.tmem_wait store
-  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier all
-  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 :
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 1 :
+  // CHECK-NEXT: ttg.barrier all
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 1 :
   // CHECK: partition0
-  // CHECK: ttng.tmem_load
+  // CHECK: ttng.wait_barrier
+  // CHECK-NEXT: ttg.barrier all
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
+  // CHECK-NEXT: ttng.tmem_load
   // CHECK-NEXT: ttng.tmem_wait load
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
+  // CHECK-NEXT: ttg.barrier warp local
   // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
-  tt.func @tmem_wait_after_cta_stays_distributed(%value: !publish_data) -> !publish_data {
+  tt.func @tmem_publication_reuses_cta_barrier(%value: !publish_data) -> !publish_data {
     %phase = arith.constant 0 : i32
     %true = arith.constant true
     %ready = ttg.local_alloc : () -> !publish_bar
@@ -1414,12 +1531,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: arith.addf
   // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.wait_barrier
   // WAIT-NEXT: ttng.tmem_load
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: tt.return
@@ -1448,7 +1569,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: tt.return
@@ -1468,7 +1591,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-LABEL: @st_then_ld_broadcast_warps
   // WAIT: ttng.tmem_store
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: tt.return
@@ -1485,6 +1610,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT: ttng.tmem_store
   // WAIT-NEXT: ttng.wait_barrier
   // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.arrive_barrier
   // WAIT-NEXT: tt.return
@@ -1555,6 +1681,50 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 // -----
 
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+!bar = !ttg.memdesc<1xi64, #barrier, #ttg.shared_memory, mutable>
+!input = !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
+!acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:107"} {
+  // Forwarding the shared A read does not publish the accumulator.
+  // TMEM-LABEL: @early_a_release
+  // TMEM: ttng.tc_gen5_commit {{.*}} {early_a_release}
+  // TMEM: ttng.wait_barrier
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttng.arrive_barrier
+  // TMEM: ttng.wait_barrier
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttng.wait_barrier
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = false}
+  // TMEM-NEXT: ttng.tmem_load
+  tt.func @early_a_release(%a: !input, %b: !input) -> tensor<128x128xf32, #blocked> {
+    %true = arith.constant true
+    %false = arith.constant false
+    %zero = arith.constant 0 : i32
+    %acc = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %early = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !bar
+    %ready = ttg.local_alloc {allocation.offset = 8 : i32} : () -> !bar
+    %done = ttg.local_alloc {allocation.offset = 16 : i32} : () -> !bar
+    ttng.init_barrier %early, 1 : !bar
+    ttng.init_barrier %ready, 1 : !bar
+    ttng.init_barrier %done, 1 : !bar
+    ttng.tc_gen5_mma %a, %b, %acc, %false, %true {is_async} : !input, !input, !acc
+    ttng.tc_gen5_commit %early {early_a_release} : !bar
+    ttng.tc_gen5_commit %done : !bar
+    ttng.wait_barrier %early, %zero : !bar
+    ttng.arrive_barrier %ready, 1 : !bar
+    ttng.wait_barrier %ready, %zero : !bar
+    ttng.wait_barrier %done, %zero : !bar
+    %result = ttng.tmem_load %acc : !acc -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 2], order = [0, 1]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 #narrow = #ttng.tensor_memory_encoding<blockM = 128, blockN = 2, colStride = 1>
@@ -1575,6 +1745,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   // GUARD-LABEL: @reused_storage
   // GUARD: ttng.tmem_store
   // GUARD-NEXT: ttng.tmem_wait store
+  // GUARD-NEXT: ttng.tc_gen5_fence {before = true}
   // GUARD-NEXT: ttg.barrier all
   // GUARD-NEXT: {{.*}}ttg.thread_predicate
   // GUARD: tt.atomic_rmw add, release
@@ -1589,7 +1760,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   // GUARD-NEXT: {{.*}}ttng.tmem_load
   // GUARD: ttng.tmem_wait load
   // GUARD-NEXT: ttng.tmem_wait store
+  // GUARD-NEXT: ttng.tc_gen5_fence {before = true}
   // GUARD-NEXT: ttg.warp_specialize
+  // GUARD: partition0
+  // GUARD-NEXT: ttng.tc_gen5_fence {before = false}
+  // GUARD-NEXT: ttng.tmem_load
   tt.func public @reused_storage(%flag: !tt.ptr<i32>, %overlap: i1) {
     %one = arith.constant 1 : i32
     %true = arith.constant true
@@ -1642,12 +1817,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // GUARD-NOT: ttng.tmem_wait
   // GUARD: ttng.tmem_store
   // GUARD-NEXT: ttng.tmem_wait store
+  // GUARD-NEXT: ttng.tc_gen5_fence {before = true}
   // GUARD-NEXT: ttg.barrier all
   // GUARD-NEXT: {{.*}}ttg.thread_predicate
   // GUARD: tt.atomic_rmw exch, release
   // GUARD: partition0
-  // GUARD: ttng.tmem_load
+  // GUARD: tt.atomic_poll acquire
+  // GUARD: ttng.tc_gen5_fence {before = false}
+  // GUARD-NEXT: ttng.tmem_load
   // GUARD-NEXT: ttng.tmem_wait load
+  // GUARD-NEXT: ttng.tc_gen5_fence {before = true}
   // GUARD-NEXT: ttg.barrier all
   // GUARD-NEXT: {{.*}}ttg.thread_predicate
   // GUARD: tt.atomic_rmw add, release

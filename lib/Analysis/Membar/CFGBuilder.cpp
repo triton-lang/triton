@@ -144,6 +144,7 @@ void MembarModel::describe(Node<Facts> &node) {
       Node<Facts> child{.op = nested};
       describe(child);
       effects.shared.threads.merge(child.effects.shared.threads);
+      effects.tensor.observesPeer |= child.effects.tensor.observesPeer;
       if (child.effects.tensor.boundary == TMemData::Boundary::WaitNonLocal)
         effects.tensor.boundary = TMemData::Boundary::WaitNonLocal;
     });

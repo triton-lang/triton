@@ -60,6 +60,11 @@ placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
                                          ? nvidia_gpu::TMEMWaitKind::LOAD
                                          : nvidia_gpu::TMEMWaitKind::STORE);
       break;
+    case SyncKind::TMemRelease:
+    case SyncKind::TMemAcquire:
+      nvidia_gpu::TCGen5FenceOp::create(builder, loc,
+                                        action == SyncKind::TMemRelease);
+      break;
     case SyncKind::RegionBarrier:
     case SyncKind::WarpBarrier:
       gpu::BarrierOp::create(builder, loc, gpu::AddrSpace::Local,
@@ -115,6 +120,13 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
   if (mode != PlacementMode::Shared)
     tmem.emplace(module, regions);
 
+  // At a shared insertion point both waits precede a single release, and
+  // the acquire follows the rendezvous.
+  constexpr std::array tmemActions{
+      SyncKind::WaitLoad,      SyncKind::WaitStore,   SyncKind::TMemRelease,
+      SyncKind::RegionBarrier, SyncKind::WarpBarrier, SyncKind::TMemAcquire};
+  ArrayRef<SyncKind> actions = tmem ? ArrayRef(tmemActions) : ArrayRef(ACTIONS);
+
   auto sharedMode = mode == PlacementMode::TensorMemory
                         ? SMemModel::Mode::SynchronizationOnly
                         : SMemModel::Mode::AllEffects;
@@ -122,8 +134,20 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
                     tmem ? &*tmem : nullptr);
   MembarCFGBuilder builder(model, module);
   for (auto function : moduleAllocation.getRoots()) {
+    if (tmem) {
+      // A completion may be observed and forwarded by different warp roles.
+      // Place the acquire before the release at a relay. The regional solver
+      // then sees that release and joins the lanes before an elected arrival.
+      auto cfg =
+          builder.build(function.getFunctionBody(), /*expandWarpRoles=*/true);
+      auto demands = discoverTMemCompletions(cfg, regions);
+      if (failed(placeRequired(function, cfg, demands,
+                               {SyncKind::TMemAcquire, SyncKind::TMemRelease})))
+        return failure();
+    }
     // Callee footprints are in kernel coordinates.
     Allocation &allocation = *moduleAllocation.getFuncData(function);
+    DenseSet<Operation *> publishedLaunches;
     SmallVector<Region *> bodies{&function.getFunctionBody()};
     function.walk([&](gpu::WarpSpecializeOp ws) {
       bodies.push_back(&ws.getDefaultRegion());
@@ -131,6 +155,16 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
     });
     for (Region *body : bodies) {
       auto cfg = builder.build(*body, /*expandWarpRoles=*/false);
+      // Model the launch rendezvous as a predecessor of each role when
+      // the parent had to publish a transfer before launching the roles.
+      if (auto ws = body->getParentOfType<gpu::WarpSpecializeOp>();
+          ws && publishedLaunches.contains(ws)) {
+        unsigned entry = cfg.nodes.size();
+        cfg.nodes.push_back({.op = ws.getOperation(),
+                             .effects = {.tensor = {.observesPeer = true}},
+                             .next = {{0}},
+                             .insertionPointId = entry});
+      }
       // A shared callee occurs once per role graph. The first role chooses
       // its notification modes. Later roles see the emitted modes as fixed.
       for (auto &node : cfg.nodes)
@@ -138,10 +172,14 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
           node.effects.arrivalMode = ArrivalMode::Either;
       auto [required, optional] =
           discoverDemands(cfg, allocation, sharedFilter);
-      auto sites = placeRequired(function, cfg, required, ACTIONS);
+      for (const Demand &d : required)
+        if (d.path == Path::TMemRelease &&
+            isa<gpu::WarpSpecializeOp>(cfg.nodes[d.sink].op))
+          publishedLaunches.insert(cfg.nodes[d.sink].op);
+      auto sites = placeRequired(function, cfg, required, actions);
       if (failed(sites))
         return failure();
-      for (unsigned sink : findUncoveredSinks(cfg, optional, ACTIONS, *sites)) {
+      for (unsigned sink : findUncoveredSinks(cfg, optional, actions, *sites)) {
         Operation *op = cfg.nodes[sink].op;
         if (auto arrive = dyn_cast<nvidia_gpu::ArriveBarrierOp>(op))
           arrive.setPerWarp(true);

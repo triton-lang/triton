@@ -22,17 +22,29 @@
 // RUN: FileCheck %s --check-prefixes=PRODUCER,WARPS8 < %t/handoff8.ptx
 // RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff4.ptx
 // RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff8.ptx
+// RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | sed '/ttng.tc_gen5_fence/d' | %{tmem_ptx} > %t/auto-handoff.ptx
+// RUN: FileCheck %s --check-prefixes=PRODUCER,WARPS4 < %t/auto-handoff.ptx
+// RUN: FileCheck %s --check-prefix=CONSUMER < %t/auto-handoff.ptx
 
 // DEFINE: %{mma_inputs} = cat %t/tcgen05-layouts.mlir %t/tcgen05-mma-layouts.mlir
+// RUN: %{mma_inputs} %t/tcgen05-acc-reuse.mlir | %{tmem_ptx} | FileCheck %s --check-prefix=REUSE
 // RUN: %{mma_inputs} %t/tcgen05-ld-to-mma.mlir | %{tmem_ptx} > %t/ld-to-mma.ptx
 // RUN: FileCheck %s --check-prefix=LD-RELEASE < %t/ld-to-mma.ptx
 // RUN: FileCheck %s --check-prefix=MMA-ACQUIRE < %t/ld-to-mma.ptx
+// RUN: %{mma_inputs} %t/tcgen05-ld-to-mma.mlir | sed '/ttng.tc_gen5_fence/d' | %{tmem_ptx} > %t/auto-ld-to-mma.ptx
+// RUN: FileCheck %s --check-prefix=LD-RELEASE < %t/auto-ld-to-mma.ptx
+// RUN: FileCheck %s --check-prefix=MMA-ACQUIRE < %t/auto-ld-to-mma.ptx
 // RUN: %{mma_inputs} %t/tcgen05-mma-to-ld.mlir | %{tmem_ptx} > %t/mma-to-ld.ptx
 // RUN: FileCheck %s --check-prefix=MMA-COMMIT < %t/mma-to-ld.ptx
 // RUN: FileCheck %s --check-prefix=LD-ACQUIRE < %t/mma-to-ld.ptx
+// RUN: %{mma_inputs} %t/tcgen05-mma-to-ld.mlir | sed '/ttng.tc_gen5_fence/d' | %{tmem_ptx} | FileCheck %s --check-prefix=LD-ACQUIRE
+// RUN: %{mma_inputs} %t/tcgen05-mma-local.mlir | %{tmem_ptx} | FileCheck %s --check-prefix=LOCAL-MMA
 // RUN: %{mma_inputs} %t/tcgen05-mma-relay.mlir | %{tmem_ptx} > %t/mma-relay.ptx
 // RUN: FileCheck %s --check-prefixes=MMA-COMMIT,RELAY < %t/mma-relay.ptx
 // RUN: FileCheck %s --check-prefixes=RELAY-INIT,LD-ACQUIRE < %t/mma-relay.ptx
+// RUN: %{mma_inputs} %t/tcgen05-mma-relay.mlir | sed '/ttng.tc_gen5_fence/d' | %{tmem_ptx} > %t/auto-relay.ptx
+// RUN: FileCheck %s --check-prefixes=MMA-COMMIT,RELAY < %t/auto-relay.ptx
+// RUN: FileCheck %s --check-prefixes=RELAY-INIT,LD-ACQUIRE < %t/auto-relay.ptx
 
 //--- mma-partition.mlir
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
@@ -102,12 +114,15 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
   // PRODUCER: tcgen05.st.sync.aligned
   // PRODUCER: tcgen05.wait::st.sync.aligned
   // PRODUCER: tcgen05.fence::before_thread_sync
+  // PRODUCER-NOT: tcgen05.fence
   // PRODUCER: bar.warp.sync
+  // PRODUCER-NOT: tcgen05.fence
   // PRODUCER-NOT: bar.warp.sync
   // PRODUCER: mbarrier.arrive.
   // CONSUMER-LABEL: .entry tcgen05_fence_handoff(
   // CONSUMER: mbarrier.try_wait.parity
   // CONSUMER: tcgen05.fence::after_thread_sync
+  // CONSUMER-NOT: tcgen05.fence
   // CONSUMER: tcgen05.ld.sync.aligned
   tt.func public @tcgen05_fence_handoff(%dst: !ptrs) {
     %tile = ttng.tmem_alloc : () -> !tile
@@ -144,6 +159,38 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 !values = tensor<128x64xf32, #blocked4>
 !out = tensor<128x64x!tt.ptr<f32>, #blocked4>
 
+//--- tcgen05-acc-reuse.mlir
+// The elected MMA issuer overwrites the accumulator even with use_acc=false.
+// The initializer and the load share one handoff, with no explicit fences.
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // REUSE-LABEL: .entry tcgen05_acc_reuse(
+  // REUSE: tcgen05.st.sync.aligned
+  // REUSE: tcgen05.ld.sync.aligned
+  // REUSE: tcgen05.wait::ld.sync.aligned
+  // REUSE-NOT: tcgen05.fence
+  // REUSE: tcgen05.wait::st.sync.aligned
+  // REUSE: tcgen05.fence::before_thread_sync
+  // REUSE-NOT: tcgen05.fence
+  // REUSE: bar{{(rier)?}}.sync
+  // REUSE: tcgen05.fence::after_thread_sync
+  // REUSE-NOT: tcgen05.fence
+  // REUSE: tcgen05.mma.
+  tt.func public @tcgen05_acc_reuse(%a: !a, %b: !b, %init: !values, %dst: !out) {
+    %zero = arith.constant 0 : i32
+    %true = arith.constant true
+    %false = arith.constant false
+    %done = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %done, 1 : !bar
+    %acc = ttng.tmem_alloc %init : (!values) -> !acc
+    %old = ttng.tmem_load %acc : !acc -> !values
+    ttng.tc_gen5_mma %a, %b, %acc, %false, %true, %done[%true] {is_async} : !a, !b, !acc, !bar
+    ttng.wait_barrier %done, %zero : !bar
+    ttng.inval_barrier %done : !bar
+    tt.store %dst, %old : !out
+    tt.return
+  }
+}
+
 //--- tcgen05-ld-to-mma.mlir
 // PTX ISA 9.7.18.6.4.4, example 1. Finish reading the accumulator before
 // the MMA warp overwrites it. Triton uses CTA-scoped mbarriers in these tests.
@@ -152,11 +199,13 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
   // LD-RELEASE: tcgen05.ld.sync.aligned
   // LD-RELEASE: tcgen05.wait::ld.sync.aligned
   // LD-RELEASE: tcgen05.fence::before_thread_sync
+  // LD-RELEASE-NOT: tcgen05.fence
   // LD-RELEASE: bar.warp.sync
   // LD-RELEASE: mbarrier.arrive.
   // MMA-ACQUIRE: mbarrier.try_wait.parity
   // MMA-ACQUIRE-NEXT: @!complete bra.uni waitLoop
   // MMA-ACQUIRE: tcgen05.fence::after_thread_sync
+  // MMA-ACQUIRE-NOT: tcgen05.fence
   // MMA-ACQUIRE: tcgen05.mma.
   tt.func public @tcgen05_ld_to_mma(%a: !a, %b: !b, %init: !values, %dst: !out) {
     %acc = ttng.tmem_alloc %init : (!values) -> !acc
@@ -200,6 +249,7 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
   // LD-ACQUIRE: mbarrier.try_wait.parity.{{.*}}[[READY]]],
   // LD-ACQUIRE-NEXT: @!complete bra.uni waitLoop
   // LD-ACQUIRE: tcgen05.fence::after_thread_sync
+  // LD-ACQUIRE-NOT: tcgen05.fence
   // LD-ACQUIRE: tcgen05.ld.sync.aligned
   tt.func public @tcgen05_mma_to_ld(%a: !a, %b: !b, %dst: !out) {
     %acc = ttng.tmem_alloc : () -> !acc
@@ -225,14 +275,45 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
   }
 }
 
+//--- tcgen05-mma-local.mlir
+// PTX ISA 9.7.18.6.4.2, example 2. The issuing role reads its own result.
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // LOCAL-MMA-LABEL: .entry tcgen05_mma_local(
+  // LOCAL-MMA: tcgen05.mma.
+  // LOCAL-MMA-NOT: tcgen05.fence
+  // LOCAL-MMA: tcgen05.commit.
+  // LOCAL-MMA: mbarrier.try_wait.parity
+  // LOCAL-MMA-NEXT: @!complete bra.uni waitLoop
+  // LOCAL-MMA: tcgen05.fence::after_thread_sync
+  // LOCAL-MMA-NOT: tcgen05.fence
+  // LOCAL-MMA: tcgen05.ld.sync.aligned
+  tt.func public @tcgen05_mma_local(%a: !a, %b: !b, %dst: !out) {
+    %zero = arith.constant 0 : i32
+    %true = arith.constant true
+    %false = arith.constant false
+    %done = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %done, 1 : !bar
+    %acc = ttng.tmem_alloc : () -> !acc
+    ttng.tc_gen5_mma %a, %b, %acc, %false, %true, %done[%true] {is_async} : !a, !b, !acc, !bar
+    ttng.wait_barrier %done, %zero : !bar
+    ttng.inval_barrier %done : !bar
+    %value = ttng.tmem_load %acc : !acc -> !values
+    tt.store %dst, %value : !out
+    tt.return
+  }
+}
+
 //--- tcgen05-mma-relay.mlir
 // PTX ISA 9.7.18.6.4.4, composed example. The MMA warp observes completion
 // on the first mbarrier and signals the reader on the second.
 module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // RELAY: mbarrier.try_wait.parity.{{.*}}[[DONE]]],
   // RELAY-NEXT: @!complete bra.uni waitLoop
+  // RELAY-NOT: tcgen05.fence
   // RELAY: tcgen05.fence::after_thread_sync
+  // RELAY-NOT: tcgen05.fence
   // RELAY: tcgen05.fence::before_thread_sync
+  // RELAY-NOT: tcgen05.fence
   // RELAY: bar.warp.sync
   // RELAY: mbarrier.arrive.
   tt.func public @tcgen05_mma_relay(%a: !a, %b: !b, %dst: !out) {

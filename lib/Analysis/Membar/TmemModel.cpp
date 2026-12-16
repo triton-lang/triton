@@ -1,5 +1,6 @@
 #include "triton/Analysis/Membar/TmemModel.h"
 #include "triton/Analysis/Membar/CFGBuilder.h"
+#include "triton/Analysis/Membar/Dependencies.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -123,12 +124,25 @@ bool usesTensorMemory(ModuleOp module) {
       .wasInterrupted();
 }
 
+// PTX 9.7.18.6.2. A read of A cannot use the accumulator's D -> C
+// pipeline, even when the two operands use the same descriptor.
+static Type getPipelinedOperand(Operation *op, Value value) {
+  auto type = cast<gpu::MemDescType>(value.getType());
+  if (isa<TensorMemoryScalesEncodingAttr>(type.getEncoding()) &&
+      isa<TMEMCopyOp, TCGen5MMAScaledOp>(op))
+    return type;
+  auto mma = dyn_cast<MMAv5OpInterface>(op);
+  if (mma && value == mma.getAccumulator() && value != mma.getA())
+    return type;
+  return {};
+}
+
 TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
   // A wait observes a phase. Its dependencies only keep allocations live.
   // All other SharedKind::Barrier accesses can signal a peer.
   if (isa<WaitBarrierOp>(op))
-    return {};
+    return {.observesPeer = true};
   if (auto wait = dyn_cast<TMEMWaitOp>(op)) {
     SyncKind kind = wait.getKind() == TMEMWaitKind::LOAD ? SyncKind::WaitLoad
                                                          : SyncKind::WaitStore;
@@ -138,6 +152,8 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
   using Boundary = TMemData::Boundary;
   TMemData data;
   if (auto fence = dyn_cast<TCGen5FenceOp>(op)) {
+    fixed.after |=
+        bit(fence.getBefore() ? SyncKind::TMemRelease : SyncKind::TMemAcquire);
     // Complete pending native loads and stores before a publishing
     // fence. A warp-local drain neither joins warps nor completes MMA.
     if (fence.getBefore())
@@ -151,20 +167,31 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
   auto cluster = dyn_cast<ClusterBarrierOp>(op);
   auto atomic = dyn_cast<AtomicOpInterface>(op);
   if (isa<gpu::WarpSpecializeOp, gpu::WarpYieldOp, gpu::WarpReturnOp>(op) ||
-      (cluster && !cluster.getRelaxed()))
-    data.boundary = Boundary::WaitAll;
-  else if (isOpaqueCall(op) ||
-           (atomic &&
-            (atomic.getMemSemantic() == MemSemantic::RELEASE ||
-             atomic.getMemSemantic() == MemSemantic::ACQUIRE_RELEASE)))
+      (cluster && !cluster.getRelaxed())) {
+    data.boundary = Boundary::Publish;
+    data.observesPeer = isa<gpu::WarpSpecializeOp, ClusterBarrierOp>(op);
+  } else if (atomic) {
+    auto sem = atomic.getMemSemantic();
+    data.observesPeer =
+        sem == MemSemantic::ACQUIRE || sem == MemSemantic::ACQUIRE_RELEASE;
+    if (sem == MemSemantic::RELEASE || sem == MemSemantic::ACQUIRE_RELEASE)
+      data.boundary = Boundary::WaitNonLocal;
+  } else if (isOpaqueCall(op)) {
     data.boundary = Boundary::WaitNonLocal;
+  }
   for (const MemoryAccess &access : accesses)
     if (access.isShared(gpu::SharedKind::Barrier))
       data.boundary = Boundary::WaitNonLocal;
     else if (!access.isShared())
-      data.accesses.push_back(
-          {regions.getFootprint(access.value), access.isWrite});
-  if (data.accesses.empty() || isa<MMAv5OpInterface, TMEMCopyOp>(op))
+      data.accesses.push_back({regions.getFootprint(access.value),
+                               access.isWrite,
+                               getPipelinedOperand(op, access.value)});
+  if (data.accesses.empty())
+    return data;
+  data.nonLocal = llvm::any_of(data.accesses, [&](const TMemAccess &access) {
+    return !access.footprint || !isRegionLocal(access.footprint);
+  });
+  if (isa<MMAv5OpInterface, TMEMCopyOp>(op))
     return data;
 
   using Pipeline = TMemAccess::Pipeline;
@@ -183,17 +210,16 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
     pipeline = Pipeline::Unconditional;
   } else {
     data.issue = TMemData::Issue::Opaque;
+    data.nonLocal = true;
     return data;
   }
   auto &access = llvm::getSingleElement(data.accesses);
-  data.issue = TMemData::Issue::MayCrossRegions;
+  data.issue = TMemData::Issue::Native;
   access.pipeline = pipeline;
   if (access.footprint) {
     auto memTy = cast<gpu::MemDescType>(
         llvm::getSingleElement(accesses).value.getType());
     access.wordToWarp = getWordToWarp(regTy, memTy);
-    if (isRegionLocal(access.footprint))
-      data.issue = TMemData::Issue::RegionLocal;
   }
   return data;
 }
@@ -209,9 +235,11 @@ std::optional<SyncKind> TMemData::firstAction() const {
 
 TMemData::Dependency TMemData::observe(const TMemData &sink,
                                        bool rebound) const {
-  if (sink.boundary == Boundary::WaitNonLocal && issue != Issue::RegionLocal)
+  if (sink.boundary == Boundary::WaitNonLocal && nonLocal)
     return Dependency::Region;
-  if (sink.boundary == Boundary::WaitAll && issue != Issue::Opaque)
+  if ((sink.boundary == Boundary::WaitAll ||
+       sink.boundary == Boundary::Publish) &&
+      issue != Issue::Opaque)
     return Dependency::Warp;
   using Pipeline = TMemAccess::Pipeline;
   for (const auto &a : accesses)
@@ -234,6 +262,176 @@ TMemData::Dependency TMemData::observe(const TMemData &sink,
         return Dependency::Covered;
     }
   return Dependency::None;
+}
+
+namespace {
+
+// Two copies do not pipeline with one another. An intervening MMA connects
+// the two pipelines only for the scale words it is guaranteed to read.
+bool hasFullScaleRead(TMEMCopyOp copy, Operation *overwrite) {
+  auto scales = copy.getDst();
+  for (Operation *user : scales.getUsers()) {
+    auto mma = dyn_cast<TCGen5MMAScaledOp>(user);
+    if (!mma || user->getBlock() != copy->getBlock() ||
+        !copy->isBeforeInBlock(user) || !matchPattern(mma.getPred(), m_One()))
+      continue;
+    // A path leaving the block (including a backedge) passes the read.
+    if (overwrite->getBlock() == copy->getBlock() &&
+        copy->isBeforeInBlock(overwrite) && !user->isBeforeInBlock(overwrite))
+      continue;
+    auto shape = gpu::getShapePerCTA(scales.getType());
+    auto mn = gpu::getShapePerCTA(mma.getD().getType());
+    bool block16 =
+        mma.getAType() == ScaleDotElemType::E2M1 &&
+        mma.getBType() == ScaleDotElemType::E2M1 &&
+        mma.getAScale().getType().getShape().back() * 16 == mma.getBlockK() &&
+        mma.getBScale().getType().getShape().back() * 16 == mma.getBlockK();
+    if (shape.back() * (block16 ? 16 : 32) == mma.getBlockK() &&
+        ((mma.getAScale() == scales && shape.front() == mn[0]) ||
+         (mma.getBScale() == scales && shape.front() == mn[1])))
+      return true;
+  }
+  return false;
+}
+
+bool needsAcquire(const Node<OpModel> &issue, const Node<OpModel> &use) {
+  for (const auto &a : issue.effects.tensor.accesses)
+    for (const auto &b : use.effects.tensor.accesses) {
+      if (!a.isWrite && !b.isWrite)
+        continue;
+      bool pipelined = issue.body == use.body && a.mmaOperand &&
+                       a.mmaOperand == b.mmaOperand;
+      if (pipelined && isa<TMEMCopyOp>(issue.op) && isa<TMEMCopyOp>(use.op))
+        pipelined = hasFullScaleRead(cast<TMEMCopyOp>(issue.op), use.op);
+      if (mayOverlap(a.footprint, b.footprint,
+                     [&](const auto &x, const auto &y) {
+                       return !pipelined || !x.hasSameOrigin(y);
+                     }))
+        return true;
+    }
+  return false;
+}
+
+} // namespace
+
+SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
+                                            BufferRegionAnalysis &regions) {
+  // A commit completes the issuer's earlier MMA and copy operations. A
+  // software arrival can instead forward work observed at an earlier wait.
+  // Keep these edges separate so a commit never forwards unrelated waits.
+  struct Wait {
+    unsigned id;
+    const BufferRegionFootprint *counter;
+    SmallVector<unsigned, 2> uses;
+    SmallVector<std::pair<unsigned, unsigned>, 2> relays; // Signal, next wait.
+  };
+  auto counter = [&](Value value) {
+    return regions.getKernelFootprint(regions.getFootprint(value));
+  };
+  SmallVector<Wait> waits;
+  SmallVector<unsigned> issues;
+  for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
+    if (auto wait = dyn_cast<WaitBarrierOp>(node.op))
+      waits.push_back({unsigned(id), counter(wait.getAlloc())});
+    else if (isa<MMAv5OpInterface, TMEMCopyOp>(node.op))
+      issues.push_back(id);
+  }
+  if (issues.empty() || waits.empty())
+    return {};
+
+  // Match physical slots across views, calls and warp role arguments. An
+  // unknown descriptor can match any slot. Within a single CTA and role,
+  // a later phase cannot notify an earlier wait unless a backedge reaches it.
+  DenseMap<unsigned, SmallVector<unsigned, 2>> signals;
+  for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
+    if (!isa<MMAv5OpInterface, TCGen5CommitOp, ArriveBarrierOp,
+             BarrierExpectOp>(node.op))
+      continue;
+    if (auto commit = dyn_cast<TCGen5CommitOp>(node.op);
+        commit && commit.getEarlyARelease())
+      continue; // Only the shared A read is complete.
+    auto bars = cast<gpu::MBarrierOpInterface>(node.op).getBarriers();
+    if (bars.empty())
+      continue;
+    llvm::SmallDenseSet<unsigned> later;
+    bool singleCTA = gpu::lookupNumCTAs(node.op) == 1;
+    if (singleCTA)
+      walkEdges(cfg, node, 0u,
+                [&](unsigned at, unsigned, bool) -> std::optional<unsigned> {
+                  if (isa<WaitBarrierOp>(cfg.nodes[at].op))
+                    later.insert(at);
+                  return 0;
+                });
+    for (Value bar : bars) {
+      auto *slot = counter(bar);
+      for (auto [index, wait] : llvm::enumerate(waits)) {
+        if (singleCTA && node.body == cfg.nodes[wait.id].body &&
+            !later.contains(wait.id))
+          continue;
+        if (mayOverlap(slot, wait.counter, BufferRegionView::sameAllocation))
+          signals[id].push_back(index);
+      }
+    }
+  }
+  for (Wait &wait : waits)
+    walkEdges(cfg, cfg.nodes[wait.id], 0u,
+              [&](unsigned id, unsigned, bool) -> std::optional<unsigned> {
+                const auto &node = cfg.nodes[id];
+                if (!node.effects.tensor.accesses.empty())
+                  wait.uses.push_back(id);
+                if (isa<ArriveBarrierOp, BarrierExpectOp>(node.op))
+                  for (unsigned next : signals[id])
+                    wait.relays.emplace_back(id, next);
+                return 0;
+              });
+
+  SmallVector<Demand> demands;
+  for (unsigned id : issues) {
+    const auto &issue = cfg.nodes[id];
+    llvm::SmallSetVector<unsigned, 8> reached, needed;
+    auto notify = [&](unsigned at) {
+      auto it = signals.find(at);
+      if (it != signals.end())
+        reached.insert(it->second.begin(), it->second.end());
+    };
+    // An attached commit covers the MMA itself as well as earlier issues.
+    notify(id);
+    walkEdges(cfg, issue, 0u,
+              [&](unsigned at, unsigned, bool) -> std::optional<unsigned> {
+                const auto &node = cfg.nodes[at];
+                if (issue.inWorker != node.inWorker)
+                  return std::nullopt;
+                if (isa<MMAv5OpInterface, TCGen5CommitOp>(node.op))
+                  notify(at);
+                return 0;
+              });
+
+    // Follow relays to a fixed point, then retain only paths ending in an
+    // overlapping access. A relay need not touch tensor memory itself.
+    SmallVector<SmallVector<std::pair<unsigned, unsigned>, 2>> incoming(
+        waits.size());
+    for (unsigned i = 0; i < reached.size(); ++i) {
+      unsigned index = reached[i];
+      const Wait &wait = waits[index];
+      for (unsigned use : wait.uses)
+        if (needsAcquire(issue, cfg.nodes[use])) {
+          demands.push_back({wait.id, use, SyncKind::TMemAcquire});
+          needed.insert(index);
+        }
+      for (auto [signal, next] : wait.relays) {
+        incoming[next].emplace_back(index, signal);
+        reached.insert(next);
+      }
+    }
+    for (unsigned i = 0; i < needed.size(); ++i)
+      for (auto [prev, signal] : incoming[needed[i]]) {
+        demands.push_back(
+            {waits[prev].id, signal, SyncKind::TMemAcquire, Path::TMemRelease});
+        needed.insert(prev);
+      }
+  }
+  coalesceDemands(demands);
+  return demands;
 }
 
 } // namespace mlir::triton::membar
