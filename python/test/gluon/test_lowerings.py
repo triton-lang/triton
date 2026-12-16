@@ -2879,3 +2879,66 @@ def test_min_max_nan_keep_dims(axis, keep_dims, op, propagate_nan, device):
     layout = ttgl.BlockedLayout([1, 2], [4, THREADS_PER_WARP // 4], [4, 1], [1, 0])
     kernel[(1, )](x, values, axis, keep_dims, op, mode, layout)
     torch.testing.assert_close(values, expected_values, rtol=0, atol=0, equal_nan=True)
+
+
+@gluon.jit
+def _tmem_fence_kernel(src, dst):
+    shape: ttgl.constexpr = (128, 64)
+    t = allocate_tensor_memory(ttgl.float32, shape, TensorMemoryLayout(block=shape, col_stride=1))
+    layout: ttgl.constexpr = t.get_reg_layout()
+    r = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, layout))[:, None]
+    c = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, layout))[None, :]
+    idx = 64 * r + c
+    t.store(ttgl.load(src + idx))
+    ttgl.nvidia.blackwell.tmem_fence(before=True)
+    ttgl.barrier()
+    ttgl.nvidia.blackwell.tmem_fence(before=False)
+    y = t.load(layout)
+    ttgl.nvidia.blackwell.tmem_fence(before=True)
+    ttgl.store(dst + idx, y)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_tmem_fence_drains_pending_transfers():
+    src = torch.arange(8192, dtype=torch.float32, device="cuda")
+    dst = torch.empty_like(src)
+    k = _tmem_fence_kernel[(1, )](src, dst, num_warps=4)
+    assert torch.equal(src, dst)
+    ptx = k.asm["ptx"]
+    order = [
+        "tcgen05.st.", "tcgen05.wait::st", "tcgen05.fence::before_thread_sync", "tcgen05.fence::after_thread_sync",
+        "tcgen05.ld.", "tcgen05.wait::ld", "tcgen05.fence::before_thread_sync"
+    ]
+    before = ptx.index("tcgen05.fence::before_thread_sync")
+    after = ptx.index("tcgen05.fence::after_thread_sync", before)
+    assert "bar.sync" in ptx[before:after] or "barrier.sync" in ptx[before:after]
+    pos = 0
+    for op in order:
+        pos = ptx.index(op, pos) + len(op)
+
+
+@gluon.jit
+def _tmem_fence_global_reads(src, dst, write: ttgl.constexpr):
+    p = src + ttgl.program_id(0)
+    x = ttgl.load(p)
+    ttgl.nvidia.blackwell.tmem_fence(before=True)
+    if write:
+        ttgl.store(p, x + 1)
+    ttgl.nvidia.blackwell.tmem_fence(before=False)
+    y = ttgl.load(p)
+    ttgl.store(dst + ttgl.program_id(0), x + y)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("write", [False, True])
+def test_tmem_fence_global_read_reuse(write):
+    src = torch.arange(16, dtype=torch.int32, device="cuda")
+    original = src.clone()
+    dst = torch.empty_like(src)
+    k = _tmem_fence_global_reads[(16, )](src, dst, write, num_warps=4)
+    assert torch.equal(dst, 2 * original + int(write))
+    ir = k.asm["ttgir"]
+    assert ir.count("tt.load ") == (2 if write else 1)
+    assert ir.count("ttng.tmem_fence ") == 2
+    ptx = k.asm["ptx"]
+    assert ptx.index("tcgen05.fence::before_thread_sync") < ptx.index("tcgen05.fence::after_thread_sync")

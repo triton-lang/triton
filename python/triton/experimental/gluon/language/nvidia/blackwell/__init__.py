@@ -43,9 +43,24 @@ __all__ = [
     "tensor_memory_descriptor_type",
     "TensorMemoryLayout",
     "TensorMemoryScalesLayout",
+    "tmem_fence",
     "tma",
     "_TensorMemoryLinearLayout",
 ]
+
+
+@builtin
+def tmem_fence(*, before, _semantic=None):
+    """Order tcgen05 operations across an explicit thread synchronization.
+
+    Use ``before=True`` before signaling other threads. The compiler waits
+    for pending TMEM loads and stores before the fence. Use ``before=False``
+    after waiting for the signal. The caller must still synchronize the
+    threads and wait for asynchronous MMA completion where required.
+    """
+    before = _unwrap_if_constexpr(before)
+    _check(isinstance(before, bool), lambda: "before must be a constexpr bool")
+    _semantic.builder.create_tmem_fence(before)
 
 
 def _packed_arith(operation, operands, dtype, semantic):

@@ -1124,6 +1124,10 @@ void init_gluon_ir(py::module_ &m) {
              return std::make_pair(op.getWaitComplete(),
                                    op.getReportPredicate());
            })
+      .def("create_tmem_fence",
+           [](GluonOpBuilder &self, bool before) {
+             self.create<ttng::TMEMFenceOp>(before);
+           })
       .def(
           "create_mbarrier_arrive",
           [](GluonOpBuilder &self, Value memDesc, uint32_t count, Value pred,

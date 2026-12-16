@@ -1135,6 +1135,20 @@ def TTNG_TCGen5CommitOp : TTNG_Op<"tc_gen5_commit", [AttrSizedOperandSegments,
   let hasVerifier = 1;
 }
 
+// Give the fence resource-wide TMEM effects so descriptor accesses stay
+// ordered while unrelated global reads remain eligible for CSE.
+def TTNG_TMEMFenceOp : TTNG_Op<"tmem_fence",
+    [MemoryEffects<[MemRead<TensorMemory>, MemWrite<TensorMemory>]>]> {
+  let summary = "Order tcgen05 operations across an explicit thread handoff";
+  let description = [{
+    A before fence precedes the signal. An after fence follows the wait.
+    Neither fence completes transfers or synchronizes participating threads.
+  }];
+  let arguments = (ins BoolAttr:$before);
+  let assemblyFormat = "attr-dict";
+  let hasVerifier = 1;
+}
+
 // Inserted by TMEM synchronization and instrumentation before lowering.
 def TTNG_TMEMWaitOp : TTNG_Op<"tmem_wait"> {
   let summary = "Wait for tensor memory loads or stores to complete";

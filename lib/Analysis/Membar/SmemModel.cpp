@@ -432,8 +432,8 @@ static void describeClusterEffects(Operation *op, SMemData &data,
 SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
   // A verified callback has no scratch or payload accesses to publish.
-  // TMEM waits order the transfers described by the TMEM model.
-  if (isa<triton::MapElementwiseOp, ttng::TMEMWaitOp>(op))
+  // TMEM waits and fences do not publish shared memory.
+  if (isa<triton::MapElementwiseOp, ttng::TMEMWaitOp, ttng::TMEMFenceOp>(op))
     return {};
   // The local-memory mask guarantees ordering of local memory accesses.
   bool cluster = mode == Mode::Cluster;

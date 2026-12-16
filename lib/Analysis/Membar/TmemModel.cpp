@@ -137,6 +137,13 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
   }
   using Boundary = TMemData::Boundary;
   TMemData data;
+  if (auto fence = dyn_cast<TMEMFenceOp>(op)) {
+    // Complete pending native loads and stores before a publishing
+    // fence. A warp-local drain neither joins warps nor completes MMA.
+    if (fence.getBefore())
+      data.boundary = Boundary::WaitAll;
+    return data;
+  }
   // Each warp role has its own CFG. Finish transfers before launch and join.
   // A paired MMA can read the peer's TMEM after a strong cluster barrier.
   // Ordinary CTA barriers, shared-memory fences and copy-group waits can
