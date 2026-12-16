@@ -1264,6 +1264,7 @@ def test_rubin_namespace_extends_blackwell():
     assert ttgl.nvidia.rubin is rubin
     assert rubin.TensorMemoryLayout is blackwell.TensorMemoryLayout
     assert rubin.allocate_tensor_memory is blackwell.allocate_tensor_memory
+    assert rubin.tcgen05_fence is blackwell.tcgen05_fence
     assert rubin.tcgen05_mma_scaled is blackwell.tcgen05_mma_scaled
     assert rubin.tma is not blackwell.tma
     assert rubin.cluster is blackwell.cluster
@@ -1768,6 +1769,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
 }
 """)
+
+
+@gluon.jit
+def _rubin_tcgen05_fence_kernel():
+    # CHECK: ttng.tmem_fence {before = true}
+    rubin.tcgen05_fence(sem="release")
+    # CHECK-NEXT: ttg.barrier
+    ttgl.barrier()
+    # CHECK-NEXT: ttng.tmem_fence {before = false}
+    rubin.tcgen05_fence(sem="acquire")
+
+
+def test_tcgen05_fence_rubin():
+    run_filecheck_test(_rubin_tcgen05_fence_kernel, target=RUBIN_TARGET)
+
+
+@pytest.mark.parametrize("sem", ["relaxed", True])
+def test_tcgen05_fence_invalid_sem(sem):
+
+    @gluon.jit
+    def kernel(sem: ttgl.constexpr):
+        blackwell.tcgen05_fence(sem=sem)
+
+    with pytest.raises(CompilationError, match="sem must be 'release' or 'acquire'"):
+        run_parser(kernel, *make_args(sem), target=BLACKWELL_TARGET)
 
 
 @filecheck_test

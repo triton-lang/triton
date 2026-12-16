@@ -39,28 +39,14 @@ __all__ = [
     "mma_v2",
     "mul2",
     "sub2",
+    "tcgen05_fence",
     "tensor_memory_descriptor",
     "tensor_memory_descriptor_type",
     "TensorMemoryLayout",
     "TensorMemoryScalesLayout",
-    "tmem_fence",
     "tma",
     "_TensorMemoryLinearLayout",
 ]
-
-
-@builtin
-def tmem_fence(*, before, _semantic=None):
-    """Order tcgen05 operations across an explicit thread synchronization.
-
-    Use ``before=True`` before signaling other threads. The compiler waits
-    for pending TMEM loads and stores before the fence. Use ``before=False``
-    after waiting for the signal. The caller must still synchronize the
-    threads and wait for asynchronous MMA completion where required.
-    """
-    before = _unwrap_if_constexpr(before)
-    _check(isinstance(before, bool), lambda: "before must be a constexpr bool")
-    _semantic.builder.create_tmem_fence(before)
 
 
 def _packed_arith(operation, operands, dtype, semantic):
@@ -781,3 +767,19 @@ def tcgen05_commit(barrier, pred=True, descs=(), *, completion="all", _semantic=
     if completion not in ("all", "a_read"):
         raise ValueError("completion must be 'all' or 'a_read'")
     _semantic.builder.create_tcgen05_commit(barrier.handle, pred.handle, descs, completion == "a_read")
+
+
+@builtin
+def tcgen05_fence(*, sem, _semantic=None):
+    """Order tcgen05 operations across an explicit thread synchronization.
+
+    Use ``sem="release"`` before signaling other threads. The compiler waits
+    for pending TMEM loads and stores before issuing the fence.
+    Use ``sem="acquire"`` after waiting for the signal.
+
+    These semantics apply only to tcgen05 operations. The caller must still
+    synchronize the threads and wait for asynchronous MMA completion where required.
+    """
+    sem = _unwrap_if_constexpr(sem)
+    _check(isinstance(sem, str) and sem in ("release", "acquire"), lambda: "sem must be 'release' or 'acquire'")
+    _semantic.builder.create_tmem_fence(sem == "release")

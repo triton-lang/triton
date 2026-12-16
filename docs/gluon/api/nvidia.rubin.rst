@@ -40,6 +40,7 @@ NVIDIA Rubin
     tensor_memory_descriptor_type
     tcgen05_commit
     tcgen05_copy
+    tcgen05_fence
     tcgen05_mma
     tcgen05_mma_barrier_count
     tcgen05_mma_scaled

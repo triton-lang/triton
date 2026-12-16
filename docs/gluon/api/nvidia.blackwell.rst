@@ -33,6 +33,7 @@ rejected on unsupported targets before instrumentation and lowering.
     mma_v2
     mul2
     sub2
+    tcgen05_fence
     tensor_memory_descriptor
     tensor_memory_descriptor_type
     TensorMemoryLayout
