@@ -297,16 +297,18 @@ def _umulhi_64(a, b):
 
 
 def _dot_scaled_scale_to_f32(scale_handle, compute_type):
+    if not scale_handle.dtype.is_int() and scale_handle.dtype != tl.float8e8m0fnu:
+        # Floating-point block scales (e.g. NVFP4 E4M3) are float values, not E8M0 exponent bytes.
+        return _mxfp_value_handle_to_float32(scale_handle)
     scale = scale_handle.data
     assert scale.dtype in (np.uint8, np.int8)
     bits = scale.view(np.uint8).astype(np.int32) << 23
-    if compute_type == tl.bfloat16 and scale_handle.dtype.is_int():
+    if compute_type == tl.bfloat16:
         # E8M0 byte zero is 2^-127, which rounds to zero in FP16.
         bits = np.maximum(bits, 0x00400000)
     scale = bits.view(np.float32)
-    if scale_handle.dtype.is_int():
-        # FMA turns byte 255's infinity into NaN while preserving finite scales.
-        scale = _interpreter.fma_fp32(scale, np.zeros_like(scale), scale)
+    # FMA turns byte 255's infinity into NaN while preserving finite scales.
+    scale = _interpreter.fma_fp32(scale, np.zeros_like(scale), scale)
     return scale
 
 
