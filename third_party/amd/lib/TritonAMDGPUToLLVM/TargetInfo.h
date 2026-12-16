@@ -54,8 +54,8 @@ public:
     return targetFeatures.supportMaximumMinimum();
   }
 
-  bool supportDppBroadcast() const {
-    return targetFeatures.supportDppBroadcast();
+  bool supportDppCrossRow() const {
+    return targetFeatures.supportDppCrossRow();
   }
 
   bool isGFX1250Strict() const { return targetFeatures.isGFX1250Strict(); }
