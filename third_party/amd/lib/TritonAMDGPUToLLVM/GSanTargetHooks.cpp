@@ -1,4 +1,5 @@
 #include "triton/Conversion/TritonInstrumentToLLVM/GSanTargetHooks.h"
+#include "AtomicRMWOpsEmitter.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "python/triton/experimental/gsan/src/GSan.h"
@@ -147,16 +148,11 @@ public:
       llvm_unreachable("supportsUserAtomicRMW rejects this atomic RMW");
     StringRef syncScope = targetInfo.getAtomicSyncScope(scope);
     TritonLLVMOpBuilder b(loc, rewriter);
-    return emitPredicated(rewriter, loc, pred, ValueRange{b.undef(valueElemTy)},
-                          [&] {
-                            unsigned alignment =
-                                valueElemTy.getIntOrFloatBitWidth() / 8;
-                            Value old = LLVM::AtomicRMWOp::create(
-                                rewriter, loc, *binOp, ptr, val, *ordering,
-                                syncScope, alignment);
-                            return SmallVector<Value>{old};
-                          })
-        .front();
+    // No intra-wave reduction: this runs one lane at a time.
+    LLVM::AMD::AtomicRMWEmitter emitter(targetInfo, *binOp, *ordering,
+                                        syncScope);
+    return emitter.emitAtomicRMW(rewriter, ptr, val, pred ? pred : b.true_val(),
+                                 /*enableIntraWaveReduce=*/false);
   }
 
   Value emitUserAtomicCAS(ConversionPatternRewriter &rewriter, Location loc,

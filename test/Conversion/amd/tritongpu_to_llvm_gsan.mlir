@@ -1,16 +1,13 @@
-// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer --convert-scf-to-cf --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch=gfx950 | FileCheck %s
-// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer --convert-scf-to-cf --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch=gfx950 | FileCheck %s --check-prefix=NO-NV
+// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer --convert-scf-to-cf --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s
+// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer --convert-scf-to-cf --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s --check-prefix=NO-NV
 
 // No NVIDIA-only constructs anywhere in the output.  The only inline asm is
 // empty (it keeps global_smem allocated).
 // NO-NV-NOT: nvg.
 // NO-NV-NOT: llvm.inline_asm {{.*}} operand_attrs = [] "{{[^"]}}
 
-// The lowering is target-generic, so wave64 gfx950 covers it here even though
-// GSan runs only on gfx1250.
-
-#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // Runtime argument buffers are private-memory allocas in the entry block,
   // and global_smem stays referenced without other LDS uses.
   // CHECK-LABEL: llvm.func @load_store
@@ -23,18 +20,18 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
   // CHECK: [[GENERIC:%[a-zA-Z0-9_.]+]] = llvm.addrspacecast [[BUF]] : !llvm.ptr<5> to !llvm.ptr
   // CHECK: llvm.call @__triton_gsan_store_tensor(%{{.*}}, [[GENERIC]],
   // CHECK: llvm.call @__triton_gsan_kernel_exit(
-  tt.func public @load_store(%ptrs: tensor<256x!tt.ptr<f32>, #blocked>, %mask: tensor<256xi1, #blocked>,
-                      %other: tensor<256xf32, #blocked>, %vals: tensor<256xf32, #blocked>) {
-    %loaded = tt.load %ptrs, %mask, %other : tensor<256x!tt.ptr<f32>, #blocked>
-    tt.store %ptrs, %vals, %mask : tensor<256x!tt.ptr<f32>, #blocked>
+  tt.func public @load_store(%ptrs: tensor<128x!tt.ptr<f32>, #blocked>, %mask: tensor<128xi1, #blocked>,
+                      %other: tensor<128xf32, #blocked>, %vals: tensor<128xf32, #blocked>) {
+    %loaded = tt.load %ptrs, %mask, %other : tensor<128x!tt.ptr<f32>, #blocked>
+    tt.store %ptrs, %vals, %mask : tensor<128x!tt.ptr<f32>, #blocked>
     tt.return
   }
 }
 
 // -----
 
-#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // Begin, the user RMW, and end run one lane at a time over a ballot of
   // masked lanes; the zero-seeded carried value is the RMW result.
   // CHECK-LABEL: llvm.func @atomic_rmw
@@ -42,7 +39,7 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
   // CHECK: [[SEED:%[a-zA-Z0-9_.]+]] = llvm.mlir.zero : i32
   // CHECK: llvm.br ^[[HEADER:[a-zA-Z0-9_.]+]]([[MASK]], [[SEED]] : i1, i32)
   // CHECK: ^[[HEADER]](%[[PENDING:[a-zA-Z0-9_.]+]]: i1
-  // CHECK: [[BALLOT:%[a-zA-Z0-9_.]+]] = rocdl.ballot %[[PENDING]] : i64
+  // CHECK: [[BALLOT:%[a-zA-Z0-9_.]+]] = rocdl.ballot %[[PENDING]] : i32
   // CHECK: llvm.cond_br %{{.*}}, ^{{[a-zA-Z0-9_.]+}}, ^[[EXIT:[a-zA-Z0-9_.]+]](
   // CHECK: "llvm.intr.cttz"([[BALLOT]])
   // CHECK: llvm.cond_br %{{.*}}, ^[[CRIT:[a-zA-Z0-9_.]+]], ^[[HEADER]](
@@ -55,15 +52,15 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
   // CHECK: llvm.br ^[[HEADER]]([[DONE]], [[MERGED]] : i1, i32)
   // CHECK: ^[[EXIT]]([[RESULT:%[a-zA-Z0-9_.]+]]: i32):
   // CHECK: llvm.insertvalue [[RESULT]]
-  tt.func public @atomic_rmw(%ptrs: tensor<256x!tt.ptr<i32>, #blocked>, %vals: tensor<256xi32, #blocked>, %mask: tensor<256xi1, #blocked>) {
-    %0 = tt.atomic_rmw add, release, gpu, %ptrs, %vals, %mask : (tensor<256x!tt.ptr<i32>, #blocked>, tensor<256xi32, #blocked>, tensor<256xi1, #blocked>) -> tensor<256xi32, #blocked>
+  tt.func public @atomic_rmw(%ptrs: tensor<128x!tt.ptr<i32>, #blocked>, %vals: tensor<128xi32, #blocked>, %mask: tensor<128xi1, #blocked>) {
+    %0 = tt.atomic_rmw add, release, gpu, %ptrs, %vals, %mask : (tensor<128x!tt.ptr<i32>, #blocked>, tensor<128xi32, #blocked>, tensor<128xi1, #blocked>) -> tensor<128xi32, #blocked>
     tt.return
   }
 }
 
 // -----
 
-module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // Float CAS is performed on the integer bits (LLVM cmpxchg needs an integer
   // type). A failed CAS still reads, so acquire is kept on failure.
   // CHECK-LABEL: llvm.func @atomic_cas
@@ -80,7 +77,7 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
 
 // -----
 
-module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // Atomic load, store, and poll checks also hold runtime locks between begin
   // and end, so each is lane-serialized with the user access inside.
   // CHECK-LABEL: llvm.func @atomic_load_store_poll
@@ -106,8 +103,8 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
 
 // -----
 
-#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
-module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // A check inside a loop still allocates its buffer in the entry block;
   // a dynamic alloca would re-grow the private stack every iteration.
   // CHECK-LABEL: llvm.func @load_in_loop
@@ -115,11 +112,11 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
   // CHECK: llvm.alloca %{{.*}} x !llvm.struct<(array<1 x i64>, array<1 x i8>)> : (i32) -> !llvm.ptr<5>
   // CHECK: ^bb
   // CHECK: llvm.call @__triton_gsan_load_tensor(
-  tt.func public @load_in_loop(%ptrs: tensor<256x!tt.ptr<f32>, #blocked>, %n: i32) {
+  tt.func public @load_in_loop(%ptrs: tensor<128x!tt.ptr<f32>, #blocked>, %n: i32) {
     %c0 = arith.constant 0 : i32
     %c1 = arith.constant 1 : i32
     scf.for %i = %c0 to %n step %c1 : i32 {
-      %loaded = tt.load %ptrs : tensor<256x!tt.ptr<f32>, #blocked>
+      %loaded = tt.load %ptrs : tensor<128x!tt.ptr<f32>, #blocked>
     }
     tt.return
   }
@@ -127,7 +124,7 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
 
 // -----
 
-module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // Only thread 0 calls init and exit, with gsan::kLeaderOnlyBarrierId (-1);
   // the block barriers stay in the IR around the calls.
   // CHECK-LABEL: llvm.func @leader_only_init_exit

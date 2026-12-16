@@ -352,16 +352,8 @@ def is_consan_supported(base_arch):
     return base_arch == "gfx1250"
 
 
-# Per-workgroup LDS limit (bytes) of the architectures GSan supports.
-# Reserve this budget per block to limit resident participants.
-_GSAN_LDS_LIMIT = {"gfx1250": 320 * 1024}
-# Upper bound on the static LDS of the GSan device library (its block slot
-# index) plus LLVM's alignment padding next to Triton's 16-byte aligned LDS.
-_GSAN_RUNTIME_LDS_BYTES = 16
-
-
-def is_gsan_supported(arch):
-    return arch in _GSAN_LDS_LIMIT
+def is_gsan_supported(base_arch):
+    return base_arch == "gfx1250"
 
 
 def _reserve_gsan_lds(mod, options):
@@ -370,10 +362,13 @@ def _reserve_gsan_lds(mod, options):
     AMD LDS is static, so the reservation must be part of the kernel's own LDS
     to limit residency; the launcher does not request dynamic LDS.
     """
+    # Upper bound on the static LDS of the GSan device library (its block slot
+    # index) plus LLVM's alignment padding next to Triton's 16-byte aligned LDS.
+    runtime_lds_bytes = 16
     kernel_lds = mod.get_int_attr("ttg.shared") or 0
-    available = options.min_shared_mem - _GSAN_RUNTIME_LDS_BYTES
+    available = options.min_shared_mem - runtime_lds_bytes
     if kernel_lds > available:
-        raise RuntimeError(f"GSan: kernel needs {kernel_lds} B LDS plus {_GSAN_RUNTIME_LDS_BYTES} B for the GSan "
+        raise RuntimeError(f"GSan: kernel needs {kernel_lds} B LDS plus {runtime_lds_bytes} B for the GSan "
                            f"runtime, exceeding the {options.min_shared_mem} B limit")
     mod.set_attr("ttg.shared", ir.builder(mod.context).get_int32_attr(available))
 
@@ -477,20 +472,15 @@ class HIPOptions:
                 raise ValueError("GSan cannot be combined with AddressSanitizer (TRITON_ENABLE_ASAN)")
             if self.num_ctas != 1:
                 raise ValueError("GSan on AMD does not support multi-CTA launches yet")
-            # Derived from the target (not the current device) so AOT and
-            # arch-override compiles reserve the right amount.
-            object.__setattr__(self, 'min_shared_mem', _GSAN_LDS_LIMIT[self.base_arch])
+            # Reserve all gfx1250 LDS to limit how many blocks are resident at once.
+            object.__setattr__(self, 'min_shared_mem', 320 * 1024)
             # Built by Triton itself, so it is not affected by the bitcode path knob.
             gsan_lib = Path(__file__).parent / "lib" / "gsan-gfx1250.bc"
             if not gsan_lib.exists():
                 raise FileNotFoundError(f"GSan device library is missing at {gsan_lib}. "
                                         "Rebuild Triton with TRITON_BUILD_AMD_GSAN_RUNTIME=ON to generate it.")
-            # Must precede ocml/ockl: GSan calls into ockl, and libraries are
-            # linked in order with LinkOnlyNeeded.
             extern_libs['gsan'] = str(gsan_lib)
         for lib in ["ocml", "ockl"]:
-            # Re-insert so they follow gsan even if the caller provided them.
-            extern_libs.pop(lib, None)
             extern_libs[lib] = get_amd_bitcode_path(lib)
         object.__setattr__(self, 'extern_libs', tuple(extern_libs.items()))
 
@@ -882,14 +872,14 @@ class HIPBackend(BaseBackend):
             llvm.link_extern_libs(llvm_mod, [get_amd_bitcode_path("asanrtl")])
             libraries = [(name, get_amd_bitcode_path(name)) for name in ("ocml", "ockl")]
         else:
-            # need_extern_lib only inspects the kernel module, which does not
-            # reference ockl directly when only the GSan library needs it.
-            always_link = {"gsan", "ockl"} if is_enabled(options, "gsan") else set()
-            libraries = [(name, path)
-                         for (name, path) in options.extern_libs
-                         if name in always_link or amd.need_extern_lib(llvm_mod, name)]
+            # LinkOnlyNeeded imports only referenced symbols, so link ocml and
+            # ockl after the libraries that call them (e.g. the GSan runtime).
+            link_order = {"ocml": 1, "ockl": 2}
+            libraries = sorted(options.extern_libs, key=lambda lib: link_order.get(lib[0], 0))
         bundled_libdir = Path(__file__).parent / 'lib'
         for name, path in libraries:
+            if not knobs.compilation.enable_asan and not amd.need_extern_lib(llvm_mod, name):
+                continue
             # Only retarget the ocml/ockl bitcode that ships with Triton as it
             # is built for a generic target, so it is safe to stamp the kernel's
             # target-cpu/target-features onto it. Libraries from anywhere else

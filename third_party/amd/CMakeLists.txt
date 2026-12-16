@@ -20,6 +20,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
     set(GSAN_RUNTIME_HDRS
       "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/Compat.h"
       "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSan.h"
+      "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSanTargetAMD.cuh"
       "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/Hash.cuh"
       "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/TMA.cuh")
     find_program(TRITON_AMD_GSAN_CLANGXX NAMES clang++
