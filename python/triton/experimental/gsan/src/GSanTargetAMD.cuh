@@ -67,9 +67,16 @@ namespace {
 
 static constexpr uint32_t kWaveSize = 32;
 
+// Lanes of a wave cannot spin on a lock held by another lane of the same wave,
+// so load/store checks use tensorAccessCooperative.
+static constexpr bool kWaveCooperativeTensorAccess = true;
+
 GSAN_DEVICE uint64_t ballot(bool predicate) {
   return __builtin_amdgcn_ballot_w32(predicate);
 }
+
+// Short pause before retrying contended locks.
+GSAN_DEVICE void backoff() { __builtin_amdgcn_s_sleep(1); }
 
 GSAN_DEVICE uint32_t getLaneId() { return gsanLaneId(); }
 
@@ -157,6 +164,27 @@ GSAN_DEVICE void releaseSlot(GlobalState *globals) {
 }
 
 GSAN_DEVICE uint32_t getSmId() { return gsanBlockSlot; }
+
+// Called by every thread of the block at kernel entry, before any use of the
+// block's thread state.
+GSAN_DEVICE void acquireBlockIdentity(GlobalState *globals, uint32_t threadIdx,
+                                      uint32_t numThreads, uint32_t barrierId,
+                                      Location loc) {
+  // The runtime profile must match the kernel wave width.
+  assert_msg(loc, __builtin_amdgcn_wavefrontsize() == kWaveSize,
+             "GSan runtime wave size does not match the kernel");
+  if (threadIdx == 0)
+    acquireSlot(globals, loc);
+  syncThreads(barrierId, numThreads);
+}
+
+// Called by every thread of the block at kernel exit, after a barrier that
+// follows the block's last use of its thread state.
+GSAN_DEVICE void releaseBlockIdentity(GlobalState *globals,
+                                      uint32_t threadIdx) {
+  if (threadIdx == 0)
+    releaseSlot(globals);
+}
 
 } // namespace
 } // namespace gsan

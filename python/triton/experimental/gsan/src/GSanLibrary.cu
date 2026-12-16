@@ -3,19 +3,13 @@
 #include "TMA.cuh"
 
 // The algorithm below is shared between targets. Target-specific primitives
-// live in GSanTargetNVIDIA.cuh and GSanTargetAMD.cuh; a few AMD-only paths
-// below are guarded by GSAN_AMDGPU:
+// live in GSanTargetNVIDIA.cuh and GSanTargetAMD.cuh:
 // - NVIDIA: built as CUDA device code (one identity per SM).
 // - AMD: built as freestanding amdgcn C++ (identity = slot table entry, see
 //   SlotEntry in GSan.h). Lanes of a wave cannot spin on each other's locks,
 //   so load/store checks lock wave-cooperatively (tensorAccessCooperative)
 //   and other per-lane locking paths run lane by lane (compiler-emitted
 //   atomics).
-#if defined(__AMDGCN__)
-#define GSAN_AMDGPU 1
-#else
-#define GSAN_AMDGPU 0
-#endif
 
 namespace gsan {
 
@@ -37,7 +31,7 @@ GSAN_DEVICE const char *getSourceFile(Location loc) {
     }                                                                          \
   } while (false)
 
-#if GSAN_AMDGPU
+#if defined(__AMDGCN__)
 #include "GSanTargetAMD.cuh"
 #else
 #include "GSanTargetNVIDIA.cuh"
@@ -337,15 +331,8 @@ GSAN_DEVICE void publishLaunchClock(ThreadState *state,
 GSAN_DEVICE void initThread(GlobalState *globals, const LaunchState &launch,
                             uint32_t threadIdx, uint32_t numThreads,
                             uint32_t barrierId, Location loc) {
-#if GSAN_AMDGPU
-  // The runtime profile must match the kernel wave width.
-  assert_msg(loc, __builtin_amdgcn_wavefrontsize() == kWaveSize,
-             "GSan runtime wave size does not match the kernel");
   // Take exclusive ownership of an identity before touching its state.
-  if (threadIdx == 0)
-    acquireSlot(globals, loc);
-  syncThreads(barrierId, numThreads);
-#endif
+  acquireBlockIdentity(globals, threadIdx, numThreads, barrierId, loc);
   auto *state = getThreadState(globals);
   if (threadIdx == 0) {
     rwLockAcquireWrite(state->lock);
@@ -1009,11 +996,12 @@ GSAN_DEVICE void tensorStore(ThreadState *state, const char *stackPtr,
 GSAN_DEVICE void doRead(ThreadState *state, ShadowCell *cell, Location loc,
                         bool isTma = false);
 
-#if GSAN_AMDGPU
-// Wave-cooperative tl.load/tl.store check (AMD). In each round, every lane
-// makes one try-lock attempt on its next shadow cell and, on success, checks,
-// updates, and releases it in the same round. The loop exits when no lane has
-// work left, so no lane waits across rounds on a lock held in its own wave.
+// Wave-cooperative tl.load/tl.store check, used on targets whose lanes cannot
+// spin on a lock held by another lane of the same wave
+// (kWaveCooperativeTensorAccess). In each round, every lane makes one try-lock
+// attempt on its next shadow cell and, on success, checks, updates, and
+// releases it in the same round. The loop exits when no lane has work left,
+// so no lane waits across rounds on a lock held in its own wave.
 // reserveBase comes from the global state: the thread-state copy is only safe
 // to read under the state lock, which is not held yet.
 template <bool IsStore>
@@ -1102,12 +1090,11 @@ GSAN_DEVICE void tensorAccessCooperative(GlobalState *globals,
         active = nextElement();
     }
     if (lockedMask == 0)
-      __builtin_amdgcn_s_sleep(1);
+      backoff();
   }
   if (acquired)
     rwLockReleaseRead(state->lock);
 }
-#endif
 
 GSAN_DEVICE void doRead(ThreadState *state, ShadowCell *cell, Location loc,
                         bool isTma) {
@@ -1559,13 +1546,12 @@ __triton_gsan_load_tensor(void *globalState, const char *stackPtr, int numElems,
   auto loc = gsan::Location{file, line};
   auto *threadState =
       gsan::getThreadState(reinterpret_cast<gsan::GlobalState *>(globalState));
-#if GSAN_AMDGPU
-  gsan::tensorAccessCooperative<false>(
-      reinterpret_cast<gsan::GlobalState *>(globalState), threadState, stackPtr,
-      numElems, bytesPerElem, loc);
-#else
-  gsan::tensorLoad(threadState, stackPtr, numElems, bytesPerElem, loc);
-#endif
+  if constexpr (gsan::kWaveCooperativeTensorAccess)
+    gsan::tensorAccessCooperative<false>(
+        reinterpret_cast<gsan::GlobalState *>(globalState), threadState,
+        stackPtr, numElems, bytesPerElem, loc);
+  else
+    gsan::tensorLoad(threadState, stackPtr, numElems, bytesPerElem, loc);
 }
 
 extern "C" GSAN_DEVICE void
@@ -1677,12 +1663,9 @@ extern "C" GSAN_DEVICE void __triton_gsan_kernel_exit(
   auto *state = gsan::getThreadState(globals);
   gsan::publishLaunchClock(state, launchTable[launchIndex].completionClock,
                            threadIdx, numThreads, barrierId, loc);
-#if GSAN_AMDGPU
   // publishLaunchClock ends with a barrier after the last state use of all
   // waves, and thread 0 released its read lock before this.
-  if (threadIdx == 0)
-    gsan::releaseSlot(globals);
-#endif
+  gsan::releaseBlockIdentity(globals, threadIdx);
 }
 
 extern "C" GSAN_DEVICE void __triton_gsan_grid_dependency_wait(
@@ -1760,13 +1743,12 @@ __triton_gsan_store_tensor(void *globalState, const char *stackPtr,
   auto loc = gsan::Location{file, line};
   auto *threadState =
       gsan::getThreadState(reinterpret_cast<gsan::GlobalState *>(globalState));
-#if GSAN_AMDGPU
-  gsan::tensorAccessCooperative<true>(
-      reinterpret_cast<gsan::GlobalState *>(globalState), threadState, stackPtr,
-      numElems, bytesPerElem, loc);
-#else
-  gsan::tensorStore(threadState, stackPtr, numElems, bytesPerElem, loc);
-#endif
+  if constexpr (gsan::kWaveCooperativeTensorAccess)
+    gsan::tensorAccessCooperative<true>(
+        reinterpret_cast<gsan::GlobalState *>(globalState), threadState,
+        stackPtr, numElems, bytesPerElem, loc);
+  else
+    gsan::tensorStore(threadState, stackPtr, numElems, bytesPerElem, loc);
 }
 
 extern "C" GSAN_DEVICE void __triton_gsan_store_tensor_desc(

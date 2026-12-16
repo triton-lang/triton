@@ -21,9 +21,28 @@ namespace {
 
 static constexpr uint32_t kWaveSize = 32;
 
+// Lanes are independently scheduled and may spin on each other's locks, so
+// load/store checks lock per lane.
+static constexpr bool kWaveCooperativeTensorAccess = false;
+
+GSAN_DEVICE uint64_t ballot(bool predicate) {
+  return __nvvm_vote_ballot_sync(~0u, predicate);
+}
+
+// Short pause before retrying contended locks.
+GSAN_DEVICE void backoff() { __nvvm_nanosleep(32); }
+
 GSAN_DEVICE uint32_t getLaneId() { return __nvvm_read_ptx_sreg_laneid(); }
 
 GSAN_DEVICE uint32_t getSmId() { return __nvvm_read_ptx_sreg_smid(); }
+
+// Each SM is a fixed identity, so blocks need no entry or exit handshake.
+GSAN_DEVICE void acquireBlockIdentity(GlobalState *globals, uint32_t threadIdx,
+                                      uint32_t numThreads, uint32_t barrierId,
+                                      Location loc) {}
+
+GSAN_DEVICE void releaseBlockIdentity(GlobalState *globals,
+                                      uint32_t threadIdx) {}
 
 GSAN_DEVICE void syncThreads(uint32_t barrierId, uint32_t numThreads) {
   asm volatile("barrier.sync %0, %1;"
