@@ -1289,6 +1289,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %loaded : tensor<128x128xf32, #blocked>
   }
 
+  // The load wait precedes the release fence. Each warp must still join
+  // its lanes after the fence before telling the writer it can reuse the tile.
+  // CHECK-LABEL: @tmem_load_release
+  // CHECK: ttng.init_barrier {{.*}}, 4 :
+  // CHECK: ttng.tmem_load
+  // CHECK-NEXT: ttng.tmem_wait load
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
+  // CHECK: ttng.tc_gen5_fence {before = false}
+  // CHECK-NEXT: ttng.tmem_store
+  tt.func @tmem_load_release(%init: !publish_data) -> !publish_data {
+    %bar = ttg.local_alloc : () -> !publish_bar
+    %mem = ttng.tmem_alloc %init {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (!publish_data) -> !publish_tmem
+    ttng.init_barrier %bar, 1 : !publish_bar
+    %out = ttg.warp_specialize(%mem, %bar)
+    default {
+      %value = ttng.tmem_load %mem : !publish_tmem -> !publish_data
+      ttng.tc_gen5_fence {before = true}
+      ttng.arrive_barrier %bar, 1 : !publish_bar
+      ttg.warp_yield %value : !publish_data
+    }
+    partition0(%tile: !publish_tmem, %done: !publish_bar) num_warps(4) {
+      %zero = arith.constant 0 : i32
+      %true = arith.constant true
+      %next = arith.constant dense<1> : !publish_data
+      ttng.wait_barrier %done, %zero : !publish_bar
+      ttng.tc_gen5_fence {before = false}
+      ttng.tmem_store %next, %tile, %true : !publish_data -> !publish_tmem
+      ttg.warp_return
+    } : (!publish_tmem, !publish_bar) -> !publish_data
+    tt.return %out : !publish_data
+  }
+
   // TMEM completion converges the issuing lanes. The shared store still
   // needs a memory-ordering barrier before the peer can observe its arrival.
   // CHECK-LABEL: @shared_and_tmem_publication

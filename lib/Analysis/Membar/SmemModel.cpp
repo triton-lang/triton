@@ -375,6 +375,11 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   }
   if (isa<ttng::FenceAsyncSharedOp>(op))
     return threads;
+  if (auto fence = dyn_cast<ttng::TCGen5FenceOp>(op)) {
+    // Every lane executes the release fence. Join them after the fence
+    // before a warp leader signals on their behalf.
+    return fence.getBefore() ? threads : ThreadEffects{};
+  }
   if (isa<ttng::TensormapFenceproxyAcquireOp>(op)) {
     threads.pending |= ThreadEffects::GlobalCompletion;
     return threads;
@@ -432,8 +437,8 @@ static void describeClusterEffects(Operation *op, SMemData &data,
 SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
   // A verified callback has no scratch or payload accesses to publish.
-  // TMEM waits and fences do not publish shared memory.
-  if (isa<triton::MapElementwiseOp, ttng::TMEMWaitOp, ttng::TCGen5FenceOp>(op))
+  // TMEM waits do not publish shared memory.
+  if (isa<triton::MapElementwiseOp, ttng::TMEMWaitOp>(op))
     return {};
   // The local-memory mask guarantees ordering of local memory accesses.
   bool cluster = mode == Mode::Cluster;

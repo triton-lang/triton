@@ -2928,11 +2928,13 @@ def test_tcgen05_fence_drains_pending_transfers():
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
-def test_tcgen05_fence_mbarrier_handoff(device):
+@pytest.mark.parametrize("producer_warps", [4, 8])
+def test_tcgen05_fence_mbarrier_handoff(device, producer_warps):
 
     @gluon.jit
-    def producer(src, tile, ready):
-        tile.store(ttgl.load(src + _tcgen05_fence_offsets(tile)))
+    def producer(tile, ready):
+        # A global load would independently require a warp barrier before arrival.
+        tile.store(_tcgen05_fence_offsets(tile).to(ttgl.float32))
         tcgen05_fence(sem="release")
         mbarrier.arrive(ready)
 
@@ -2943,24 +2945,27 @@ def test_tcgen05_fence_mbarrier_handoff(device):
         ttgl.store(dst + _tcgen05_fence_offsets(tile), tile.load())
 
     @gluon.jit
-    def kernel(src, dst):
+    def kernel(dst, PRODUCER_WARPS: ttgl.constexpr):
         shape: ttgl.constexpr = (128, 64)
         tile = allocate_tensor_memory(ttgl.float32, shape, TensorMemoryLayout(block=shape, col_stride=1))
         ready = mbarrier.allocate_mbarrier()
         mbarrier.init(ready, count=1)
-        ttgl.warp_specialize([(consumer, (dst, tile, ready)), (producer, (src, tile, ready))], [4])
+        ttgl.warp_specialize([(consumer, (dst, tile, ready)), (producer, (tile, ready))], [PRODUCER_WARPS])
         mbarrier.invalidate(ready)
 
-    src = torch.randn((128, 64), dtype=torch.float32, device=device)
-    dst = torch.empty_like(src)
-    k = kernel[(1, )](src, dst, num_warps=4)
-    assert torch.equal(src, dst)
+    expected = torch.arange(8192, dtype=torch.float32, device=device)
+    dst = torch.empty_like(expected)
+    k = kernel[(1, )](dst, producer_warps, num_warps=4)
+    assert torch.equal(expected, dst)
 
     # Check each partition independently of its position in the PTX.
     ptx = k.asm["ptx"]
+    init = next(line for line in ptx.splitlines() if "mbarrier.init." in line)
+    assert init.strip().endswith(f", {producer_warps};")
     release = ptx.index("tcgen05.fence::before_thread_sync")
     acquire = ptx.index("tcgen05.fence::after_thread_sync")
-    assert ptx.index("tcgen05.st.") < ptx.index("tcgen05.wait::st") < release < ptx.index("mbarrier.arrive.")
+    assert ptx.index("tcgen05.st.") < ptx.index("tcgen05.wait::st") < release
+    assert ptx.count("bar.warp.sync", release, ptx.index("mbarrier.arrive.")) == 1
     assert ptx.index("mbarrier.try_wait.parity") < acquire < ptx.index("tcgen05.ld.")
 
 
