@@ -181,9 +181,8 @@ bool TargetFeatures::supportsDirectToLdsLoadBitWidth(int bitWidth) const {
     // Disable 8, 16, 96 bits because they get extended to 32/128 bit.
     return llvm::is_contained({128, /*96, */ 32, /*16, 8*/}, bitWidth);
   case ISAFamily::CDNA5:
-    // Disable 8, 16 bits because they get extended to 32 bit and therefore
-    // overwrite. 96 is not a pow2 and generally not useful in Triton.
-    return llvm::is_contained({128, 64, /*96, */ 32, /*16, 8*/}, bitWidth);
+    // 16 bit is not available on CDNA5
+    return llvm::is_contained({128, 64, 32, 8}, bitWidth);
   default:
     break;
   }
