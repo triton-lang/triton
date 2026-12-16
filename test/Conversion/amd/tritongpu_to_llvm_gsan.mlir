@@ -125,34 +125,19 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
 // -----
 
 module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  // Only thread 0 calls init and exit, with gsan::kLeaderOnlyBarrierId (-1);
-  // the block barriers stay in the IR around the calls.
-  // CHECK-LABEL: llvm.func @leader_only_init_exit
-  // CHECK: rocdl.workitem.id.x
-  // CHECK: [[IS_LEADER:%[a-zA-Z0-9_.]+]] = llvm.icmp "eq"
-  // CHECK-NEXT: [[ZERO:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(0 : i32)
-  // CHECK-NEXT: [[ONE:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(1 : i32)
-  // CHECK-NEXT: [[NO_BARRIER:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(-1 : i32)
-  // CHECK-NEXT: llvm.cond_br [[IS_LEADER]], ^[[INIT:[a-zA-Z0-9_.]+]], ^[[AFTER_INIT:[a-zA-Z0-9_.]+]]
-  // CHECK: ^[[INIT]]:
-  // CHECK-NEXT: llvm.call @__triton_gsan_init({{[^,]+}}, {{[^,]+}}, {{[^,]+}}, [[ZERO]], [[ONE]], [[NO_BARRIER]],
-  // CHECK: ^[[AFTER_INIT]]:
-  // CHECK-NEXT: llvm.fence
-  // CHECK-NEXT: rocdl.s.barrier
-  // CHECK: rocdl.s.barrier
-  // CHECK: [[IS_EXIT_LEADER:%[a-zA-Z0-9_.]+]] = llvm.icmp "eq"
-  // CHECK-NEXT: [[EXIT_ZERO:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(0 : i32)
-  // CHECK-NEXT: [[EXIT_ONE:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(1 : i32)
-  // CHECK-NEXT: [[EXIT_NO_BARRIER:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(-1 : i32)
-  // CHECK-NEXT: llvm.cond_br [[IS_EXIT_LEADER]], ^[[EXIT:[a-zA-Z0-9_.]+]], ^[[AFTER_EXIT:[a-zA-Z0-9_.]+]]
-  // CHECK: ^[[EXIT]]:
-  // CHECK-NEXT: llvm.call @__triton_gsan_kernel_exit({{[^,]+}}, {{[^,]+}}, {{[^,]+}}, [[EXIT_ZERO]], [[EXIT_ONE]], [[EXIT_NO_BARRIER]],
-  // CHECK: ^[[AFTER_EXIT]]:
-  // CHECK-NEXT: llvm.fence
-  // CHECK-NEXT: rocdl.s.barrier
-  // CHECK-NOT: llvm.call @__triton_gsan_
+  // Every thread calls init and exit with the workgroup's thread count, since
+  // the runtime's s_barriers need every wave.
+  // CHECK-LABEL: llvm.func @cooperative_init_exit
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: [[INIT_THREADS:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(128 : i32)
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: llvm.call @__triton_gsan_init({{[^,]+}}, {{[^,]+}}, {{[^,]+}}, %{{[^,]+}}, [[INIT_THREADS]],
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: [[EXIT_THREADS:%[a-zA-Z0-9_.]+]] = llvm.mlir.constant(128 : i32)
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: llvm.call @__triton_gsan_kernel_exit({{[^,]+}}, {{[^,]+}}, {{[^,]+}}, %{{[^,]+}}, [[EXIT_THREADS]],
   // CHECK: llvm.return
-  tt.func public @leader_only_init_exit() {
+  tt.func public @cooperative_init_exit() {
     tt.return
   }
 }

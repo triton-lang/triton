@@ -73,12 +73,10 @@ GSAN_DEVICE uint64_t ballot(bool predicate) {
 
 GSAN_DEVICE uint32_t getLaneId() { return gsanLaneId(); }
 
-// Whole-workgroup barrier for cooperative runtime calls. Leader-only calls
-// (kLeaderOnlyBarrierId) skip it; the compiler then releases every wave's
-// writes before exit (see AMD GSanTargetHooks::emitStreamClockCall).
+// Whole-workgroup barrier. The agent-scope fences publish every wave's block
+// state writes device-wide, since the slot's next owner may run on another XCD.
 GSAN_DEVICE void syncThreads(uint32_t barrierId, uint32_t numThreads) {
-  if (barrierId == kLeaderOnlyBarrierId)
-    return;
+  (void)barrierId;
   (void)numThreads;
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
   __builtin_amdgcn_s_barrier();

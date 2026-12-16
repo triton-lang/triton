@@ -24,11 +24,6 @@ static constexpr size_t kReserveSize = kNumPools * kPoolReserveSize;
 // Default normal granularity. Write-once allocations default to one byte.
 static constexpr int kShadowMemGranularityBytes = 4;
 
-// Barrier ID of cooperative runtime calls (init, kernel exit) made by one
-// thread on behalf of its block. The runtime then skips its own block
-// barriers; the compiler keeps the block barriers around the call in IR.
-static constexpr uint32_t kLeaderOnlyBarrierId = 0xffffffffu;
-
 using thread_id_t = uint16_t;
 
 enum class AtomicScope : uint8_t {

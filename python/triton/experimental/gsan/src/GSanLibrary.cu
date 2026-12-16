@@ -1678,7 +1678,7 @@ extern "C" GSAN_DEVICE void __triton_gsan_kernel_exit(
   gsan::publishLaunchClock(state, launchTable[launchIndex].completionClock,
                            threadIdx, numThreads, barrierId, loc);
 #if GSAN_AMDGPU
-  // publishStreamClock ends with a barrier after the last state use of all
+  // publishLaunchClock ends with a barrier after the last state use of all
   // waves, and thread 0 released its read lock before this.
   if (threadIdx == 0)
     gsan::releaseSlot(globals);

@@ -40,30 +40,20 @@ public:
     return b.addrspacecast(ptr_ty(ctx), buffer);
   }
 
-  // Keep synchronization visible to warp-specialization lowering. Its default
-  // group initializes the block clock before the dispatch barrier releases
-  // worker regions. Runtime-internal whole-CTA barriers would wait for workers
-  // already parked in the dispatch loop, so only the leader calls the runtime,
-  // as a one-thread block (gsan::kLeaderOnlyBarrierId).
   void emitInitCall(ConversionPatternRewriter &rewriter, Location loc,
                     LLVM::LLVMFuncOp func, ValueRange launchArgs,
                     ValueRange trailingArgs, int numThreads) const override {
     keepSharedMemoryAllocated(rewriter, loc);
-    emitLeaderCall(rewriter, loc, func, launchArgs, trailingArgs);
+    emitCooperativeCall(rewriter, loc, func, launchArgs, trailingArgs,
+                        numThreads);
   }
 
-  // Any wave may have written slot state under a workgroup-scope lock, so
-  // every wave releases at GPU scope before the leader publishes and frees the
-  // slot (the next owner may run on another XCD).
   void emitStreamClockCall(ConversionPatternRewriter &rewriter, Location loc,
                            LLVM::LLVMFuncOp func, ValueRange launchArgs,
                            ValueRange trailingArgs,
                            int numThreads) const override {
-    TritonLLVMOpBuilder b(loc, rewriter);
-    targetInfo.releaseBeforeAtomicBarrier(loc, rewriter, MemSyncScope::GPU);
-    b.barrier(triton::gpu::AddrSpace::Local);
-    emitLeaderCall(rewriter, loc, func, launchArgs, trailingArgs);
-    b.barrier(triton::gpu::AddrSpace::Local);
+    emitCooperativeCall(rewriter, loc, func, launchArgs, trailingArgs,
+                        numThreads);
   }
 
   // Lanes of a wave cannot spin on each other's locks, so lanes with `pred`
@@ -204,19 +194,18 @@ private:
         /*operand_attrs=*/ArrayAttr::get(ctx, {}));
   }
 
-  void emitLeaderCall(ConversionPatternRewriter &rewriter, Location loc,
-                      LLVM::LLVMFuncOp func, ValueRange launchArgs,
-                      ValueRange trailingArgs) const {
+  // Every thread calls the runtime, which synchronizes the whole workgroup
+  // with s_barrier, so the barrier ID is unused.
+  static void emitCooperativeCall(ConversionPatternRewriter &rewriter,
+                                  Location loc, LLVM::LLVMFuncOp func,
+                                  ValueRange launchArgs,
+                                  ValueRange trailingArgs, int numThreads) {
     TritonLLVMOpBuilder b(loc, rewriter);
-    Value leader = b.icmp_eq(getThreadId(rewriter, loc), b.i32_val(0));
     SmallVector<Value> args(launchArgs);
-    args.append({b.i32_val(0), b.i32_val(1),
-                 b.i32_val(static_cast<int32_t>(gsan::kLeaderOnlyBarrierId))});
+    args.append({getThreadId(rewriter, loc), b.i32_val(numThreads),
+                 b.i32_val(0)});
     args.append(trailingArgs.begin(), trailingArgs.end());
-    emitPredicated(rewriter, loc, leader, ValueRange{}, [&] {
-      b.call(func, args);
-      return SmallVector<Value>{};
-    });
+    b.call(func, args);
   }
 
   const TargetInfo &targetInfo;
