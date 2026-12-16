@@ -23,6 +23,17 @@
 // RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff4.ptx
 // RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff8.ptx
 
+// DEFINE: %{mma_inputs} = cat %t/tcgen05-layouts.mlir %t/tcgen05-mma-layouts.mlir
+// RUN: %{mma_inputs} %t/tcgen05-ld-to-mma.mlir | %{tmem_ptx} > %t/ld-to-mma.ptx
+// RUN: FileCheck %s --check-prefix=LD-RELEASE < %t/ld-to-mma.ptx
+// RUN: FileCheck %s --check-prefix=MMA-ACQUIRE < %t/ld-to-mma.ptx
+// RUN: %{mma_inputs} %t/tcgen05-mma-to-ld.mlir | %{tmem_ptx} > %t/mma-to-ld.ptx
+// RUN: FileCheck %s --check-prefix=MMA-COMMIT < %t/mma-to-ld.ptx
+// RUN: FileCheck %s --check-prefix=LD-ACQUIRE < %t/mma-to-ld.ptx
+// RUN: %{mma_inputs} %t/tcgen05-mma-relay.mlir | %{tmem_ptx} > %t/mma-relay.ptx
+// RUN: FileCheck %s --check-prefixes=MMA-COMMIT,RELAY < %t/mma-relay.ptx
+// RUN: FileCheck %s --check-prefixes=RELAY-INIT,LD-ACQUIRE < %t/mma-relay.ptx
+
 //--- mma-partition.mlir
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
@@ -119,6 +130,138 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
       ttng.arrive_barrier %bar, 1 : !bar
       ttg.warp_return
     } : (!tile, !bar) -> ()
+    ttng.inval_barrier %ready : !bar
+    tt.return
+  }
+}
+
+//--- tcgen05-mma-layouts.mlir
+#lhs = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#rhs = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16}>
+!a = !ttg.memdesc<128x16xf16, #lhs, #ttg.shared_memory>
+!b = !ttg.memdesc<16x64xf16, #rhs, #ttg.shared_memory>
+!acc = !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+!values = tensor<128x64xf32, #blocked4>
+!out = tensor<128x64x!tt.ptr<f32>, #blocked4>
+
+//--- tcgen05-ld-to-mma.mlir
+// PTX ISA 9.7.18.6.4.4, example 1. Finish reading the accumulator before
+// the MMA warp overwrites it. Triton uses CTA-scoped mbarriers in these tests.
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // LD-RELEASE: mbarrier.init.{{.*}}, 4;
+  // LD-RELEASE: tcgen05.ld.sync.aligned
+  // LD-RELEASE: tcgen05.wait::ld.sync.aligned
+  // LD-RELEASE: tcgen05.fence::before_thread_sync
+  // LD-RELEASE: bar.warp.sync
+  // LD-RELEASE: mbarrier.arrive.
+  // MMA-ACQUIRE: mbarrier.try_wait.parity
+  // MMA-ACQUIRE-NEXT: @!complete bra.uni waitLoop
+  // MMA-ACQUIRE: tcgen05.fence::after_thread_sync
+  // MMA-ACQUIRE: tcgen05.mma.
+  tt.func public @tcgen05_ld_to_mma(%a: !a, %b: !b, %init: !values, %dst: !out) {
+    %acc = ttng.tmem_alloc %init : (!values) -> !acc
+    %free = ttg.local_alloc : () -> !bar
+    %done = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %free, 1 : !bar
+    ttng.init_barrier %done, 1 : !bar
+    ttg.warp_specialize(%a, %b, %acc, %free, %done)
+    default {
+      %old = ttng.tmem_load %acc : !acc -> !values
+      ttng.tc_gen5_fence {before = true}
+      ttng.arrive_barrier %free, 1 : !bar
+      tt.store %dst, %old : !out
+      ttg.warp_yield
+    }
+    partition0(%lhs: !a, %rhs: !b, %tile: !acc, %empty: !bar, %complete: !bar) num_warps(1) {
+      %zero = arith.constant 0 : i32
+      %true = arith.constant true
+      %false = arith.constant false
+      ttng.wait_barrier %empty, %zero : !bar
+      ttng.tc_gen5_fence {before = false}
+      ttng.tc_gen5_mma %lhs, %rhs, %tile, %false, %true, %complete[%true] {is_async} : !a, !b, !acc, !bar
+      ttng.wait_barrier %complete, %zero : !bar
+      ttg.warp_return
+    } : (!a, !b, !acc, !bar, !bar) -> ()
+    ttng.inval_barrier %free : !bar
+    ttng.inval_barrier %done : !bar
+    tt.return
+  }
+}
+
+//--- tcgen05-mma-to-ld.mlir
+// PTX ISA 9.7.18.6.4.4, example 2. The MMA commit signals the reader directly.
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // MMA-COMMIT: @[[ISSUE:%p[0-9]+]] tcgen05.mma.
+  // MMA-COMMIT: @[[ISSUE]] tcgen05.commit.cta_group::1.mbarrier::arrive::one.{{.*}}[[DONE:%r[0-9]+]]];
+
+  // In the composed case the reader waits on the second mbarrier.
+  // RELAY-INIT: mbarrier.init.
+  // LD-ACQUIRE: mbarrier.init.{{.*}}[[READY:%r[0-9]+]]], 1;
+  // LD-ACQUIRE: mbarrier.try_wait.parity.{{.*}}[[READY]]],
+  // LD-ACQUIRE-NEXT: @!complete bra.uni waitLoop
+  // LD-ACQUIRE: tcgen05.fence::after_thread_sync
+  // LD-ACQUIRE: tcgen05.ld.sync.aligned
+  tt.func public @tcgen05_mma_to_ld(%a: !a, %b: !b, %dst: !out) {
+    %acc = ttng.tmem_alloc : () -> !acc
+    %done = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %done, 1 : !bar
+    ttg.warp_specialize(%a, %b, %acc, %done)
+    default {
+      %zero = arith.constant 0 : i32
+      ttng.wait_barrier %done, %zero : !bar
+      ttng.tc_gen5_fence {before = false}
+      %result = ttng.tmem_load %acc : !acc -> !values
+      tt.store %dst, %result : !out
+      ttg.warp_yield
+    }
+    partition0(%lhs: !a, %rhs: !b, %tile: !acc, %complete: !bar) num_warps(1) {
+      %true = arith.constant true
+      %false = arith.constant false
+      ttng.tc_gen5_mma %lhs, %rhs, %tile, %false, %true, %complete[%true] {is_async} : !a, !b, !acc, !bar
+      ttg.warp_return
+    } : (!a, !b, !acc, !bar) -> ()
+    ttng.inval_barrier %done : !bar
+    tt.return
+  }
+}
+
+//--- tcgen05-mma-relay.mlir
+// PTX ISA 9.7.18.6.4.4, composed example. The MMA warp observes completion
+// on the first mbarrier and signals the reader on the second.
+module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // RELAY: mbarrier.try_wait.parity.{{.*}}[[DONE]]],
+  // RELAY-NEXT: @!complete bra.uni waitLoop
+  // RELAY: tcgen05.fence::after_thread_sync
+  // RELAY: tcgen05.fence::before_thread_sync
+  // RELAY: bar.warp.sync
+  // RELAY: mbarrier.arrive.
+  tt.func public @tcgen05_mma_relay(%a: !a, %b: !b, %dst: !out) {
+    %acc = ttng.tmem_alloc : () -> !acc
+    %done = ttg.local_alloc : () -> !bar
+    %ready = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %done, 1 : !bar
+    ttng.init_barrier %ready, 1 : !bar
+    ttg.warp_specialize(%a, %b, %acc, %done, %ready)
+    default {
+      %zero = arith.constant 0 : i32
+      ttng.wait_barrier %ready, %zero : !bar
+      ttng.tc_gen5_fence {before = false}
+      %result = ttng.tmem_load %acc : !acc -> !values
+      tt.store %dst, %result : !out
+      ttg.warp_yield
+    }
+    partition0(%lhs: !a, %rhs: !b, %tile: !acc, %complete: !bar, %signal: !bar) num_warps(1) {
+      %zero = arith.constant 0 : i32
+      %true = arith.constant true
+      %false = arith.constant false
+      ttng.tc_gen5_mma %lhs, %rhs, %tile, %false, %true, %complete[%true] {is_async} : !a, !b, !acc, !bar
+      ttng.wait_barrier %complete, %zero : !bar
+      ttng.tc_gen5_fence {before = false}
+      ttng.tc_gen5_fence {before = true}
+      ttng.arrive_barrier %signal, 1 : !bar
+      ttg.warp_return
+    } : (!a, !b, !acc, !bar, !bar) -> ()
+    ttng.inval_barrier %done : !bar
     ttng.inval_barrier %ready : !bar
     tt.return
   }
