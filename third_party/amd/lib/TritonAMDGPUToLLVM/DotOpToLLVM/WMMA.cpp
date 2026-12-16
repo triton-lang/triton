@@ -672,6 +672,19 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   if (isFp6A || isFp6B)
     return op.emitError("NYI: FP6 scaled dot");
 
+  // kWarp reorders K per warp for A and B only; the scale layouts keep the
+  // plain K order, so each warp would apply the scales of another K step.
+  auto operandHasKWarp = [](RankedTensorType ty) {
+    auto dotEnc = dyn_cast<DotOperandEncodingAttr>(ty.getEncoding());
+    if (!dotEnc)
+      return false;
+    auto parent = dyn_cast<AMDWmmaEncodingAttr>(dotEnc.getParent());
+    return parent && parent.hasKWarp();
+  };
+  if (wmmaLayout.hasKWarp() || operandHasKWarp(aTensorTy) ||
+      operandHasKWarp(bTensorTy))
+    return op.emitError("NYI: scaled dot with a kWarp WMMA layout");
+
   Type scaledAElemType =
       LLVM::AMD::scaleDotElemTypeToMLIRType(op.getContext(), op.getAElemType());
   Type scaledBElemType =
