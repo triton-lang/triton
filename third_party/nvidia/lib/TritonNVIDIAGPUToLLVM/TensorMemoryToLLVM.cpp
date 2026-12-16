@@ -272,11 +272,23 @@ std::pair<SmallVector<Value>, SmallVector<Value>> lowerTMemLdSt(
 
   Value warpId = WarpIdOp::create(rewriter, loc);
   // Map warpId to rows 32 and 64
-  auto warpIdInGroup = b.and_(warpId, b.i32_val(3));
+  constexpr int32_t warpInGroupMask = 3;
+  auto warpIdInGroup = b.and_(warpId, b.i32_val(warpInGroupMask));
   tmemBase = b.add(tmemBase, b.shl(warpIdInGroup, b.i32_val(5 + 16)));
   // The block offset is already added to the tmemBase
   // Add warp groups to tmemBase
   if (reps.getInDimSize(kWarp) > 4) {
+    // The low two warp bits are free in reps but select distinct rows
+    // above. For the remaining free bits, let only one warp group store
+    // each tile. All groups still need to load their own copy.
+    if (isStore) {
+      int32_t mask =
+          reps.getFreeVariableMasks().lookup(kWarp) & ~warpInGroupMask;
+      if (mask) {
+        Value replica = b.and_(warpId, b.i32_val(mask));
+        pred = b.and_(pred, b.icmp_eq(replica, b.i32_val(0)));
+      }
+    }
     auto rowCol = applyLinearLayout(
         loc, rewriter, reps,
         {{kReg, b.i32_val(0)}, {kLane, b.i32_val(0)}, {kWarp, warpId}});
