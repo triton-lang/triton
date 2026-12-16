@@ -1773,11 +1773,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 @gluon.jit
 def _rubin_tcgen05_fence_kernel():
-    # CHECK: ttng.tmem_fence {before = true}
+    # CHECK: ttng.tc_gen5_fence {before = true}
     rubin.tcgen05_fence(sem="release")
     # CHECK-NEXT: ttg.barrier
     ttgl.barrier()
-    # CHECK-NEXT: ttng.tmem_fence {before = false}
+    # CHECK-NEXT: ttng.tc_gen5_fence {before = false}
     rubin.tcgen05_fence(sem="acquire")
 
 

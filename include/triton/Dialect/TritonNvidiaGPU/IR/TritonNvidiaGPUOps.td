@@ -1137,7 +1137,7 @@ def TTNG_TCGen5CommitOp : TTNG_Op<"tc_gen5_commit", [AttrSizedOperandSegments,
 
 // Give the fence resource-wide TMEM effects so descriptor accesses stay
 // ordered while unrelated global reads remain eligible for CSE.
-def TTNG_TMEMFenceOp : TTNG_Op<"tmem_fence",
+def TTNG_TCGen5FenceOp : TTNG_Op<"tc_gen5_fence",
     [MemoryEffects<[MemRead<TensorMemory>, MemWrite<TensorMemory>]>]> {
   let summary = "Order tcgen05 operations across an explicit thread handoff";
   let description = [{

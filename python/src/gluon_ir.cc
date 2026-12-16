@@ -1124,10 +1124,6 @@ void init_gluon_ir(py::module_ &m) {
              return std::make_pair(op.getWaitComplete(),
                                    op.getReportPredicate());
            })
-      .def("create_tmem_fence",
-           [](GluonOpBuilder &self, bool before) {
-             self.create<ttng::TMEMFenceOp>(before);
-           })
       .def(
           "create_mbarrier_arrive",
           [](GluonOpBuilder &self, Value memDesc, uint32_t count, Value pred,
@@ -1205,6 +1201,10 @@ void init_gluon_ir(py::module_ &m) {
               std::vector<Value> &descs, bool earlyARelease) {
              self.create<ttng::TCGen5CommitOp>(barrier, pred, descs,
                                                earlyARelease);
+           })
+      .def("create_tcgen05_fence",
+           [](GluonOpBuilder &self, bool before) {
+             self.create<ttng::TCGen5FenceOp>(before);
            })
 
       .def("create_prefetch_bulk",

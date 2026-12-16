@@ -137,7 +137,7 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
   }
   using Boundary = TMemData::Boundary;
   TMemData data;
-  if (auto fence = dyn_cast<TMEMFenceOp>(op)) {
+  if (auto fence = dyn_cast<TCGen5FenceOp>(op)) {
     // Complete pending native loads and stores before a publishing
     // fence. A warp-local drain neither joins warps nor completes MMA.
     if (fence.getBefore())

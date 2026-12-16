@@ -18,7 +18,12 @@ from triton._internal_testing import (
 )
 from triton._C.libtriton.gluon_ir import make_cga_layout
 from triton.experimental.gluon.language.amd.cdna5 import PartitionedSharedLayout
-from triton.experimental.gluon.language.nvidia.blackwell import TensorMemoryLayout, allocate_tensor_memory
+from triton.experimental.gluon.language.nvidia.blackwell import (
+    TensorMemoryLayout,
+    allocate_tensor_memory,
+    mbarrier,
+    tcgen05_fence,
+)
 
 THREADS_PER_WARP = triton.runtime.driver.active.get_current_target().warp_size
 
@@ -2882,19 +2887,24 @@ def test_min_max_nan_keep_dims(axis, keep_dims, op, propagate_nan, device):
 
 
 @gluon.jit
+def _tcgen05_fence_offsets(tile):
+    layout: ttgl.constexpr = tile.get_reg_layout()
+    r = ttgl.arange(0, tile.shape[0], layout=ttgl.SliceLayout(1, layout))[:, None]
+    c = ttgl.arange(0, tile.shape[1], layout=ttgl.SliceLayout(0, layout))[None, :]
+    return tile.shape[1] * r + c
+
+
+@gluon.jit
 def _tcgen05_fence_kernel(src, dst):
     shape: ttgl.constexpr = (128, 64)
     t = allocate_tensor_memory(ttgl.float32, shape, TensorMemoryLayout(block=shape, col_stride=1))
-    layout: ttgl.constexpr = t.get_reg_layout()
-    r = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, layout))[:, None]
-    c = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, layout))[None, :]
-    idx = 64 * r + c
+    idx = _tcgen05_fence_offsets(t)
     t.store(ttgl.load(src + idx))
-    ttgl.nvidia.blackwell.tcgen05_fence(sem="release")
+    tcgen05_fence(sem="release")
     ttgl.barrier()
-    ttgl.nvidia.blackwell.tcgen05_fence(sem="acquire")
-    y = t.load(layout)
-    ttgl.nvidia.blackwell.tcgen05_fence(sem="release")
+    tcgen05_fence(sem="acquire")
+    y = t.load()
+    tcgen05_fence(sem="release")
     ttgl.store(dst + idx, y)
 
 
@@ -2917,14 +2927,51 @@ def test_tcgen05_fence_drains_pending_transfers():
         pos = ptx.index(op, pos) + len(op)
 
 
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+def test_tcgen05_fence_mbarrier_handoff(device):
+
+    @gluon.jit
+    def producer(src, tile, ready):
+        tile.store(ttgl.load(src + _tcgen05_fence_offsets(tile)))
+        tcgen05_fence(sem="release")
+        mbarrier.arrive(ready)
+
+    @gluon.jit
+    def consumer(dst, tile, ready):
+        mbarrier.wait(ready, phase=0)
+        tcgen05_fence(sem="acquire")
+        ttgl.store(dst + _tcgen05_fence_offsets(tile), tile.load())
+
+    @gluon.jit
+    def kernel(src, dst):
+        shape: ttgl.constexpr = (128, 64)
+        tile = allocate_tensor_memory(ttgl.float32, shape, TensorMemoryLayout(block=shape, col_stride=1))
+        ready = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        ttgl.warp_specialize([(consumer, (dst, tile, ready)), (producer, (src, tile, ready))], [4])
+        mbarrier.invalidate(ready)
+
+    src = torch.randn((128, 64), dtype=torch.float32, device=device)
+    dst = torch.empty_like(src)
+    k = kernel[(1, )](src, dst, num_warps=4)
+    assert torch.equal(src, dst)
+
+    # Check each partition independently of its position in the PTX.
+    ptx = k.asm["ptx"]
+    release = ptx.index("tcgen05.fence::before_thread_sync")
+    acquire = ptx.index("tcgen05.fence::after_thread_sync")
+    assert ptx.index("tcgen05.st.") < ptx.index("tcgen05.wait::st") < release < ptx.index("mbarrier.arrive.")
+    assert ptx.index("mbarrier.try_wait.parity") < acquire < ptx.index("tcgen05.ld.")
+
+
 @gluon.jit
 def _tcgen05_fence_global_reads(src, dst, write: ttgl.constexpr):
     p = src + ttgl.program_id(0)
     x = ttgl.load(p)
-    ttgl.nvidia.blackwell.tcgen05_fence(sem="release")
+    tcgen05_fence(sem="release")
     if write:
         ttgl.store(p, x + 1)
-    ttgl.nvidia.blackwell.tcgen05_fence(sem="acquire")
+    tcgen05_fence(sem="acquire")
     y = ttgl.load(p)
     ttgl.store(dst + ttgl.program_id(0), x + y)
 
@@ -2939,6 +2986,6 @@ def test_tcgen05_fence_global_read_reuse(write):
     assert torch.equal(dst, 2 * original + int(write))
     ir = k.asm["ttgir"]
     assert ir.count("tt.load ") == (2 if write else 1)
-    assert ir.count("ttng.tmem_fence ") == 2
+    assert ir.count("ttng.tc_gen5_fence ") == 2
     ptx = k.asm["ptx"]
     assert ptx.index("tcgen05.fence::before_thread_sync") < ptx.index("tcgen05.fence::after_thread_sync")

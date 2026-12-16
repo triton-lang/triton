@@ -782,4 +782,4 @@ def tcgen05_fence(*, sem, _semantic=None):
     """
     sem = _unwrap_if_constexpr(sem)
     _check(isinstance(sem, str) and sem in ("release", "acquire"), lambda: "sem must be 'release' or 'acquire'")
-    _semantic.builder.create_tmem_fence(sem == "release")
+    _semantic.builder.create_tcgen05_fence(sem == "release")
