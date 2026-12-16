@@ -30,3 +30,27 @@ def test_op(M, N, limit, device, alpha=0.5):
     tri_y = swiglu(x, alpha, precision_config)
     ref_y = swiglu_torch(x, alpha, precision_config)
     assert_close(tri_y, ref_y)
+
+
+@pytest.mark.parametrize("layout", ["col_slice", "row_step2", "broadcast", "3d_col_slice", "3d_step2", "3d_transpose"])
+def test_non_contiguous(layout, device, alpha=0.5):
+    torch.manual_seed(2)
+    M, N = 64, 256
+    if layout == "col_slice":
+        x = alloc_rand([M, N * 2], device=device, dtype=torch.bfloat16)[:, :N]
+    elif layout == "row_step2":
+        x = alloc_rand([M * 2, N], device=device, dtype=torch.bfloat16)[::2]
+    elif layout == "broadcast":
+        x = alloc_rand([1, N], device=device, dtype=torch.bfloat16).expand(M, N)
+    elif layout == "3d_col_slice":
+        x = alloc_rand([4, 16, N * 2], device=device, dtype=torch.bfloat16)[:, :, :N]
+    elif layout == "3d_step2":
+        x = alloc_rand([4, 16, N], device=device, dtype=torch.bfloat16)[::2]
+    elif layout == "3d_transpose":
+        x = alloc_rand([4, 16, N], device=device, dtype=torch.bfloat16).transpose(0, 1)
+    else:
+        raise ValueError(layout)
+    precision_config = PrecisionConfig(limit=7.0)
+    tri_y = swiglu(x, alpha, precision_config)
+    ref_y = swiglu_torch(x, alpha, precision_config)
+    assert_close(tri_y, ref_y)
