@@ -1,8 +1,6 @@
 #ifndef TRITON_DIALECT_TRITONGPU_IR_DIALECT_H_
 #define TRITON_DIALECT_TRITONGPU_IR_DIALECT_H_
 
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
@@ -49,6 +47,7 @@ namespace mlir::triton::gpu {
 
 constexpr static char AttrMaxRegistersName[] = "ttg.maxnreg";
 constexpr static char AttrNumWarpsName[] = "ttg.num-warps";
+constexpr static char AttrWarpIdOffsetName[] = "ttg.warp-id-offset";
 constexpr static char AttrNumCTAsName[] = "ttg.num-ctas";
 constexpr static char AttrTargetName[] = "ttg.target";
 constexpr static char AttrNumThreadsPerWarp[] = "ttg.threads-per-warp";
@@ -97,6 +96,17 @@ using LinearEncodingCache = Cache<CacheKey, LinearEncodingAttr>;
 #include "triton/Dialect/TritonGPU/IR/Ops.h.inc"
 
 namespace mlir::triton::gpu {
+// A synchronous transfer preserves logical coordinates between registers
+// and shared memory. Stores can also write replicas in other CTAs.
+struct LocalLoadStore {
+  MemDescType memTy;
+  RankedTensorType regTy;
+  bool isStore;
+
+  static std::optional<LocalLoadStore> create(Operation *op);
+  bool operator==(const LocalLoadStore &) const = default;
+};
+
 struct SharedMemory : public SideEffects::Resource::Base<SharedMemory> {
   StringRef getName() const final { return "<SharedMemory>"; }
   SideEffects::Resource *getParent() const override { return nullptr; }
@@ -176,6 +186,10 @@ SmallVector<unsigned> getElemsPerThread(Type type);
 
 FailureOr<RankedTensorType> inferFp4ToFpResultType(RankedTensorType srcType,
                                                    Type elemType, int32_t axis,
+                                                   std::optional<Location> loc);
+
+FailureOr<RankedTensorType> inferFpToFp4ResultType(RankedTensorType srcType,
+                                                   int32_t axis,
                                                    std::optional<Location> loc);
 
 // Returns the number of warps per CTA that have access to non-replicated
@@ -283,13 +297,26 @@ std::optional<CGAEncodingAttr> parseCGAAttr(AsmParser &parser, Attribute attr,
 
 void printCGAAttr(AsmPrinter &printer, CGAEncodingAttr layout);
 
+// Return the CGA factor if layout = CTA * CGA, preserving broadcast block bits.
+// Pass a shape-instantiated layout when querying a tensor's CTA distribution.
+FailureOr<CGAEncodingAttr>
+maybeLinearToCGAEncodingAttr(const LinearLayout &layout);
+
 CGAEncodingAttr getCGALayout(Attribute layout);
+
+// Projects the CGA layout of a dot accumulator onto operand `opIdx`.
+CGAEncodingAttr inferDotOperandCGALayout(CGAEncodingAttr accCGALayout,
+                                         int opIdx);
+
+// Derives the CGA layout of the scale for dot operand `opIdx`. For operand A,
+// the scale shares the same CGA layout. For operand B, the last two dimensions
+// are swapped.
+CGAEncodingAttr
+inferDotScaleCGALayoutFromOperand(CGAEncodingAttr operandCGALayout, int opIdx);
 
 SmallVector<unsigned> getCTAsPerCGA(Attribute layout);
 
-SmallVector<unsigned> getCTASplitNum(Attribute layout);
-
-SmallVector<unsigned> getCTAOrder(Attribute layout);
+SmallVector<unsigned> getCTASplitNum(Attribute layout, ArrayRef<int64_t> shape);
 
 // Returns the "logical" shape per CTA.
 // When shape and CTASplitNum have different number of dimensions, we assume
@@ -384,6 +411,9 @@ bool areLayoutsEquivalent(ArrayRef<int64_t> shape, LayoutEncodingTrait lhs,
 // Return true if the innermost numElems are contiguous.
 bool isInnermostContiguous(MemDescType type, unsigned numElems);
 
+// Return true for a full buffer with rank-one swizzled_shared(1, 1, 1).
+bool isContiguousSharedMemoryLayout(MemDescType type);
+
 LinearLayout inferReshapeLinearLayout(TensorOrMemDesc srcTy,
                                       ArrayRef<int64_t> dstShape);
 
@@ -406,6 +436,9 @@ SmallVector<int64_t> getTMABlockShape(ArrayRef<int64_t> shapePerCTA,
 // Verify the types of operations that operate on memory.
 LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
                                   ShapedType dstTy);
+// For shared-memory operands, check that the subview origin cannot change CTAs.
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role);
 // Verify a memory allocation operation.
 LogicalResult verifyAllocOp(Operation *op, Value src, MemDescType dstTy);
 /// Returns the size in bytes of a scalar type when stored in shared memory.

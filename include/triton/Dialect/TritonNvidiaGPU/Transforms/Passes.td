@@ -24,15 +24,13 @@
 
 include "mlir/Pass/PassBase.td"
 
-def TritonGPUPlanCTAPass : Pass<"triton-nvidia-gpu-plan-cta", "mlir::ModuleOp"> {
-  let summary = "plan CTA";
+def TritonNvidiaGPUAssignCGALayoutsPass : Pass<"triton-nvidia-gpu-assign-cga-layouts", "mlir::ModuleOp"> {
+  let summary = "Assign CGA layouts";
 
   let description = [{
-    This pass computes and applies "optimized" CTA tilings to DotOp, ReduceOp
-    and StoreLikeOps operations.
+    This pass computes and assigns optimized CGA layouts to anchor ops such as DotOp and ReduceOp
+    operations.
   }];
-
-  let constructor = "mlir::triton::nvidia_gpu::createTritonNvidiaGPUPlanCTAPass()";
 
   let dependentDialects = [
     "mlir::triton::gpu::TritonGPUDialect",
@@ -76,25 +74,16 @@ def TritonNvidiaGPULowerCLCPass : Pass<"triton-nvidia-gpu-lower-clc", "mlir::Mod
   ];
 }
 
-def TritonGPUFenceInsertion : Pass<"triton-nvidia-gpu-fence-insertion", "mlir::ModuleOp"> {
-  let summary = "Insert fences across generic and async proxy.";
+def TritonNvidiaGPUOptimizeCTALocalityPass : Pass<"triton-nvidia-gpu-optimize-cta-locality", "mlir::ModuleOp"> {
+  let summary = "Optimize CTA locality";
 
   let description = [{
-    This pass is to insert memory fences to ensure that memory operations are
-    properly ordered across generic and async operations.
-    This pass inserts fences at optimized location.
-    There is a pass later to handle all the functional requirements
+    This pass removes cross-CTA layout conversions by making their source and destination the same CGA layout.
   }];
 
   let dependentDialects = [
     "mlir::triton::gpu::TritonGPUDialect",
     "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"
-  ];
-
-  let options = [
-    Option<"computeCapability", "compute-capability",
-           "int32_t", /*default*/"90",
-           "device compute capability">
   ];
 }
 
@@ -103,7 +92,8 @@ def TritonGPUProxyFenceInsertion : Pass<"triton-nvidia-gpu-proxy-fence-insertion
 
   let description = [{
     Insert shared-memory fences between generic and asynchronous proxy
-    operations using fine-grained physical buffer-region alias analysis.
+    operations using fine-grained physical buffer-region alias analysis and
+    CFG placement. Run convert-scf-to-cf before this pass.
   }];
 
   let dependentDialects = [
@@ -156,6 +146,27 @@ def TritonNvidiaGPUTMemBarrierInsertionPass : Pass<"triton-nvidia-gpu-tmem-barri
   ];
 }
 
+def TritonNvidiaGPUInsertRemoteSharedStoreBarriersPass : Pass<"triton-nvidia-gpu-insert-remote-shared-store-barriers", "mlir::ModuleOp"> {
+  let summary = "Synchronize Triton-generated stores to peer shared memory";
+
+  let description = [{
+    In Triton kernels, synchronize `ttg.local_store` and initialized
+    `ttg.local_alloc` that write to a peer CTA. Inside `ttg.warp_specialize`,
+    the barrier synchronizes the warps executing that region across all CTAs
+    in the cluster. Gluon uses explicit cluster synchronization.
+  }];
+
+  let dependentDialects = [
+    "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect"
+  ];
+
+  let options = [
+    Option<"computeCapability", "compute-capability",
+           "int32_t", /*default*/"90",
+           "device compute capability">
+  ];
+}
+
 def TritonNvidiaGPUClusterBarrierMbarAllocatorPass : Pass<"triton-nvidia-gpu-cluster-barrier-mbar-allocator", "mlir::ModuleOp"> {
   let summary = "Allocate mbarriers for warp-specialized cluster barriers";
 
@@ -182,7 +193,9 @@ def TritonNvidiaGPUTMALoweringPass : Pass<"triton-nvidia-tma-lowering", "mlir::M
   let summary = "lower to TMA load/store operations";
 
   let description = [{
-    Lower Triton descriptor load to TMA load/store operations in TritonNvidiaGPUDialect.
+    Lower Triton descriptor operations to TMA loads and stores. Run proxy fence
+    insertion after allocation to order writes to shared memory before TMA
+    stores read it.
   }];
 
   let dependentDialects = [

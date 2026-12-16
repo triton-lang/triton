@@ -1,37 +1,16 @@
 from __future__ import annotations
 
 import functools
-from enum import IntEnum
-from pathlib import Path
+import gc
 from types import ModuleType
 from typing import Literal, overload
 
-from triton.runtime import driver as runtime_driver
-from triton.runtime.build import compile_module_from_file
-
-_THIS_DIR = Path(__file__).resolve().parent
-_GSAN_SOURCE_PATH = _THIS_DIR / "src" / "GSanAllocator.cc"
-
-
-class ShareableHandleType(IntEnum):
-    POSIX_FILE_DESCRIPTOR = 0x1
-    FABRIC = 0x8
+from ._allocator_common import ShareableHandleType, load_allocator
 
 
 @functools.lru_cache()
 def _load_gsan_module() -> ModuleType:
-    if runtime_driver.active.get_current_target().backend != "cuda":
-        raise RuntimeError("GSan allocator requires the CUDA backend.")
-
-    from triton.backends.nvidia.driver import library_dirs, include_dirs
-
-    return compile_module_from_file(
-        src_path=str(_GSAN_SOURCE_PATH),
-        name="gsan_allocator",
-        library_dirs=library_dirs(),
-        include_dirs=include_dirs,
-        libraries=["libcuda.so.1"],
-    )
+    return load_allocator("GSanAllocator.cc", "gsan_allocator")
 
 
 @functools.lru_cache()
@@ -40,11 +19,37 @@ def _compile_gsan_allocator() -> str:
     return _load_gsan_module().__file__
 
 
+def _validate_shadow_granularity(shadow_granularity: int) -> None:
+    if isinstance(shadow_granularity, bool) or not isinstance(shadow_granularity, int):
+        raise ValueError("shadow_granularity must be 1, 2, 4, 8, or 16")
+    if shadow_granularity not in (1, 2, 4, 8, 16):
+        raise ValueError("shadow_granularity must be 1, 2, 4, 8, or 16")
+
+
+def _resolve_shadow_granularity(shadow_granularity: int | None, write_once: bool) -> int:
+    if shadow_granularity is None:
+        return 1 if write_once else 4
+    _validate_shadow_granularity(shadow_granularity)
+    return shadow_granularity
+
+
 @functools.lru_cache()
-def get_allocator():
+def _get_allocator(shadow_granularity: int, write_once: bool):
     from torch.cuda.memory import CUDAPluggableAllocator
     so_name = _compile_gsan_allocator()
-    return CUDAPluggableAllocator(so_name, "gsanMalloc", "gsanFree")
+    malloc = "gsanMalloc" if shadow_granularity == 4 else f"gsanMalloc{shadow_granularity}"
+    if write_once:
+        malloc = "gsanMallocWriteOnce" if shadow_granularity == 1 else f"gsanMallocWriteOnce{shadow_granularity}"
+    return CUDAPluggableAllocator(so_name, malloc, "gsanFree")
+
+
+def get_allocator(*, shadow_granularity: int | None = None, write_once: bool = False):
+    """Returns the allocator for a 1-, 2-, 4-, 8-, or 16-byte shadow-memory pool.
+
+    See :func:`create_mem_pool` for the access requirements of each pool.
+    """
+    shadow_granularity = _resolve_shadow_granularity(shadow_granularity, write_once)
+    return _get_allocator(shadow_granularity, write_once)
 
 
 def configure(
@@ -58,7 +63,7 @@ def configure(
     """Configures the process-local GSan state.
 
     GSan keeps one allocator configuration per process. Call this before the
-    allocator initializes runtime state, or before calling :func:`freeze_config`.
+    first allocation, runtime-state initialization, or :func:`freeze_config`.
     Once frozen, later calls to :func:`configure` raise ``RuntimeError``.
 
     Args:
@@ -76,11 +81,14 @@ def configure(
         clock_buffer_size (int, optional): When doing an atomic release operation, GSan uses a
             circular buffer to record what memory accesses have been released. If the writing CTA
             has done more release writes than there are circular buffer entries, then the atomic
-            flag cannot be read and you will need to increase the buffer size. If omitted, GSan
-            first checks ``TRITON_GSAN_CLOCK_BUFFER_SIZE`` and otherwise defaults to 1024.
+            flag cannot be read and you will need to increase the buffer size. Must be in
+            ``[1, 65535]``, and small enough for the per-device runtime state to fit in 1 GiB. If
+            omitted, GSan first checks ``TRITON_GSAN_CLOCK_BUFFER_SIZE`` and otherwise defaults to
+            1024, or the largest size that fits when the topology has too many SMs for 1024.
         handle_type (ShareableHandleType, optional): Type of shareable handle requested for GSan
             allocations. If omitted, GSan uses fabric handles when ``PYTORCH_CUDA_ALLOC_CONF``
-            contains ``fabric_handles:True`` and otherwise uses POSIX file descriptors.
+            contains ``fabric_handles:True`` and otherwise uses POSIX file descriptors. Fabric
+            handles are CUDA-only.
     """
     _load_gsan_module().configure(device_ranks, num_devices, rng_seed, clock_buffer_size, handle_type)
 
@@ -90,14 +98,67 @@ def freeze_config() -> None:
     _load_gsan_module().freeze_config()
 
 
-def create_mem_pool():
-    from torch.cuda.memory import MemPool
-    return MemPool(get_allocator().allocator())
+def has_live_allocations() -> bool:
+    """Return whether the GSan allocation reserve has outstanding allocations.
+
+    This includes memory retained by caching allocators. The query does not
+    initialize GSan runtime state or freeze its configuration.
+    """
+    return _load_gsan_module().has_live_allocations()
 
 
-def gsan_malloc(size: int, device: int, stream: int = 0) -> int:
+def supports_fabric_handles(device: int) -> bool:
+    """Return whether a CUDA device supports fabric allocation handles."""
+    return _load_gsan_module().supports_fabric_handles(device)
+
+
+def reset() -> None:
+    """Reset GSan runtime state after all GSan allocations have been released.
+
+    Runs garbage collection if allocations remain. If any are still live,
+    raises ``AssertionError`` without resetting the runtime or stream clocks.
+    """
+    from . import _stream_sync, graph
+
+    graph._check_reset()
     module = _load_gsan_module()
-    return module.malloc(size, device, stream)
+    if module.has_live_allocations():
+        gc.collect()
+    module.reset()
+    _stream_sync._reset_caches()
+
+
+def create_mem_pool(*, shadow_granularity: int | None = None, write_once: bool = False):
+    """Creates a CUDA memory pool with the specified shadow granularity.
+
+    Both normal and write-once pools support 1-, 2-, 4-, 8-, and 16-byte shadow
+    granularity. If omitted, ``shadow_granularity`` defaults to 4 for normal pools
+    and 1 for ``write_once=True``.
+
+    With ``write_once=True``, each shadow cell permits one write per backing
+    allocation lifetime, and reads must be ordered after that write. A write to
+    any part of a cell claims the whole cell: for example, in a 4-byte pool,
+    writing one byte and then a different byte in the same cell is diagnosed as
+    a repeated write. Write-once pools do not support atomics.
+
+    Granularity is fixed for the lifetime of the underlying allocation, including
+    all tensor views and imported aliases. Use 1 for independent byte accesses,
+    or a larger granularity for lower shadow-memory overhead. Atomic accesses
+    require granularity no larger than their element size, including for
+    vectorized atomics and TMA reductions. The 16-byte pool
+    requires every instrumented access to cover complete, aligned 16-byte units
+    and does not support atomics (including TMA reductions). Violations are
+    diagnosed by GSan. Aligned TMA loads and stores are suitable for this pool.
+    """
+    from torch.cuda.memory import MemPool
+    return MemPool(get_allocator(shadow_granularity=shadow_granularity, write_once=write_once).allocator())
+
+
+def gsan_malloc(size: int, device: int, stream: int = 0, *, shadow_granularity: int | None = None,
+                write_once: bool = False) -> int:
+    shadow_granularity = _resolve_shadow_granularity(shadow_granularity, write_once)
+    module = _load_gsan_module()
+    return module.malloc(size, device, stream, write_once, shadow_granularity)
 
 
 def gsan_free(ptr: int, device: int, size: int = 0, stream: int = 0) -> None:
@@ -126,10 +187,18 @@ def get_runtime_state_layout(device: int) -> dict[str, int]:
     return module.get_runtime_state_layout(device)
 
 
+def is_write_once_allocation(ptr: int) -> bool:
+    """Return the mode of a live GSan allocation, accepting interior pointers."""
+    return _load_gsan_module().is_write_once_allocation(ptr)
+
+
 @overload
 def export_allocation_handles(
     ptr: int,
     handle_type: Literal[ShareableHandleType.POSIX_FILE_DESCRIPTOR],
+    *,
+    write_once: bool = False,
+    include_granularity: Literal[False] = False,
 ) -> tuple[int, int, int]:
     ...
 
@@ -138,13 +207,47 @@ def export_allocation_handles(
 def export_allocation_handles(
     ptr: int,
     handle_type: Literal[ShareableHandleType.FABRIC],
+    *,
+    write_once: bool = False,
+    include_granularity: Literal[False] = False,
 ) -> tuple[bytes, bytes, int]:
     ...
 
 
-def export_allocation_handles(ptr, handle_type):
+@overload
+def export_allocation_handles(
+    ptr: int,
+    handle_type: Literal[ShareableHandleType.POSIX_FILE_DESCRIPTOR],
+    *,
+    write_once: bool = False,
+    include_granularity: Literal[True],
+) -> tuple[int, int, int, int]:
+    ...
+
+
+@overload
+def export_allocation_handles(
+    ptr: int,
+    handle_type: Literal[ShareableHandleType.FABRIC],
+    *,
+    write_once: bool = False,
+    include_granularity: Literal[True],
+) -> tuple[bytes, bytes, int, int]:
+    ...
+
+
+def export_allocation_handles(ptr, handle_type, *, write_once: bool = False, include_granularity: bool = False):
+    """Returns real/shadow handles and allocation size.
+
+    Set ``include_granularity=True`` to append the shadow granularity, which
+    must be passed to :func:`import_allocation_handles`. Non-default pools
+    require this option so legacy callers cannot silently import the wrong
+    shadow layout. Pass the allocation's ``write_once`` mode to both export and
+    import; it is checked here. The three-field API is available for the default
+    granularity of each mode: four bytes normally, one byte for write-once.
+    """
     module = _load_gsan_module()
-    return module.export_allocation_handles(ptr, handle_type)
+    return module.export_allocation_handles(ptr, handle_type, write_once, include_granularity)
 
 
 def export_allocation_memhandle_regions(ptr: int) -> tuple[int, int, int, int]:
@@ -159,6 +262,9 @@ def import_allocation_handles(
     alloc_size: int,
     device: int,
     handle_type: Literal[ShareableHandleType.POSIX_FILE_DESCRIPTOR],
+    *,
+    shadow_granularity: int | None = None,
+    write_once: bool = False,
 ) -> int:
     ...
 
@@ -170,6 +276,9 @@ def import_allocation_handles(
     alloc_size: int,
     device: int,
     handle_type: Literal[ShareableHandleType.FABRIC],
+    *,
+    shadow_granularity: int | None = None,
+    write_once: bool = False,
 ) -> int:
     ...
 
@@ -180,7 +289,11 @@ def import_allocation_handles(
     alloc_size,
     device,
     handle_type,
+    *,
+    shadow_granularity: int | None = None,
+    write_once: bool = False,
 ):
+    shadow_granularity = _resolve_shadow_granularity(shadow_granularity, write_once)
     module = _load_gsan_module()
     return module.import_allocation_handles(
         real_handle,
@@ -188,6 +301,8 @@ def import_allocation_handles(
         alloc_size,
         device,
         handle_type,
+        write_once,
+        shadow_granularity,
     )
 
 

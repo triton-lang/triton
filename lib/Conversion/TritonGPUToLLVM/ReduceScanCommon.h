@@ -7,12 +7,15 @@
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Transforms/DialectConversion.h"
+#include "triton/Tools/GenericSwizzling.h"
 
 //
 #include "mlir/IR/TypeUtilities.h"
+#include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
 #include <iterator>
-#include <type_traits>
 
 #define DEBUG_TYPE "ttgpu_to_llvm"
 
@@ -21,7 +24,6 @@ using namespace mlir::triton;
 
 namespace mlir::triton {
 class ReduceOp;
-class ScanOp;
 
 inline SmallVector<Value>
 inlineCombineBlock(ConversionPatternRewriter &rewriter, Block &combineBlock,
@@ -54,21 +56,33 @@ inline SmallVector<Value> applyCombineOp(Location loc,
 
   rewriter.cloneRegionBefore(combineOp, parent,
                              std::next(currentBlock->getIterator()));
-  Block &newCombine = *currentBlock->getNextNode();
+  Block *newCombine = currentBlock->getNextNode();
 
   llvm::SmallVector<Value> combineArgs(2 * acc.size());
   for (unsigned i = 0; i < acc.size(); ++i) {
     combineArgs[i] = acc[i];
     combineArgs[acc.size() + i] = cur[i];
   }
+  // Match the cloned block arguments and results to the lowered accumulator
+  // types, e.g. i8 for FP8.
+  TypeConverter::SignatureConversion signature(combineArgs.size());
+  for (unsigned i = 0; i < combineArgs.size(); ++i)
+    signature.addInputs(i, combineArgs[i].getType());
+  newCombine = rewriter.applySignatureConversion(newCombine, signature);
+
+  auto returnOp = newCombine->getTerminator();
+  auto results = llvm::map_to_vector(returnOp->getOperands(), [&](Value value) {
+    return rewriter.getRemappedValue(value);
+  });
+  rewriter.modifyOpInPlace(returnOp, [&] { returnOp->setOperands(results); });
 
   auto isRegionSpeculatable =
-      std::all_of(newCombine.begin(), newCombine.end(),
+      std::all_of(newCombine->begin(), newCombine->end(),
                   [](auto &op) { return isSpeculatable(&op); });
 
   if (!pred || isRegionSpeculatable) {
     // Fast path, region has no side effects so we can unconditionally execute
-    return inlineCombineBlock(rewriter, newCombine, currentBlock,
+    return inlineCombineBlock(rewriter, *newCombine, currentBlock,
                               rewriter.getInsertionPoint(), combineArgs);
   }
 
@@ -84,9 +98,6 @@ inline SmallVector<Value> applyCombineOp(Location loc,
   // #thenBlock
   Block *thenBlock = currentBlock->splitBlock(rewriter.getInsertionPoint());
 
-  auto returnOp = newCombine.getTerminator();
-  auto results = SmallVector<Value>(returnOp->getOperands());
-
   rewriter.setInsertionPointToEnd(currentBlock);
   SmallVector<Value> thenBlockArgs;
   thenBlockArgs.reserve(results.size());
@@ -96,67 +107,85 @@ inline SmallVector<Value> applyCombineOp(Location loc,
     thenBlockArgs.push_back(undef);
     thenBlock->addArgument(ty, loc);
   }
-  LLVM::CondBrOp::create(rewriter, loc, pred, &newCombine, combineArgs,
+  LLVM::CondBrOp::create(rewriter, loc, pred, newCombine, combineArgs,
                          thenBlock, thenBlockArgs);
 
   // Split a block after the call.
-  rewriter.setInsertionPointToEnd(&newCombine);
+  rewriter.setInsertionPointToEnd(newCombine);
   rewriter.replaceOpWithNewOp<LLVM::BrOp>(returnOp, results, thenBlock);
   rewriter.setInsertionPointToStart(thenBlock);
   return SmallVector<Value>(thenBlock->getArguments());
 }
 
-} // namespace mlir::triton
-
 template <typename SourceOp>
-class ConvertTritonGPUReduceScanToLLVMPattern
-    : public ConvertOpToLLVMPattern<SourceOp> {
-public:
-  // Make sure the class is only instantiated with Reduce and Scan
-  static_assert(std::is_same_v<SourceOp, ReduceOp> ||
-                std::is_same_v<SourceOp, ScanOp>);
-
-  using ConvertOpToLLVMPattern<SourceOp>::getTypeConverter;
-  using ConvertOpToLLVMPattern<SourceOp>::ConvertOpToLLVMPattern;
-
-  // Return the pointee type of the shared memory pointer for operand i.
-  Type getElementType(SourceOp op, int i) const {
-    auto ty = op.getInputTypes()[i].getElementType();
-    return getTypeConverter()->convertType(ty);
-  }
-
-  // Helper to compute the smem bases in both reductions and scans
-  SmallVector<Value> getSmemBases(SourceOp op, unsigned elems,
-                                  ConversionPatternRewriter &rewriter,
-                                  const TargetInfoBase &targetInfo) const {
-    auto loc = op.getLoc();
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
-    // indices will store the index of the op operands in descending order
-    // of their bitwidths
-    std::vector<unsigned> indices(op.getNumOperands());
-    std::iota(indices.begin(), indices.end(), 0);
-
-    std::sort(indices.begin(), indices.end(), [&](unsigned i, unsigned j) {
-      return op.getElementTypes()[i].getIntOrFloatBitWidth() >
-             op.getElementTypes()[j].getIntOrFloatBitWidth();
-    });
-    // Assign base index to each operand in their order in indices
-    std::map<unsigned, Value> indexToBase;
-    auto basePtr =
-        LLVM::getSharedMemoryBase(loc, rewriter, targetInfo, op.getOperation());
-    indexToBase[indices[0]] = basePtr;
-    for (unsigned i = 1; i < op.getNumOperands(); ++i) {
-      indexToBase[indices[i]] =
-          b.gep(basePtr.getType(), getElementType(op, indices[i - 1]),
-                indexToBase[indices[i - 1]], b.i32_val(elems));
+SmallVector<SmallVector<Value>> convertLayoutValues(
+    Location loc, ConversionPatternRewriter &rewriter, SourceOp op,
+    const LinearLayout &srcLayout, const LinearLayout &dstLayout,
+    const SmallVector<SmallVector<Value>> &inVals,
+    const LLVMTypeConverter *typeConverter, const TargetInfoBase &targetInfo,
+    bool forceWarpShuffle = false, Value storePred = {},
+    unsigned fixedLaneMask = 0) {
+  auto *ctx = rewriter.getContext();
+  auto elemTypes = op.getElementTypes();
+  // The proper way to lower reduce would be to lower it to:
+  // reduce_threads / reduce_lanes / convert_layout
+  // and let AllocationAnalysis handle the shared memory allocation
+  // and Membar the barriers.
+  // Batch tuple transfers and handle predicated stores directly. A single
+  // unpredicated operand starts at the allocation base and can use the
+  // backend's preferred convert_layout instructions.
+  if (!forceWarpShuffle && (storePred || elemTypes.size() > 1)) {
+    auto scratch = getLayoutConversionScratchConfig(
+        srcLayout, dstLayout, elemTypes,
+        [&](const LinearLayout &src, const LinearLayout &dst,
+            unsigned bitwidth) {
+          auto vecBitwidth =
+              triton::gpu::getVecBitwidthLdSt(src, dst, bitwidth);
+          auto [dstTile, srcTile] = targetInfo.getSharedLdStTiles(vecBitwidth);
+          return getNumScratchElemsSwizzledCvt(
+              src, dst, bitwidth, targetInfo.getSharedMemoryBanks(), srcTile,
+              dstTile);
+        });
+    if (scratch.sizeInBytes) {
+      auto types = llvm::map_to_vector(
+          elemTypes, [&](Type ty) { return typeConverter->convertType(ty); });
+      return convertLayoutViaSharedMemory(loc, rewriter, srcLayout, dstLayout,
+                                          inVals, types, scratch.offsets, op,
+                                          targetInfo, storePred, fixedLaneMask);
     }
-    // smemBases[k] is the base pointer for the k-th operand
-    SmallVector<Value> smemBases(op.getNumOperands());
-    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
-      smemBases[i] = indexToBase[i];
-    }
-    return smemBases;
   }
-};
+  assert(!storePred && "selected producers require a shared-memory conversion");
+
+  SmallVector<int64_t> shape;
+  for (auto dim : srcLayout.getOutDimNames())
+    shape.push_back(srcLayout.getOutDimSize(dim));
+  auto srcEnc = triton::gpu::LinearEncodingAttr::get(ctx, srcLayout);
+  auto dstEnc = triton::gpu::LinearEncodingAttr::get(ctx, dstLayout);
+  SmallVector<SmallVector<Value>> outVals(op.getNumOperands());
+  for (auto [i, elemTy] : llvm::enumerate(elemTypes)) {
+    auto srcTy = RankedTensorType::get(shape, elemTy, srcEnc);
+    auto dstTy = RankedTensorType::get(shape, elemTy, dstEnc);
+    Value packed = packUniqueTensorElements(loc, typeConverter, inVals[i],
+                                            rewriter, srcTy);
+    auto srcTensor =
+        UnrealizedConversionCastOp::create(rewriter, loc, srcTy, packed)
+            .getResult(0);
+    auto cvt =
+        triton::gpu::ConvertLayoutOp::create(rewriter, loc, dstTy, srcTensor);
+    if (forceWarpShuffle)
+      cvt.setForceWarpShuffleAttr(rewriter.getUnitAttr());
+    else if (auto offset = op->getAttr("allocation.offset"))
+      cvt->setAttr("allocation.offset", offset);
+    triton::nvidia_gpu::copyClusterBarrierMbarOffset(op, cvt);
+    Type packedDstTy = typeConverter->convertType(dstTy);
+    auto packedDst = UnrealizedConversionCastOp::create(
+                         rewriter, loc, packedDstTy, cvt.getResult())
+                         .getResult(0);
+    outVals[i] = unpackUniqueTensorElements(loc, packedDst, rewriter);
+  }
+  return outVals;
+}
+
+} // namespace mlir::triton
 
 #endif

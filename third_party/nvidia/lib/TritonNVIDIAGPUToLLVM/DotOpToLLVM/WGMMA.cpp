@@ -21,6 +21,7 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/NVGPU/IR/Dialect.h"
 #include "MMAHelpers.h"
 #include "Utility.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
@@ -150,13 +151,15 @@ SmallVector<Value> unpackAccumulator(ConversionPatternRewriter &rewriter,
 }
 
 Value faddAccumulate(ConversionPatternRewriter &rewriter, Location loc, Value a,
-                     Value b) {
+                     Value b, Value useA) {
   int numEl = cast<LLVM::LLVMStructType>(a.getType()).getBody().size();
   Value newStruct = LLVM::UndefOp::create(rewriter, loc, a.getType());
   for (int i = 0; i < numEl; ++i) {
     Value lhs = LLVM::ExtractValueOp::create(rewriter, loc, a, i);
     Value rhs = LLVM::ExtractValueOp::create(rewriter, loc, b, i);
     Value add = LLVM::FAddOp::create(rewriter, loc, lhs, rhs);
+    if (useA)
+      add = LLVM::SelectOp::create(rewriter, loc, useA, add, rhs);
     newStruct = LLVM::InsertValueOp::create(rewriter, loc, newStruct, add, i);
   }
   return newStruct;
@@ -209,7 +212,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
   unsigned M = 4 * instrMNK[0];
   unsigned N = instrMNK[1];
   unsigned K = instrMNK[2];
-  bool zeroAcc = isZeroConst(c);
+  bool zeroAcc = isZeroFillConst(c);
   auto warpSize = mmaEncoding.getWarpsPerCTA();
   auto shapePerCTATile = SmallVector<unsigned>{instrMNK[0] * warpSize[0],
                                                instrMNK[1] * warpSize[1]};
@@ -278,6 +281,7 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
       }
       if (useCOperand)
         useC = tb.and_(useC, useCOperand);
+      Value useInitialAcc = useCOperand;
       uint32_t numLowPrecisionAcc = 0;
       Value partialAcc;
       for (int k = 0; k < numRepK; ++k) {
@@ -346,7 +350,9 @@ LogicalResult convertDot(const LLVMTypeConverter *typeConverter,
         // If we need accumulate separately to have higher precision, insert
         // adds.
         if (requireAddAccumulator) {
-          d = d ? faddAccumulate(rewriter, loc, d, partialAcc) : partialAcc;
+          d = d ? faddAccumulate(rewriter, loc, d, partialAcc, useInitialAcc)
+                : partialAcc;
+          useInitialAcc = Value();
           numLowPrecisionAcc = 0;
           partialAcc = Value();
         }

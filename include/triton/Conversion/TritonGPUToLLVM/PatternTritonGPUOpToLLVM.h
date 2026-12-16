@@ -8,7 +8,6 @@
 using namespace mlir;
 using namespace mlir::triton;
 
-using ::mlir::triton::gpu::BlockedEncodingAttr;
 LogicalResult convertFMADot(triton::DotOp op, triton::DotOp::Adaptor adaptor,
                             const LLVMTypeConverter *typeConverter,
                             ConversionPatternRewriter &rewriter);
@@ -23,8 +22,7 @@ constexpr int patternBenefitNvidiaTensorCoreSubviewPattern = 20;
 
 void populateElementwiseOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    ModuleAxisInfoAnalysis &axisInfoAnalysis, const TargetInfoBase &targetInfo,
-    PatternBenefit benefit);
+    ModuleAxisInfoAnalysis &axisInfoAnalysis, PatternBenefit benefit);
 
 // The given callback is invoked at the end of a successful rewrite. The
 // callback receives 1) the current source op, 2) the number of issued LLVM
@@ -33,6 +31,7 @@ void populateElementwiseOpToLLVMPatterns(
 void populateMemoryOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                     const TargetInfoBase &targetInfo,
                                     RewritePatternSet &patterns,
+                                    ModuleAxisInfoAnalysis &axisInfoAnalysis,
                                     PatternBenefit benefit);
 
 void populateAssertOpToLLVMPattern(LLVMTypeConverter &typeConverter,
@@ -106,8 +105,17 @@ void populateInstrumentationToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                            RewritePatternSet &patterns,
                                            const TargetInfoBase &targetInfo);
 
+// Optional target operation for copying bit 31 from one i32 into another.
+using FpSanCopySign = Value (*)(ConversionPatternRewriter &, Location, Value,
+                                Value);
+struct FpSanLoweringOptions {
+  FpSanCopySign copySign = nullptr;
+  bool packNarrowPayloads = false;
+};
+
 void populateFpSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
-                                 RewritePatternSet &patterns);
+                                 RewritePatternSet &patterns,
+                                 FpSanLoweringOptions options = {});
 
 void populateGSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                 RewritePatternSet &patterns,

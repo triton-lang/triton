@@ -14,6 +14,7 @@
 #include "triton/Tools/LinearLayout.h"
 #include "triton/Tools/StrUtil.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/STLFunctionalExtras.h"
 
 #include <optional>
 
@@ -48,6 +49,51 @@ createLLVMIntrinsicCallOp(OpBuilder &builder, Location loc, StringRef intrinsic,
 } // namespace mlir::LLVM
 
 namespace mlir::triton {
+
+class ModuleAxisInfoAnalysis;
+
+// Split the mixed attributes accepted by the old aggregate builders.
+template <typename Op> struct BuilderAttributes {
+  typename Op::Properties properties{};
+  SmallVector<NamedAttribute> discardableAttrs;
+};
+
+template <typename Op>
+BuilderAttributes<Op> splitBuilderAttributes(OpBuilder &builder, Location loc,
+                                             ArrayRef<NamedAttribute> attrs) {
+  BuilderAttributes<Op> result;
+  if constexpr (std::is_same_v<typename Op::Properties, EmptyProperties>) {
+    llvm::append_range(result.discardableAttrs, attrs);
+  } else {
+    Op::populateDefaultProperties(
+        OperationName(Op::getOperationName(), builder.getContext()),
+        result.properties);
+    LogicalResult converted = Op::setPropertiesFromAttr(
+        result.properties, builder.getDictionaryAttr(attrs),
+        [&]() { return emitError(loc, "failed to convert properties"); });
+    assert(succeeded(converted) && "failed to convert properties");
+    (void)converted;
+
+    auto properties = dyn_cast_or_null<DictionaryAttr>(
+        Op::getPropertiesAsAttr(builder.getContext(), result.properties));
+    for (NamedAttribute attr : attrs) {
+      StringRef name = attr.getName().getValue();
+      bool isProperty = properties && properties.contains(name);
+      if (name == "operand_segment_sizes")
+        isProperty |= properties && properties.contains("operandSegmentSizes");
+      if (name == "result_segment_sizes")
+        isProperty |= properties && properties.contains("resultSegmentSizes");
+      if (!isProperty)
+        result.discardableAttrs.push_back(attr);
+    }
+  }
+  return result;
+}
+
+// The address of the descriptor's logical origin in its memory space.
+Value getMemDescAddress(RewriterBase &rewriter, Location loc,
+                        const LLVMTypeConverter *typeConverter,
+                        gpu::MemDescType type, Value lowered);
 
 struct TritonLLVMOpBuilder {
   TritonLLVMOpBuilder(Location loc, OpBuilder &builder)
@@ -351,7 +397,13 @@ Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x);
 Value emitRedundantThreadPredicate(
     const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
     ConversionPatternRewriter &rewriter, Location loc,
-    const TargetInfoBase &targetInfo);
+    const TargetInfoBase &targetInfo, bool omitUniformHint = true);
+
+// Inside a warp scope, only redundant lanes and CTAs need a predicate.
+// An empty value means all participating threads can execute the operation.
+Value emitMemoryThreadPredicate(
+    Operation *op, const llvm::MapVector<StringAttr, int32_t> &freeVarMasks,
+    ConversionPatternRewriter &rewriter, const TargetInfoBase &targetInfo);
 
 // Takes two values that may be boolean, or null to represent constant True.
 Value maybeAnd(OpBuilder &builder, Location loc, Value a, Value b);
@@ -411,21 +463,6 @@ public:
   SmallVector<Value> getElems() const;
 
   SmallVector<Type> getTypes() const;
-
-  // Returns a mask representing all the bits of the memdesc offsets that
-  // may be modified by an affine offset coming from a memdesc_subslice.
-  // The offsets are considered to be in the type of the memdesc.
-  // For padded layouts, we return the offsets without padding.
-  static uint64_t getMaskSpanOffsets(triton::gpu::MemDescType srcTy);
-  static std::pair<uint64_t, uint64_t>
-  getMaskSpanOffsetsAndBlocks(triton::gpu::MemDescType srcTy);
-
-  // Returns whether the shared memory access had a memdesc_subslice
-  // that is rank-preserving (soon to be called memdesc_slice)
-  static bool isAffineSharedMemoryAccess(triton::gpu::MemDescType srcTy) {
-    auto [offsetMask, blockMask] = getMaskSpanOffsetsAndBlocks(srcTy);
-    return offsetMask != 0 || blockMask != 0;
-  }
 
   Value getShmemOffset(Location loc, RewriterBase &rewriter,
                        triton::gpu::MemDescType srcTy) const;
@@ -562,7 +599,8 @@ Value getThreadId(OpBuilder &rewriter, Location loc);
 Value getLaneId(OpBuilder &rewriter, Location loc);
 
 // Get the lane ID and warp ID.
-std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc);
+std::pair<Value, Value> getLaneAndWarpId(OpBuilder &rewriter, Location loc,
+                                         bool omitUniformHint = true);
 
 // -----------------------------------------------------------------------
 // Shared memory utilities
@@ -588,6 +626,13 @@ SmallVector<std::pair<StringAttr, Value>>
 applyLinearLayout(Location loc, RewriterBase &rewriter,
                   const LinearLayout &layout,
                   ArrayRef<std::pair<StringAttr, Value>> indices);
+
+// Apply a layout to several registers with the same thread coordinates.
+SmallVector<SmallVector<std::pair<StringAttr, Value>>>
+applyLinearLayoutVec(Location loc, RewriterBase &rewriter,
+                     const LinearLayout &layout,
+                     ArrayRef<std::pair<StringAttr, Value>> indices,
+                     ArrayRef<uint32_t> registers);
 
 SmallVector<SmallVector<unsigned>> emitOffsetForLayout(Attribute layout,
                                                        RankedTensorType type);
@@ -620,7 +665,8 @@ struct LocalSharedMemoryAddress {
 SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
     Location loc, triton::gpu::MemDescType memDescTy,
     const LinearLayout &regLayout, ArrayRef<Value> idxValues, unsigned axis,
-    RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+    RewriterBase &rewriter, const TargetInfoBase &targetInfo,
+    bool *mayBeRedundant = nullptr);
 
 SmallVector<LocalSharedMemoryAddress>
 materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,
@@ -660,8 +706,12 @@ uint32_t applyPadding(uint32_t baseOffset,
 using LowerLdStCallback = std::function<SmallVector<Value>(
     RewriterBase &, Location, ArrayRef<Value>, Value, int, VectorType, Value)>;
 
+// The layout maps every element to its physical destination. fixedLaneMask
+// identifies lane bits fixed to a constant by the store predicate.
+bool mayHaveRedundantWriters(const LinearLayout &layout,
+                             unsigned fixedLaneMask = 0);
 LowerLdStCallback makeSharedStoreEmitter(const TargetInfoBase &targetInfo,
-                                         Value pred);
+                                         Value pred, bool mayBeRedundant);
 LowerLdStCallback makeSharedLoadEmitter(const TargetInfoBase &targetInfo,
                                         Operation *localLoadOp = nullptr);
 
@@ -681,6 +731,12 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
           Value warpId, RewriterBase &rewriter,
           const TargetInfoBase &targetInfo, std::optional<int> maybeMaxVecElems,
           LowerLdStCallback lowerInst);
+
+// Load a shared memory view into the operation's distributed tensor result.
+Value lowerLocalLoad(Operation *op, triton::gpu::MemDescType srcTy,
+                     const SharedMemoryObject &smemObj,
+                     const LLVMTypeConverter *typeConverter,
+                     RewriterBase &rewriter, const TargetInfoBase &targetInfo);
 
 // Lower local_load/local_store via ld.shared/st.shared
 SmallVector<Value>
@@ -726,22 +782,36 @@ std::optional<LLVM::AtomicBinOp> matchAtomicOp(RMWOp atomicOp);
 
 std::optional<LLVM::AtomicOrdering> getMemoryOrdering(MemSemantic memOrdering);
 
+/// Choose a legal atomic load/store width using pointer alignment/contiguity
+/// and mask constancy.
+unsigned getAtomicLoadStoreVectorSize(Value ptr, Value mask,
+                                      ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                                      const TargetInfoBase &targetInfo);
+
+/// Emit `bodyBuilder` inline when `pred` is null. Otherwise, emit it only when
+/// `pred` is true and merge its results with `falseValues` in a continuation
+/// block.
+SmallVector<Value>
+emitPredicated(RewriterBase &rewriter, Location loc, Value pred,
+               ValueRange falseValues,
+               llvm::function_ref<SmallVector<Value>()> bodyBuilder);
+
 /// Insert CTA or cluster barriers around an atomic operation according to its
-/// acquire/release semantics. `emitBarrierAfter` may be false when result
-/// staging already emits the required barrier after the atomic instruction.
+/// acquire/release semantics and any ordering already provided by result
+/// staging.
 void insertAtomicOrderingBarriers(Operation *op, MemSemantic memOrdering,
-                                  bool emitBarrierAfter, RewriterBase &rewriter,
+                                  MemSyncScope memScope, RewriterBase &rewriter,
                                   const TargetInfoBase &targetInfo);
 
-/// Whether atomic result broadcast barrier is sufficient for acquire ordering.
-/// Must run after scratch allocation.
-bool atomicResultHasOrderingBarrier(Operation *op);
+/// Extend an acquire atomic's ordering to every warp after the barrier that
+/// follows it or hands out its result. No-op for non-atomic or non-acquire ops.
+void acquireAfterAtomicBarrier(Operation *op, MemSemantic memOrdering,
+                               RewriterBase &rewriter,
+                               const TargetInfoBase &targetInfo);
 
-Value broadcastScalarAtomicResult(Operation *op, Type valueElemTy,
-                                  Value resultVal,
-                                  ConversionPatternRewriter &rewriter,
-                                  TritonLLVMOpBuilder &b, Value threadPred,
-                                  const TargetInfoBase &targetInfo);
+Value broadcastScalarResult(Operation *op, Value resultVal,
+                            ConversionPatternRewriter &rewriter,
+                            Value threadPred, const TargetInfoBase &targetInfo);
 
 llvm::MapVector<StringAttr, int32_t> getAllFreeVarMasks(MLIRContext *ctx);
 
@@ -757,6 +827,37 @@ void makeAllWarpGroupsIsolatedFromAbove(Operation *op);
 
 // Set the correct loop annotation on LLVM branch ops.
 void fixUpLoopAnnotation(ModuleOp mod);
+
+struct SharedMemoryPack {
+  static constexpr unsigned maxBits = 128;
+
+  struct Field {
+    unsigned index;
+    Type type;
+    unsigned firstWord, numWords;
+  };
+  SmallVector<Field> fields;
+  VectorType type;
+  Value base;
+
+  SmallVector<Value> encode(Location loc, RewriterBase &rewriter,
+                            const Field &field, Value value) const;
+  Value decode(Location loc, RewriterBase &rewriter, const Field &field,
+               ArrayRef<Value> words) const;
+};
+
+SmallVector<SharedMemoryPack>
+getSharedMemoryPacks(TritonLLVMOpBuilder &b, Value smem,
+                     ArrayRef<Type> elemTypes, ArrayRef<unsigned> offsets,
+                     unsigned maxPackBits = SharedMemoryPack::maxBits);
+
+SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
+    Location loc, ConversionPatternRewriter &rewriter,
+    const LinearLayout &srcLayout, const LinearLayout &dstLayout,
+    ArrayRef<SmallVector<Value>> inVals, ArrayRef<Type> elemTypes,
+    ArrayRef<unsigned> offsets, Operation *sourceOp,
+    const TargetInfoBase &targetInfo, Value storePred = {},
+    unsigned fixedLaneMask = 0);
 
 void transferSwizzlingLocalMem(triton::gpu::ConvertLayoutOp op, Value src,
                                const TargetInfoBase &targetInfo,
@@ -783,13 +884,19 @@ SmallVector<Value> inlineRegion(RewriterBase &rewriter, Region &region,
 std::tuple</*prevBlock=*/Block *, /*ifBlock=*/Block *, /*thenBlock=*/Block *>
 createIfBlock(RewriterBase &b, Location loc, Value cnd);
 
-void finalizeTensorAtomicResults(Operation *op, RankedTensorType tensorTy,
-                                 ConversionPatternRewriter &rewriter,
-                                 SmallVector<Value> &resultVals,
-                                 Type valueElemTy, TritonLLVMOpBuilder &b,
-                                 Value threadPred,
-                                 const TargetInfoBase &targetInfo,
-                                 const LLVMTypeConverter *typeConverter);
+// Broadcast canonical owners' results to redundant threads and CTAs. Both the
+// input and returned values contain only unique registers.
+SmallVector<Value> broadcastTensorResult(Operation *op,
+                                         ConversionPatternRewriter &rewriter,
+                                         ArrayRef<Value> uniqueResultVals,
+                                         Value threadPred,
+                                         const TargetInfoBase &targetInfo);
+
+/// Synchronize an atomic result, then replace the op.
+void finalizeAtomicResults(Operation *op, ConversionPatternRewriter &rewriter,
+                           SmallVector<Value> &resultVals, Value threadPred,
+                           const TargetInfoBase &targetInfo,
+                           const LLVMTypeConverter *typeConverter);
 
 // -----------------------------------------------------------------------
 // FuncOp conversion utilities

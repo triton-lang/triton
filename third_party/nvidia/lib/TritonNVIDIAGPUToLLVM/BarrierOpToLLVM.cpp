@@ -21,15 +21,18 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/NVGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/MathExtras.h"
 
 #include "Utility.h"
@@ -49,6 +52,42 @@ void mlir::triton::NVIDIA::createFenceMBarrierInitReleaseCluster(
 }
 
 namespace {
+constexpr int kMaxMbarV1InitCount = (1 << 9) - 1;
+
+bool supportsMbarV1Layout(const NVIDIA::TargetInfo &targetInfo) {
+  return targetInfo.getTargetFeatures().supportsMbarV1Layout() &&
+         targetInfo.getPtxVersion() >= 93;
+}
+
+Value reduceMbarrierTestCompletion(Operation *op, Value complete,
+                                   ConversionPatternRewriter &rewriter) {
+  auto loc = op->getLoc();
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  unsigned numWarps = ttg::lookupNumWarps(op);
+  if (numWarps == 1)
+    return NVVM::VoteSyncOp::create(rewriter, loc, rewriter.getI1Type(),
+                                    b.i32_val(-1), complete,
+                                    NVVM::VoteSyncKind::all);
+
+  // Warp-specialization lowering assigns this handle to the calling partition,
+  // including when this query is in an outlined helper. Use an explicit count
+  // and the non-aligned form: the other partitions need not reach this query.
+  Value barrierId = triton::nvgpu::WarpGroupBarrierIdOp::create(rewriter, loc);
+  unsigned numThreads = numWarps * ttg::lookupThreadsPerWarp(rewriter);
+  // Model convergence and memory ordering just like a barrier intrinsic.
+  // NVVM's barrier reduction intrinsic does not accept a participant count.
+  auto reduce = LLVM::InlineAsmOp::create(
+      rewriter, loc, rewriter.getI1Type(), ValueRange{barrierId, complete},
+      "barrier.cta.red.and.pred $0, $1, " + std::to_string(numThreads) +
+          ", $2;",
+      "=b,r,b,~{memory}", /*has_side_effects=*/true, /*is_align_stack=*/false,
+      LLVM::TailCallKind::None, /*convergent=*/true,
+      LLVM::AsmDialectAttr::get(rewriter.getContext(),
+                                LLVM::AsmDialect::AD_ATT),
+      ArrayAttr{});
+  return reduce.getRes();
+}
+
 template <typename OpTy>
 struct GridDependencyOpConversion : public ConvertOpToLLVMPattern<OpTy> {
   using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
@@ -56,13 +95,10 @@ struct GridDependencyOpConversion : public ConvertOpToLLVMPattern<OpTy> {
   LogicalResult
   matchAndRewrite(OpTy op, typename OpTy::Adaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    PTXBuilder ptxBuilder;
-    if constexpr (std::is_same_v<OpTy, triton::GridDependencyWaitOp>)
-      (*ptxBuilder.create("griddepcontrol.wait"))();
-    else
-      (*ptxBuilder.create("griddepcontrol.launch_dependents"))();
-    ptxBuilder.launch(rewriter, op.getLoc(), void_ty(rewriter.getContext()));
-    rewriter.eraseOp(op);
+    auto kind = std::is_same_v<OpTy, triton::GridDependencyWaitOp>
+                    ? NVVM::GridDepActionKind::wait
+                    : NVVM::GridDepActionKind::launch_dependents;
+    rewriter.replaceOpWithNewOp<NVVM::GriddepcontrolOp>(op, kind);
     return success();
   }
 };
@@ -85,14 +121,13 @@ struct FromCTALowering {
 
 FromCTALowering getFromCTALowering(Location loc,
                                    ConversionPatternRewriter &rewriter,
-                                   Value barrierPtr, uint32_t fromCTA,
+                                   Value barrierPtr, Value id, uint32_t fromCTA,
                                    bool supportsMBarrierMulticast) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   uint32_t broadcastMask =
       (triton::gpu::lookupNumCTAs(rewriter) - 1) & ~fromCTA;
   Type i32Ty = rewriter.getIntegerType(32);
 
-  Value id = getThreadId(rewriter, loc);
   Value pred =
       supportsMBarrierMulticast
           ? b.icmp_eq(id, b.i32_val(0))
@@ -102,8 +137,9 @@ FromCTALowering getFromCTALowering(Location loc,
   pred = b.and_(pred, b.icmp_eq(sourceCTA, b.i32_val(0)));
 
   if (supportsMBarrierMulticast)
-    return {pred, barrierPtr,
-            LLVM::NVIDIA::createTMAMulticastMask(loc, rewriter, broadcastMask)};
+    return {
+        pred, barrierPtr,
+        LLVM::NVIDIA::createMulticastMask(loc, rewriter, broadcastMask, ctaId)};
 
   Value peerOffset = b.i32_val(0);
   unsigned srcBit = 0;
@@ -117,6 +153,20 @@ FromCTALowering getFromCTALowering(Location loc,
   Value peerBarrierPtr = b.inttoptr(barrierPtr.getType(), peerBarrierInt);
   return {pred, peerBarrierPtr, {}};
 }
+
+struct FenceAsyncGlobalOpConversion
+    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceAsyncGlobalOp> {
+  using ConvertOpToLLVMPattern<
+      triton::nvidia_gpu::FenceAsyncGlobalOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::FenceAsyncGlobalOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<NVVM::FenceProxyOp>(
+        op, NVVM::ProxyKind::async_global, NVVM::SharedSpaceAttr{});
+    return success();
+  }
+};
 
 struct FenceAsyncSharedOpConversion
     : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceAsyncSharedOp> {
@@ -148,11 +198,9 @@ struct FenceMBarrierInitReleaseClusterOpConversion
                   OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-    // Only one thread needs to issue the fence, just like mbarrier.init.
-    Value tid = getThreadId(rewriter, loc);
-    Value pred = b.icmp_eq(tid, b.i32_val(0));
+    // The fence only orders initializations issued by the same thread.
+    Value pred = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
 
     NVIDIA::createFenceMBarrierInitReleaseCluster(rewriter, loc, pred);
 
@@ -196,8 +244,18 @@ struct InitBarrierOpConversion
     initCount *= numCTAs / barrierTy.getNumElements();
 
     ::mlir::triton::PTXBuilder ptxBuilder;
-    const std::string ptx = "@$0 mbarrier.init.shared::cta.b64 [$1], " +
-                            std::to_string(initCount) + ";";
+    std::string ptx;
+    // The expected arrival count has only 9 bits in the v1 layout. Preserve
+    // v0 for barriers whose count cannot be represented by v1.
+    // The v1 layout is only needed when the conditonal phase is queried.
+    // But for simplicity we always use it when possible.
+    if (supportsMbarV1Layout(*targetInfo) && initCount <= kMaxMbarV1InitCount) {
+      ptx = "@$0 mbarrier.init.layout::v1.shared::cta.b64 [$1], " +
+            std::to_string(initCount) + ";";
+    } else {
+      ptx = "@$0 mbarrier.init.shared::cta.b64 [$1], " +
+            std::to_string(initCount) + ";";
+    }
     auto &barSyncOp = *ptxBuilder.create(ptx);
     barSyncOp({ptxBuilder.newOperand(pred, "b"),
                ptxBuilder.newOperand(smemObj.getBase(), "r")},
@@ -268,22 +326,22 @@ struct BarrierExpectConversion
     auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
         loc, adaptor.getAlloc(),
         typeConverter->convertType(barrierTy.getElementType()), rewriter);
-    // Because this operation can signal other partitions we need to synchronize
-    // the current partition first.
-    ttg::BarrierOp::create(rewriter, loc, ttg::AddrSpace::Local);
-
-    // The partition-relative thread ID lowers the same or marginally better
-    // than an elect: LOP3.LUT vs. ELECT + ISETP.EQ.U32.AND.
-    Value id = getThreadId(rewriter, loc);
-    Value pred = b.icmp_eq(id, b.i32_val(0));
+    unsigned size = op.getSize();
+    if (op.getPerWarp())
+      size /= ttg::lookupNumWarps(op);
     bool isCrossClusterBarrier =
         LLVM::NVIDIA::getCGABroadcastMask(barrierTy) != 0;
     Value barrierPtr = LLVM::NVIDIA::getLeaderAddress(
         loc, rewriter, smemObj.getBase(), barrierTy);
     Value multicastMask;
+    // Each expectation registers its bytes before consuming its arrival, so
+    // pending arrivals keep the phase open even when TMA copies complete first.
+    Value id =
+        op.getPerWarp() ? getLaneId(rewriter, loc) : getThreadId(rewriter, loc);
+    Value pred = b.icmp_eq(id, b.i32_val(0));
     if (std::optional<uint32_t> fromCTA = op.getFromCTA()) {
       FromCTALowering lowering =
-          getFromCTALowering(loc, rewriter, smemObj.getBase(), *fromCTA,
+          getFromCTALowering(loc, rewriter, smemObj.getBase(), id, *fromCTA,
                              supportsMBarrierMulticast);
       pred = lowering.pred;
       barrierPtr = lowering.barrierPtr;
@@ -297,7 +355,7 @@ struct BarrierExpectConversion
         "@$0 mbarrier.arrive.expect_tx." +
         std::string(isCrossClusterBarrier ? "shared::cluster" : "shared::cta") +
         std::string(multicastMask ? ".multicast::cluster::32b" : "") +
-        ".b64 _, [$1], " + std::to_string(op.getSize()) +
+        ".b64 _, [$1], " + std::to_string(size) +
         std::string(multicastMask ? ", $2" : "") + ";";
     auto &expectOp = *expectPtxBuilder.create(expectPtx);
     SmallVector<PTXBuilder::Operand *, 3> operands = {
@@ -365,12 +423,19 @@ struct WaitBarrierOpConversion
 )";
       }
     } else {
+      std::string phaseType;
+      if (supportsMbarV1Layout(*targetInfo) &&
+          op.getPhaseType() ==
+              triton::nvidia_gpu::MBarrierPhaseType::CONDITIONAL)
+        phaseType = ".phase_type::conditional";
+
       if (!predicated) {
         ptx = R"(
 {
 	.reg .pred complete;
 	waitLoop:
-	mbarrier.try_wait.parity.shared::cta.b64 complete, [$0], $1;
+	mbarrier.try_wait.parity)" +
+              phaseType + R"(.shared::cta.b64 complete, [$0], $1;
 	@!complete bra.uni waitLoop;
 }
 )";
@@ -380,7 +445,8 @@ struct WaitBarrierOpConversion
 	@!$2 bra.uni skipWait;
 	.reg .pred complete;
 	waitLoop:
-	mbarrier.try_wait.parity.shared::cta.b64 complete, [$0], $1;
+	mbarrier.try_wait.parity)" +
+              phaseType + R"(.shared::cta.b64 complete, [$0], $1;
 	@!complete bra.uni waitLoop;
 	skipWait:
 }
@@ -402,6 +468,77 @@ struct WaitBarrierOpConversion
   }
 };
 
+struct BarrierTestWaitReportOpConversion
+    : public ConvertOpToLLVMPattern<
+          triton::nvidia_gpu::BarrierTestWaitReportOp> {
+  const NVIDIA::TargetInfo *targetInfo;
+  BarrierTestWaitReportOpConversion(LLVMTypeConverter &typeConverter,
+                                    PatternBenefit benefit,
+                                    NVIDIA::TargetInfo &targetInfo)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        targetInfo(&targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::BarrierTestWaitReportOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!supportsMbarV1Layout(*targetInfo))
+      return op.emitError(
+          "primary mbarrier report requires mbarrier v1 layout support");
+
+    auto barrierTy = op.getAlloc().getType();
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
+        op.getLoc(), adaptor.getAlloc(),
+        typeConverter->convertType(barrierTy.getElementType()), rewriter);
+    auto ctx = op.getContext();
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto pred = adaptor.getPred();
+    if (auto leaderPred =
+            LLVM::NVIDIA::getLeaderCTAPredicate(loc, rewriter, barrierTy))
+      pred = pred ? b.and_(pred, *leaderPred) : *leaderPred;
+    bool predicated = pred && !matchPattern(pred, m_NonZero());
+
+    ::mlir::triton::PTXBuilder ptxBuilder;
+    SmallVector<::mlir::triton::PTXBuilder::Operand *, 5> operands = {
+        ptxBuilder.newOperand("=b"), ptxBuilder.newOperand("=b"),
+        ptxBuilder.newOperand(smemObj.getBase(), "r"),
+        ptxBuilder.newOperand(adaptor.getPhase(), "r")};
+
+    std::string ptx;
+    if (predicated) {
+      ptx = R"(
+{
+	mov.pred $0, 0;
+	mov.pred $1, 0;
+	@$4 mbarrier.test_wait.parity.phase_type::primary.shared::cta.b64 $0|$1, [$2], $3;
+}
+)";
+      operands.push_back(ptxBuilder.newOperand(pred, "b"));
+    } else {
+      ptx = R"(
+{
+	mbarrier.test_wait.parity.phase_type::primary.shared::cta.b64 $0|$1, [$2], $3;
+}
+)";
+    }
+
+    auto &test = *ptxBuilder.create(ptx);
+    test(operands, /*onlyAttachMLIRArgs=*/true);
+    SmallVector<Type> resultTypes(2, rewriter.getI1Type());
+    Value packed = ptxBuilder.launch(rewriter, loc, struct_ty(resultTypes));
+    SmallVector<Value> results = {
+        b.extract_val(rewriter.getI1Type(), packed, 0),
+        b.extract_val(rewriter.getI1Type(), packed, 1)};
+    results[0] = reduceMbarrierTestCompletion(op, results[0], rewriter);
+    // Force the report to false until all threads observe completion,
+    // since PTX leaves it undefined for incomplete queries.
+    results[1] = b.and_(results[0], results[1]);
+    rewriter.replaceOp(op, results);
+    return success();
+  }
+};
+
 struct ArriveBarrierOpConversion
     : public ConvertOpToLLVMPattern<triton::nvidia_gpu::ArriveBarrierOp> {
   bool supportsMBarrierMulticast;
@@ -414,6 +551,15 @@ struct ArriveBarrierOpConversion
   LogicalResult
   matchAndRewrite(triton::nvidia_gpu::ArriveBarrierOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    unsigned count = op.getCount();
+    if (op.getPerWarp()) {
+      unsigned numWarps = ttg::lookupNumWarps(op);
+      if (count % numWarps != 0)
+        return op.emitOpError("per_warp count must be divisible by the warp "
+                              "count before lowering");
+      count /= numWarps;
+    }
+
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     auto barrierTy = op.getAlloc().getType();
@@ -421,43 +567,43 @@ struct ArriveBarrierOpConversion
         loc, adaptor.getAlloc(),
         typeConverter->convertType(barrierTy.getElementType()), rewriter);
 
-    // Arrive has block-level semantics, so we must synchronize
-    // Technically, this should be MemBar's job but it can include TMEM
-    // accesses which doesn't have a MemBar equivalent :/
-    ttg::BarrierOp::create(rewriter, loc, ttg::AddrSpace::Local);
-
-    // The partition-relative thread ID lowers the same or marginally better
-    // than an elect: LOP3.LUT vs. ELECT + ISETP.EQ.U32.AND.
-    Value id = getThreadId(rewriter, loc);
-    Value pred = b.icmp_eq(id, b.i32_val(0));
-
     bool isCrossClusterBarrier =
         op.isMulticast() || LLVM::NVIDIA::getCGABroadcastMask(barrierTy) != 0;
     Value barrierPtr = LLVM::NVIDIA::getLeaderAddress(
         loc, rewriter, smemObj.getBase(), barrierTy);
     Value multicastMask;
+    Value pred;
+    // Warp-aligned partition offsets preserve the lane ID.
+    Value id =
+        op.getPerWarp() ? getLaneId(rewriter, loc) : getThreadId(rewriter, loc);
     if (std::optional<uint32_t> fromCTA = op.getFromCTA()) {
+      // Routing may use several lane IDs to address peer CTAs.
       FromCTALowering lowering =
-          getFromCTALowering(loc, rewriter, smemObj.getBase(), *fromCTA,
+          getFromCTALowering(loc, rewriter, smemObj.getBase(), id, *fromCTA,
                              supportsMBarrierMulticast && !op.isMulticast());
       pred = lowering.pred;
       barrierPtr = lowering.barrierPtr;
       multicastMask = lowering.multicastMask;
       isCrossClusterBarrier = true;
+    } else {
+      pred = b.icmp_eq(id, b.i32_val(0));
     }
     if (op.getPred())
       pred = b.and_(pred, adaptor.getPred());
+    if (op.isMulticast())
+      multicastMask = LLVM::NVIDIA::createMulticastMask(
+          loc, rewriter, static_cast<uint16_t>(op.getMulticastCTA()));
     // TODO: Add phase result as needed.
     std::stringstream ptxAsm;
     ptxAsm << "@$0 mbarrier.arrive."
            << (isCrossClusterBarrier ? "shared::cluster" : "shared::cta");
-    if (op.isMulticast() || multicastMask)
+    if (multicastMask)
       ptxAsm << ".multicast::cluster::32b";
     ptxAsm << ".b64 _, [$1]";
-    if (op.getCount() > 1) {
-      ptxAsm << ", " << op.getCount();
+    if (count > 1) {
+      ptxAsm << ", " << count;
     }
-    if (op.isMulticast() || multicastMask)
+    if (multicastMask)
       ptxAsm << ", $2";
     ptxAsm << ";";
 
@@ -465,10 +611,6 @@ struct ArriveBarrierOpConversion
     SmallVector<PTXBuilder::Operand *, 3> operands = {
         ptxBuilder.newOperand(pred, "b"),
         ptxBuilder.newOperand(barrierPtr, "r")};
-    if (op.isMulticast()) {
-      multicastMask = LLVM::NVIDIA::createTMAMulticastMask(
-          loc, rewriter, static_cast<uint16_t>(op.getMulticastCTA()));
-    }
     if (multicastMask)
       operands.push_back(ptxBuilder.newOperand(multicastMask, "r"));
 
@@ -577,18 +719,9 @@ struct CLCIsCanceledOpConversion
       return op.emitError("CLC operations require SM100+ (Blackwell)");
     }
 
-    auto loc = op.getLoc();
-    std::string ptxAsm =
-        "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 $0, $1;";
-    PTXBuilder ptxBuilder;
-    auto &clcOp = *ptxBuilder.create(ptxAsm);
-    auto *resultOp = ptxBuilder.newOperand("=b");
-    auto *clcResultOp = ptxBuilder.newOperand(adaptor.getClcResult(), "q");
-    clcOp({resultOp, clcResultOp}, /*onlyAttachMLIRArgs=*/true);
-
-    Value result =
-        ptxBuilder.launch(rewriter, loc, i1_ty, /*hasSideEffects=*/false);
-    rewriter.replaceOp(op, result);
+    rewriter.replaceOpWithNewOp<NVVM::ClusterLaunchControlQueryCancelOp>(
+        op, NVVM::ClusterLaunchControlQueryType::IS_CANCELED,
+        adaptor.getClcResult());
 
     return success();
   }
@@ -612,33 +745,28 @@ struct CLCGetProgramIdOpConversion
 
     auto loc = op.getLoc();
 
-    const char *dimName = [&] {
-      switch (op.getDim()) {
-      case ProgramIDDim::X:
-        return "x";
-      case ProgramIDDim::Y:
-        return "y";
-      case ProgramIDDim::Z:
-        return "z";
-      }
-      llvm::llvm_unreachable_internal("Invalid program id dim");
-    }();
+    using namespace llvm::Intrinsic;
+    constexpr std::pair<ID, int> queries[] = {
+        {nvvm_clusterlaunchcontrol_query_cancel_get_first_ctaid_x,
+         kMaxGriddimx},
+        {nvvm_clusterlaunchcontrol_query_cancel_get_first_ctaid_y,
+         kMaxGriddimy},
+        {nvvm_clusterlaunchcontrol_query_cancel_get_first_ctaid_z,
+         kMaxGriddimz}};
+    auto [intrinsic, maxGridDim] = queries[static_cast<unsigned>(op.getDim())];
+    auto call = LLVM::createLLVMIntrinsicCallOp(
+        rewriter, loc, llvm::Intrinsic::getName(intrinsic), op.getType(),
+        adaptor.getClcResult());
+    // A successful cancellation returns a raw CTA coordinate in [0,
+    // maxGridDim).
+    auto range =
+        LLVM::ConstantRangeAttr::get(rewriter.getContext(), 32, 0, maxGridDim);
+    auto resultAttrs = rewriter.getDictionaryAttr(
+        rewriter.getNamedAttr(LLVM::LLVMDialect::getRangeAttrName(), range));
+    call.setResAttrsAttr(rewriter.getArrayAttr(resultAttrs));
+    Value result = call.getResult(0);
 
-    auto ptxAsm = ("clusterlaunchcontrol.query_cancel.get_first_ctaid::" +
-                   llvm::Twine(dimName) + ".b32.b128 $0, $1;")
-                      .str();
-
-    PTXBuilder ptxBuilder;
-    auto &clcOp = *ptxBuilder.create(ptxAsm);
-    auto *resultOp = ptxBuilder.newOperand("=r");
-    auto *clcResultOp = ptxBuilder.newOperand(adaptor.getClcResult(), "q");
-    clcOp({resultOp, clcResultOp}, /*onlyAttachMLIRArgs=*/true);
-
-    Value result =
-        ptxBuilder.launch(rewriter, loc, i32_ty, /*hasSideEffects=*/false);
-
-    // Convert ctaid to clusterid, which is the real program id
-    // Note that all cluster CTAs are distributed in the X dim
+    // Cluster CTAs are distributed along X.
     if (op.getDim() == ProgramIDDim::X) {
       auto numCTAs = ttg::lookupNumCTAs(op);
       if (numCTAs > 1) {
@@ -656,8 +784,10 @@ struct CLCGetProgramIdOpConversion
 void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     PatternBenefit benefit, NVIDIA::TargetInfo &targetInfo) {
-  bool supportsMBarrierMulticast = targetInfo.getComputeCapability() == 107;
-  patterns.add<FenceAsyncSharedOpConversion>(typeConverter, benefit);
+  bool supportsMBarrierMulticast =
+      targetInfo.getTargetFeatures().supportsMbarMulticast();
+  patterns.add<FenceAsyncGlobalOpConversion, FenceAsyncSharedOpConversion>(
+      typeConverter, benefit);
   patterns.add<
       GridDependencyOpConversion<triton::GridDependencyWaitOp>,
       GridDependencyOpConversion<triton::GridDependencyLaunchDependentsOp>>(
@@ -667,6 +797,8 @@ void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
   patterns.add<InitBarrierOpConversion, InvalBarrierOpConversion>(
       typeConverter, benefit, targetInfo);
   patterns.add<WaitBarrierOpConversion>(typeConverter, benefit, targetInfo);
+  patterns.add<BarrierTestWaitReportOpConversion>(typeConverter, benefit,
+                                                  targetInfo);
   patterns.add<BarrierExpectConversion>(typeConverter, benefit,
                                         supportsMBarrierMulticast);
   patterns.add<ArriveBarrierOpConversion>(typeConverter, benefit,

@@ -1,0 +1,447 @@
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Iterators.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "triton/Analysis/Utility.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
+#include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "llvm/ADT/SetVector.h"
+
+#include <optional>
+
+namespace mlir::triton::gpu {
+#define GEN_PASS_DEF_TRITONGPUOPTIMIZETHREADREGIONS
+#include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
+
+namespace {
+using Domain = ThreadDomainAttr;
+
+Domain ownerDomain(Operation *op, bool atomicDependent = false) {
+  return Domain::get(op->getContext(), lookupNumWarps(op) - 1,
+                     atomicDependent ? lookupNumCTAs(op) - 1 : 0);
+}
+
+Domain guardDomain(Operation *op) {
+  if (auto guard = dyn_cast<scf::IfOp>(op))
+    if (auto predicate =
+            guard.getCondition().getDefiningOp<ThreadPredicateOp>())
+      return predicate.getDomain();
+  return {};
+}
+
+scf::IfOp physicalGuard(Operation *op) {
+  for (Operation *parent = op->getParentOp(); parent;
+       parent = parent->getParentOp())
+    if (guardDomain(parent))
+      return cast<scf::IfOp>(parent);
+  return {};
+}
+
+bool isScalar(Type type) {
+  return type.isIntOrFloat() || isa<PointerType>(type);
+}
+
+bool isArithmetic(Operation *op) {
+  return isa<arith::ArithDialect>(op->getDialect()) ||
+         isa<AddPtrOp, PtrToIntOp, IntToPtrOp, BitcastOp>(op);
+}
+
+bool isMovableArithmetic(Operation *op) {
+  return isArithmetic(op) && isSpeculatable(op);
+}
+
+struct RegionEffects {
+  bool hasMemory = false; // contains loads/stores/atomics
+  bool hasAtomic = false; // contains an atomic
+  bool needsBarrierBefore = false;
+  bool needsBarrierAfter = false;
+
+  void merge(const RegionEffects &other) {
+    hasMemory |= other.hasMemory;
+    hasAtomic |= other.hasAtomic;
+    needsBarrierBefore |= other.needsBarrierBefore;
+    needsBarrierAfter |= other.needsBarrierAfter;
+  }
+};
+
+// Get memory and synchronization requirements for the entire scalar subtree.
+// Return std::nullopt if any operation is unsupported.
+std::optional<RegionEffects> getScalarRegionEffects(Operation *root) {
+  RegionEffects effects;
+  auto result = root->walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (!llvm::all_of(
+            llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes()),
+            isScalar))
+      return WalkResult::interrupt();
+    bool memory = isa<LoadOp, StoreOp, AtomicLoadOp, AtomicStoreOp, AtomicCASOp,
+                      AtomicRMWOp>(op);
+    bool loop = isa<scf::ForOp, scf::WhileOp>(op);
+    bool controlFlow = loop || isa<scf::IfOp>(op);
+    bool barrier = isa<BarrierOp>(op);
+    auto atomic = dyn_cast<AtomicOpInterface>(op);
+    if (auto load = dyn_cast<LoadOp>(op); load && load.getIsVolatile())
+      return WalkResult::interrupt();
+    if (!memory && !controlFlow && !barrier &&
+        !isa<scf::ConditionOp, scf::YieldOp>(op) && !isArithmetic(op))
+      return WalkResult::interrupt();
+
+    effects.hasMemory |= memory;
+    // Other threads must observe completion even if no value leaves a loop.
+    effects.needsBarrierAfter |= loop || barrier;
+    effects.needsBarrierBefore |= barrier;
+    if (atomic) {
+      effects.hasAtomic = true;
+      auto stages = getAtomicBarrierStages(atomic.getMemSemantic(),
+                                           /*hasResultBarrier=*/false);
+      effects.needsBarrierBefore |= stages.beforeMemoryEffects;
+      effects.needsBarrierAfter |= stages.afterMemoryEffects;
+    }
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted())
+    return std::nullopt;
+  return effects;
+}
+
+// Find scalar atomics and their transitive scalar users so dependent regions
+// run on CTA 0 in multi-CTA blocks, while unrelated regions stay per CTA.
+DenseSet<Operation *> getAtomicDependencies(Block *block) {
+  DenseSet<Operation *> slice;
+  // This is a heuristic for `num_ctas > 1`
+  if (lookupNumCTAs(block->getParentOp()) == 1)
+    return slice;
+  for (Operation &op : *block) {
+    auto effects = getScalarRegionEffects(&op);
+    if (!effects)
+      continue;
+
+    // Only earlier ops in this block enter slice; nested matches are captures.
+    bool dependent = effects->hasAtomic;
+    if (!dependent && !slice.empty()) {
+      auto result = op.walk<WalkOrder::PreOrder>([&](Operation *nested) {
+        for (Value operand : nested->getOperands())
+          if (slice.contains(operand.getDefiningOp()))
+            return WalkResult::interrupt();
+        return WalkResult::advance();
+      });
+      dependent = result.wasInterrupted();
+    }
+    if (dependent)
+      slice.insert(&op);
+  }
+  return slice;
+}
+
+void hoistMovableArithmetic(SmallVectorImpl<Operation *> &ops) {
+  llvm::SetVector<Operation *> retainedOps;
+  for (Operation *op : ops) {
+    bool uniform = isMovableArithmetic(op) &&
+                   llvm::all_of(op->getOperands(), [&](Value operand) {
+                     return !retainedOps.contains(operand.getDefiningOp()) &&
+                            !operand.getDefiningOp<ThreadHandoffOp>();
+                   });
+    // Leading uniform operations already precede the first retained operation.
+    if (!uniform)
+      retainedOps.insert(op);
+    else if (!retainedOps.empty())
+      op->moveBefore(retainedOps.front());
+  }
+  ops = retainedOps.takeVector();
+}
+
+bool isTensorTailOperation(Operation *op) {
+  return isArithmetic(op) || isa<SplatOp, MakeRangeOp, StoreOp>(op);
+}
+
+struct TensorTail {
+  llvm::SetVector<Operation *> ops;
+  Domain domain;
+};
+
+// Without a broadcast, escaping values must stay in the owner's tensor tail.
+std::optional<SmallVector<Value>> getEscapingValues(ArrayRef<Operation *> ops,
+                                                    const TensorTail &tail,
+                                                    Domain owner,
+                                                    bool allowBroadcast) {
+  SmallVector<Value> outputs;
+  Block *block = ops.front()->getBlock();
+  assert(llvm::all_of(ops,
+                      [&](Operation *op) { return op->getBlock() == block; }));
+  DenseSet<Operation *> roots(ops.begin(), ops.end());
+  auto isExternalUser = [&](Operation *user) {
+    return !roots.contains(block->findAncestorOpInBlock(*user));
+  };
+  bool canUseTail = tail.domain == owner;
+  for (Operation *op : ops)
+    for (Value result : op->getResults()) {
+      auto externalUsers =
+          llvm::make_filter_range(result.getUsers(), isExternalUser);
+      if (externalUsers.empty())
+        continue;
+
+      if (!allowBroadcast &&
+          (!canUseTail || !llvm::all_of(externalUsers, [&](Operation *user) {
+            return tail.ops.contains(user);
+          })))
+        return std::nullopt;
+      outputs.push_back(result);
+    }
+  return outputs;
+}
+
+// Restrict the tensor tail to its owners only when no result escapes.
+// Preserve each layout's physical dimensions and logical element placement.
+TensorTail findTensorTail(Operation *first, Domain owner) {
+  assert(first && "expected an operation following the scalar region");
+  TensorTail tail;
+  uint32_t warp = owner.getWarp();
+  uint32_t block = owner.getBlock();
+  for (Operation *op = first; isTensorTailOperation(op);
+       op = op->getNextNode()) {
+    tail.ops.insert(op);
+    for (Type type :
+         llvm::concat<Type>(op->getOperandTypes(), op->getResultTypes())) {
+      if (auto tensor = dyn_cast<RankedTensorType>(type)) {
+        auto masks = toLinearLayout(tensor).getFreeVariableMasks();
+        warp &= masks.lookup(StringAttr::get(owner.getContext(), "warp"));
+        block &= masks.lookup(StringAttr::get(owner.getContext(), "block"));
+      }
+    }
+  }
+  tail.domain = Domain::get(owner.getContext(), warp, block);
+  if (tail.domain.isFull())
+    return {};
+  for (Operation *op : tail.ops)
+    for (Operation *user : op->getUsers())
+      if (!tail.ops.contains(user))
+        return {};
+  return tail;
+}
+
+Value zero(OpBuilder &b, Location loc, Type type) {
+  if (isa<PointerType>(type)) {
+    Value bits = arith::ConstantIntOp::create(b, loc, 0, 64);
+    return IntToPtrOp::create(b, loc, type, bits);
+  }
+  return arith::ConstantOp::create(b, loc, type, b.getZeroAttr(type));
+}
+
+scf::IfOp wrapThreadRegion(ArrayRef<Operation *> ops, ValueRange outputs,
+                           Domain domain) {
+  OpBuilder b(ops.front());
+  Location loc = ops.front()->getLoc();
+  Value pred = ThreadPredicateOp::create(b, loc, b.getI1Type(), domain);
+  auto guard = scf::IfOp::create(b, loc, outputs.getTypes(), pred);
+  Block *body = b.createBlock(&guard.getThenRegion());
+  for (Operation *op : ops)
+    op->moveBefore(body, body->end());
+  scf::YieldOp::create(b, loc, outputs);
+  if (outputs.empty())
+    return guard;
+  b.createBlock(&guard.getElseRegion());
+  SmallVector<Value> inactive;
+  for (Type type : outputs.getTypes())
+    inactive.push_back(zero(b, loc, type));
+  scf::YieldOp::create(b, loc, inactive);
+  return guard;
+}
+
+void wrapScalarRegion(ArrayRef<Operation *> ops, const RegionEffects &effects,
+                      const TensorTail &tail, ValueRange outputs,
+                      Domain owner) {
+  OpBuilder b(ops.front());
+  Location loc = ops.front()->getLoc();
+  auto emitBarrier = [&] {
+    if (owner.getBlock())
+      nvidia_gpu::ClusterBarrierOp::create(b, loc);
+    else
+      BarrierOp::create(b, loc, AddrSpace::All);
+  };
+  if (effects.needsBarrierBefore)
+    emitBarrier();
+  auto scope = WarpScopeOp::create(b, loc, outputs.getTypes());
+  Block *body = b.createBlock(&scope.getBody());
+  for (Operation *op : ops)
+    op->moveBefore(body, body->end());
+  WarpScopeYieldOp::create(b, loc, outputs);
+  scope.walk([](BarrierOp barrier) { barrier.erase(); });
+  Operation *region = scope;
+  if (!owner.isFull())
+    region = wrapThreadRegion({scope}, scope.getResults(), owner);
+  // A separate guard lets Membar synchronize just before the tensor stores.
+  if (!tail.ops.empty())
+    wrapThreadRegion(tail.ops.getArrayRef(), {}, tail.domain);
+  b.setInsertionPointAfter(region);
+  // Kernel completion joins all threads, so no exit barrier is needed.
+  auto ret = dyn_cast<ReturnOp>(region->getNextNode());
+  bool exitsKernel = ret && isKernel(ret->getParentOfType<FuncOp>());
+  if (effects.needsBarrierAfter && !exitsKernel)
+    emitBarrier();
+  // Cross-warp and cross-CTA handoffs require the full region's participants.
+  // Drop the handoff later if all users run in the source domain.
+  for (auto [output, result] : llvm::zip_equal(outputs, region->getResults())) {
+    Value value = result;
+    if (!owner.isFull())
+      value = ThreadHandoffOp::create(b, loc, result, owner);
+    output.replaceUsesWithIf(value, [&](OpOperand &use) {
+      return !region->isProperAncestor(use.getOwner());
+    });
+  }
+}
+
+void restrictHandoffConsumers(ArrayRef<ThreadHandoffOp> handoffs) {
+  for (ThreadHandoffOp handoff : handoffs) {
+    for (Operation *consumer : handoff.getResult().getUsers()) {
+      if (physicalGuard(consumer))
+        continue;
+      auto tail = findTensorTail(consumer, ownerDomain(consumer));
+      if (!tail.ops.empty())
+        wrapThreadRegion(tail.ops.getArrayRef(), {}, tail.domain);
+    }
+  }
+}
+
+Region *findSinkRegion(Operation *op) {
+  if (op->use_empty() || !isMovableArithmetic(op))
+    return nullptr;
+  // Keep arithmetic in its current loop and physical execution domain.
+  Operation *firstUser = *op->getUsers().begin();
+  auto branch = dyn_cast_or_null<scf::IfOp>(
+      op->getBlock()->findAncestorOpInBlock(*firstUser));
+  if (!branch || !physicalGuard(branch))
+    return nullptr;
+  for (Region &region : branch->getRegions()) {
+    if (llvm::all_of(op->getUsers(), [&](Operation *user) {
+          return region.isAncestor(user->getParentRegion());
+        }))
+      return &region;
+  }
+  return nullptr;
+}
+
+// Sink movable arithmetic into inner conditionals containing all its uses.
+//
+// a = x + 1
+// if ready:
+//     use(a)
+// ===>
+// if ready:
+//     a = x + 1
+//     use(a)
+//
+// A handoff is redundant when all users are guarded by its source domain.
+void sinkRegionInputs(ModuleOp mod) {
+  // Process users before producers to propagate sinking without a worklist.
+  mod.walk<WalkOrder::PostOrder, ReverseIterator>([&](Operation *op) {
+    if (auto handoff = dyn_cast<ThreadHandoffOp>(op)) {
+      if (llvm::all_of(handoff->getUsers(), [&](Operation *user) {
+            auto guard = physicalGuard(user);
+            return guard && guardDomain(guard) == handoff.getSource() &&
+                   guard.getThenRegion().isAncestor(user->getParentRegion());
+          })) {
+        handoff.getResult().replaceAllUsesWith(handoff.getSrc());
+        handoff.erase();
+      }
+      return;
+    }
+    while (Region *region = findSinkRegion(op))
+      op->moveBefore(&region->front(), region->front().begin());
+  });
+}
+
+bool canIntroduceClusterBarrier(Operation *op) {
+  return isKernel(op->getParentOfType<FuncOp>());
+}
+
+void optimizeBlock(Block *block) {
+  assert(!block->empty() && "frontend and generated blocks are nonempty");
+  // For num_ctas > 1 find the ops that depend on atomics
+  // For num_ctas == 1 it's the empty set
+  auto atomicDependencies = getAtomicDependencies(block);
+  Operation *next = &block->front();
+  while (next) {
+    SmallVector<Operation *> ops;
+    RegionEffects effects;
+    // This is always false for num_ctas == 1
+    bool atomicDependent = atomicDependencies.contains(next);
+    // Collect consecutive scalar ops until a terminator or unsupported op.
+    // for num_ctas > 1:
+    //   keep atomic-dependent (CTA 0) and per-CTA regions separate,
+    //   allowing movable arithmetic between atomic-dependent ops.
+    while (!next->hasTrait<OpTrait::IsTerminator>() &&
+           (atomicDependencies.contains(next) == atomicDependent ||
+            (atomicDependent && isMovableArithmetic(next)))) {
+      auto opEffects = getScalarRegionEffects(next);
+      if (!opEffects)
+        break;
+      effects.merge(*opEffects);
+      ops.push_back(next);
+      next = next->getNextNode();
+      assert(next && "scalar operations must precede a block terminator");
+    }
+    if (ops.empty()) {
+      next = next->getNextNode();
+      continue;
+    }
+    // Keep regions with memory accesses or atomic-dependent work.
+    if (!effects.hasMemory && !atomicDependent)
+      continue;
+    // Only atomic/barrier sequences can eliminate existing synchronization
+    // to offset a full-domain handoff. Ordinary loads already have full copies,
+    // including inside loops and conditionals.
+    bool allowBroadcast =
+        atomicDependent || effects.hasAtomic || effects.needsBarrierBefore;
+    if (atomicDependent && !canIntroduceClusterBarrier(ops.front())) {
+      if (effects.needsBarrierBefore || effects.needsBarrierAfter)
+        continue;
+      allowBroadcast = false;
+    }
+    Domain owner = ownerDomain(ops.front(), atomicDependent);
+    // A single warp needs no restriction. Keep a scope around atomics to
+    // move their ordering barriers outside scalar loops.
+    if (owner.isFull() && !effects.hasAtomic)
+      continue;
+    hoistMovableArithmetic(ops);
+    if (ops.empty())
+      continue;
+    // Keep CTA-0 atomic-dependent work out of a preceding per-CTA region.
+    auto tail = !atomicDependent && atomicDependencies.contains(next)
+                    ? TensorTail{}
+                    : findTensorTail(next, owner);
+    auto outputs = getEscapingValues(ops, tail, owner, allowBroadcast);
+    if (!outputs)
+      continue;
+    if (!tail.ops.empty())
+      next = tail.ops.back()->getNextNode();
+    wrapScalarRegion(ops, effects, tail, *outputs, owner);
+  }
+}
+
+class OptimizeThreadRegions
+    : public impl::TritonGPUOptimizeThreadRegionsBase<OptimizeThreadRegions> {
+public:
+  void runOnOperation() override {
+    ModuleOp mod = getOperation();
+    // Callback scalars vary per element, including in their callees.
+    auto tensorCallbackOps = getTensorCallbackOps(mod);
+    SmallVector<ThreadHandoffOp> handoffs;
+    mod.walk<WalkOrder::PreOrder>([&](Operation *op) -> WalkResult {
+      if (tensorCallbackOps.contains(op) || guardDomain(op) ||
+          isa<WarpScopeOp>(op))
+        return WalkResult::skip();
+      for (Region &region : op->getRegions())
+        for (Block &block : region)
+          optimizeBlock(&block);
+      if (auto handoff = dyn_cast<ThreadHandoffOp>(op))
+        handoffs.push_back(handoff);
+      return WalkResult::advance();
+    });
+    // Make eligible consumers of handoffs execute on fewer threads.
+    restrictHandoffConsumers(handoffs);
+    sinkRegionInputs(mod);
+  }
+};
+} // namespace
+} // namespace mlir::triton::gpu

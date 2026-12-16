@@ -4,7 +4,7 @@ import torch
 import triton
 import pytest
 import itertools
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
@@ -104,11 +104,6 @@ def Channel(T, alloc_fn):
                 mbarrier.init(self.empty_bars.index(i), count=num_consumers)
 
         @gluon.jit
-        def prime(self, num_consumers: gl.constexpr = 1):
-            for i in gl.static_range(self.num_buffers):
-                mbarrier.arrive(self.empty_bars.index(i), count=num_consumers)
-
-        @gluon.jit
         def acquire_producer(self, counter):
             index, phase = counter.index, counter.phase
             mem = self.mem.index(index)
@@ -134,7 +129,10 @@ def Channel(T, alloc_fn):
 
         @gluon.jit
         def create_producer(self):
-            return Producer(self, self.create_counter())
+            # Empty barriers start in phase 0, so a producer that starts on
+            # phase 1 fills each buffer once before any consumer has released
+            # it, without priming the barrier with an arrive.
+            return Producer(self, BarrierCounter(gl.to_tensor(0), gl.to_tensor(1), self.num_buffers))
 
         @gluon.jit
         def create_consumer(self):
@@ -237,11 +235,12 @@ class AttentionConfig:
     alpha_2d_layout: gl.constexpr
 
     num_kv_buffers: gl.constexpr
+    use_fp16_exp2: gl.constexpr
     use_exp2_turnstile: gl.constexpr
 
     @gluon.constexpr_function
     def __init__(self, qk_scale, Z, H, N_CTX, CGA_LAYOUT, BLOCK_M, BLOCK_N, HEAD_DIM, GROUP_SIZE_N, NUM_SMS, STAGE,
-                 SPLIT_EXP_FACTOR, dtype, num_warps, NUM_KV_BUFFERS, USE_EXP2_TURNSTILE):
+                 SPLIT_EXP_FACTOR, dtype, num_warps, NUM_KV_BUFFERS, USE_FP16_EXP2, USE_EXP2_TURNSTILE):
         self.qk_scale = qk_scale
         self.Z = Z
         self.H = H
@@ -303,6 +302,7 @@ class AttentionConfig:
             gl.BlockedLayout([1, 1], [32, 1], [self.num_warps, 1], [0, 1], cga_layout=self.CGA_LAYOUT))
 
         self.num_kv_buffers = gl.constexpr(NUM_KV_BUFFERS)
+        self.use_fp16_exp2 = gl.constexpr(USE_FP16_EXP2)
         self.use_exp2_turnstile = gl.constexpr(USE_EXP2_TURNSTILE)
 
     @gluon.jit
@@ -604,7 +604,11 @@ def _compute_and_store_exp2(config, qk, p_tmem):
     qks = _split_n(qk, config.SPLIT_EXP_FACTOR)
     ps = ()
     for i in gl.static_range(config.SPLIT_EXP_FACTOR):
-        p = gl.exp2(qks[i])
+        if config.use_fp16_exp2:
+            qk = qks[i].to(gl.float16)
+        else:
+            qk = qks[i]
+        p = gl.exp2(qk)
         p_tmem.slice(i * SIZE, SIZE).store(p.to(config.dtype))
         ps = ps + (p, )
     return _join_n(ps)
@@ -628,6 +632,16 @@ def _subtiled_qk_load(config, s_tmem, use_tmem_red: gl.constexpr):
 
 
 @gluon.jit
+def _combine_add(a, b):
+    return a + b
+
+
+@gluon.jit
+def _mixed_precision_sum(x):
+    return gl.reduce(x.to(gl.float32), axis=1, combine_fn=_combine_add, in_thread_reduction="sequential")
+
+
+@gluon.jit
 def _combine_add2(a, b, c, d):
     parent: gl.constexpr = gl.BlockedLayout([1, 2], [1, 32], [1, gl.num_warps()], [1, 0],
                                             cga_layout=[[0, 0]] * (gl.num_ctas().bit_length() - 1))
@@ -643,20 +657,24 @@ def _softmax_inner_loop(tile_id: gl.constexpr, config, prog,  #
                         s_consumer, corr_producer, exp_turnstile, corr_bar,  #
                         offs_m, m_i, l_i, STAGE: gl.constexpr, use_tmem_red: gl.constexpr):
     lo, hi = prog.get_loop_bounds(STAGE)
+    # A TMEM reduction on the causal diagonal would see scores before the
+    # causal mask is applied. Load that tile without a reduction and compute
+    # its maximum from the masked register values instead.
+    use_tmem_red_for_tile: gl.constexpr = use_tmem_red and STAGE != 2
 
     for start_n in range(lo, hi, config.BLOCK_N):
         s_tmem, s_bar, s_consumer = s_consumer.acquire()
-        qk, qk_max = _subtiled_qk_load(config, s_tmem, use_tmem_red)
+        qk, qk_max = _subtiled_qk_load(config, s_tmem, use_tmem_red_for_tile)
 
         if STAGE == 2:
             col_limit_right = (offs_m - start_n + 1)[:, None]
             qk = _apply_causal_mask(qk, col_limit_right)
 
-        if use_tmem_red:
+        if use_tmem_red_for_tile:
             qk_max = gl.convert_layout(qk_max, m_i.type.layout)
-            m_ij = gl.maximum(m_i, qk_max * config.qk_scale)
         else:
-            m_ij = gl.maximum(m_i, gl.max(qk, 1) * config.qk_scale)
+            qk_max = gl.max(qk, 1)
+        m_ij = gl.maximum(m_i, qk_max * config.qk_scale)
         alpha = gl.exp2(m_i - m_ij)
 
         alpha_tmem = _borrow_s_as_alpha(config, s_tmem)
@@ -682,7 +700,13 @@ def _softmax_inner_loop(tile_id: gl.constexpr, config, prog,  #
         if config.use_exp2_turnstile:
             mbarrier.arrive(exp_bar, count=1)
 
-        p0, p1 = gl.reduce(_split_n(p), axis=1, combine_fn=_combine_add2)
+        p0, p1 = _split_n(p)
+        if config.use_fp16_exp2:
+            # Keep p in FP16 through exp2, then accumulate each denominator half in FP32.
+            p0 = _mixed_precision_sum(p0)
+            p1 = _mixed_precision_sum(p1)
+        else:
+            p0, p1 = gl.reduce((p0, p1), axis=1, combine_fn=_combine_add2)
         l_ij = gl.join(p0, p1)
         l_ij = gl.convert_layout(l_ij, l_i.type.layout, assert_trivial=True)
         alpha = gl.convert_layout(alpha, gl.SliceLayout(1, l_i.type.layout), assert_trivial=True)
@@ -766,9 +790,9 @@ def _attn_fwd_epilogue(config, chnls, descs, M, STAGE: gl.constexpr):
         o1_smem, o1_bar, epi_consumer = epi_consumer.acquire()
         tma.async_store(desc_o, [prog.qo_offset_y + config.SPLIT_M * 1, 0], o1_smem)
 
-        tma.store_wait(1)
+        tma.store_wait(1, deps=[o0_smem])
         mbarrier.arrive(o0_bar, count=1)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[o1_smem])
         mbarrier.arrive(o1_bar, count=1)
 
 
@@ -867,7 +891,7 @@ def _attn_fwd_correction(config, chnls, descs, M, STAGE: gl.constexpr):
         corr0_consumer, epi_producer, o_consumer = _attn_fwd_correction_epilogue(  #
             config, prog, s0_tmem, M, corr0_consumer, epi_producer, o_consumer)
         corr1_consumer, epi_producer, o_consumer = _attn_fwd_correction_epilogue(  #
-            config, prog, s1_tmem, M, corr1_consumer, epi_producer, o_consumer)
+            config, prog, s1_tmem, M + config.SPLIT_M, corr1_consumer, epi_producer, o_consumer)
 
 
 def attention_repr(specialization):
@@ -889,11 +913,12 @@ def attention_kernel(  #
         BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, HEAD_DIM: gl.constexpr,  #
         GROUP_SIZE_N: gl.constexpr, NUM_SMS: gl.constexpr, STAGE: gl.constexpr, SPLIT_EXP_FACTOR: gl.constexpr,  #
         dtype: gl.constexpr, num_warps: gl.constexpr, use_tmem_red: gl.constexpr, NUM_KV_BUFFERS: gl.constexpr,
-        USE_EXP2_TURNSTILE: gl.constexpr, CGA_LAYOUT: gl.constexpr):
+        USE_FP16_EXP2: gl.constexpr, USE_EXP2_TURNSTILE: gl.constexpr, SOFTMAX_NUM_REGS: gl.constexpr,
+        CGA_LAYOUT: gl.constexpr):
     qk_scale = sm_scale * 1.44269504
     config = AttentionConfig(qk_scale, Z, H, N_CTX, CGA_LAYOUT, BLOCK_M, BLOCK_N, HEAD_DIM, GROUP_SIZE_N, NUM_SMS,
                              STAGE, SPLIT_EXP_FACTOR,  #
-                             dtype, num_warps, NUM_KV_BUFFERS, USE_EXP2_TURNSTILE)
+                             dtype, num_warps, NUM_KV_BUFFERS, USE_FP16_EXP2, USE_EXP2_TURNSTILE)
 
     q_chnl = get_desc_channel(config, desc_q, num_buffers=2)
     kv_chnl = get_desc_channel(config, desc_k, num_buffers=config.num_kv_buffers)
@@ -932,16 +957,6 @@ def attention_kernel(  #
     c1_chnl.init()
     exp_turnstile.init()
 
-    q_chnl.prime(qk_mma_barrier_count)
-    kv_chnl.prime(qk_mma_barrier_count)
-    o_chnl.prime()
-    epi_chnl.prime()
-    s0_chnl.prime()
-    s1_chnl.prime()
-    c0_chnl.prime()
-    c1_chnl.prime()
-    exp_turnstile.prime()
-
     chnls = (q_chnl, kv_chnl, o_chnl, epi_chnl, s0_chnl, s1_chnl, c0_chnl, c1_chnl, exp_turnstile)
     descs = (desc_q, desc_k, desc_v, desc_o)
     gl.warp_specialize([
@@ -951,7 +966,7 @@ def attention_kernel(  #
         (_attn_fwd_mma, (config, chnls, descs, M, STAGE)),
         (_attn_fwd_load, (config, chnls, descs, M, STAGE)),
         (_attn_fwd_epilogue, (config, chnls, descs, M, STAGE)),
-    ], [4, 4, 1, 1, 1], [192, 192, 24, 24, 24])
+    ], [4, 4, 1, 1, 1], [SOFTMAX_NUM_REGS, SOFTMAX_NUM_REGS, 24, 24, 24])
 
     q_chnl.release()
     kv_chnl.release()
@@ -981,6 +996,10 @@ def is_blackwell_ultra():
     return is_cuda() and torch.cuda.get_device_capability()[0:2] == (10, 3)
 
 
+def is_rubin():
+    return is_cuda() and torch.cuda.get_device_capability()[0:2] == (10, 7)
+
+
 @dataclass(frozen=True, slots=True)
 class KernelConfig:
     BLOCK_M: int = 256
@@ -992,7 +1011,9 @@ class KernelConfig:
     OCCUPANCY: int = 1
     USE_TMEM_RED: bool = False
     NUM_KV_BUFFERS: int | None = None
+    USE_FP16_EXP2: bool | None = None
     USE_EXP2_TURNSTILE: bool | None = None
+    SOFTMAX_NUM_REGS: int | None = None
     CGA_LAYOUT: tuple[tuple[int, int], ...] | None = None
 
 
@@ -1014,6 +1035,7 @@ def select_kernel_config(
     causal: bool,
     use_tmem_red: bool,
     override: KernelConfig | None = None,
+    use_fp16_exp2: bool = False,
 ) -> KernelConfig:
     is_fp8 = dtype == torch.float8_e5m2
     is_bf16 = dtype == torch.bfloat16
@@ -1029,6 +1051,7 @@ def select_kernel_config(
     use_selected_tmem_red = (use_tmem_red or (is_bwu and not causal)) and not causal
     num_kv_buffers = _default_num_kv_buffers(head_dim, dtype)
     use_exp2_turnstile = head_dim == 64
+    softmax_num_regs = 192
     cga_layout = ()
     if not causal and head_dim == 128 and dtype.itemsize == 2:
         cga_layout = ((1, 0), )
@@ -1087,6 +1110,23 @@ def select_kernel_config(
             split_exp_factor = _default_split_exp_factor(head_dim)
             use_selected_tmem_red = use_tmem_red and not causal
 
+    if is_rubin():
+        softmax_num_regs = 164 if use_fp16_exp2 else 192
+
+        # Enable a minimal set of Rubin-specific configs for workloads that
+        # experimentally found to benefit
+        if causal or (use_fp16_exp2 and n_ctx > 16384):
+            group_size_n = 4
+            split_exp_factor = (4 if head_dim == 64 else 2) if is_fp8 else 8
+            maxnreg = 128
+            num_kv_buffers = (2 if head_dim == 64 else 4) if is_fp8 else 3
+            use_exp2_turnstile = is_fp8
+            cga_layout = ()
+            if n_ctx > 16384:
+                num_kv_buffers = 5 if is_fp8 and head_dim == 128 else 4
+                if not (is_fp8 and head_dim == 64):
+                    cga_layout = ((1, 0), )
+
     config = KernelConfig(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
@@ -1097,7 +1137,9 @@ def select_kernel_config(
         OCCUPANCY=occupancy,
         USE_TMEM_RED=use_selected_tmem_red,
         NUM_KV_BUFFERS=num_kv_buffers,
+        USE_FP16_EXP2=use_fp16_exp2,
         USE_EXP2_TURNSTILE=use_exp2_turnstile,
+        SOFTMAX_NUM_REGS=softmax_num_regs,
         CGA_LAYOUT=cga_layout,
     )
     if override is None:
@@ -1106,6 +1148,27 @@ def select_kernel_config(
     values = {field.name: getattr(override, field.name) for field in fields(KernelConfig)}
     values = {name: getattr(config, name) if value is None else value for name, value in values.items()}
     return KernelConfig(**values)
+
+
+def select_benchmark_kernel_config(
+    head_dim: int,
+    n_ctx: int,
+    dtype: torch.dtype,
+    causal: bool,
+    use_tmem_red: bool,
+    override: KernelConfig | None = None,
+    use_fp16_exp2: bool = False,
+) -> KernelConfig:
+    config = select_kernel_config(
+        head_dim,
+        n_ctx,
+        dtype,
+        causal,
+        use_tmem_red,
+        override,
+        use_fp16_exp2=use_fp16_exp2,
+    )
+    return replace(config, USE_TMEM_RED=use_tmem_red)
 
 
 def torch_dtype_to_triton(dtype):
@@ -1119,8 +1182,8 @@ def make_tensor_desc(x, shape, strides, block_shape, cga_layout=()):
     return TensorDescriptor(x, shape=shape, strides=strides, block_shape=block_shape, layout=layout)
 
 
-def attention_forward(q, k, v, causal, sm_scale, o=None, M=None, *, use_tmem_red=False, p: KernelConfig | None = None,
-                      cga_layout=None):
+def attention_forward(q, k, v, causal, sm_scale, o=None, M=None, *, use_tmem_red=False, use_fp16_exp2=False,
+                      p: KernelConfig | None = None, cga_layout=None, config_selector=select_kernel_config):
     if isinstance(o, bool) and M is None and use_tmem_red is False:
         use_tmem_red = o
         o = None
@@ -1131,9 +1194,14 @@ def attention_forward(q, k, v, causal, sm_scale, o=None, M=None, *, use_tmem_red
     assert HEAD_DIM_K in {16, 32, 64, 128, 256}
 
     stage = 3 if causal else 1
-    p = select_kernel_config(HEAD_DIM_K, q.shape[2], q.dtype, causal, use_tmem_red, override=p)
+    p = config_selector(HEAD_DIM_K, q.shape[2], q.dtype, causal, use_tmem_red, override=p, use_fp16_exp2=use_fp16_exp2)
     if cga_layout is None:
         cga_layout = p.CGA_LAYOUT
+
+    # The kernel will split the cluster tile into two subtiles. Keep the
+    # configured M tile per CTA and grow the cluster tile with the CTA layout.
+    BLOCK_M = p.BLOCK_M * get_split_dim(cga_layout, 0)
+    assert q.shape[2] % BLOCK_M == 0, f"Sequence length must be divisible by BLOCK_M ({BLOCK_M})"
 
     if o is None:
         o = torch.empty_like(q)
@@ -1142,9 +1210,6 @@ def attention_forward(q, k, v, causal, sm_scale, o=None, M=None, *, use_tmem_red
 
     y_dim = q.shape[0] * q.shape[1] * q.shape[2]
 
-    # The kernel will split the cluster tile into two subtiles. Keep the
-    # configured M tile per CTA and grow the cluster tile with the CTA layout.
-    BLOCK_M = p.BLOCK_M * get_split_dim(cga_layout, 0)
     BLOCK_N = p.BLOCK_N
     SPLIT_M = BLOCK_M // 2
     GROUP_SIZE_N = p.GROUP_SIZE_N
@@ -1174,7 +1239,8 @@ def attention_forward(q, k, v, causal, sm_scale, o=None, M=None, *, use_tmem_red
         BLOCK_M, BLOCK_N, HEAD_DIM_K, GROUP_SIZE_N, NUM_SMS,  #
         SPLIT_EXP_FACTOR=p.SPLIT_EXP_FACTOR, STAGE=stage, dtype=torch_dtype_to_triton(q.dtype),  #
         num_warps=p.NUM_WARPS, maxnreg=p.MAXNREG, use_tmem_red=p.USE_TMEM_RED, NUM_KV_BUFFERS=p.NUM_KV_BUFFERS,
-        USE_EXP2_TURNSTILE=p.USE_EXP2_TURNSTILE, CGA_LAYOUT=cga_layout, num_ctas=num_ctas)
+        USE_FP16_EXP2=p.USE_FP16_EXP2, USE_EXP2_TURNSTILE=p.USE_EXP2_TURNSTILE, SOFTMAX_NUM_REGS=p.SOFTMAX_NUM_REGS,
+        CGA_LAYOUT=cga_layout, num_ctas=num_ctas)
 
     return o, M
 
@@ -1191,11 +1257,12 @@ def attention_forward(q, k, v, causal, sm_scale, o=None, M=None, *, use_tmem_red
 @pytest.mark.parametrize("HEAD_DIM", [64, 128])
 @pytest.mark.parametrize("causal", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float8_e5m2])
-@pytest.mark.parametrize("use_tmem_red", [False, True] if is_blackwell_ultra() else [False])
+@pytest.mark.parametrize("use_tmem_red", [False, True] if is_blackwell_ultra() or is_rubin() else [False])
+@pytest.mark.parametrize("use_fp16_exp2", [False, True], ids=["exp2", "packed-exp2"])
 @pytest.mark.parametrize("cga_layout", [(), ((1, 0), ), ((1, 0), (2, 0))], ids=["1cta", "2ctas", "4ctas"])
 @pytest.mark.skipif(not is_blackwell(), reason="Gluon attention is only supported on Blackwell GPUs")
-def test_op(Z, H, N_CTX, HEAD_DIM, causal, dtype, use_tmem_red, cga_layout, profile=False,
-            p: KernelConfig | None = None):
+def test_op(Z, H, N_CTX, HEAD_DIM, causal, dtype, use_tmem_red, cga_layout, use_fp16_exp2, profile=False,
+            p: KernelConfig | None = None, config_selector=select_kernel_config):
     device = "cuda"
 
     def alloc_fn(size: int, alignment: int, stream):
@@ -1203,8 +1270,8 @@ def test_op(Z, H, N_CTX, HEAD_DIM, causal, dtype, use_tmem_red, cga_layout, prof
 
     triton.set_allocator(alloc_fn)
 
-    if use_tmem_red and not is_blackwell_ultra():
-        pytest.skip("TMEM reduction is only supported on Blackwell Ultra GPUs")
+    if use_tmem_red and not (is_blackwell_ultra() or is_rubin()):
+        pytest.skip("TMEM reduction requires Blackwell Ultra or Rubin")
 
     torch.manual_seed(42)
     q = (torch.empty((Z, H, N_CTX, HEAD_DIM), device=device).normal_(mean=0.0, std=0.5).to(dtype).requires_grad_())
@@ -1212,26 +1279,52 @@ def test_op(Z, H, N_CTX, HEAD_DIM, causal, dtype, use_tmem_red, cga_layout, prof
     v = (torch.empty((Z, H, N_CTX, HEAD_DIM), device=device).normal_(mean=0.0, std=0.5).to(dtype).requires_grad_())
     sm_scale = 0.5
 
-    tri_out, _ = attention_forward(q, k, v, causal, sm_scale, use_tmem_red=use_tmem_red, p=p, cga_layout=cga_layout)
+    tri_m = torch.full(q.shape[:-1], float("nan"), device=device, dtype=torch.float32)
+    tri_out, tri_m = attention_forward(q, k, v, causal, sm_scale, M=tri_m, use_tmem_red=use_tmem_red, p=p,
+                                       use_fp16_exp2=use_fp16_exp2, cga_layout=cga_layout,
+                                       config_selector=config_selector)
     if dtype == torch.float8_e5m2:
         ref_out = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=sm_scale,
                                                                    is_causal=causal)
         torch.testing.assert_close(ref_out.to(dtype).float(), tri_out.float(), atol=0.25, rtol=0.25)
+    elif use_fp16_exp2:
+        ref_out = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), scale=sm_scale,
+                                                                   is_causal=causal)
+        assert not torch.isnan(tri_out.float()).any()
+        # BF16 output rounding can exceed the FP16 path's absolute tolerance.
+        rtol = torch.finfo(dtype).eps if dtype == torch.bfloat16 else 0
+        torch.testing.assert_close(ref_out.to(dtype).float(), tri_out.float(), atol=2e-3, rtol=rtol)
     else:
         ref_out = torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=sm_scale, is_causal=causal)
         torch.testing.assert_close(ref_out, tri_out, atol=1e-2, rtol=0)
 
+    # Sample rows from both subtiles without materializing full attention scores.
+    with torch.no_grad():
+        rows = torch.arange(0, N_CTX, 128, device=device)
+        scores = torch.matmul(q[..., rows, :].float(), k.float().transpose(-1, -2)) * sm_scale
+        if causal:
+            scores.masked_fill_(rows[:, None] < torch.arange(N_CTX, device=device)[None, :], float("-inf"))
+        ref_m = torch.logsumexp(scores, dim=-1) / math.log(2)
+        torch.testing.assert_close(tri_m[..., rows], ref_m, atol=1e-2, rtol=0)
+
 
 @pytest.mark.enable_warmup(min_capability=10, priority=3)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e5m2])
-@pytest.mark.parametrize("cga_layout", [(), ((1, 0), )], ids=["1cta", "2ctas"])
+@pytest.mark.parametrize("cga_layout", [(), ((1, 0), ), ((1, 0), (2, 0))], ids=["1cta", "2ctas", "4ctas"])
 @pytest.mark.skipif(not is_blackwell(), reason="Gluon attention is only supported on Blackwell GPUs")
 def test_op_consan(dtype, cga_layout):
     p = KernelConfig(NUM_KV_BUFFERS=4) if dtype == torch.float16 and cga_layout and not is_blackwell_ultra() else None
     with triton.knobs.compilation.scope():
         triton.knobs.compilation.instrumentation_mode = "consan"
         test_op(Z=1, H=1, N_CTX=1024, HEAD_DIM=64, causal=False, dtype=dtype, use_tmem_red=False, cga_layout=cga_layout,
-                p=p)
+                use_fp16_exp2=False, p=p)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float8_e5m2])
+@pytest.mark.skipif(not (is_blackwell_ultra() or is_rubin()), reason="Requires TMEM reduction support")
+def test_causal_tmem_red(dtype):
+    test_op(Z=1, H=2, N_CTX=1024, HEAD_DIM=128, causal=True, dtype=dtype, use_tmem_red=True, cga_layout=(),
+            use_fp16_exp2=False, config_selector=select_benchmark_kernel_config)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1242,9 +1335,14 @@ BATCH = [4]
 N_HEADS = [32]
 HEAD_DIM = [64, 128]
 causal = [False, True]
-providers = ["triton-fp16", "triton-fp8"]
+
+if is_rubin():
+    providers = ["triton-fp16", "triton-packed-exp2-fp16", "triton-fp8", "triton-packed-exp2-fp8"]
+else:
+    providers = ["triton-fp16", "triton-fp8"]
+
 N_CTX = [2**i for i in range(10, 17)]
-use_tmem_reds = [False, True] if is_blackwell_ultra() else [False]
+use_tmem_reds = [False, True] if is_blackwell_ultra() or is_rubin() else [False]
 
 bench_configs = []
 for Z, H, D, is_causal, use_tmem_red in itertools.product(BATCH, N_HEADS, HEAD_DIM, causal, use_tmem_reds):
@@ -1270,7 +1368,7 @@ for Z, H, D, is_causal, use_tmem_red in itertools.product(BATCH, N_HEADS, HEAD_D
 
 @triton.testing.perf_report(bench_configs)
 def bench(Z, H, N_CTX, HEAD_DIM, causal, use_tmem_red, provider):
-    provider, dtype = provider.split("-")
+    provider, dtype = provider.rsplit("-", 1)
     if dtype == "fp16":
         dtype = torch.float16
     elif dtype == "bf16":
@@ -1291,8 +1389,10 @@ def bench(Z, H, N_CTX, HEAD_DIM, causal, use_tmem_red, provider):
     M = torch.empty((q.shape[0], q.shape[1], q.shape[2]), device=q.device, dtype=torch.float32)
 
     with torch.nn.attention.sdpa_kernel([torch.nn.attention.SDPBackend.CUDNN_ATTENTION]):
-        if provider == "triton":
-            fn = lambda: attention_forward(q, k, v, causal, sm_scale, o, M, use_tmem_red=use_tmem_red)
+        if provider in ("triton", "triton-packed-exp2"):
+            use_fp16_exp2 = provider != "triton"
+            fn = lambda: attention_forward(q, k, v, causal, sm_scale, o, M, use_tmem_red=use_tmem_red, use_fp16_exp2=
+                                           use_fp16_exp2, config_selector=select_benchmark_kernel_config)
         elif provider == "cudnn":
             fn = lambda: torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=sm_scale, is_causal=causal)
         else:

@@ -3,6 +3,7 @@
 #include "NVGPUToLLVM/Passes.h"
 #include "TritonNVIDIAGPUToLLVM/Passes.h"
 #include "cublas_instance.h"
+#include "lib/TritonNVIDIAGPUToLLVM/TargetInfo.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
 #include "nvidia/hopper/include/Transforms/Passes.h"
@@ -11,6 +12,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Module.h"
 #include <dlfcn.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -134,25 +136,18 @@ void init_triton_nvidia_passes_ttgpuir(py::module_ &m) {
           pm.addPass(mlir::triton::createAllocateSharedMemoryNvPass(
               capability, ptxVersion));
         });
-  m.def("add_set_minimum_shared_memory",
-        [](mlir::PassManager &pm, int32_t minimumSize) {
-          mlir::triton::SetMinimumSharedMemoryOptions options;
-          options.minimumSize = minimumSize;
-          pm.addPass(mlir::triton::createSetMinimumSharedMemory(options));
-        });
-  m.def("add_to_llvmir",
-        [](mlir::PassManager &pm, int32_t capability, int32_t ptxVersion,
-           bool enableConcurrencySanitizer) {
-          pm.addPass(mlir::triton::createConvertTritonGPUToLLVMPass(
-              capability, ptxVersion, enableConcurrencySanitizer));
-        });
-}
-
-std::unique_ptr<mlir::Pass>
-createTritonGPUFenceInsertionWrapper(int32_t capability) {
-  ttng::TritonGPUFenceInsertionOptions options;
-  options.computeCapability = capability;
-  return ttng::createTritonGPUFenceInsertion(options);
+  ADD_PASS_OPTION_WRAPPER_2("add_membar",
+                            mlir::triton::createTritonNvidiaGPUMembar, int32_t,
+                            int32_t);
+  m.def(
+      "add_to_llvmir",
+      [](mlir::PassManager &pm, int32_t capability, int32_t ptxVersion,
+         bool conSan) {
+        pm.addPass(mlir::triton::createConvertTritonGPUToLLVMPass(
+            capability, ptxVersion, conSan));
+      },
+      py::arg("pm"), py::arg("capability"), py::arg("ptx_version"),
+      py::arg("consan") = false);
 }
 
 std::unique_ptr<mlir::Pass>
@@ -179,11 +174,12 @@ createInitializeWSClusterBarriersWrapper(int32_t capability,
 }
 
 void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
-  ADD_PASS_WRAPPER_0("add_plan_cta", ttng::createTritonNvidiaGPUPlanCTAPass);
+  ADD_PASS_WRAPPER_0("add_assign_cga_layouts",
+                     ttng::createTritonNvidiaGPUAssignCGALayoutsPass);
+  ADD_PASS_WRAPPER_0("add_optimize_cta_locality",
+                     ttng::createTritonNvidiaGPUOptimizeCTALocalityPass);
   ADD_PASS_WRAPPER_0("add_to_clc", ttng::createTritonNvidiaGPUToCLCPass);
   ADD_PASS_WRAPPER_0("add_lower_clc", ttng::createTritonNvidiaGPULowerCLCPass);
-  ADD_PASS_WRAPPER_1("add_fence_insertion",
-                     createTritonGPUFenceInsertionWrapper, int32_t);
   ADD_PASS_WRAPPER_1("add_proxy_fence_insertion",
                      createTritonGPUProxyFenceInsertionWrapper, int32_t);
   ADD_PASS_WRAPPER_1("add_hoist_mbarrier_lifecycle",
@@ -191,6 +187,12 @@ void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
                      int32_t);
   ADD_PASS_WRAPPER_0("add_tmem_barrier_insertion",
                      ttng::createTritonNvidiaGPUTMemBarrierInsertionPass);
+  ADD_PASS_OPTION_WRAPPER_1(
+      "add_insert_remote_shared_store_barriers",
+      ttng::createTritonNvidiaGPUInsertRemoteSharedStoreBarriersPass, int32_t);
+  ADD_PASS_WRAPPER_0(
+      "add_cluster_barrier_mbar_allocator",
+      ttng::createTritonNvidiaGPUClusterBarrierMbarAllocatorPass);
   ADD_PASS_WRAPPER_0("add_tmem_load_reduce",
                      ttng::createTritonNvidiaGPUFuseTMEMLoadReducePass);
   ADD_PASS_WRAPPER_0("add_tma_lowering",
@@ -201,8 +203,13 @@ void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
                      ttng::createTritonNvidiaGPURemoveTMEMTokensPass);
   ADD_PASS_WRAPPER_0("add_check_matmul_two_cta",
                      ttng::createTritonNvidiaGPUCheckMatmulTwoCTAPass);
-  ADD_PASS_WRAPPER_0("add_nvgpu_to_llvm",
-                     mlir::triton::createConvertNVGPUToLLVM);
+  m.def(
+      "add_nvgpu_to_llvm",
+      [](mlir::PassManager &pm, bool conSan) {
+        pm.addPass(mlir::triton::createConvertNVGPUToLLVM(
+            mlir::triton::ConvertNVGPUToLLVMOptions{conSan}));
+      },
+      py::arg("pm"), py::arg("consan") = false);
   ADD_PASS_WRAPPER_2("add_initialize_ws_cluster_barriers",
                      createInitializeWSClusterBarriersWrapper, int32_t,
                      int32_t);
@@ -288,6 +295,7 @@ void checkMatmulConstraints(const std::string &A_dtype,
 } // namespace
 
 void init_triton_nvidia(py::module_ &m) {
+  mlir::triton::NVIDIA::registerTargetInfo();
   auto passes = m.def_submodule("passes");
   auto nvws_m = passes.def_submodule("nvws");
   init_triton_nvidia_passes_nvws(nvws_m);
@@ -307,16 +315,6 @@ void init_triton_nvidia(py::module_ &m) {
     mlir::registerNVVMDialectTranslation(registry);
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
-  });
-
-  // Set short point option, this needs to be set before setting the data
-  // layout.
-  m.def("set_short_ptr", []() {
-    auto options = llvm::cl::getRegisteredOptions();
-    const char *flag = "nvptx-short-ptr";
-    auto *shortPtr = static_cast<llvm::cl::opt<bool> *>(options[flag]);
-    assert(shortPtr);
-    shortPtr->setValue(true);
   });
 
   // TODO: could be done in python if we had a generic interface to set metadata

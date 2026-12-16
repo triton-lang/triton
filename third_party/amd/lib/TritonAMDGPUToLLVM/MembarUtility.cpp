@@ -1,72 +1,43 @@
 #include "TritonAMDGPUToLLVM/MembarUtility.h"
 #include "AsyncUtility.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "triton/Analysis/Membar/SmemModel.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/TypeSwitch.h"
 
 namespace mlir::triton::AMD {
-namespace {
-// Returns true if one of the operands is a LocalLoad synced via AsyncWait.
-bool filterAsyncLocalLoadsDependencies(Operation *op1, Operation *op2,
-                                       Allocation *allocation) {
-  auto isAsyncLoad = [](Operation *op) {
-    return llvm::isa<triton::gpu::AsyncCopyGlobalToLocalOp,
-                     triton::amdgpu::BufferLoadToLocalOp,
-                     triton::amdgpu::AsyncTDMCopyLocalToGlobalOp>(op);
+
+bool membarFilter(const membar::SMemAccess &source,
+                  const membar::SMemAccess &sink, Allocation &allocation) {
+  // A workgroup barrier between async copies cannot order their completion.
+  bool copy = source.issuer->hasTrait<OpTrait::GlobalToLocalCopyTrait>();
+  if (copy && sink.issuer->hasTrait<OpTrait::GlobalToLocalCopyTrait>())
+    return true;
+
+  // A copy carrying an mbarrier arrives on it once complete, so the mbarrier
+  // already orders it workgroup-wide. Copies without one are ordered by an
+  // async wait, whose counter is per wave.
+  auto usesCounter = [](Operation *op) {
+    auto counter = dyn_cast<gpu::MBarrierOpInterface>(op);
+    return counter && counter.getBarrier();
   };
-  auto isLocalLoadWithAsyncWaitToken = [](Operation *op) {
-    auto localLoad = llvm::dyn_cast<triton::gpu::LocalLoadOp>(op);
-    return localLoad && isSyncedViaAsyncWait(localLoad);
-  };
-  auto getMemdescValue = [](Operation *op) -> Value {
-    return llvm::TypeSwitch<Operation *, Value>(op)
-        .Case<triton::amdgpu::BufferLoadToLocalOp>(
-            [](auto op) { return op.getDest(); })
-        .Case<triton::gpu::AsyncCopyGlobalToLocalOp>(
-            [](auto op) { return op.getResult(); })
-        .Case<triton::gpu::LocalLoadOp>([](auto op) { return op.getSrc(); })
-        .Default([](Operation *) { return Value(); });
-  };
+  if (usesCounter(source.issuer) && usesCounter(sink.issuer))
+    return true;
 
-  // Early return if neither or both operands are an AsyncLoad
-  if (isAsyncLoad(op1) == isAsyncLoad(op2)) {
-    return false;
-  }
-
-  Value op1Memdesc = getMemdescValue(op1);
-  Value op2Memdesc = getMemdescValue(op2);
-  if (!op1Memdesc || !op2Memdesc)
-    return false;
-  auto op1BufferIds = allocation->getAllBufferIdsWithAliases(op1Memdesc);
-  auto op2BufferIds = allocation->getAllBufferIdsWithAliases(op2Memdesc);
-
-  // Check if operations access the same buffer
-  bool sameBuffer = llvm::any_of(
-      op1BufferIds, [&](auto id) { return op2BufferIds.count(id); });
-
-  if (!sameBuffer)
+  // Filter only the RAW direction. A later refill of the same buffer
+  // must still wait for the load to finish (WAR).
+  auto load = dyn_cast<gpu::LocalLoadOp>(sink.issuer);
+  if (!copy || !load)
     return false;
 
-  return isLocalLoadWithAsyncWaitToken(op1) ||
-         isLocalLoadWithAsyncWaitToken(op2);
+  // A fused copy's token covers every destination. Look up both sets of
+  // aliases in the same allocation frame, including for call summaries.
+  auto sources = allocation.getAllBufferIdsWithAliases(load.getSrc());
+  for (const auto &payload :
+       getMemoryAccesses(source.issuer, gpu::SharedKind::Generic))
+    for (auto id : allocation.getAllBufferIdsWithAliases(payload.value))
+      if (sources.contains(id))
+        return isSyncedViaAsyncWait(load);
+  return false;
 }
 
-bool filterLDSMemoryBarriersDependencies(Operation *op1, Operation *op2) {
-  auto isLDSMemoryBarrierOp = [](Operation *op) {
-    return llvm::isa<triton::amdgpu::InitBarrierOp,
-                     triton::amdgpu::ArriveBarrierOp,
-                     triton::amdgpu::AsyncCopyMbarrierArriveOp,
-                     triton::amdgpu::WaitBarrierOp>(op);
-  };
-
-  return (isLDSMemoryBarrierOp(op1) && isLDSMemoryBarrierOp(op2));
-}
-} // namespace
-
-bool membarFilter(Operation *op1, Operation *op2, bool /*op1IsRead*/,
-                  bool /*op2IsRead*/, Allocation *allocation) {
-  return (filterAsyncLocalLoadsDependencies(op1, op2, allocation) ||
-          filterLDSMemoryBarriersDependencies(op1, op2));
-}
 } // namespace mlir::triton::AMD

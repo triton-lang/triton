@@ -15,11 +15,15 @@ implementation:
 - `cuda:*` uses the NVIDIA hooks.
 - `hip:*` uses the AMD hooks.
 
-ConSan currently supports one public entry point in the module. It uses
-BufferRegion analysis to collect exact shared-memory and tensor-memory address
-sets plus barrier allocations, then creates auxiliary state in distributed
-tensors and shared-cluster global scratch memory. Most scratch state is
-CTA-qualified so cluster and multicast effects can be modeled explicitly.
+ConSan instruments the module's one public entry point. It uses BufferRegion
+analysis to collect exact shared-memory and tensor-memory address sets plus
+barrier allocations, then creates auxiliary state in distributed tensors and
+shared-cluster global scratch memory. Calls from the entry point are summarized
+as accesses to their allocator-provided shared-memory frames; ConSan does not
+instrument non-entry function bodies. A non-entry function that contains
+effects outside this call-frame model is rejected with a diagnostic asking the
+compiler to inline it. Most scratch state is CTA-qualified so cluster and
+multicast effects can be modeled explicitly.
 
 ## Visibility Model
 
@@ -40,20 +44,26 @@ same buffer.
 
 ## Thread Model
 
-ConSan uses logical thread ids rather than hardware lane ids:
+ConSan uses logical thread ids rather than hardware lane ids. The number of base
+threads, `N`, is one plus the largest warp-specialize partition count in the
+entry point: one without warp specialization, and at most 16.
 
-- Base threads: 16 logical warp-specialization slots. The default region is
-  thread 0; warp-specialize partition regions use `partition_index + 1`.
-- TMA peer threads: 16 additional slots at offset 16.
-- Tensor Core peer threads: 16 additional slots at offset 32.
-- CLC peer threads: 16 additional slots at offset 48.
-- Total logical slots in use: 64. Visibility masks are 64 bits.
+- Base threads occupy `[0, N)`. The default region is thread 0;
+  warp-specialize partition regions use `partition_index + 1`.
+- TMA, Tensor Core (`tcgen05`), CLC, and AsyncCopyMbarrierArrive peer classes
+  are enabled only if used by the entry point. Each gets `N` consecutive ids,
+  appended after the base threads in that order; absent classes reserve no ids.
+- There are at most 64 logical threads per CTA. Base-thread and all-thread
+  tensor axes are padded to powers of two.
 
-For a base thread, `getThreadPeersMask` returns the base thread plus its TMA,
-Tensor Core, and CLC peers. For a TMA, Tensor Core, or CLC thread, it returns
-only that helper thread. Commit-count tracking uses only the 16 base-thread
-columns, so helper threads are folded back with `thread % 16` where commit
-counters are involved.
+Read/write visibility and barrier read-tracking masks use 32 bits when at most
+32 logical threads are allocated, otherwise 64 bits. Packed barrier-state words
+and proxy-access visibility/tracking masks remain 64 bits.
+
+For a base thread, `getThreadPeersMask` returns that thread plus its enabled
+peers. For a peer thread, it returns only that thread. Commit-count tracking
+uses the padded base-thread columns; peer ids are folded back with `thread % N`
+where commit counters are involved.
 
 At a `ttg.warp_specialize`, the pass copies the default thread's read and write
 visibility to the destination partition peer masks so partition-local execution
@@ -138,6 +148,13 @@ can see that read. After a barrier-tracked write, ConSan records the current
 peer thread mask as the new write frontier for the buffer and clears prior read
 state that the write supersedes.
 
+For bulk and TMA loads in a cluster, each region has a second write slot.
+Before the first load, all threads satisfy this slot. Issuing a load clears
+both slots and their barrier snapshots in every observer CTA. A wait on the
+completion barrier grants the waiting thread and its peers access to the
+payload. Ordinary writes preserve the load slot so each CTA contributing to
+a scatter can independently acquire the preceding load.
+
 All normal instrumentation emitted around one IR operation is wrapped in the
 ConSan lock. Barrier waits are split into a locked pre-wait section and a locked
 post-wait section.
@@ -145,21 +162,21 @@ post-wait section.
 ## Generic-to-Async Proxy Ordering
 
 On NVIDIA targets, some instructions access shared memory through the generic
-proxy and others through an async proxy. ConSan requires every generic-proxy
-access that precedes an async-proxy access to cross
-`ttng.fence_async_shared` before the async access is issued. This rule applies
-to both reads and writes. In particular, ConSan intentionally requires a fence
-for a generic read followed by an async read even though that pair alone is not
-a data hazard. This is the conservative rule exposed at the Gluon level.
+proxy and others through an async proxy. ConSan requires preceding conflicting
+generic-proxy accesses to cross `ttng.fence_async_shared` before an async access
+is issued. An async read requires fence coverage for preceding generic writes;
+an async write requires fence coverage for both preceding generic reads and
+writes. A generic read followed by an async read does not require an intervening
+fence.
 
 The proxy state is maintained per buffer, CTA, and base thread. Each frontier
-records which source base threads have made generic accesses visible and which
-of those source accesses have been covered by a proxy fence. A new generic
-access marks its source as seen and invalidates older fence coverage for that
-source and buffer. `ttng.fence_async_shared` covers the generic accesses
-currently visible to the issuing base thread; it does not fence another logical
-thread. A CTA-scoped fence covers current-CTA buffer rows, while a
-cluster-scoped fence covers buffer rows across the cluster.
+records generic reads and writes separately, including which source base threads
+have made them visible and which have been covered by a proxy fence. A new
+generic access marks its source as seen and invalidates older fence coverage
+only for the same access kind, source, and buffer. `ttng.fence_async_shared`
+covers the generic accesses currently visible to the issuing base thread; it
+does not fence another logical thread. A CTA-scoped fence covers current-CTA
+buffer rows, while a cluster-scoped fence covers buffer rows across the cluster.
 
 Synchronization transports the packed access-and-fence frontier in the same
 places that ordinary read visibility is transported:
@@ -219,22 +236,27 @@ multiCTA kernel those roles can differ:
 - The barrier-recipient CTA bitset selects the live barrier rows that arrivals,
   expectations, and completion signals update.
 
-For example, a multicast TMA load is issued by the multicast-group leader,
-writes every result-recipient CTA row, and signals the leader barrier row. A
-two-CTA Tensor Core operation is issued by the even CTA in the pair, but its
-memory effects cover both CTA rows in that pair. CLC try-cancel is issued once
-for the cluster and touches all CTA rows.
+The multicast-group leader issues a bulk or TMA load. Each destination CTA
+receives a replica and signals its local mbarrier. For `cta_group::2`, the
+barrier address selects the receiving member of each CTA pair. ConSan records
+the destination rows tracked by each barrier. A wait acquires those rows,
+and a cluster barrier can share the acquired writes with peer CTAs.
+
+The even CTA issues a two-CTA Tensor Core operation whose memory effects
+cover both rows in the pair. CLC try-cancel is issued once for the cluster
+and touches all CTA rows.
 
 For direct memdesc accesses, ConSan derives the possible recipient CTA rows
 from the same block-local register-to-shared layout conversion used by
 lowering. This covers `ttg.local_load`, `ttg.local_store`, and source-backed
 `ttg.local_alloc`. For `ttg.local_gather`, `ttg.local_scatter`, and
 `ttg.local_atomic_scatter_rmw`, the runtime index replaces one logical
-coordinate, so ConSan additionally spans that index's layout bases. In each
-case the issuing CTA is fixed while the other input bases are spanned,
-producing a static conservative recipient set for the full buffer without
-defaulting every access to the whole cluster. Cross-CTA affine subslices are
-rejected as unsupported by BufferRegion analysis.
+coordinate. For unmasked accesses, the layout gives the exact recipient set
+when the index cannot affect the target CTA. Otherwise, each warp ORs the
+CTA bits reached by its active indices. Warps in the same partition exchange
+these masks through CTA-private global scratch and compute the final OR
+within each warp. The descriptor's affine CTA offset maps the resulting set
+to physical CTA rows.
 
 ## Barrier Synchronization
 
@@ -271,6 +293,24 @@ On a barrier wait, ConSan:
 8. Transfers the requested phase's tracked generic-to-async proxy frontier to
    the current base thread.
 9. Clears the current base thread's waiting bits.
+
+A nonblocking mbarrier query verifies initialization when its predicate is
+true, but never marks the caller as waiting or checks for deadlock. It transfers
+visibility and the proxy frontier only when the query reports completion.
+Incomplete and predicated-off queries do not acquire any publications.
+
+When validity-reporting TMA loads are consumed by conditional waits, ConSan
+keeps separate primary and conditional barrier columns, each with its own
+parity and publication slots. Contributions update both columns. Completing an
+invalid attempt advances only primary parity; a successful retry also advances
+conditional parity. Thus conditional parity 0 can acquire a successful retry
+from primary parity 1. This model currently requires one CTA.
+
+ConSan issues the real contribution before resolving its hardware report. In
+warp-specialized code it reserves the affected columns and releases the lock
+while resolving completion, so other partitions can progress. Operations on
+those columns wait for publication before reading or updating their shadow
+state; independent columns remain available.
 
 Write transfers also consult the recorded effect-recipient CTA rows, which lets
 TMA-style and CLC cross-CTA writes become visible in the CTA rows reached by the
@@ -333,7 +373,8 @@ The common hook implementation covers these TritonGPU operations:
   `AsyncCp` commit counts and recorded as a generic-side proxy access.
 - `ttg.async_commit_group`: commits staged `AsyncCp` accesses.
 - `ttg.async_wait`: clears `AsyncCp` entries beyond the pending-count threshold
-  and transfers write visibility.
+  and transfers write visibility. A proxy fence covers a copy only after its
+  write is visible to the fencing thread.
 - `ttg.local_load` and `ttg.local_gather`: barrier-tracked shared-memory
   reads. A gather conservatively covers its full source descriptor because its
   indices are runtime values.
@@ -341,12 +382,20 @@ The common hook implementation covers these TritonGPU operations:
   `ttg.local_atomic_scatter_rmw`: barrier-tracked shared-memory writes. Scatter
   and atomic scatter RMW conservatively cover their full destination
   descriptors because their indices are runtime values.
+- Non-atomic `ttg.local_scatter` additionally rejects conflicting values for the
+  same destination. Equal-value duplicates and atomic scatter collisions remain
+  valid.
 - `ttg.local_alloc` with a source: barrier-tracked shared-memory write.
 - Any operation with allocator-provided operation-local shared scratch: a
-  synchronous generic-proxy write over its allocated byte interval. Forced
-  warp-shuffle conversions publish no scratch metadata because allocation
-  reserves no scratch for them; convert, reduce, and scratch-backed atomic
-  broadcasts use CTA-aware routing.
+  synchronous generic-proxy write over its allocated byte interval in its owning
+  CTA. Cross-CTA scratch reads follow intrinsic synchronization, and atomic
+  writes are issued only by producer CTAs. Forced warp-shuffle conversions
+  publish no scratch metadata because allocation reserves no scratch for them.
+- Function calls with allocator-provided virtual shared-memory frames: a
+  synchronous generic-proxy write over the whole callee frame in the current
+  CTA. This includes nested callees because each virtual frame is sized from
+  the callee's peak shared-memory allocation. Callees requiring cross-CTA
+  scratch accesses must be inlined.
 
 These shared-memory effects are generic-proxy accesses for the proxy-ordering
 model.
@@ -384,8 +433,19 @@ AMD hooks additionally cover:
 - Async TDM global-to-local and local-to-global copies. With a barrier, these
   are modeled through barrier arrivals; without a barrier, they use `TmaStore`
   commit counts and implicit commits.
-- AMD async wait variants for `AsyncCp`, and TDM wait variants for `TmaStore`
-  commit counts.
+- `amdg.async_copy_local_to_global` reads shared memory; ConSan tracks these
+  reads using `AsyncCpRead` commit counts, which `ttg.async_commit_group`
+  commits together with `AsyncCp`.
+- AMD async waits clear `AsyncCp` and `AsyncCpRead` entries beyond the same
+  pending-count threshold, transferring write visibility for loads and read
+  visibility for stores.
+- `amdg.async_copy_mbarrier_arrive` arrives once per thread of the issuing
+  warp after that warp's earlier async loads have completed; it does not track
+  async stores. ConSan uses the AsyncCopyMbarrierArrive peer class to track
+  pending updates to the barrier. An `amdg.wait_barrier` on that barrier
+  completes those updates and publishes the covered loads; `amdg.async_wait`
+  does not complete the barrier updates.
+- TDM wait variants for `TmaStore` commit counts.
 - Ordered TDM commit kinds, using the self-column exclusion described above.
 
 ## Implementation Notes
@@ -395,4 +455,9 @@ AMD hooks additionally cover:
   commit flows where possible.
 - Global-memory race checking is handled by the separate global sanitizer, not
   by ConSan.
-- The pass expects exactly one public entry point in the module.
+- The pass expects exactly one public entry point in the module. Non-entry
+  functions may contain register and global-memory operations, calls, and
+  CTA-local compiler-owned shared scratch. Explicit shared/tensor-memory
+  allocations or accesses, cross-CTA scratch effects, barrier or asynchronous
+  state, warp specialization, and cluster barriers require inlining before
+  ConSan.

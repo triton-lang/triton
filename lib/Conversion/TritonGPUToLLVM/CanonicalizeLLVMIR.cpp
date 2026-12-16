@@ -1,9 +1,11 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "third_party/nvidia/include/Dialect/NVGPU/IR/Dialect.h"
+#include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -15,6 +17,26 @@ namespace mlir::triton::gpu {
 } // namespace mlir::triton::gpu
 
 namespace {
+class FoldAbsIntoReduxPattern : public OpRewritePattern<NVVM::ReduxOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(NVVM::ReduxOp op,
+                                PatternRewriter &rewriter) const override {
+    if (op.getKind() != NVVM::ReductionKind::FMAX &&
+        op.getKind() != NVVM::ReductionKind::FMIN)
+      return failure();
+    auto abs = op.getVal().getDefiningOp<LLVM::FAbsOp>();
+    if (!abs)
+      return failure();
+
+    rewriter.modifyOpInPlace(op, [&] {
+      op.getValMutable().assign(abs.getOperand());
+      op.setAbs(true);
+    });
+    return success();
+  }
+};
+
 class SelectConstantConditionPattern : public OpRewritePattern<LLVM::SelectOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -59,22 +81,33 @@ namespace {
 struct CanonicalizeLLVMIR
     : public mlir::triton::gpu::impl::CanonicalizeLLVMIRBase<
           CanonicalizeLLVMIR> {
+  using CanonicalizeLLVMIRBase::CanonicalizeLLVMIRBase;
+
   void runOnOperation() override {
     LLVM::LLVMFuncOp func = getOperation();
-    RewritePatternSet patterns(&getContext());
-    patterns
-        .add<SelectConstantConditionPattern, ElideFullClusterRankMaskPattern>(
-            &getContext());
+    MLIRContext *context = func.getContext();
+    RewritePatternSet patterns(context);
+    patterns.add<SelectConstantConditionPattern,
+                 ElideFullClusterRankMaskPattern, FoldAbsIntoReduxPattern>(
+        context);
 
-    getContext()
-        .getLoadedDialect<LLVM::LLVMDialect>()
-        ->getCanonicalizationPatterns(patterns);
-    for (mlir::RegisteredOperationName op :
-         getContext().getRegisteredOperationsByDialect(
-             LLVM::LLVMDialect::getDialectNamespace()))
-      op.getCanonicalizationPatterns(patterns, &getContext());
+    for (StringRef name :
+         {LLVM::LLVMDialect::getDialectNamespace(),
+          triton::nvgpu::NVGPUDialect::getDialectNamespace()}) {
+      Dialect *dialect = context->getLoadedDialect(name);
+      if (!dialect)
+        continue;
+      dialect->getCanonicalizationPatterns(patterns);
+      for (RegisteredOperationName op :
+           context->getRegisteredOperationsByDialect(name))
+        op.getCanonicalizationPatterns(patterns, context);
+    }
+    triton::gpu::WarpIdOp::getCanonicalizationPatterns(patterns, context);
 
-    (void)applyPatternsGreedily(func, std::move(patterns));
+    GreedyRewriteConfig config;
+    if (conSan)
+      config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(func, std::move(patterns), config);
   }
 };
 } // namespace

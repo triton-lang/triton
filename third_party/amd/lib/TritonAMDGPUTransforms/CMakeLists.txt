@@ -6,6 +6,7 @@ add_triton_library(TritonAMDGPUTransforms
   ConSanAMD.cpp
   ConvertToBufferOps.cpp
   ConvertToTensorOps.cpp
+  ExpandTDMReduce.cpp
   OptimizeBufferOpPtr.cpp
   OptimizeDescriptorEncoding.cpp
   OptimizeEpilogue.cpp
@@ -13,11 +14,12 @@ add_triton_library(TritonAMDGPUTransforms
   HoistLayoutConversions.cpp
   SinkLayoutConversions.cpp
   PrepareIfCombining.cpp
-  MoveUpPrologueLoads.cpp
-  Pipeline.cpp
-  ScheduleLoops.cpp
-  LowerLoops.cpp
-  TDMStoresPipeline.cpp
+  Pipeliner/Pipeline.cpp
+  Pipeliner/ScheduleLoops.cpp
+  Pipeliner/LowerLoops.cpp
+  Pipeliner/LDSEncoding.cpp
+  Pipeliner/StreamOps.cpp
+  Pipeliner/TDMStoresPipeline.cpp
   MfmaGroup.cpp
   WmmaGroup.cpp
   InThreadTranspose.cpp

@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from triton.experimental.gluon.language._core import _unwrap_if_constexpr, builtin
 
 from ..blackwell import (
+    CachePolicy,
+    FractionalEvictionPolicy,
     TensorMemoryLayout,
     _TensorMemoryLinearLayout,
     _packed_arith,
@@ -12,10 +14,13 @@ from ..blackwell import (
     allocate_tensor_memory,
     async_copy,
     async_store,
+    bulk,
     clc,
     cluster,
+    fence_async_global,
     fence_async_shared,
     fma2,
+    gdc,
     max2,
     min2,
     mma_v2,
@@ -28,22 +33,26 @@ from ..blackwell import (
     tcgen05_mma,
     tcgen05_mma_barrier_count,
     tcgen05_mma_scaled,
-    tma,
 )
 from ..blackwell import TensorMemoryScalesLayout as _BlackwellTensorMemoryScalesLayout
-from . import mbarrier
+from . import mbarrier, tma
 
 __all__ = [
+    "CachePolicy",
+    "FractionalEvictionPolicy",
     "add2",
     "add4",
     "allocate_tensor_memory",
     "async_copy",
     "async_store",
+    "bulk",
     "clc",
     "cluster",
+    "fence_async_global",
     "fence_async_shared",
     "fma2",
     "fma4",
+    "gdc",
     "mbarrier",
     "max2",
     "min2",

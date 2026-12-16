@@ -7,7 +7,7 @@ import tempfile
 import triton
 from triton.compiler import ASTSource, make_backend
 from triton.backends.compiler import GPUTarget
-from triton.experimental.gluon._runtime import GluonASTSource
+from triton.experimental.gluon import GluonASTSource
 from triton.runtime.jit import create_function_from_signature
 from triton._C.libtriton import ir
 
@@ -32,7 +32,7 @@ class MatchError(ValueError):
         return f"{super().__str__()}\n{self.module_str}"
 
 
-def run_filecheck(name, module_str, check_template):
+def run_filecheck(module_str, check_template):
     with tempfile.TemporaryDirectory() as tempdir:
         temp_module = os.path.join(tempdir, "module")
         with open(temp_module, "w") as temp:
@@ -62,8 +62,8 @@ def run_parser(kernel_fn, args=(), kwargs={}, target=stub_target):
         backend,
     )
 
-    bound_args, specialization, options = binder(*args, **kwargs)
-    options, signature, constexprs, attrs = kernel_fn._pack_args(backend, kwargs, bound_args, specialization, options)
+    bound_args, specialization, _ = binder(*args, **kwargs)
+    options, signature, constexprs, attrs = kernel_fn._pack_args(backend, kwargs, bound_args, specialization)
     source_cls = GluonASTSource if kernel_fn.is_gluon() else ASTSource
     src = source_cls(kernel_fn, signature, constexprs, attrs)
 
@@ -77,14 +77,14 @@ def run_parser(kernel_fn, args=(), kwargs={}, target=stub_target):
     return module
 
 
-def run_filecheck_test(kernel_fn):
+def run_filecheck_test(kernel_fn, args=(), kwargs={}, target=stub_target):
     assert isinstance(kernel_fn, triton.runtime.JITFunction)
     check_template = inspect.getsource(kernel_fn.fn)
     if check_template is None:
         raise ValueError("kernel function must have a docstring with FileCheck template")
-    mlir_module = run_parser(kernel_fn)
+    mlir_module = run_parser(kernel_fn, args=args, kwargs=kwargs, target=target)
 
-    run_filecheck("placeholder", mlir_module.str_nodebug(), check_template)
+    run_filecheck(mlir_module.str_nodebug(), check_template)
 
 
 def filecheck_test(fn):

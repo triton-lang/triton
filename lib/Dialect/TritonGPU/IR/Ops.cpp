@@ -1,3 +1,4 @@
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Diagnostics.h"
 #include "mlir/Support/DebugStringHelper.h"
@@ -44,20 +45,64 @@ static void printOffsets(mlir::OpAsmPrinter &p, mlir::Operation *op,
 
 namespace mlir::triton::gpu {
 
-namespace {
+void InlineAsmOp::getEffects(
+    SmallVectorImpl<MemoryEffects::EffectInstance> &effects) {
+  if (getPure())
+    return;
+  effects.emplace_back(MemoryEffects::Read::get());
+  effects.emplace_back(MemoryEffects::Write::get());
+}
 
-template <typename T> bool hasEncoding(Value value) {
-  auto type = value.getType();
-  if (auto tensorType = dyn_cast<TensorOrMemDesc>(type)) {
-    auto encoding = tensorType.getEncoding();
-    return encoding && isa<T>(encoding);
+Speculation::Speculatability InlineAsmOp::getSpeculatability() {
+  return getPure() ? Speculation::Speculatable : Speculation::NotSpeculatable;
+}
+
+LogicalResult InlineAsmOp::verify() {
+  for (Type type : llvm::concat<Type>(getOperandTypes(), getResultTypes())) {
+    auto tensor = dyn_cast<RankedTensorType>(type);
+    if (tensor &&
+        !isa_and_present<DistributedEncodingTrait>(tensor.getEncoding()))
+      return emitOpError("requires explicit distributed tensor layouts");
   }
-  return false;
+  return verifyInlineAsmOperands(*this, getPure());
 }
 
-bool hasDotOperandEncoding(Value value) {
-  return hasEncoding<triton::gpu::DotOperandEncodingAttr>(value);
+LogicalResult ThreadPredicateOp::verify() {
+  auto domain = getDomain();
+  uint32_t warpMask = lookupNumWarps(*this) - 1;
+  uint32_t blockMask = lookupNumCTAs(*this) - 1;
+  if ((domain.getWarp() & ~warpMask) || (domain.getBlock() & ~blockMask))
+    return emitOpError("thread domain exceeds the enclosing execution domain");
+  return success();
 }
+
+void WarpScopeOp::getSuccessorRegions(
+    RegionBranchPoint src, SmallVectorImpl<RegionSuccessor> &successors) {
+  if (src.isParent())
+    successors.emplace_back(&getBody());
+  else
+    successors.emplace_back(getOperation());
+}
+
+ValueRange WarpScopeOp::getSuccessorInputs(RegionSuccessor successor) {
+  return successor.isOperation() ? ValueRange(getResults())
+                                 : ValueRange(getBody().getArguments());
+}
+
+LogicalResult ThreadHandoffOp::verify() {
+  auto source = getSource();
+  if (source.isFull())
+    return emitOpError("handoff requires a restricted source domain");
+  uint32_t warpMask = lookupNumWarps(*this) - 1;
+  if (source.getWarp() != warpMask)
+    return emitOpError("handoff requires warp zero as its source");
+  uint32_t blockMask = lookupNumCTAs(*this) - 1;
+  if (source.getBlock() && source.getBlock() != blockMask)
+    return emitOpError("cross-CTA handoff requires CTA zero as its source");
+  return success();
+}
+
+namespace {
 
 bool isConvertTrivial(ConvertLayoutOp op) {
   auto srcType = op.getSrc().getType();
@@ -124,20 +169,11 @@ struct CanonicalizeConvertFromReshape
     // If the layouts are structurally the same, the convert is trivial
     if (isConvertTrivial(convert)) {
       rewriter.replaceOpWithNewOp<triton::ReshapeOp>(
-          op, op.getType(), convert.getSrc(), op.getAllowReorder(),
-          op.getEfficientLayout());
+          op, op.getType(), convert.getSrc(), op.getEfficientLayout());
       return success();
     }
 
-    if (isExpensiveView(convert.getSrc().getType(), op.getType()))
-      return failure();
-    if (!op.getAllowReorder())
-      return failure();
-
-    rewriter.replaceOpWithNewOp<triton::ReshapeOp>(
-        op, op.getType(), convert.getSrc(), op.getAllowReorder(),
-        op.getEfficientLayout());
-    return mlir::success();
+    return failure();
   }
 };
 
@@ -308,28 +344,6 @@ struct CanonicalizeConvertFromConvert
     Operation *arg = op.getSrc().getDefiningOp();
     if (!arg)
       return failure();
-
-    // cvt(reshape) -> reshape
-    if (auto reshape = dyn_cast<ReshapeOp>(arg)) {
-      if (!reshape.getAllowReorder() || reshape.getEfficientLayout() ||
-          isExpensiveView(reshape.getSrc().getType(), op.getType()))
-        return failure();
-
-      // In TritonGPUToLLVM phase, ViewOp is converted to unpacking and packing
-      // operations, which requires the element type to match between unpacking
-      // and packing. However, part of values with dot operand encoding will be
-      // packed/unpacked as i32 elements instead of the underlying element type.
-      // To avoid errors, skip this folding when either the operand or result
-      // of view has a dot operand encoding.
-      if (hasDotOperandEncoding(op->getOperand(0)) ||
-          hasDotOperandEncoding(op->getResult(0)))
-        return failure();
-
-      rewriter.replaceOpWithNewOp<ReshapeOp>(op, op->getResult(0).getType(),
-                                             reshape.getResult(),
-                                             reshape.getAllowReorder());
-      return success();
-    }
 
     // cvt(histogram) -> histogram
     if (auto histogram = dyn_cast<HistogramOp>(arg)) {
@@ -503,7 +517,9 @@ void Fp4ToFpOp::build(OpBuilder &builder, OperationState &state,
 
 OpFoldResult MemDescTransOp::fold(FoldAdaptor adaptor) {
   // transpose(x, order=[0, 1, ...]) -> x
-  if (isIota(getOrder())) {
+  // The result layout only needs to be equivalent to the source layout, so
+  // fold only when the types are identical.
+  if (isIota(getOrder()) && getSrc().getType() == getType()) {
     return getSrc();
   }
 
@@ -557,6 +573,9 @@ MemDescTransOp::inferReturnTypes(MLIRContext *context,
 LogicalResult MemDescReshapeOp::verify() {
   MemDescType dstType = getResult().getType();
   MemDescType srcType = getSrc().getType();
+  if (NVMMASharedEncodingAttr::isPackedFp6(srcType.getEncoding()) ||
+      NVMMASharedEncodingAttr::isPackedFp6(dstType.getEncoding()))
+    return emitOpError("cannot reshape an opaque packed FP6 tile");
   if (product(dstType.getShape()) != product(srcType.getShape())) {
     return emitError(
         "number of src and dst elements of reshape must be the same");
@@ -580,6 +599,8 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
                                                    Attribute srcEnc,
                                                    ArrayRef<int64_t> dstShape,
                                                    Attribute &dstEnc) {
+  if (NVMMASharedEncodingAttr::isPackedFp6(srcEnc))
+    return failure();
   auto *ctx = srcEnc.getContext();
   // TODO Delete this once SharedLinearEncodingAttr is more widely supported.
   if (auto mmaEncoding = dyn_cast<NVMMASharedEncodingAttr>(srcEnc)) {
@@ -596,7 +617,7 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
         auto candidateEncoding = NVMMASharedEncodingAttr::get(
             ctx, mmaEncoding.getSwizzlingByteWidth(),
             mmaEncoding.getTransposed(), mmaEncoding.getElementBitWidth(),
-            mmaEncoding.getFp4Padded(), CGALayout);
+            mmaEncoding.getPadding(), CGALayout);
         auto srcLL = toLinearLayout(srcShape, srcEnc);
         auto dstLL = toLinearLayout(dstShape, candidateEncoding);
         if (reshapeLayout(ctx, srcLL, dstShape) == dstLL) {
@@ -685,7 +706,7 @@ LogicalResult MemDescReinterpretOp::verify() {
 
     auto getPadPattern = [](MemDescType ty) {
       auto enc = getPaddedEncoding(ty.getEncoding());
-      auto elmtSize = ty.getElementType().getIntOrFloatBitWidth() / 8;
+      auto elmtSize = ty.getElementTypeBitWidth() / 8;
       llvm::MapVector<int32_t, int32_t> pattern;
 
       for (auto [interval, padding] :
@@ -778,6 +799,12 @@ LogicalResult MemDescReinterpretOp::verify() {
   if (!srcIsLayoutSubview)
     return success();
 
+  // The byte footprint below is exact only for complete FP6 packing atoms.
+  if (NVMMASharedEncodingAttr::isPackedFp6(srcEnc) &&
+      srcTy.getDimSize(getOrder(srcTy).front()) % 16 != 0)
+    return emitOpError("cannot reinterpret an FP6 subview that splits a "
+                       "16-value packing atom");
+
   // Remember that we disallow dstTy that's a subview.
   // A destination without a subview owns its entire physical allocation, even
   // when its layout has zero bases. Compare its physical footprint against the
@@ -825,6 +852,17 @@ LogicalResult MemDescReinterpretOp::verify() {
                        << (srcIsTmem ? " contiguous columns available)"
                                      : " contiguous bytes available)");
   return success();
+}
+
+std::optional<LocalLoadStore> LocalLoadStore::create(Operation *op) {
+  if (auto load = dyn_cast<LocalLoadOp>(op))
+    return LocalLoadStore{load.getSrc().getType(), load.getType(), false};
+  if (auto store = dyn_cast<LocalStoreOp>(op))
+    return LocalLoadStore{store.getDst().getType(), store.getSrc().getType(),
+                          true};
+  if (auto alloc = dyn_cast<LocalAllocOp>(op); alloc && alloc.getSrc())
+    return LocalLoadStore{alloc.getType(), alloc.getSrc().getType(), true};
+  return std::nullopt;
 }
 
 // LocalAllocOp
@@ -887,6 +925,16 @@ LogicalResult verifyMemoryOpTypes(Operation *op, ShapedType srcTy,
   return success();
 }
 
+LogicalResult verifyLocalSharedSubview(Operation *op, Type type,
+                                       StringRef role) {
+  auto memDesc = dyn_cast<MemDescType>(type);
+  if (memDesc && isa<SharedMemorySpaceAttr>(memDesc.getMemorySpace()) &&
+      lookupNumCTAs(op) > 1 && getSharedSubviewMasks(memDesc).block)
+    return op->emitOpError()
+           << role << " subview may have an origin in another CTA";
+  return success();
+}
+
 LogicalResult verifyAllocOp(Operation *op, Value src, MemDescType dstTy) {
   if (dstTy.getShape() != dstTy.getAllocShape())
     return op->emitOpError("result shape and its alloc shape must match");
@@ -918,10 +966,11 @@ static LogicalResult verifySharedMemoryRank(Operation *op,
 }
 
 LogicalResult LocalAllocOp::verify() {
+  if (getSrc() && NVMMASharedEncodingAttr::isPackedFp6(getType().getEncoding()))
+    return emitOpError(
+        "FP6 MMA tiles cannot be accessed as register byte lanes");
   if (!isa<SharedMemorySpaceAttr>(getType().getMemorySpace()))
     return emitOpError("should create a buffer of shared memory");
-  if (getIntOrFloatOrPtrBitWidth(getType().getElementType()) % 8 != 0)
-    return emitOpError("element type bit width must be a multiple of 8");
   if (getSrc() && failed(verifySharedMemoryRank(*this, getSrc().getType(),
                                                 getType(), "source")))
     return failure();
@@ -930,6 +979,9 @@ LogicalResult LocalAllocOp::verify() {
 
 // LocalStoreOp
 LogicalResult LocalStoreOp::verify() {
+  if (NVMMASharedEncodingAttr::isPackedFp6(getDst().getType().getEncoding()))
+    return emitOpError(
+        "FP6 MMA tiles cannot be accessed as register byte lanes");
   if (!getDst().getType().getMutableMemory())
     return emitOpError("Cannot store into immutable memory");
   if (failed(verifySharedMemoryRank(*this, getSrc().getType(),
@@ -940,6 +992,9 @@ LogicalResult LocalStoreOp::verify() {
 
 // LocalLoadOp
 LogicalResult LocalLoadOp::verify() {
+  if (NVMMASharedEncodingAttr::isPackedFp6(getSrc().getType().getEncoding()))
+    return emitOpError(
+        "FP6 MMA tiles cannot be accessed as register byte lanes");
   if (failed(verifySharedMemoryRank(*this, getType(), getSrc().getType(),
                                     "result")))
     return failure();
@@ -948,6 +1003,9 @@ LogicalResult LocalLoadOp::verify() {
 
 // LocalGatherOp
 LogicalResult LocalGatherOp::verify() {
+  if (NVMMASharedEncodingAttr::isPackedFp6(getSrc().getType().getEncoding()))
+    return emitOpError(
+        "FP6 MMA tiles cannot be accessed as register byte lanes");
   auto srcTy = getSrc().getType();
   auto indicesTy = cast<RankedTensorType>(getIndices().getType());
   auto dstTy = cast<RankedTensorType>(getType());
@@ -1122,8 +1180,27 @@ LogicalResult LocalAtomicScatterRMWOp::verify() {
 
 // AsyncCopyGlobalToLocalOp
 LogicalResult AsyncCopyGlobalToLocalOp::verify() {
-  if (!getResult().getType().getMutableMemory())
+  auto srcTy = getSrc().getType();
+  auto dstTy = getResult().getType();
+  if (!isa<SharedMemorySpaceAttr>(dstTy.getMemorySpace()))
+    return emitOpError("destination must be in shared memory");
+  if (!dstTy.getMutableMemory())
     return emitOpError("Cannot store into immutable memory");
+  if (srcTy.getShape() != dstTy.getShape())
+    return emitOpError("source and destination shapes must match");
+  if (failed(verifySharedMemoryRank(*this, srcTy, dstTy, "source")))
+    return failure();
+  if (failed(verifyLocalSharedSubview(*this, dstTy, "destination")))
+    return failure();
+  // Gluon may still be inferring the source layout.
+  if (lookupNumCTAs(*this) > 1 &&
+      isa_and_present<DistributedEncodingTrait>(srcTy.getEncoding())) {
+    auto cvt = toLinearLayout(srcTy).invertAndCompose(
+        toLinearLayoutIgnoringPadding(dstTy));
+    if (!cvt.isTrivialOver(StringAttr::get(getContext(), "block")))
+      return emitOpError(
+          "source and destination layouts must allow a CTA-local copy");
+  }
   return success();
 }
 
@@ -1232,6 +1309,12 @@ LogicalResult MemDescSubsliceOp::verify() {
   }
   auto layoutRank = dropPipeliningDim(getOffsets(), srcEnc).size();
   auto prefixRank = getOffsets().size() - layoutRank;
+  if (NVMMASharedEncodingAttr::isPackedFp6(srcEnc)) {
+    unsigned inner = getOrder(srcTy).front();
+    if (getOffsets()[inner] % 16 || dstTy.getDimSize(inner) % 16)
+      return emitOpError(
+          "FP6 subviews must preserve complete 16-value packing atoms");
+  }
 
   SetVector<int> splitDims{};
   for (int i = 0; i < srcTy.getRank(); i++) {
@@ -1369,6 +1452,8 @@ LogicalResult WarpSpecializeOp::verify() {
                                << " partitions but `partitionNumWarps` has "
                                << getPartitionNumWarps().size() << " elements";
   }
+  if (getPartitionNumWarps().empty())
+    return emitOpError("requires at least one worker partition");
   for (auto [i, numWarps] : llvm::enumerate(getPartitionNumWarps())) {
     if (llvm::isPowerOf2_32(numWarps))
       continue;
@@ -1603,8 +1688,8 @@ LogicalResult WarpYieldOp::verify() {
 // Get the size of a scalar type when stored in shared memory.
 // TODO: Generalize this as needed.
 size_t getSharedMemorySize(Type type) {
-  if (isa<IntegerType, FloatType>(type))
-    return llvm::divideCeil(type.getIntOrFloatBitWidth(), 8);
+  if (isa<IntegerType, FloatType, PackedFloat4E2M1Type>(type))
+    return llvm::divideCeil(getIntOrFloatOrPtrBitWidth(type), 8);
   if (isa<PointerType, TensorDescInterface>(type))
     return 8;
   if (auto desc = dyn_cast<MemDescType>(type)) {
@@ -1641,6 +1726,8 @@ unsigned WarpSpecializeOp::getTotalPartitionWarps() {
 //===----------------------------------------------------------------------===//
 
 void BarrierOp::print(OpAsmPrinter &p) {
+  if (isWarp())
+    p << " warp";
   // print "all" instead of  "local|global_read|global_write|tensor|all"
   if (getAddrSpace() == AddrSpace::All) {
     p << " all";
@@ -1650,6 +1737,9 @@ void BarrierOp::print(OpAsmPrinter &p) {
 }
 
 ParseResult BarrierOp::parse(OpAsmParser &parser, OperationState &result) {
+  auto scope = succeeded(parser.parseOptionalKeyword("warp"))
+                   ? BarrierScope::Warp
+                   : BarrierScope::CTA;
   auto parseAddrSpace = [&]() -> FailureOr<AddrSpace> {
     std::string keyword;
     if (parser.parseKeywordOrString(&keyword))
@@ -1679,7 +1769,29 @@ ParseResult BarrierOp::parse(OpAsmParser &parser, OperationState &result) {
 
   result.addAttribute("addrSpace",
                       AddrSpaceAttr::get(parser.getContext(), addrSpaceRet));
+  result.addAttribute("scope",
+                      BarrierScopeAttr::get(parser.getContext(), scope));
 
+  return success();
+}
+
+LogicalResult BarrierOp::verify() {
+  if (isWarp() && getAddrSpace() != AddrSpace::Local)
+    return emitOpError("warp scope supports only the local address space");
+  return success();
+}
+
+LogicalResult WarpIdOp::canonicalize(WarpIdOp op, PatternRewriter &rewriter) {
+  if (maybeLookupNumWarps(op) != 1)
+    return failure();
+  auto func = op->getParentOfType<FunctionOpInterface>();
+  if (!func)
+    return failure();
+  Operation *zero = func->getDialect()->materializeConstant(
+      rewriter, rewriter.getI32IntegerAttr(0), op.getType(), op.getLoc());
+  if (!zero)
+    return failure();
+  rewriter.replaceOp(op, zero->getResults());
   return success();
 }
 

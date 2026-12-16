@@ -7,12 +7,12 @@
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Tools/LayoutUtils.h"
 #include <limits>
 
 namespace {
@@ -25,30 +25,6 @@ namespace ttng = mlir::triton::nvidia_gpu;
 // The first 24 bits of the shared memory object are CTA-invariant
 // The next 4 bits are the CTA index
 constexpr uint32_t kSharedMemoryObjectMask = (1u << 24) - 1;
-
-////////////////////////////////////////////
-// Utility functions
-////////////////////////////////////////////
-
-Value createMemDescToI32(RewriterBase &rewriter, Location loc,
-                         const LLVMTypeConverter *typeConverter,
-                         ttg::MemDescType memDescTy, Value sharedMemStruct) {
-  TritonLLVMOpBuilder b(loc, rewriter);
-  auto i32Ty = rewriter.getIntegerType(32);
-  if (isa<ttng::TensorMemorySpaceAttr>(memDescTy.getMemorySpace())) {
-    return b.ptrtoint(i32Ty, sharedMemStruct);
-  }
-  assert(isa<ttg::SharedEncodingTrait>(memDescTy.getEncoding()) &&
-         "Unsupported memory encoding");
-  Type srcElemTy = typeConverter->convertType(memDescTy.getElementType());
-  auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, sharedMemStruct,
-                                                       srcElemTy, rewriter);
-  auto offset = smemObj.getShmemOffset(loc, rewriter, memDescTy);
-  auto elemSize = srcElemTy.getIntOrFloatBitWidth() / 8;
-  offset = b.mul(offset, b.i32_val(elemSize));
-  return b.and_(b.add(offset, b.ptrtoint(i32Ty, smemObj.getBase())),
-                b.i32_val(kSharedMemoryObjectMask));
-}
 
 ////////////////////////////////////////////
 // Patterns
@@ -162,6 +138,18 @@ struct BufferDescriptorsOpConversion
     return b.ptrtoint(i64Ty, basePtr);
   }
 };
+
+Value createLockOwnerPredicate(const TargetInfoBase &targetInfo, OpBuilder &b,
+                               Location loc) {
+  if (targetInfo.isCuda())
+    return mlir::LLVM::NVIDIA::createElectPredicateWarp0(loc, b);
+  TritonLLVMOpBuilder tb(loc, b);
+  auto [laneId, warpId] = getLaneAndWarpId(b, loc);
+  Value lane0 = tb.icmp_eq(laneId, tb.i32_val(0));
+  Value warp0 = tb.icmp_eq(warpId, tb.i32_val(0));
+  return tb.and_(lane0, warp0);
+}
+
 struct LockAcquireOpConversion
     : public ConvertOpToLLVMPattern<tti::ExperimentalLockAcquireOp> {
   explicit LockAcquireOpConversion(LLVMTypeConverter &typeConverter,
@@ -179,6 +167,14 @@ struct LockAcquireOpConversion
     Type elType = cast<PointerType>(lock.getType()).getPointeeType();
     assert(elType == b.getI32Type() && "Expected i32 lock element type");
 
+    if (targetInfo.isCuda() && op.getUncontended()) {
+      triton::gpu::BarrierOp::create(b, loc,
+                                     triton::gpu::AddrSpace::GlobalRead |
+                                         triton::gpu::AddrSpace::GlobalWrite);
+      b.eraseOp(op);
+      return success();
+    }
+
     // Build: do { old = atom.global.acquire.cas.b32 [lock], 0, 1; } while (old
     // != 0);
     Block *prevBlock2 = b.getInsertionBlock();
@@ -186,16 +182,7 @@ struct LockAcquireOpConversion
     Block *endBlock = whileBlock->splitBlock(whileBlock->begin());
     b.setInsertionPointToEnd(prevBlock2);
 
-    Value elect;
-    if (targetInfo.isCuda()) {
-      elect = mlir::LLVM::NVIDIA::createElectPredicateWarp0(loc, b);
-    } else {
-      TritonLLVMOpBuilder tb(loc, b);
-      auto [laneId, warpId] = getLaneAndWarpId(b, loc);
-      Value lane0 = tb.icmp_eq(laneId, tb.i32_val(0));
-      Value warp0 = tb.icmp_eq(warpId, tb.i32_val(0));
-      elect = tb.and_(lane0, warp0);
-    }
+    Value elect = createLockOwnerPredicate(targetInfo, b, loc);
     if (op.getPred()) {
       elect = arith::AndIOp::create(b, loc, elect, op.getPred());
     }
@@ -210,21 +197,13 @@ struct LockAcquireOpConversion
         arith::ConstantOp::create(b, loc, i32, b.getIntegerAttr(i32, 1));
 
     if (targetInfo.isCuda()) {
-      // Inline PTX CAS: old = atom.global.acquire.gpu.cas.b32 [lock], 0, 1
-      // Use converted lock pointer from adaptor for addressing
-      PTXBuilder ptx;
-      auto *dstOpr = ptx.newOperand("=r", /*init=*/true);
-      auto *ptrOpr = ptx.newAddrOperand(adaptor.getLock(), "l");
-      auto *cmpOpr = ptx.newOperand(zero, "r");
-      auto *valOpr = ptx.newOperand(one, "r");
-      auto &atom = *ptx.create("atom");
-      atom.global().o("acquire").o("gpu").o("cas").o("b32");
-      atom(dstOpr, ptrOpr, cmpOpr, valOpr);
-      Value old = ptx.launch(b, loc, i32);
-      // while (old != 0) loop
-      Value cond =
-          arith::CmpIOp::create(b, loc, arith::CmpIPredicate::ne, old, zero);
-      LLVM::CondBrOp::create(b, loc, cond, whileBlock, endBlock);
+      // PTX acquire also applies when the comparison fails.
+      auto scope = op.getCtaLocal() ? MemSyncScope::CTA : MemSyncScope::GPU;
+      Value result = LLVM::AtomicCmpXchgOp::create(
+          b, loc, adaptor.getLock(), zero, one, LLVM::AtomicOrdering::acquire,
+          LLVM::AtomicOrdering::acquire, targetInfo.getAtomicSyncScope(scope));
+      Value acquired = TritonLLVMOpBuilder(loc, b).extract_val(result, 1);
+      LLVM::CondBrOp::create(b, loc, acquired, endBlock, whileBlock);
     } else {
       Value oldVal = LLVM::AtomicRMWOp::create(
           b, loc, LLVM::AtomicBinOp::xchg, adaptor.getLock(), one,
@@ -273,22 +252,32 @@ struct LockReleaseOpConversion
                                    triton::gpu::AddrSpace::GlobalRead |
                                        triton::gpu::AddrSpace::GlobalWrite);
 
+    if (targetInfo.isCuda() && op.getUncontended()) {
+      b.eraseOp(op);
+      return success();
+    }
+
     auto i32 = b.getI32Type();
     Value zero =
         arith::ConstantOp::create(b, loc, i32, b.getIntegerAttr(i32, 0));
 
+    Value elect = createLockOwnerPredicate(targetInfo, b, loc);
     if (targetInfo.isCuda()) {
-      Value elect = mlir::LLVM::NVIDIA::createElectPredicateWarp0(loc, b);
-
       PTXBuilder ptx;
       auto *dstOpr = ptx.newOperand("=r", /*init=*/true);
       auto *ptrOpr = ptx.newAddrOperand(adaptor.getLock(), "l");
       auto *valOpr = ptx.newOperand(zero, "r");
       auto &atom = *ptx.create("atom");
-      atom.global().o("release").o("gpu").o("exch").o("b32");
+      atom.global()
+          .o("release")
+          .o(op.getCtaLocal() ? "cta" : "gpu")
+          .o("exch")
+          .o("b32");
       atom(dstOpr, ptrOpr, valOpr).predicate(elect);
       ptx.launch(b, loc, i32);
     } else {
+      auto [prevBlock, ifBlock, thenBlock] = createIfBlock(b, loc, elect);
+      b.setInsertionPointToStart(ifBlock);
       LLVM::AtomicRMWOp::create(b, loc, LLVM::AtomicBinOp::xchg,
                                 adaptor.getLock(), zero,
                                 LLVM::AtomicOrdering::release,
@@ -314,8 +303,8 @@ public:
                   ConversionPatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
     Value converted =
-        createMemDescToI32(rewriter, loc, getTypeConverter(),
-                           op.getMemdesc().getType(), adaptor.getMemdesc());
+        getMemDescAddress(rewriter, loc, getTypeConverter(),
+                          op.getMemdesc().getType(), adaptor.getMemdesc());
     rewriter.replaceOp(op, converted);
     return success();
   }
@@ -375,64 +364,63 @@ private:
   const TargetInfoBase &targetInfo;
 };
 
-static SmallVector<std::pair<Value, Value>>
-computeLocalOffsetsWithLogicalOffsets(Location loc, ttg::MemDescType memDescTy,
-                                      RankedTensorType regTy,
-                                      ArrayRef<Value> idxValues, unsigned axis,
-                                      ArrayRef<Value> offsets,
-                                      RewriterBase &rewriter,
-                                      const TargetInfoBase &targetInfo) {
-  MLIRContext *ctx = memDescTy.getContext();
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto sharedLayout = ttg::toLinearLayoutIgnoringPadding(memDescTy);
-  LinearLayout invSharedLayout = sharedLayout.pseudoinvert();
-  auto allDims = tt::standardOutDimNames(ctx, memDescTy.getRank());
-  auto kOffset = str_attr("offset");
-  auto kBlock = str_attr("block");
-  bool crossCTA = invSharedLayout.getOutDimSize(kBlock) > 1;
-  assert(offsets.size() == allDims.size());
+struct GatherScatterCTAMasksOpConversion
+    : public ConvertOpToLLVMPattern<tti::ExperimentalGatherScatterCTAMasksOp> {
+  GatherScatterCTAMasksOpConversion(const LLVMTypeConverter &converter,
+                                    const TargetInfoBase &targetInfo)
+      : ConvertOpToLLVMPattern(converter), targetInfo(targetInfo) {}
 
-  auto regLayout = ttg::toLinearLayout(regTy);
-  auto coords = emitIndices(loc, rewriter, targetInfo, regLayout, regTy,
-                            /*withCTAOffset=*/true);
-  SmallVector<std::pair<Value, Value>> offsetAndBlock;
-  offsetAndBlock.reserve(idxValues.size());
-  for (auto [coords, idxVal] : llvm::zip(coords, idxValues)) {
-    Value idx = idxVal;
-    unsigned idxWidth = idx.getType().getIntOrFloatBitWidth();
-    if (idxWidth > 32)
-      idx = b.trunc(i32_ty, idx);
-    else if (idxWidth < 32)
-      idx = b.zext(i32_ty, idx);
+  LogicalResult
+  matchAndRewrite(tti::ExperimentalGatherScatterCTAMasksOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    TritonLLVMOpBuilder b(loc, rewriter);
+    auto layout =
+        ttg::toLinearLayout(op.getIndices().getType())
+            .removeZeroBasesAlongDim(rewriter.getStringAttr("register"));
+    auto indices =
+        unpackUniqueTensorElements(loc, adaptor.getIndices(), rewriter);
+    auto addresses =
+        computeBlockLocalOffsets(loc, op.getMemdesc(), layout, indices,
+                                 op.getAxis(), rewriter, targetInfo);
+    SmallVector<Value> mask;
+    if (adaptor.getMask())
+      mask = unpackUniqueTensorElements(loc, adaptor.getMask(), rewriter);
 
-    SmallVector<Value> indices(coords);
-    indices[axis] = idx;
-    for (auto [dim, offset] : llvm::enumerate(offsets))
-      indices[dim] = b.add(indices[dim], offset);
+    Value zero = b.i32_val(0);
+    Value one = b.i32_val(1);
+    Value currentCTA = targetInfo.getClusterCTAId(rewriter, loc);
+    Value laneTargets = zero;
+    for (auto [i, address] : llvm::enumerate(addresses)) {
+      Value target = address.second ? address.second : currentCTA;
+      Value bit = b.shl(one, target);
+      if (!mask.empty())
+        bit = b.select(mask[i], bit, zero);
+      laneTargets = b.or_(laneTargets, bit);
+    }
 
-    SmallVector<std::pair<StringAttr, Value>> inputs;
-    for (auto [dim, index] : llvm::zip(allDims, indices))
-      inputs.push_back({dim, index});
-    auto outputs = applyLinearLayout(loc, rewriter, invSharedLayout, inputs);
-    assert(outputs.size() == 2);
-    assert(outputs[0].first == kOffset && outputs[1].first == kBlock);
-    offsetAndBlock.push_back(
-        {outputs[0].second, crossCTA ? outputs[1].second : Value()});
+    rewriter.replaceOp(op, packUniqueTensorElements(loc, getTypeConverter(),
+                                                    {laneTargets}, rewriter,
+                                                    op.getType()));
+    return success();
   }
-  return offsetAndBlock;
-}
 
-struct LocalGatherOpConversion
-    : public ConvertOpToLLVMPattern<tti::ExperimentalLocalGatherOp> {
-  LocalGatherOpConversion(const LLVMTypeConverter &converter,
-                          const TargetInfoBase &targetInfo,
-                          PatternBenefit benefit = 1)
-      : ConvertOpToLLVMPattern<tti::ExperimentalLocalGatherOp>(converter,
-                                                               benefit),
+private:
+  const TargetInfoBase &targetInfo;
+};
+
+struct LocalLoadTileOpConversion
+    : public ConvertOpToLLVMPattern<tti::ExperimentalLocalLoadTileOp> {
+  LocalLoadTileOpConversion(const LLVMTypeConverter &converter,
+                            const TargetInfoBase &targetInfo,
+                            PatternBenefit benefit = 1)
+      : ConvertOpToLLVMPattern<tti::ExperimentalLocalLoadTileOp>(converter,
+                                                                 benefit),
         targetInfo(targetInfo) {}
 
   LogicalResult
-  matchAndRewrite(tti::ExperimentalLocalGatherOp op, OpAdaptor adaptor,
+  matchAndRewrite(tti::ExperimentalLocalLoadTileOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
     auto loc = op.getLoc();
     auto memDescTy = cast<ttg::MemDescType>(op.getSrc().getType());
@@ -442,25 +430,21 @@ struct LocalGatherOpConversion
     Type llvmElemTy = typeConverter->convertType(memDescTy.getElementType());
     auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
                                                          llvmElemTy, rewriter);
-    auto idxValues = unpackTensorElements(loc, adaptor.getIndices(), rewriter,
-                                          op.getIndices().getType());
-    SmallVector<Value> offsets(adaptor.getOffsets());
-
-    auto offsetAndBlock = computeLocalOffsetsWithLogicalOffsets(
-        loc, memDescTy, regTy, idxValues, op.getAxis(), offsets, rewriter,
-        targetInfo);
-    auto addrs = materializeLocalAddrs(loc, memDescTy, smemObj, llvmElemTy,
-                                       offsetAndBlock, rewriter);
+    // Treat the aligned tile as a subview of the original allocation. Keep
+    // its swizzle, parent offsets and allocation shape when computing
+    // addresses.
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    SmallVector<Value> results =
-        llvm::map_to_vector(addrs, [&](const LocalSharedMemoryAddress &addr) {
-          return targetInfo.loadDShared(rewriter, loc, addr.ptr, addr.ctaId,
-                                        llvmElemTy, b.true_val());
-        });
-    Value result =
-        packTensorElements(loc, typeConverter, results, rewriter, regTy);
-
-    rewriter.replaceOp(op, result);
+    auto tileTy = ttg::MemDescType::get(
+        regTy.getShape(), memDescTy.getElementType(), memDescTy.getEncoding(),
+        memDescTy.getMemorySpace(), memDescTy.getMutableMemory(),
+        memDescTy.getAllocShape());
+    auto offsets = smemObj.getOffsets();
+    for (auto [offset, tile, size] :
+         llvm::zip(offsets, adaptor.getTiles(), regTy.getShape()))
+      offset = b.add(offset, b.mul(tile, b.i32_val(size)));
+    LLVM::SharedMemoryObject tile(smemObj.getBases(), llvmElemTy, offsets);
+    rewriter.replaceOp(op, lowerLocalLoad(op, tileTy, tile, typeConverter,
+                                          rewriter, targetInfo));
     return success();
   }
 
@@ -480,5 +464,6 @@ void mlir::triton::populateInstrumentationToLLVMPatterns(
   patterns.add<MemDescToI32OpConversion>(typeConverter);
   patterns.add<MemoryOffsetToI32OpConversion>(typeConverter);
   patterns.add<ClusterCTAIdOpConversion>(typeConverter, targetInfo);
-  patterns.add<LocalGatherOpConversion>(typeConverter, targetInfo);
+  patterns.add<GatherScatterCTAMasksOpConversion>(typeConverter, targetInfo);
+  patterns.add<LocalLoadTileOpConversion>(typeConverter, targetInfo);
 }

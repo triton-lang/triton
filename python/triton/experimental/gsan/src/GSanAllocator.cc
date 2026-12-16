@@ -1,5 +1,4 @@
 #include <Python.h>
-#include <cuda.h>
 
 #include <algorithm>
 #include <cassert>
@@ -12,9 +11,14 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <random>
 
+#include "AllocatorPython.h"
 #include "GSan.h"
+#include "GSanDriver.h"
+
+using namespace triton::cuda_allocator;
 
 // #define GSAN_LOG_ALLOCATIONS
 #ifdef GSAN_LOG_ALLOCATIONS
@@ -25,6 +29,7 @@
 
 extern "C" {
 void *gsanMalloc(ssize_t size, int device, void *stream);
+void *gsanMallocWriteOnce(ssize_t size, int device, void *stream);
 void gsanFree(void *ptr, ssize_t size, int device, void *stream);
 }
 
@@ -32,69 +37,13 @@ namespace {
 constexpr size_t kThreadStateHeaderSize =
     offsetof(gsan::ThreadState, vectorClock);
 
-union GSanShareableHandle {
-  int fd;
-  CUmemFabricHandle fabricHandle;
-};
-
-bool isSupportedShareableHandleType(CUmemAllocationHandleType handleType) {
-  return handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR ||
-         handleType == CU_MEM_HANDLE_TYPE_FABRIC;
-}
-
-void *getShareableHandleImportArg(const GSanShareableHandle *handle,
-                                  CUmemAllocationHandleType handleType) {
-  if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
-    return reinterpret_cast<void *>(static_cast<uintptr_t>(handle->fd));
-  if (handleType == CU_MEM_HANDLE_TYPE_FABRIC)
-    return const_cast<CUmemFabricHandle *>(&handle->fabricHandle);
-  return nullptr;
-}
-
-void *getShareableHandleExportArg(GSanShareableHandle *handle,
-                                  CUmemAllocationHandleType handleType) {
-  if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
-    return &handle->fd;
-  if (handleType == CU_MEM_HANDLE_TYPE_FABRIC)
-    return &handle->fabricHandle;
-  return nullptr;
-}
-
-// We use a tree structure to manage virtual address allocations.
-//
-// This is a binary tree where each node represents a power of two-sized region
-// of memory. Each node tracks the largest free node in its subtree. This
-// allows us to allocate best-fit regions in O(log(AddressSpaceSize)), and same
-// for deallocation.
-//
-// Note that we don't really care about being compact/defragmented in any way,
-// since we can reserve millions of times more virtual memory than there is
-// physical memory.
-// We also are based under the PyTorch CUDACachingAllocator which manages most
-// of the hard parts for us and only asks us to allocate large blocks that it
-// will divide up as needed.
-struct AllocNode {
-  CUdeviceptr virtualAddress = 0;
-  AllocNode *parent = nullptr;
-  std::unique_ptr<AllocNode> leftChild;
-  std::unique_ptr<AllocNode> rightChild;
-  size_t size = 0;
-  size_t maxFreeBlockSize = 0;
-
-  // Allocation handles, used only by leaf nodes
-  CUmemGenericAllocationHandle realHandle = 0;
-  CUmemGenericAllocationHandle shadowHandle = 0;
-  size_t allocSize = 0;
-};
-
 struct GSanConfig {
   int numGPUs = 1;
   int numSMs = 0;
   int numThreads = 0;
   int clockBufferSize = 0;
   uint32_t rngSeed = 0;
-  CUmemAllocationHandleType shareableHandleType =
-      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  drv::HandleType shareableHandleType = drv::HandleType::PosixFileDescriptor;
   bool clockBufferSizeConfigured = false;
   bool rngSeedConfigured = false;
   bool shareableHandleTypeConfigured = false;
@@ -106,35 +55,33 @@ struct GSanConfig {
 
 struct AllocatorState {
   // User memory + shadow memory
-  CUdeviceptr reserveBaseAddress = 0;
-  AllocNode treeRoot;
+  uintptr_t reserveBaseAddress = 0;
+  AllocNode treeRoots[gsan::kNumPools];
 
   // GSan global state
-  CUdeviceptr globalStateAddress = 0;
-  CUmemGenericAllocationHandle perDeviceHandles[gsan::kMaxGPUs] = {0};
+  uintptr_t globalStateAddress = 0;
+  drv::Handle perDeviceHandles[gsan::kMaxGPUs] = {0};
   size_t perDeviceStateSize = 0;
 };
-
-void printCUDAError(CUresult err) {
-  const char *errs = "<unknown error>";
-  cuGetErrorString(err, &errs);
-  fprintf(stderr, "gsan allocator encountered an unexpected error: %s\n", errs);
-}
 
 static AllocatorState *alloc = nullptr;
 static GSanConfig config;
 static std::mutex mut;
 
-CUmemAllocationHandleType getRequestedShareableHandleType() {
+bool hasLiveAllocations() {
+  if (alloc == nullptr)
+    return false;
+  for (const auto &root : alloc->treeRoots)
+    if (root.maxFreeBlockSize != root.size)
+      return true;
+  return false;
+}
+
+drv::HandleType getRequestedShareableHandleType() {
   if (config.shareableHandleTypeConfigured)
     return config.shareableHandleType;
 
-  const auto *allocConf = getenv("PYTORCH_CUDA_ALLOC_CONF");
-  if (allocConf != nullptr &&
-      strstr(allocConf, "fabric_handles:True") != nullptr) {
-    return CU_MEM_HANDLE_TYPE_FABRIC;
-  }
-  return CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  return defaultShareableHandleType();
 }
 
 int getDeviceRankForCudaDevice(int device) {
@@ -147,20 +94,20 @@ int getDeviceRankForCudaDevice(int device) {
   return config.deviceRanks[device];
 }
 
-CUresult ensureTopologyConfigured() {
+drv::Result ensureTopologyConfigured() {
   if (config.topologyConfigured)
-    return CUDA_SUCCESS;
+    return drv::kSuccess;
 
   // Default topology assumes a single node with 1:1 mapping of device index to
   // GSan device ID.
   int cudaDeviceCount = 0;
-  CUresult err = cuDeviceGetCount(&cudaDeviceCount);
-  if (err != CUDA_SUCCESS)
+  drv::Result err = drv::deviceCount(&cudaDeviceCount);
+  if (err != drv::kSuccess)
     return err;
   if (cudaDeviceCount <= 0)
-    return CUDA_ERROR_NO_DEVICE;
+    return drv::kErrorNoDevice;
   if (cudaDeviceCount > static_cast<int>(gsan::kMaxGPUs))
-    return CUDA_ERROR_NOT_SUPPORTED;
+    return drv::kErrorNotSupported;
 
   config.numGPUs = cudaDeviceCount;
   for (int cudaDevice = 0; cudaDevice < cudaDeviceCount; ++cudaDevice) {
@@ -168,249 +115,164 @@ CUresult ensureTopologyConfigured() {
     config.configuredDeviceRanks[cudaDevice] = true;
   }
   config.topologyConfigured = true;
-  return CUDA_SUCCESS;
+  return drv::kSuccess;
 }
 
-size_t cdiv(size_t num, size_t den) { return (num + (den - 1)) / den; }
-
-size_t roundUp(size_t val, size_t alignment) {
-  return cdiv(val, alignment) * alignment;
+size_t getShadowSize(size_t realMemSize, uintptr_t realAddress) {
+  auto wordSize =
+      cdiv(realMemSize,
+           gsan::getShadowGranularity(realAddress, alloc->reserveBaseAddress));
+  return wordSize *
+         gsan::getShadowCellSize(realAddress, alloc->reserveBaseAddress);
 }
 
-size_t roundDownToPowerOfTwo(size_t x) {
-  if (x == 0)
+// GlobalState stores the clock buffer size as a u16.
+constexpr int kMaxClockBufferSize = std::numeric_limits<uint16_t>::max();
+constexpr int kDefaultClockBufferSize = 1024;
+
+size_t getPerSMStateSize(int numThreads, int clockBufferSize) {
+  auto clockSizeBytes = sizeof(gsan::epoch_t) * numThreads;
+  // Generic and async proxy vector clocks + the generic circular clock buffer
+  auto clocksPerThread =
+      gsan::ThreadState::kNumLocalClocks + static_cast<size_t>(clockBufferSize);
+  return roundUp(sizeof(gsan::ThreadState) + clockSizeBytes * clocksPerThread,
+                 alignof(gsan::ThreadState));
+}
+
+// Each device has a local copy of the constant global state, followed by one
+// thread state per SM.
+size_t getPerDeviceStateSize(int numSMs, int numThreads, int clockBufferSize) {
+  static_assert(alignof(gsan::GlobalState) >= alignof(gsan::ThreadState));
+  static_assert(alignof(gsan::ThreadState) >= alignof(gsan::epoch_t));
+  return sizeof(gsan::GlobalState) +
+         numSMs * getPerSMStateSize(numThreads, clockBufferSize);
+}
+
+// Largest clock buffer whose per-device state fits in its fixed-stride slot of
+// the globals reservation, or 0 if not even one entry fits.
+int getMaxClockBufferSize(int numSMs, int numThreads) {
+  size_t perSMBudget =
+      (gsan::kPerDeviceStateStride - sizeof(gsan::GlobalState)) / numSMs;
+  perSMBudget -= perSMBudget % alignof(gsan::ThreadState);
+  if (perSMBudget < sizeof(gsan::ThreadState))
     return 0;
-
-  for (size_t shift = 1; shift < sizeof(x) * 8; shift <<= 1)
-    x |= x >> shift;
-
-  return x - (x >> 1);
+  size_t clocksPerThread = (perSMBudget - sizeof(gsan::ThreadState)) /
+                           (sizeof(gsan::epoch_t) * numThreads);
+  if (clocksPerThread <= gsan::ThreadState::kNumLocalClocks)
+    return 0;
+  return static_cast<int>(
+      std::min<size_t>(clocksPerThread - gsan::ThreadState::kNumLocalClocks,
+                       kMaxClockBufferSize));
 }
 
-size_t getShadowSize(size_t realMemSize) {
-  auto wordSize = cdiv(realMemSize, gsan::kShadowMemGranularityBytes);
-  return wordSize * sizeof(gsan::ShadowCell);
-}
-
-bool isLeaf(const AllocNode *node) {
-  return node->leftChild == nullptr && node->rightChild == nullptr;
-}
-
-void recomputeNodeState(AllocNode *node) {
-  assert((node->leftChild == nullptr) == (node->rightChild == nullptr) &&
-         "allocator tree node should have both children or none");
-
-  if (isLeaf(node)) {
-    assert(
-        (node->maxFreeBlockSize == 0 || node->maxFreeBlockSize == node->size) &&
-        "leaf nodes should be either fully free or fully allocated");
-    return;
-  }
-
-  node->maxFreeBlockSize = std::max(node->leftChild->maxFreeBlockSize,
-                                    node->rightChild->maxFreeBlockSize);
-}
-
-void recomputeToRoot(AllocNode *node) {
-  for (AllocNode *curr = node; curr != nullptr; curr = curr->parent)
-    recomputeNodeState(curr);
-}
-
-void splitNode(AllocNode *node) {
-  assert(isLeaf(node));
-  assert(node->maxFreeBlockSize == node->size);
-  const size_t halfSize = node->size / 2;
-  auto left = std::make_unique<AllocNode>();
-  auto right = std::make_unique<AllocNode>();
-
-  left->virtualAddress = node->virtualAddress;
-  left->size = halfSize;
-  left->maxFreeBlockSize = halfSize;
-  left->parent = node;
-
-  right->virtualAddress = node->virtualAddress + halfSize;
-  right->size = halfSize;
-  right->maxFreeBlockSize = halfSize;
-  right->parent = node;
-
-  node->leftChild = std::move(left);
-  node->rightChild = std::move(right);
-  node->maxFreeBlockSize = halfSize;
-}
-
-AllocNode *allocateNode(AllocNode *root, size_t allocSize) {
-  AllocNode *node = root;
-  if (node == nullptr || node->maxFreeBlockSize < allocSize)
+AllocNode *findAllocation(uintptr_t address) {
+  if (!gsan::isGsanManaged(address, alloc->reserveBaseAddress))
     return nullptr;
-
-  if (isLeaf(node)) {
-    assert(node->maxFreeBlockSize == node->size);
-
-    while (node->size > 1 && (node->size / 2) >= allocSize) {
-      splitNode(node);
-      node = node->leftChild.get();
-    }
-    node->maxFreeBlockSize = 0;
-    recomputeToRoot(node->parent);
-    return node;
-  }
-
-  auto *left = node->leftChild.get();
-  auto *right = node->rightChild.get();
-  const bool leftFits = left->maxFreeBlockSize >= allocSize;
-  const bool rightFits = right->maxFreeBlockSize >= allocSize;
-
-  AllocNode *next = nullptr;
-  // Prefer the tighter-fitting subtree to keep larger blocks available.
-  if (leftFits && rightFits) {
-    next = (left->maxFreeBlockSize <= right->maxFreeBlockSize) ? left : right;
-  } else if (leftFits) {
-    next = left;
-  } else {
-    next = right;
-  }
-  return allocateNode(next, allocSize);
+  return findNodeByAddress(
+      &alloc->treeRoots[gsan::getPoolIndex(address, alloc->reserveBaseAddress)],
+      address);
 }
 
-AllocNode *findNodeByAddress(AllocNode *root, CUdeviceptr address) {
-  AllocNode *node = root;
-  while (node != nullptr) {
-    if (address < node->virtualAddress ||
-        address >= node->virtualAddress + node->size)
-      return nullptr;
-
-    if (!node->leftChild && !node->rightChild)
-      return node;
-
-    if (node->rightChild && address >= node->rightChild->virtualAddress) {
-      node = node->rightChild.get();
-    } else {
-      node = node->leftChild.get();
-    }
+drv::Result getReserveAlignment(size_t &alignment) {
+  // All pools share a reservation. Its base must satisfy the minimum mapping
+  // granularity of every visible device, including devices first used later.
+  alignment = 0;
+  int numDevices = 0;
+  drv::Result err = drv::deviceCount(&numDevices);
+  if (err != drv::kSuccess)
+    return err;
+  const auto handleType = getRequestedShareableHandleType();
+  for (int device = 0; device < numDevices; ++device) {
+    size_t granularity = 0;
+    err = drv::allocationGranularity(device, handleType, &granularity);
+    if (err != drv::kSuccess)
+      return err;
+    alignment = std::max(alignment, granularity);
   }
-  return nullptr;
-}
-
-bool canCoalesce(const AllocNode *node) {
-  if (node == nullptr)
-    return false;
-  assert((node->leftChild == nullptr) == (node->rightChild == nullptr) &&
-         "allocator tree node should have both children or none");
-  if (!node->leftChild)
-    return false;
-
-  const auto *left = node->leftChild.get();
-  const auto *right = node->rightChild.get();
-  const bool leftFree = left->maxFreeBlockSize == left->size;
-  const bool rightFree = right->maxFreeBlockSize == right->size;
-  return leftFree && rightFree;
-}
-
-void coalesceUp(AllocNode *node) {
-  if (node == nullptr)
-    return;
-  while (node != nullptr && canCoalesce(node)) {
-    node->leftChild.reset();
-    node->rightChild.reset();
-    node->maxFreeBlockSize = node->size;
-    node = node->parent;
-  }
-  recomputeToRoot(node);
-}
-
-void freeNode(AllocNode *leaf) {
-  assert(isLeaf(leaf));
-  leaf->allocSize = 0;
-  leaf->realHandle = 0;
-  leaf->shadowHandle = 0;
-  leaf->maxFreeBlockSize = leaf->size;
-  coalesceUp(leaf->parent);
+  return drv::kSuccess;
 }
 
 int gsanEnsureInit() {
   if (alloc)
     return 0;
 
-  CUdeviceptr reserveBase;
-  CUresult err = cuMemAddressReserve(&reserveBase, /*size*/ gsan::kReserveSize,
-                                     /*alignment*/ gsan::kReserveSize,
-                                     /*addr*/ 0, /*flags*/ 0);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  size_t alignment = 0;
+  drv::Result err = getReserveAlignment(alignment);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
+    return -1;
+  }
+  uintptr_t reserveBase;
+  err =
+      drv::addressReserve(&reserveBase, /*size*/ gsan::kReserveSize, alignment);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return -1;
   }
 
-  CUdeviceptr globalsBase;
-  err = cuMemAddressReserve(&globalsBase, /*size*/ gsan::kGlobalsReserveSize,
-                            /*alignment*/ gsan::kGlobalsReserveSize,
-                            /*addr*/ 0, /*flags*/ 0);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  uintptr_t globalsBase;
+  err = drv::addressReserve(&globalsBase, /*size*/ gsan::kGlobalsReserveSize,
+                            /*alignment*/ gsan::kGlobalsReserveSize);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return -1;
   }
   alloc = new AllocatorState();
   alloc->reserveBaseAddress = reserveBase;
   alloc->globalStateAddress = globalsBase;
 
-  auto *root = &alloc->treeRoot;
-  root->virtualAddress = gsan::getRealBaseAddress(reserveBase);
+  for (int i = 0; i < gsan::kNumPools; ++i) {
+    bool writeOnce = (i & 1) != 0;
+    int granularity = 1 << (i >> 1);
+    auto *root = &alloc->treeRoots[i];
+    root->virtualAddress =
+        gsan::getRealBaseAddress(reserveBase, granularity, writeOnce);
 
-  // Choose size so that both shadow memory and real memory definitely fit in
-  // the address reservation
-  auto shadowSize = gsan::kReserveSize / 2;
-  auto realSize = gsan::kShadowMemGranularityBytes *
-                  (shadowSize / sizeof(gsan::ShadowCell));
-  realSize = std::min(gsan::kReserveSize / 2, realSize);
-  realSize = roundDownToPowerOfTwo(realSize);
-  root->size = realSize;
-  root->maxFreeBlockSize = realSize;
+    // Both physical mappings must fit in their respective half of the pool.
+    auto shadowSize = gsan::kPoolReserveSize / 2;
+    auto realSize =
+        granularity * (shadowSize / gsan::getShadowCellSize(writeOnce));
+    realSize = roundDownToPowerOfTwo(std::min(shadowSize, realSize));
+    root->size = realSize;
+    root->maxFreeBlockSize = realSize;
+  }
   return 0;
 }
 
-CUresult ensureContext(int device) {
-  CUcontext ctx = 0;
-  CUresult res = cuCtxGetCurrent(&ctx);
-  if (res != CUDA_SUCCESS)
-    return res;
-  if (ctx)
-    return res;
-
-  res = cuDevicePrimaryCtxRetain(&ctx, device);
-  if (res != CUDA_SUCCESS)
-    return res;
-  return cuCtxSetCurrent(ctx);
-}
-
-CUresult refreshConfigForDevice(int device) {
+drv::Result refreshConfigForDevice(int device) {
   if (alloc == nullptr)
-    return CUDA_ERROR_NOT_INITIALIZED;
+    return drv::kErrorNotInitialized;
 
   config.topologyFrozen = true;
-  CUresult err = ensureTopologyConfigured();
-  if (err != CUDA_SUCCESS)
+  drv::Result err = ensureTopologyConfigured();
+  if (err != drv::kSuccess)
     return err;
 
   int deviceRank = getDeviceRankForCudaDevice(device);
   if (device < 0)
-    return CUDA_ERROR_INVALID_DEVICE;
-
-  CUdevice cuDevice = 0;
-  err = cuDeviceGet(&cuDevice, device);
-  if (err != CUDA_SUCCESS)
-    return err;
+    return drv::kErrorInvalidDevice;
 
   int numSMs = 0;
-  err = cuDeviceGetAttribute(&numSMs, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
-                             cuDevice);
-  if (err != CUDA_SUCCESS)
+  err = drv::multiprocessorCount(device, &numSMs);
+  if (err != drv::kSuccess)
     return err;
   if (numSMs <= 0)
-    return CUDA_ERROR_INVALID_VALUE;
+    return drv::kErrorInvalidValue;
 
   config.numSMs = numSMs;
   config.numThreads = config.numGPUs * config.numSMs;
   if (config.numThreads > gsan::kMaxThreads)
-    return CUDA_ERROR_NOT_SUPPORTED;
+    return drv::kErrorNotSupported;
+  const int maxClockBufferSize =
+      getMaxClockBufferSize(config.numSMs, config.numThreads);
+  if (maxClockBufferSize == 0) {
+    fprintf(stderr,
+            "GSan runtime state for %d threads on %d SMs does not fit in "
+            "%zu MiB per device\n",
+            config.numThreads, config.numSMs,
+            static_cast<size_t>(gsan::kPerDeviceStateStride >> 20));
+    return drv::kErrorNotSupported;
+  }
 
   // Seed rng for stochastic read clocks.
   if (!config.rngSeedConfigured) {
@@ -422,7 +284,7 @@ CUresult refreshConfigForDevice(int device) {
         auto errc = make_error_code(res.ec);
         auto msg = errc.message();
         fprintf(stderr, "Invalid TRITON_GSAN_SEED value: %s", msg.c_str());
-        return CUDA_ERROR_INVALID_VALUE;
+        return drv::kErrorInvalidValue;
       }
     } else {
       std::uniform_int_distribution<uint32_t> dist;
@@ -440,93 +302,44 @@ CUresult refreshConfigForDevice(int device) {
       auto res =
           std::from_chars(userClockSize, userClockSizeEnd, clockBufferSize);
       if (res.ec != std::errc() || res.ptr != userClockSizeEnd ||
-          clockBufferSize <= 0) {
-        auto errc = make_error_code(res.ec);
-        auto msg = errc.message();
-        fprintf(stderr, "Invalid TRITON_GSAN_CLOCK_BUFFER_SIZE value: %s",
-                msg.c_str());
-        return CUDA_ERROR_INVALID_VALUE;
+          clockBufferSize <= 0 || clockBufferSize > kMaxClockBufferSize) {
+        fprintf(stderr,
+                "Invalid TRITON_GSAN_CLOCK_BUFFER_SIZE value '%s': must be an "
+                "integer in [1, %d]\n",
+                userClockSize, kMaxClockBufferSize);
+        return drv::kErrorInvalidValue;
       }
       config.clockBufferSize = clockBufferSize;
     } else {
-      config.clockBufferSize = 1024;
+      // Large topologies cannot afford the default for every SM, so shrink
+      // it to what fits rather than failing out of the box.
+      config.clockBufferSize =
+          std::min(kDefaultClockBufferSize, maxClockBufferSize);
     }
     config.clockBufferSizeConfigured = true;
+  }
+  if (config.clockBufferSize > maxClockBufferSize) {
+    fprintf(stderr,
+            "GSan clock_buffer_size %d does not fit in %zu MiB of runtime "
+            "state per device for %d threads on %d SMs; use at most %d\n",
+            config.clockBufferSize,
+            static_cast<size_t>(gsan::kPerDeviceStateStride >> 20),
+            config.numThreads, config.numSMs, maxClockBufferSize);
+    return drv::kErrorInvalidValue;
   }
   if (!config.shareableHandleTypeConfigured) {
     config.shareableHandleType = getRequestedShareableHandleType();
     config.shareableHandleTypeConfigured = true;
   }
-  return CUDA_SUCCESS;
+  return drv::kSuccess;
 }
 
-CUresult ensureRuntimeStateMapped(int device) {
-  if (alloc == nullptr)
-    return CUDA_ERROR_NOT_INITIALIZED;
-  CUresult err = refreshConfigForDevice(device);
-  if (err != CUDA_SUCCESS)
-    return err;
-  int deviceRank = getDeviceRankForCudaDevice(device);
-  if (alloc->perDeviceHandles[deviceRank] != 0)
-    return CUDA_SUCCESS;
-
-  CUmemAllocationProp prop = {};
-  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  prop.location.id = device;
-  prop.requestedHandleTypes = getRequestedShareableHandleType();
-
-  size_t granularity = 0;
-  err = cuMemGetAllocationGranularity(&granularity, &prop,
-                                      CU_MEM_ALLOC_GRANULARITY_MINIMUM);
-  if (err != CUDA_SUCCESS)
+drv::Result initializeRuntimeState(uintptr_t deviceAddr, size_t allocSize) {
+  drv::Result err = drv::memsetD8(deviceAddr, allocSize);
+  if (err != drv::kSuccess)
     return err;
 
-  static_assert(alignof(gsan::GlobalState) >= alignof(gsan::ThreadState));
-  static_assert(alignof(gsan::ThreadState) >= alignof(gsan::epoch_t));
-
-  auto numSMs = config.numSMs;
-  auto numThreads = config.numThreads;
-  assert(numThreads <= gsan::kMaxThreads);
-  auto clockSizeBytes = sizeof(gsan::epoch_t) * config.numThreads;
-  // 1 local clock + the circular clock buffer
-  auto clocksPerThread = 1 + config.clockBufferSize;
-  auto perSMStateSize =
-      sizeof(gsan::ThreadState) + clockSizeBytes * clocksPerThread;
-  perSMStateSize = roundUp(perSMStateSize, alignof(gsan::ThreadState));
-  // Each device has a local copy of the constant global state
-  auto perDeviceStateSize =
-      (sizeof(gsan::GlobalState) + config.numSMs * perSMStateSize);
-  size_t allocSize = roundUp(perDeviceStateSize, granularity);
-  assert(allocSize <= gsan::kPerDeviceStateStride);
-
-  CUmemGenericAllocationHandle allocHandle = 0;
-  bool mapped = false;
-  CUmemAccessDesc accessDesc = {};
   gsan::GlobalState globals = {};
-  CUdeviceptr deviceAddr =
-      alloc->globalStateAddress + deviceRank * gsan::kPerDeviceStateStride;
-
-  err = cuMemCreate(&allocHandle, allocSize, &prop, 0);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
-  err = cuMemMap(deviceAddr, allocSize, /*offset*/ 0, allocHandle, /*flags*/ 0);
-  if (err != CUDA_SUCCESS)
-    goto error;
-  mapped = true;
-
-  accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  accessDesc.location.id = device;
-  accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  err = cuMemSetAccess(deviceAddr, allocSize, &accessDesc, 1);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
-  err = cuMemsetD8(deviceAddr, 0, allocSize);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
   globals.reserveBase = static_cast<uintptr_t>(alloc->reserveBaseAddress);
   globals.globalsBase = static_cast<uintptr_t>(alloc->globalStateAddress);
   globals.rngSeed = config.rngSeed;
@@ -534,160 +347,169 @@ CUresult ensureRuntimeStateMapped(int device) {
   globals.numDevices = static_cast<gsan::thread_id_t>(config.numGPUs);
   globals.numThreads = static_cast<gsan::thread_id_t>(config.numThreads);
   globals.clockBufferSize = config.clockBufferSize;
-  err = cuMemcpyHtoD(deviceAddr, &globals, sizeof(globals));
-  if (err != CUDA_SUCCESS)
+  return drv::memcpyHtoD(deviceAddr, &globals, sizeof(globals));
+}
+
+drv::Result ensureRuntimeStateMapped(int device) {
+  if (alloc == nullptr)
+    return drv::kErrorNotInitialized;
+  drv::Result err = refreshConfigForDevice(device);
+  if (err != drv::kSuccess)
+    return err;
+  int deviceRank = getDeviceRankForCudaDevice(device);
+  if (alloc->perDeviceHandles[deviceRank] != 0)
+    return drv::kSuccess;
+
+  const auto handleType = getRequestedShareableHandleType();
+  size_t granularity = 0;
+  err = drv::allocationGranularity(device, handleType, &granularity);
+  if (err != drv::kSuccess)
+    return err;
+
+  // refreshConfigForDevice bounds the clock buffer so this fits.
+  size_t allocSize =
+      roundUp(getPerDeviceStateSize(config.numSMs, config.numThreads,
+                                    config.clockBufferSize),
+              granularity);
+  if (allocSize > gsan::kPerDeviceStateStride)
+    return drv::kErrorNotSupported;
+
+  drv::Handle allocHandle = 0;
+  bool mapped = false;
+  uintptr_t deviceAddr =
+      alloc->globalStateAddress + deviceRank * gsan::kPerDeviceStateStride;
+
+  err = drv::memCreate(&allocHandle, allocSize, device, handleType);
+  if (err != drv::kSuccess)
+    goto error;
+
+  err = drv::memMap(deviceAddr, allocSize, allocHandle);
+  if (err != drv::kSuccess)
+    goto error;
+  mapped = true;
+
+  err = drv::memSetAccess(deviceAddr, allocSize, device);
+  if (err != drv::kSuccess)
+    goto error;
+
+  err = initializeRuntimeState(deviceAddr, allocSize);
+  if (err != drv::kSuccess)
     goto error;
 
   alloc->perDeviceHandles[deviceRank] = allocHandle;
   alloc->perDeviceStateSize = allocSize;
-  return CUDA_SUCCESS;
+  return drv::kSuccess;
 
 error:
   if (mapped)
-    cuMemUnmap(deviceAddr, allocSize);
+    (void)drv::memUnmap(deviceAddr, allocSize);
   if (allocHandle != 0)
-    cuMemRelease(allocHandle);
+    (void)drv::memRelease(allocHandle);
   return err;
-}
-
-CUresult mapNodeHandles(AllocNode *node,
-                        CUmemGenericAllocationHandle realHandle,
-                        CUmemGenericAllocationHandle shadowHandle,
-                        size_t allocSize, int device, bool *realMapped,
-                        bool *shadowMapped) {
-  assert(node != nullptr);
-  assert(realMapped != nullptr);
-  assert(shadowMapped != nullptr);
-
-  const auto shadowAddress = gsan::getShadowAddress(node->virtualAddress);
-  const auto shadowSize = getShadowSize(allocSize);
-
-  CUresult err = cuMemMap(node->virtualAddress, allocSize, /*offset*/ 0,
-                          realHandle, /*flags*/ 0);
-  if (err != CUDA_SUCCESS)
-    return err;
-  *realMapped = true;
-
-  err = cuMemMap(shadowAddress, shadowSize, /*offset*/ 0, shadowHandle,
-                 /*flags*/ 0);
-  if (err != CUDA_SUCCESS)
-    return err;
-  *shadowMapped = true;
-
-  CUmemAccessDesc accessDesc = {};
-  accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  accessDesc.location.id = device;
-  accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-
-  err = cuMemSetAccess(node->virtualAddress, allocSize, &accessDesc, 1);
-  if (err != CUDA_SUCCESS)
-    return err;
-
-  err = cuMemSetAccess(shadowAddress, shadowSize, &accessDesc, 1);
-  if (err != CUDA_SUCCESS)
-    return err;
-
-  node->allocSize = allocSize;
-  node->realHandle = realHandle;
-  node->shadowHandle = shadowHandle;
-  return CUDA_SUCCESS;
-}
-
-void unmapNodeHandles(AllocNode *node, bool realMapped, bool shadowMapped) {
-  assert(node != nullptr);
-  const auto shadowAddress = gsan::getShadowAddress(node->virtualAddress);
-  const auto shadowSize = getShadowSize(node->allocSize);
-  if (shadowMapped)
-    cuMemUnmap(shadowAddress, shadowSize);
-  if (realMapped)
-    cuMemUnmap(node->virtualAddress, node->allocSize);
 }
 
 } // namespace
 
 // TODO: Handle streams?
-extern "C" void *gsanMalloc(ssize_t size, int device,
-                            [[maybe_unused]] void *stream) {
-  if (size <= 0)
+void *gsanMallocWithGranularity(ssize_t size, int device, void *stream,
+                                int shadowGranularity, bool writeOnce = false) {
+  if (size <= 0 || !gsan::isValidShadowGranularity(shadowGranularity))
     return nullptr;
 
   std::lock_guard lg(mut);
   if (gsanEnsureInit() != 0)
     return nullptr;
 
-  CUresult err = ensureContext(device);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  drv::CurrentDeviceScope deviceScope;
+  drv::Result err = deviceScope.enter(device);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return nullptr;
   }
   err = ensureRuntimeStateMapped(device);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return nullptr;
   }
 
-  CUmemAllocationProp prop = {};
-  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  prop.location.id = device;
-  prop.requestedHandleTypes = getRequestedShareableHandleType();
-
+  const auto handleType = getRequestedShareableHandleType();
   size_t granularity = 0;
-  err = cuMemGetAllocationGranularity(&granularity, &prop,
-                                      CU_MEM_ALLOC_GRANULARITY_MINIMUM);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  err = drv::allocationGranularity(device, handleType, &granularity);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return nullptr;
   }
-  size_t allocSize = roundUp(static_cast<size_t>(size), granularity);
-  AllocNode *node = allocateNode(&alloc->treeRoot, allocSize);
+  // Scale real allocation alignment so fractional shadow-to-real ratios
+  // still produce page-aligned shadow addresses and sizes.
+  size_t alignment =
+      granularity * shadowGranularity /
+      std::gcd(shadowGranularity, gsan::getShadowCellSize(writeOnce));
+  size_t allocSize = roundUp(static_cast<size_t>(size), alignment);
+  auto *root = &alloc->treeRoots[gsan::getPoolIndexForGranularity(
+      shadowGranularity, writeOnce)];
+  AllocNode *node = allocateNode(root, allocSize);
   if (node == nullptr)
     return nullptr;
 
-  CUmemGenericAllocationHandle realHandle = 0;
-  CUmemGenericAllocationHandle shadowHandle = 0;
-  bool realMapped = false;
-  bool shadowMapped = false;
-  auto cuStream = reinterpret_cast<CUstream>(stream);
-  auto shadowAddress = gsan::getShadowAddress(node->virtualAddress);
-  auto shadowSize = getShadowSize(allocSize);
-  err = cuMemCreate(&realHandle, allocSize, &prop, 0);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
-  err = cuMemCreate(&shadowHandle, shadowSize, &prop, 0);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
-  err = mapNodeHandles(node, realHandle, shadowHandle, allocSize, device,
-                       &realMapped, &shadowMapped);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
-  // Zero-initialize shadow memory
-  err = cuMemsetD8Async(shadowAddress, 0, shadowSize, cuStream);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
+  err = createAllocation(
+      node, allocSize,
+      gsan::getShadowAddress(node->virtualAddress, alloc->reserveBaseAddress),
+      getShadowSize(allocSize, node->virtualAddress), device, handleType,
+      reinterpret_cast<drv::Stream>(stream));
+  if (err != drv::kSuccess) {
+    printDriverError(err);
+    freeNode(node);
+    return nullptr;
+  }
   LOGF("gsanMalloc: %p, 0x%zxu", reinterpret_cast<void *>(node->virtualAddress),
        size);
   return reinterpret_cast<void *>(node->virtualAddress);
+}
 
-error:
-  printCUDAError(err);
-  unmapNodeHandles(node, realMapped, shadowMapped);
-  if (shadowHandle != 0)
-    cuMemRelease(shadowHandle);
-  if (realHandle != 0)
-    cuMemRelease(realHandle);
-  freeNode(node);
-  return nullptr;
+extern "C" void *gsanMalloc(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 4);
+}
+
+extern "C" void *gsanMallocWriteOnce(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 1, true);
+}
+
+extern "C" void *gsanMallocWriteOnce2(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 2, true);
+}
+
+extern "C" void *gsanMallocWriteOnce4(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 4, true);
+}
+
+extern "C" void *gsanMallocWriteOnce8(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 8, true);
+}
+
+extern "C" void *gsanMallocWriteOnce16(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 16, true);
+}
+
+extern "C" void *gsanMalloc1(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 1);
+}
+
+extern "C" void *gsanMalloc2(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 2);
+}
+
+extern "C" void *gsanMalloc8(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 8);
+}
+
+extern "C" void *gsanMalloc16(ssize_t size, int device, void *stream) {
+  return gsanMallocWithGranularity(size, device, stream, 16);
 }
 
 extern "C" void gsanFree(void *void_ptr, [[maybe_unused]] ssize_t size,
-                         [[maybe_unused]] int device, void *stream) {
+                         int device, void *stream) {
   LOGF("gsanFree: %p, 0x%zx", void_ptr, size);
-  auto ptr = reinterpret_cast<CUdeviceptr>(void_ptr);
+  auto ptr = reinterpret_cast<uintptr_t>(void_ptr);
   if (!ptr)
     return;
 
@@ -695,7 +517,7 @@ extern "C" void gsanFree(void *void_ptr, [[maybe_unused]] ssize_t size,
   if (alloc == nullptr)
     return;
 
-  AllocNode *node = findNodeByAddress(&alloc->treeRoot, ptr);
+  AllocNode *node = findAllocation(ptr);
   if (node == nullptr || node->maxFreeBlockSize != 0 ||
       node->virtualAddress != ptr) {
     fprintf(stderr, "gsanFree called with an invalid pointer\n");
@@ -703,32 +525,18 @@ extern "C" void gsanFree(void *void_ptr, [[maybe_unused]] ssize_t size,
   }
 
   // Wait for outstanding work on the deallocation stream, including the
-  // allocator's own async shadow memset from gsanMalloc, before unmapping.
-  auto cuStream = reinterpret_cast<CUstream>(stream);
-  CUresult err = cuStreamSynchronize(cuStream);
-  if (err != CUDA_SUCCESS)
-    printCUDAError(err);
+  // allocator's own async shadow memset from gsanMalloc, before unmapping. A
+  // null stream belongs to the current device, so make `device` current.
+  drv::CurrentDeviceScope deviceScope;
+  drv::Result err = deviceScope.enter(device);
+  if (err != drv::kSuccess)
+    printDriverError(err);
 
-  const auto shadowAddress = gsan::getShadowAddress(node->virtualAddress);
-  const auto shadowSize = getShadowSize(node->allocSize);
-
-  err = cuMemUnmap(node->virtualAddress, node->allocSize);
-  if (err != CUDA_SUCCESS)
-    printCUDAError(err);
-
-  err = cuMemUnmap(shadowAddress, shadowSize);
-  if (err != CUDA_SUCCESS)
-    printCUDAError(err);
-
-  err = cuMemRelease(node->realHandle);
-  if (err != CUDA_SUCCESS)
-    printCUDAError(err);
-
-  err = cuMemRelease(node->shadowHandle);
-  if (err != CUDA_SUCCESS)
-    printCUDAError(err);
-
-  freeNode(node);
+  releaseAllocation(
+      node,
+      gsan::getShadowAddress(node->virtualAddress, alloc->reserveBaseAddress),
+      getShadowSize(node->allocSize, node->virtualAddress),
+      reinterpret_cast<drv::Stream>(stream));
 }
 
 void *gsanGetReservePointer() {
@@ -739,19 +547,19 @@ void *gsanGetReservePointer() {
 }
 
 int gsanExportAllocationHandles(void *void_ptr,
-                                GSanShareableHandle *realShareableHandle,
-                                GSanShareableHandle *shadowShareableHandle,
-                                size_t *allocSize,
-                                CUmemAllocationHandleType handleType) {
+                                ShareableHandle *realShareableHandle,
+                                ShareableHandle *shadowShareableHandle,
+                                size_t *allocSize, drv::HandleType handleType,
+                                bool includeGranularity) {
   if (realShareableHandle == nullptr || shadowShareableHandle == nullptr ||
-      allocSize == nullptr || !isSupportedShareableHandleType(handleType)) {
+      allocSize == nullptr || !drv::isSupportedHandleType(handleType)) {
     return -1;
   }
   *realShareableHandle = {};
   *shadowShareableHandle = {};
   *allocSize = 0;
 
-  const auto ptr = reinterpret_cast<CUdeviceptr>(void_ptr);
+  const auto ptr = reinterpret_cast<uintptr_t>(void_ptr);
   if (ptr == 0)
     return -1;
 
@@ -759,7 +567,7 @@ int gsanExportAllocationHandles(void *void_ptr,
   if (alloc == nullptr)
     return -1;
 
-  AllocNode *node = findNodeByAddress(&alloc->treeRoot, ptr);
+  AllocNode *node = findAllocation(ptr);
   if (node == nullptr || node->maxFreeBlockSize != 0 ||
       ptr < node->virtualAddress ||
       ptr >= node->virtualAddress + node->allocSize) {
@@ -767,22 +575,17 @@ int gsanExportAllocationHandles(void *void_ptr,
             "gsanExportAllocationHandles called with invalid pointer\n");
     return -1;
   }
+  int defaultGranularity =
+      gsan::isWriteOnceAddress(ptr, alloc->reserveBaseAddress) ? 1 : 4;
+  if (!includeGranularity &&
+      gsan::getShadowGranularity(ptr, alloc->reserveBaseAddress) !=
+          defaultGranularity)
+    return -2;
 
-  CUresult err = cuMemExportToShareableHandle(
-      getShareableHandleExportArg(realShareableHandle, handleType),
-      node->realHandle, handleType, 0);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
-    return -1;
-  }
-
-  err = cuMemExportToShareableHandle(
-      getShareableHandleExportArg(shadowShareableHandle, handleType),
-      node->shadowHandle, handleType, 0);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
-    if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
-      close(realShareableHandle->fd);
+  drv::Result err = exportAllocation(node, realShareableHandle,
+                                     shadowShareableHandle, handleType);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return -1;
   }
 
@@ -802,7 +605,7 @@ int gsanExportAllocationMemhandleRegions(void *void_ptr, uintptr_t *realPtr,
   *shadowPtr = 0;
   *shadowSize = 0;
 
-  const auto ptr = reinterpret_cast<CUdeviceptr>(void_ptr);
+  const auto ptr = reinterpret_cast<uintptr_t>(void_ptr);
   if (ptr == 0)
     return -1;
 
@@ -810,7 +613,7 @@ int gsanExportAllocationMemhandleRegions(void *void_ptr, uintptr_t *realPtr,
   if (alloc == nullptr)
     return -1;
 
-  AllocNode *node = findNodeByAddress(&alloc->treeRoot, ptr);
+  AllocNode *node = findAllocation(ptr);
   if (node == nullptr || node->maxFreeBlockSize != 0 ||
       ptr < node->virtualAddress ||
       ptr >= node->virtualAddress + node->allocSize) {
@@ -822,18 +625,17 @@ int gsanExportAllocationMemhandleRegions(void *void_ptr, uintptr_t *realPtr,
 
   *realPtr = static_cast<uintptr_t>(node->virtualAddress);
   *realSize = node->allocSize;
-  *shadowPtr =
-      static_cast<uintptr_t>(gsan::getShadowAddress(node->virtualAddress));
-  *shadowSize = getShadowSize(node->allocSize);
+  *shadowPtr = static_cast<uintptr_t>(
+      gsan::getShadowAddress(node->virtualAddress, alloc->reserveBaseAddress));
+  *shadowSize = getShadowSize(node->allocSize, node->virtualAddress);
   return 0;
 }
 
-int gsanExportRuntimeStateHandle(int device,
-                                 GSanShareableHandle *shareableHandle,
+int gsanExportRuntimeStateHandle(int device, ShareableHandle *shareableHandle,
                                  size_t *allocSize,
-                                 CUmemAllocationHandleType handleType) {
+                                 drv::HandleType handleType) {
   if (shareableHandle == nullptr || allocSize == nullptr ||
-      !isSupportedShareableHandleType(handleType)) {
+      !drv::isSupportedHandleType(handleType)) {
     return -1;
   }
   *shareableHandle = {};
@@ -845,14 +647,15 @@ int gsanExportRuntimeStateHandle(int device,
   std::lock_guard lg(mut);
   if (gsanEnsureInit() != 0)
     return -1;
-  CUresult err = ensureContext(device);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  drv::CurrentDeviceScope deviceScope;
+  drv::Result err = deviceScope.enter(device);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return -1;
   }
   err = ensureRuntimeStateMapped(device);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return -1;
   }
 
@@ -862,11 +665,11 @@ int gsanExportRuntimeStateHandle(int device,
   if (handle == 0 || size == 0)
     return -1;
 
-  err = cuMemExportToShareableHandle(
+  err = drv::exportHandle(
       getShareableHandleExportArg(shareableHandle, handleType), handle,
-      handleType, 0);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+      handleType);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return -1;
   }
 
@@ -874,15 +677,16 @@ int gsanExportRuntimeStateHandle(int device,
   return 0;
 }
 
-void *
-gsanImportAllocationHandles(const GSanShareableHandle *realShareableHandle,
-                            const GSanShareableHandle *shadowShareableHandle,
-                            CUmemAllocationHandleType handleType,
-                            size_t allocSize, int device) {
+void *gsanImportAllocationHandles(const ShareableHandle *realShareableHandle,
+                                  const ShareableHandle *shadowShareableHandle,
+                                  drv::HandleType handleType, size_t allocSize,
+                                  int device, int shadowGranularity,
+                                  bool writeOnce = false) {
   if (realShareableHandle == nullptr || shadowShareableHandle == nullptr ||
-      !isSupportedShareableHandleType(handleType) || allocSize == 0)
+      !drv::isSupportedHandleType(handleType) || allocSize == 0 ||
+      !gsan::isValidShadowGranularity(shadowGranularity))
     return nullptr;
-  if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+  if (handleType == drv::HandleType::PosixFileDescriptor &&
       (realShareableHandle->fd < 0 || shadowShareableHandle->fd < 0)) {
     return nullptr;
   }
@@ -890,63 +694,44 @@ gsanImportAllocationHandles(const GSanShareableHandle *realShareableHandle,
   std::lock_guard lg(mut);
   if (gsanEnsureInit() != 0)
     return nullptr;
-  CUresult err = ensureContext(device);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  drv::CurrentDeviceScope deviceScope;
+  drv::Result err = deviceScope.enter(device);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return nullptr;
   }
   err = ensureRuntimeStateMapped(device);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return nullptr;
   }
 
-  AllocNode *node = allocateNode(&alloc->treeRoot, allocSize);
+  auto *root = &alloc->treeRoots[gsan::getPoolIndexForGranularity(
+      shadowGranularity, writeOnce)];
+  AllocNode *node = allocateNode(root, allocSize);
   if (node == nullptr)
     return nullptr;
 
-  CUmemGenericAllocationHandle realHandle = 0;
-  CUmemGenericAllocationHandle shadowHandle = 0;
-  bool realMapped = false;
-  bool shadowMapped = false;
-  err = cuMemImportFromShareableHandle(
-      &realHandle, getShareableHandleImportArg(realShareableHandle, handleType),
-      handleType);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
-  err = cuMemImportFromShareableHandle(
-      &shadowHandle,
-      getShareableHandleImportArg(shadowShareableHandle, handleType),
-      handleType);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
-  err = mapNodeHandles(node, realHandle, shadowHandle, allocSize, device,
-                       &realMapped, &shadowMapped);
-  if (err != CUDA_SUCCESS)
-    goto error;
-
+  err = importAllocation(
+      node, allocSize,
+      gsan::getShadowAddress(node->virtualAddress, alloc->reserveBaseAddress),
+      getShadowSize(allocSize, node->virtualAddress), *realShareableHandle,
+      *shadowShareableHandle, handleType, device);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
+    freeNode(node);
+    return nullptr;
+  }
   return reinterpret_cast<void *>(node->virtualAddress);
-
-error:
-  printCUDAError(err);
-  unmapNodeHandles(node, realMapped, shadowMapped);
-  if (shadowHandle != 0)
-    cuMemRelease(shadowHandle);
-  if (realHandle != 0)
-    cuMemRelease(realHandle);
-  freeNode(node);
-  return nullptr;
 }
 
-int gsanImportRuntimeStateHandle(const GSanShareableHandle *shareableHandle,
-                                 CUmemAllocationHandleType handleType,
-                                 size_t allocSize, int peerDevice, int device) {
-  if (shareableHandle == nullptr ||
-      !isSupportedShareableHandleType(handleType) || allocSize == 0)
+int gsanImportRuntimeStateHandle(const ShareableHandle *shareableHandle,
+                                 drv::HandleType handleType, size_t allocSize,
+                                 int peerDevice, int device) {
+  if (shareableHandle == nullptr || !drv::isSupportedHandleType(handleType) ||
+      allocSize == 0)
     return -1;
-  if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
+  if (handleType == drv::HandleType::PosixFileDescriptor &&
       shareableHandle->fd < 0) {
     return -1;
   }
@@ -956,9 +741,10 @@ int gsanImportRuntimeStateHandle(const GSanShareableHandle *shareableHandle,
   std::lock_guard lg(mut);
   if (gsanEnsureInit() != 0)
     return -1;
-  CUresult err = ensureContext(device);
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  drv::CurrentDeviceScope deviceScope;
+  drv::Result err = deviceScope.enter(device);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     return -1;
   }
 
@@ -967,108 +753,41 @@ int gsanImportRuntimeStateHandle(const GSanShareableHandle *shareableHandle,
   if (allocSize != alloc->perDeviceStateSize)
     return -1;
 
-  CUmemGenericAllocationHandle importedHandle = 0;
+  drv::Handle importedHandle = 0;
   bool mapped = false;
-  CUmemAccessDesc accessDesc = {};
-  CUdeviceptr deviceAddr =
+  uintptr_t deviceAddr =
       alloc->globalStateAddress + peerDevice * gsan::kPerDeviceStateStride;
 
-  err = cuMemImportFromShareableHandle(
+  err = drv::importHandle(
       &importedHandle, getShareableHandleImportArg(shareableHandle, handleType),
       handleType);
-  if (err != CUDA_SUCCESS)
+  if (err != drv::kSuccess)
     goto error;
 
-  err = cuMemMap(deviceAddr, allocSize, /*offset*/ 0, importedHandle,
-                 /*flags*/ 0);
-  if (err != CUDA_SUCCESS)
+  err = drv::memMap(deviceAddr, allocSize, importedHandle);
+  if (err != drv::kSuccess)
     goto error;
   mapped = true;
 
-  accessDesc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-  accessDesc.location.id = device;
-  accessDesc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  err = cuMemSetAccess(deviceAddr, allocSize, &accessDesc, 1);
-  if (err != CUDA_SUCCESS)
+  err = drv::memSetAccess(deviceAddr, allocSize, device);
+  if (err != drv::kSuccess)
     goto error;
 
   alloc->perDeviceHandles[peerDevice] = importedHandle;
   return 0;
 
 error:
-  printCUDAError(err);
+  printDriverError(err);
   if (mapped)
-    cuMemUnmap(deviceAddr, allocSize);
+    (void)drv::memUnmap(deviceAddr, allocSize);
   if (importedHandle != 0)
-    cuMemRelease(importedHandle);
+    (void)drv::memRelease(importedHandle);
   return -1;
 }
 
 namespace {
 
 constexpr const char *kModuleName = "gsan_allocator";
-
-bool parseIntArg(PyObject *obj, const char *name, int *out) {
-  long value = PyLong_AsLong(obj);
-  if (value == -1 && PyErr_Occurred())
-    return false;
-  if (value < std::numeric_limits<int>::min() ||
-      value > std::numeric_limits<int>::max()) {
-    PyErr_Format(PyExc_OverflowError, "%s is out of range for int", name);
-    return false;
-  }
-  *out = static_cast<int>(value);
-  return true;
-}
-
-bool parseShareableHandleTypeArg(PyObject *obj, const char *name,
-                                 CUmemAllocationHandleType *out) {
-  int handleType = 0;
-  if (!parseIntArg(obj, name, &handleType))
-    return false;
-  if (handleType != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR &&
-      handleType != CU_MEM_HANDLE_TYPE_FABRIC) {
-    PyErr_Format(PyExc_ValueError, "%s has unsupported value %d", name,
-                 handleType);
-    return false;
-  }
-  *out = static_cast<CUmemAllocationHandleType>(handleType);
-  return true;
-}
-
-bool parseShareableHandleArg(PyObject *obj, const char *name,
-                             CUmemAllocationHandleType handleType,
-                             GSanShareableHandle *out) {
-  if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
-    return parseIntArg(obj, name, &out->fd);
-
-  if (!PyBytes_Check(obj)) {
-    PyErr_Format(PyExc_TypeError, "%s must be bytes", name);
-    return false;
-  }
-
-  char *data = nullptr;
-  Py_ssize_t size = 0;
-  if (PyBytes_AsStringAndSize(obj, &data, &size) != 0)
-    return false;
-  if (size != static_cast<Py_ssize_t>(sizeof(out->fabricHandle))) {
-    PyErr_Format(PyExc_ValueError, "%s must contain exactly %zu bytes, got %zd",
-                 name, sizeof(out->fabricHandle), size);
-    return false;
-  }
-
-  memcpy(&out->fabricHandle, data, sizeof(out->fabricHandle));
-  return true;
-}
-
-PyObject *shareableHandleToPyObject(const GSanShareableHandle &handle,
-                                    CUmemAllocationHandleType handleType) {
-  if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
-    return PyLong_FromLong(handle.fd);
-  return PyBytes_FromStringAndSize(
-      reinterpret_cast<const char *>(&handle.fabricHandle),
-      sizeof(handle.fabricHandle));
-}
 
 bool parseUInt32Arg(PyObject *obj, const char *name, uint32_t *out) {
   unsigned long long value = PyLong_AsUnsignedLongLong(obj);
@@ -1083,16 +802,26 @@ bool parseUInt32Arg(PyObject *obj, const char *name, uint32_t *out) {
   return true;
 }
 
-bool parseVoidPtrArg(PyObject *obj, void **out) {
-  *out = PyLong_AsVoidPtr(obj);
-  return !(*out == nullptr && PyErr_Occurred());
+bool parseShadowGranularityArg(PyObject *obj, int *out) {
+  if (PyBool_Check(obj) || !parseIntArg(obj, "shadow_granularity", out)) {
+    if (!PyErr_Occurred())
+      PyErr_SetString(PyExc_ValueError,
+                      "shadow_granularity must be 1, 2, 4, 8, or 16");
+    return false;
+  }
+  if (!gsan::isValidShadowGranularity(*out)) {
+    PyErr_SetString(PyExc_ValueError,
+                    "shadow_granularity must be 1, 2, 4, 8, or 16");
+    return false;
+  }
+  return true;
 }
 
 PyObject *pyMalloc([[maybe_unused]] PyObject *self, PyObject *const *args,
                    Py_ssize_t nargs) {
-  if (nargs != 2 && nargs != 3) {
+  if (nargs < 2 || nargs > 5) {
     PyErr_Format(PyExc_TypeError,
-                 "%s.malloc expected 2 or 3 positional arguments, got %zd",
+                 "%s.malloc expected 2 to 5 positional arguments, got %zd",
                  kModuleName, nargs);
     return nullptr;
   }
@@ -1106,10 +835,17 @@ PyObject *pyMalloc([[maybe_unused]] PyObject *self, PyObject *const *args,
     return nullptr;
 
   void *stream = nullptr;
-  if (nargs == 3 && !parseVoidPtrArg(args[2], &stream))
+  if (nargs >= 3 && !parseVoidPtrArg(args[2], &stream))
     return nullptr;
 
-  return PyLong_FromVoidPtr(gsanMalloc(size, device, stream));
+  int writeOnce = nargs >= 4 ? PyObject_IsTrue(args[3]) : 0;
+  if (writeOnce < 0)
+    return nullptr;
+  int shadowGranularity = writeOnce ? 1 : gsan::kShadowMemGranularityBytes;
+  if (nargs == 5 && !parseShadowGranularityArg(args[4], &shadowGranularity))
+    return nullptr;
+  return PyLong_FromVoidPtr(gsanMallocWithGranularity(
+      size, device, stream, shadowGranularity, writeOnce));
 }
 
 PyObject *pyFree([[maybe_unused]] PyObject *self, PyObject *const *args,
@@ -1233,17 +969,18 @@ PyObject *pyConfigure([[maybe_unused]] PyObject *self, PyObject *const *args,
   if (clockBufferSizeRequested) {
     if (!parseIntArg(args[3], "clock_buffer_size", &requestedClockBufferSize))
       return nullptr;
-    if (requestedClockBufferSize <= 0) {
+    if (requestedClockBufferSize <= 0 ||
+        requestedClockBufferSize > kMaxClockBufferSize) {
       PyErr_Format(PyExc_ValueError,
-                   "clock_buffer_size must be positive, got %d",
-                   requestedClockBufferSize);
+                   "clock_buffer_size must be in [1, %d], got %d",
+                   kMaxClockBufferSize, requestedClockBufferSize);
       return nullptr;
     }
   }
 
   const bool shareableHandleTypeRequested = args[4] != Py_None;
-  CUmemAllocationHandleType requestedShareableHandleType =
-      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  drv::HandleType requestedShareableHandleType =
+      drv::HandleType::PosixFileDescriptor;
   if (shareableHandleTypeRequested &&
       !parseShareableHandleTypeArg(args[4], "handle_type",
                                    &requestedShareableHandleType)) {
@@ -1291,14 +1028,97 @@ PyObject *pyFreezeConfig([[maybe_unused]] PyObject *self, PyObject *const *args,
   }
 
   std::lock_guard lg(mut);
-  CUresult err = ensureTopologyConfigured();
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  drv::Result err = ensureTopologyConfigured();
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     PyErr_SetString(PyExc_RuntimeError,
                     "failed to configure the default GSan topology");
     return nullptr;
   }
   config.topologyFrozen = true;
+  Py_RETURN_NONE;
+}
+
+PyObject *pyHasLiveAllocations([[maybe_unused]] PyObject *self,
+                               [[maybe_unused]] PyObject *args) {
+  std::lock_guard lg(mut);
+  return PyBool_FromLong(hasLiveAllocations());
+}
+
+PyObject *pySupportsFabricHandles([[maybe_unused]] PyObject *self,
+                                  PyObject *const *args, Py_ssize_t nargs) {
+  if (nargs != 1) {
+    PyErr_Format(PyExc_TypeError,
+                 "%s.supports_fabric_handles expected 1 positional argument, "
+                 "got %zd",
+                 kModuleName, nargs);
+    return nullptr;
+  }
+
+  int device = 0;
+  if (!parseIntArg(args[0], "device", &device))
+    return nullptr;
+
+  bool supported = false;
+  drv::Result err = drv::supportsFabricHandles(device, &supported);
+  if (err != drv::kSuccess) {
+    printDriverError(err);
+    PyErr_SetString(PyExc_RuntimeError,
+                    "failed to query fabric handle support.");
+    return nullptr;
+  }
+  return PyBool_FromLong(supported);
+}
+
+PyObject *pyReset([[maybe_unused]] PyObject *self, PyObject *const *args,
+                  Py_ssize_t nargs) {
+  if (nargs != 0) {
+    PyErr_Format(PyExc_TypeError,
+                 "%s.reset expected 0 positional arguments, got %zd",
+                 kModuleName, nargs);
+    return nullptr;
+  }
+
+  std::lock_guard lg(mut);
+  if (alloc == nullptr)
+    Py_RETURN_NONE;
+
+  if (hasLiveAllocations()) {
+    PyErr_SetString(PyExc_AssertionError,
+                    "cannot reset GSan while GSan allocations are still live");
+    return nullptr;
+  }
+
+  for (int device = 0; device < static_cast<int>(gsan::kMaxGPUs); ++device) {
+    if (!config.configuredDeviceRanks[device])
+      continue;
+
+    int deviceRank = config.deviceRanks[device];
+    if (alloc->perDeviceHandles[deviceRank] == 0)
+      continue;
+
+    drv::DeviceGuard guard;
+    drv::Result err = guard.enter(device);
+    if (err == drv::kSuccess)
+      err = guard.synchronize();
+    if (err == drv::kSuccess) {
+      uintptr_t deviceAddr =
+          alloc->globalStateAddress + deviceRank * gsan::kPerDeviceStateStride;
+      err = initializeRuntimeState(deviceAddr, alloc->perDeviceStateSize);
+    }
+
+    drv::Result exitErr = guard.exit();
+    if (err == drv::kSuccess)
+      err = exitErr;
+
+    if (err != drv::kSuccess) {
+      printDriverError(err);
+      PyErr_SetString(PyExc_RuntimeError,
+                      "failed to reinitialize GSan runtime state");
+      return nullptr;
+    }
+  }
+
   Py_RETURN_NONE;
 }
 
@@ -1346,9 +1166,9 @@ PyObject *pyGetDeviceRank([[maybe_unused]] PyObject *self,
     return nullptr;
 
   std::lock_guard lg(mut);
-  CUresult err = ensureTopologyConfigured();
-  if (err != CUDA_SUCCESS) {
-    printCUDAError(err);
+  drv::Result err = ensureTopologyConfigured();
+  if (err != drv::kSuccess) {
+    printDriverError(err);
     PyErr_SetString(PyExc_RuntimeError,
                     "failed to configure the default GSan topology");
     return nullptr;
@@ -1400,9 +1220,7 @@ PyObject *pyGetRuntimeStateLayout([[maybe_unused]] PyObject *self,
       roundUp(globalStateAddress + sizeof(gsan::GlobalState),
               alignof(gsan::ThreadState));
   size_t threadStateStride =
-      sizeof(gsan::ThreadState) +
-      sizeof(gsan::epoch_t) * config.numThreads * (1 + config.clockBufferSize);
-  threadStateStride = roundUp(threadStateStride, alignof(gsan::ThreadState));
+      getPerSMStateSize(config.numThreads, config.clockBufferSize);
 
   return Py_BuildValue(
       "{s:K,s:K,s:K,s:K,s:i,s:i,s:i}", "global_state_ptr",
@@ -1416,39 +1234,80 @@ PyObject *pyGetRuntimeStateLayout([[maybe_unused]] PyObject *self,
       config.clockBufferSize);
 }
 
+PyObject *pyIsWriteOnceAllocation(PyObject *self, PyObject *arg) {
+  void *ptr = nullptr;
+  if (!parseVoidPtrArg(arg, &ptr))
+    return nullptr;
+  uintptr_t realPtr = 0, shadowPtr = 0;
+  size_t realSize = 0, shadowSize = 0;
+  if (gsanExportAllocationMemhandleRegions(ptr, &realPtr, &realSize, &shadowPtr,
+                                           &shadowSize) != 0) {
+    PyErr_SetString(PyExc_ValueError,
+                    "expected a live GSan allocation pointer");
+    return nullptr;
+  }
+  return PyBool_FromLong(
+      gsan::isWriteOnceAddress(realPtr, alloc->reserveBaseAddress));
+}
+
 PyObject *pyExportAllocationHandles(PyObject *self, PyObject *const *args,
                                     Py_ssize_t nargs) {
   (void)self;
-  if (nargs != 2) {
-    PyErr_Format(
-        PyExc_TypeError,
-        "%s.export_allocation_handles expected 2 positional arguments, got %zd",
-        kModuleName, nargs);
+  if (nargs < 2 || nargs > 4) {
+    PyErr_Format(PyExc_TypeError,
+                 "%s.export_allocation_handles expected 2 to 4 positional "
+                 "arguments, got %zd",
+                 kModuleName, nargs);
     return nullptr;
   }
 
   void *ptr = nullptr;
-  CUmemAllocationHandleType handleType =
-      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  drv::HandleType handleType = drv::HandleType::PosixFileDescriptor;
   if (!parseVoidPtrArg(args[0], &ptr) ||
       !parseShareableHandleTypeArg(args[1], "handle_type", &handleType))
     return nullptr;
 
-  GSanShareableHandle realShareableHandle = {};
-  GSanShareableHandle shadowShareableHandle = {};
+  int writeOnce = nargs >= 3 ? PyObject_IsTrue(args[2]) : 0;
+  if (writeOnce < 0)
+    return nullptr;
+  if (alloc && gsan::isWriteOnceAddress(reinterpret_cast<uintptr_t>(ptr),
+                                        alloc->reserveBaseAddress) !=
+                   static_cast<bool>(writeOnce)) {
+    PyErr_SetString(PyExc_ValueError,
+                    "write_once does not match the allocation mode");
+    return nullptr;
+  }
+  int includeGranularity = nargs == 4 ? PyObject_IsTrue(args[3]) : 0;
+  if (includeGranularity < 0)
+    return nullptr;
+
+  ShareableHandle realShareableHandle = {};
+  ShareableHandle shadowShareableHandle = {};
   size_t allocSize = 0;
   int rc = gsanExportAllocationHandles(ptr, &realShareableHandle,
                                        &shadowShareableHandle, &allocSize,
-                                       handleType);
+                                       handleType, includeGranularity != 0);
+  if (rc == -2) {
+    PyErr_SetString(PyExc_ValueError,
+                    "Non-default pools require include_granularity=True");
+    return nullptr;
+  }
   if (rc != 0) {
     PyErr_SetString(PyExc_RuntimeError, "gsanExportAllocationHandles failed.");
     return nullptr;
   }
 
+  if (!includeGranularity)
+    return Py_BuildValue(
+        "(NNK)", shareableHandleToPyObject(realShareableHandle, handleType),
+        shareableHandleToPyObject(shadowShareableHandle, handleType),
+        static_cast<unsigned long long>(allocSize));
   return Py_BuildValue(
-      "(NNK)", shareableHandleToPyObject(realShareableHandle, handleType),
+      "(NNKi)", shareableHandleToPyObject(realShareableHandle, handleType),
       shareableHandleToPyObject(shadowShareableHandle, handleType),
-      static_cast<unsigned long long>(allocSize));
+      static_cast<unsigned long long>(allocSize),
+      gsan::getShadowGranularity(reinterpret_cast<uintptr_t>(ptr),
+                                 alloc->reserveBaseAddress));
 }
 
 PyObject *pyExportAllocationMemhandleRegions(PyObject *self,
@@ -1488,19 +1347,18 @@ PyObject *pyExportAllocationMemhandleRegions(PyObject *self,
 PyObject *pyImportAllocationHandles(PyObject *self, PyObject *const *args,
                                     Py_ssize_t nargs) {
   (void)self;
-  if (nargs != 5) {
-    PyErr_Format(
-        PyExc_TypeError,
-        "%s.import_allocation_handles expected 5 positional arguments, got %zd",
-        kModuleName, nargs);
+  if (nargs < 5 || nargs > 7) {
+    PyErr_Format(PyExc_TypeError,
+                 "%s.import_allocation_handles expected 5 to 7 positional "
+                 "arguments, got %zd",
+                 kModuleName, nargs);
     return nullptr;
   }
 
-  GSanShareableHandle realShareableHandle = {};
-  GSanShareableHandle shadowShareableHandle = {};
+  ShareableHandle realShareableHandle = {};
+  ShareableHandle shadowShareableHandle = {};
   int device = 0;
-  CUmemAllocationHandleType handleType =
-      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  drv::HandleType handleType = drv::HandleType::PosixFileDescriptor;
   if (!parseIntArg(args[3], "device", &device) ||
       !parseShareableHandleTypeArg(args[4], "handle_type", &handleType) ||
       !parseShareableHandleArg(args[0], "real_handle", handleType,
@@ -1514,9 +1372,16 @@ PyObject *pyImportAllocationHandles(PyObject *self, PyObject *const *args,
   if (allocSize == static_cast<size_t>(-1) && PyErr_Occurred())
     return nullptr;
 
-  void *ptr =
-      gsanImportAllocationHandles(&realShareableHandle, &shadowShareableHandle,
-                                  handleType, allocSize, device);
+  int writeOnce = nargs >= 6 ? PyObject_IsTrue(args[5]) : 0;
+  if (writeOnce < 0)
+    return nullptr;
+  int shadowGranularity = writeOnce ? 1 : gsan::kShadowMemGranularityBytes;
+  if (nargs == 7 && !parseShadowGranularityArg(args[6], &shadowGranularity))
+    return nullptr;
+
+  void *ptr = gsanImportAllocationHandles(
+      &realShareableHandle, &shadowShareableHandle, handleType, allocSize,
+      device, shadowGranularity, writeOnce);
   if (ptr == nullptr) {
     PyErr_SetString(PyExc_RuntimeError, "gsanImportAllocationHandles failed.");
     return nullptr;
@@ -1537,13 +1402,12 @@ PyObject *pyExportRuntimeStateHandle(PyObject *self, PyObject *const *args,
   }
 
   int device = 0;
-  CUmemAllocationHandleType handleType =
-      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  drv::HandleType handleType = drv::HandleType::PosixFileDescriptor;
   if (!parseIntArg(args[0], "device", &device) ||
       !parseShareableHandleTypeArg(args[1], "handle_type", &handleType))
     return nullptr;
 
-  GSanShareableHandle shareableHandle = {};
+  ShareableHandle shareableHandle = {};
   size_t allocSize = 0;
   int rc = gsanExportRuntimeStateHandle(device, &shareableHandle, &allocSize,
                                         handleType);
@@ -1568,11 +1432,10 @@ PyObject *pyImportRuntimeStateHandle(PyObject *self, PyObject *const *args,
     return nullptr;
   }
 
-  GSanShareableHandle shareableHandle = {};
+  ShareableHandle shareableHandle = {};
   int peerDevice = 0;
   int device = 0;
-  CUmemAllocationHandleType handleType =
-      CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  drv::HandleType handleType = drv::HandleType::PosixFileDescriptor;
   if (!parseIntArg(args[2], "peer_device", &peerDevice) ||
       !parseIntArg(args[3], "device", &device) ||
       !parseShareableHandleTypeArg(args[4], "handle_type", &handleType) ||
@@ -1604,6 +1467,14 @@ PyMethodDef kGSanAllocatorMethods[] = {
      "Configure GSan topology and runtime tuning fields."},
     {"freeze_config", reinterpret_cast<PyCFunction>(pyFreezeConfig),
      METH_FASTCALL, "Prevent later changes to the GSan allocator config."},
+    {"has_live_allocations",
+     reinterpret_cast<PyCFunction>(pyHasLiveAllocations), METH_NOARGS,
+     "Return whether the GSan allocation reserve has live allocations."},
+    {"supports_fabric_handles",
+     reinterpret_cast<PyCFunction>(pySupportsFabricHandles), METH_FASTCALL,
+     "Return whether a CUDA device supports fabric allocation handles."},
+    {"reset", reinterpret_cast<PyCFunction>(pyReset), METH_FASTCALL,
+     "Reset GSan runtime state when there are no live allocations."},
     {"get_reserve_pointer", reinterpret_cast<PyCFunction>(pyGetReservePointer),
      METH_FASTCALL, "Return the reserve base pointer as an integer."},
     {"get_reserve_size", reinterpret_cast<PyCFunction>(pyGetReserveSize),
@@ -1619,6 +1490,9 @@ PyMethodDef kGSanAllocatorMethods[] = {
     {"get_runtime_state_layout",
      reinterpret_cast<PyCFunction>(pyGetRuntimeStateLayout), METH_FASTCALL,
      "Return the per-device GSan runtime state layout."},
+    {"is_write_once_allocation",
+     reinterpret_cast<PyCFunction>(pyIsWriteOnceAllocation), METH_O,
+     "Return the mode of a live allocation, accepting interior pointers."},
     {"export_allocation_handles",
      reinterpret_cast<PyCFunction>(pyExportAllocationHandles), METH_FASTCALL,
      "Export allocation handles for an existing allocation pointer."},

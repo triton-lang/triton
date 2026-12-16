@@ -1,4 +1,5 @@
 import os
+import re
 import tempfile
 import torch
 import pytest
@@ -10,6 +11,7 @@ from triton.experimental.gluon.language.nvidia import hopper
 from triton.experimental.gluon.language.nvidia import ampere
 from triton.experimental.gluon.language.nvidia import rubin
 from triton.experimental.gluon.language.nvidia.blackwell import allocate_tensor_memory, clc, mbarrier, tma
+from triton.runtime import _allocation
 from triton._internal_testing import is_compile_warmup, is_cuda, is_rubin, run_in_process
 
 pytestmark = [pytest.mark.enable_warmup(min_capability=9), pytest.mark.usefixtures("process_pool")]
@@ -169,6 +171,48 @@ def test_consan_uses_profile_scratch(device, fresh_knobs, num_ctas):
         assert compiled.metadata.global_scratch_size == 0
 
 
+@gluon.jit(noinline=True)
+def _consan_noinline_convert_layout(input, output):
+    src_layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+    dst_layout: ttgl.constexpr = ttgl.SliceLayout(1, ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0]))
+    src_offsets = ttgl.arange(0, 128, layout=src_layout)
+    dst_offsets = ttgl.arange(0, 128, layout=dst_layout)
+    values = ttgl.load(input + src_offsets)
+    ttgl.store(output + dst_offsets, ttgl.convert_layout(values, dst_layout))
+
+
+@gluon.jit(noinline=True)
+def _consan_noinline_forward_convert_layout(input, output):
+    _consan_noinline_convert_layout(input, output)
+
+
+@gluon.jit
+def _consan_noinline_convert_layout_kernel(input, output, sentinel_output):
+    layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+    shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0])
+    offsets = ttgl.arange(0, 128, layout=layout)
+    sentinel = offsets + 4096
+    caller_allocation = ttgl.allocate_shared_memory(ttgl.int32, [128], shared_layout, sentinel)
+
+    _consan_noinline_forward_convert_layout(input, output)
+    ttgl.store(sentinel_output + offsets, caller_allocation.load(layout))
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+def test_consan_noinline_convert_layout_scratch(device, fresh_knobs):
+    fresh_knobs.compilation.instrumentation_mode = "consan"
+    values = torch.arange(128, device=device, dtype=torch.int32)
+    output = torch.empty_like(values)
+    sentinel_output = torch.empty_like(values)
+    compiled = _consan_noinline_convert_layout_kernel[(1, )](values, output, sentinel_output, num_warps=4)
+    if is_compile_warmup():
+        return
+    assert compiled.metadata.shared >= 2 * values.numel() * values.element_size()
+    assert compiled.asm["ttgir"].count("noinline = true") >= 2
+    torch.testing.assert_close(output, values)
+    torch.testing.assert_close(sentinel_output, values + 4096)
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
 @pytest.mark.parametrize("MEMORY_KIND", ["shared", "tensor"])
 def test_consan_initializes_allocations_with_nan(MEMORY_KIND, device, num_ctas):
@@ -217,6 +261,129 @@ def test_mbarrier_arrive_multicast_completion(device, monkeypatch):
     output = torch.empty(2, device=device, dtype=torch.int32)
     kernel[(2, )](output, num_ctas=2, num_warps=4)
     torch.testing.assert_close(output, torch.arange(2, device=device, dtype=torch.int32))
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("case", ["complete", "incomplete", "disabled", "uninitialized", "disabled-uninitialized"])
+@pytest.mark.parametrize("num_warps", [1, 4])
+@pytest.mark.parametrize("warp_specialized", [False, True])
+def test_mbarrier_query_visibility(case, num_warps, warp_specialized, device, run_wrapper):
+    if run_wrapper:
+        result = run_in_process(test_mbarrier_query_visibility, (case, num_warps, warp_specialized, device, False))
+        if case in ("incomplete", "disabled", "uninitialized"):
+            assert_expected_cuda_failure(result.exc)
+            expected = "before initialization" if case == "uninitialized" else "outstanding writes"
+            assert expected in result.driver_stderr_output
+        else:
+            assert result.exc is None, result.exc
+            assert result.driver_stderr_output == ""
+        return
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def worker(desc, out, CASE: ttgl.constexpr):
+        bar = mbarrier.allocate_mbarrier()
+        if CASE == "uninitialized":
+            rubin.mbarrier.test_wait_validity(bar, 0)
+        elif CASE == "disabled-uninitialized":
+            done, valid = rubin.mbarrier.test_wait_validity(bar, 0, pred=False)
+            ttgl.device_assert(~done & ~valid, "disabled query must be false")
+            mbarrier.init(bar, count=1)
+            mbarrier.invalidate(bar)
+        else:
+            # Leave one arrival pending so an incomplete poll cannot acquire
+            # the TMA write, even if the hardware transfer has already finished.
+            mbarrier.init(bar, count=2)
+            smem = ttgl.allocate_shared_memory(ttgl.float32, [128], desc.layout)
+            mbarrier.expect(bar, 512)
+            tma.async_load(desc, [0], bar, smem)
+            if CASE != "incomplete":
+                mbarrier.arrive(bar)
+            done, valid = rubin.mbarrier.test_wait_validity(bar, 0, pred=CASE != "disabled")
+            if CASE == "complete":
+                while not done:
+                    done, valid = rubin.mbarrier.test_wait_validity(bar, 0)
+                ttgl.device_assert(valid, "ordinary TMA should not report invalid data")
+            else:
+                ttgl.device_assert(~done & ~valid,
+                                   "incomplete or disabled query must return done=false and valid=false")
+            layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [ttgl.num_warps()], [0])
+            value = smem.load(layout)
+            ttgl.store(out + ttgl.arange(0, 128, layout), value)
+            mbarrier.invalidate(bar)
+
+    @gluon.jit
+    def idle():
+        pass
+
+    @gluon.jit
+    def kernel(desc, out, CASE: ttgl.constexpr, WS: ttgl.constexpr, WARPS: ttgl.constexpr):
+        if WS:
+            ttgl.warp_specialize([(idle, ()), (worker, (desc, out, CASE))], [WARPS])
+        else:
+            worker(desc, out, CASE)
+
+    src = torch.arange(128, device=device, dtype=torch.float32)
+    out = torch.empty_like(src)
+    shared = ttgl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=1)
+    desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(src, [128], shared)
+    kernel[(1, )](desc, out, case, warp_specialized, num_warps, num_warps=4 if warp_specialized else num_warps,
+                  debug=True)
+    if case == "complete":
+        torch.testing.assert_close(out, src)
+
+
+@pytest.mark.skipif(not is_rubin(), reason="Requires Rubin validity reporting")
+@pytest.mark.parametrize("producer_warps", [1, 4])
+def test_mbarrier_conditional_retry_visibility(producer_warps, device, run_wrapper):
+    if run_wrapper:
+        result = run_in_process(test_mbarrier_conditional_retry_visibility, (producer_warps, device, False))
+        assert result.exc is None, result.exc
+        assert result.driver_stderr_output == ""
+        return
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def producer(invalid, valid, smem, full):
+        for attempt in ttgl.static_range(2):
+            mbarrier.expect(full, 256)
+            if attempt == 0:
+                rubin.tma.async_load(invalid, [0], full, smem, report_validity="auto")
+            else:
+                rubin.tma.async_load(valid, [0], full, smem, report_validity="auto")
+            rubin.mbarrier.wait(full, attempt)
+            done, valid_data = rubin.mbarrier.test_wait_validity(full, attempt)
+            ttgl.device_assert(done & (valid_data == (attempt == 1)), "unexpected validity report")
+
+    @gluon.jit
+    def consumer(out, smem, full):
+        # Conditional parity 0 must acquire the retry's primary-parity-1 writes.
+        rubin.mbarrier.wait(full, 0, phase_type="conditional")
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        ttgl.store(out + ttgl.arange(0, 128, layout), smem.load(layout))
+
+    @gluon.jit
+    def kernel(invalid, valid, out, WARPS: ttgl.constexpr):
+        smem = ttgl.allocate_shared_memory(ttgl.float16, [128], valid.layout)
+        full = mbarrier.allocate_mbarrier()
+        wide = mbarrier.allocate_mbarrier()
+        # An unrelated v0-layout counter must not be queried for a v1 report.
+        mbarrier.init(wide, count=512)
+        mbarrier.arrive(wide, count=512)
+        mbarrier.wait(wide, 0)
+        mbarrier.invalidate(wide)
+        mbarrier.init(full, count=1)
+        ttgl.warp_specialize([(consumer, (out, smem, full)), (producer, (invalid, valid, smem, full))], [WARPS])
+        mbarrier.invalidate(full)
+
+    shared = ttgl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=16, rank=1)
+    invalid = -torch.zeros(128, dtype=torch.float16, device=device)
+    valid = torch.ones_like(invalid)
+    out = torch.empty_like(valid)
+    invalid_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(invalid, [128], shared)
+    valid_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(valid, [128], shared)
+    kernel[(1, )](invalid_desc, valid_desc, out, producer_warps, debug=True)
+    torch.testing.assert_close(out, valid)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
@@ -302,6 +469,36 @@ def test_async_shared_store_expect_bytes(BLOCK, EXPECT_DELTA, device, run_wrappe
 
     output = torch.empty((BLOCK, ), device=device, dtype=torch.int32)
     kernel[(1, )](output, EXPECT_DELTA=EXPECT_DELTA, BLOCK=BLOCK, num_warps=4, num_ctas=num_ctas)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
+@pytest.mark.parametrize("padded", [False, True])
+def test_async_shared_store_interleaved_ctas(padded, device):
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def kernel(out, shared: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [1], [0], cga_layout=[[1]])
+        dst = ttgl.allocate_shared_memory(ttgl.int32, [64], shared)
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        # Each of the two CTAs sends 16 words to each destination.
+        mbarrier.expect(bar, 128)
+        offsets = ttgl.arange(0, 64, layout=layout)
+        hopper.async_store(dst, offsets, bar)
+        mbarrier.wait(bar, 0, deps=[dst])
+        ttgl.barrier(cluster=True)
+        ttgl.store(out + offsets, dst.load(layout))
+        mbarrier.invalidate(bar)
+
+    # A zero basis reserves storage without adding bytes to the transaction.
+    bases = [[2], [4], [8], [16], [32]] + ([[0]] if padded else [])
+    shared = ttgl.SharedLinearLayout(bases, [[1]])
+    out = torch.empty(64, dtype=torch.int32, device=device)
+    kernel[(1, )](out, shared, num_warps=1, num_ctas=2)
+    if is_compile_warmup():
+        return
+    torch.testing.assert_close(out, torch.arange(64, dtype=torch.int32, device=device))
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
@@ -413,7 +610,7 @@ def test_async_shared_store_proxy_handoff(FENCE, device, run_wrapper, monkeypatc
         if FENCE:
             hopper.fence_async_shared()
         tma.async_store(output_desc, [0, 0], smem)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[smem])
 
     @gluon.jit
     def kernel(output_desc, FENCE: ttgl.constexpr):
@@ -817,6 +1014,8 @@ def test_cluster_barrier_does_not_publish_later_read(device, run_wrapper, monkey
         for i in ttgl.static_range(2):
             sink.index(i).store(val)
 
+        # Order every read before the multicast without publishing it.
+        hopper.cluster.barrier(relaxed=True)
         mbarrier.expect(bar, input_desc.nbytes_per_cta)
         tma.async_load(input_desc, [0, 0], bar, smem, multicast=True)
         mbarrier.wait(bar, 0, deps=[smem])
@@ -874,6 +1073,38 @@ def test_remote_shared_load_reader_visibility(PUBLISHED, FAILURE, device, run_wr
     kernel[(1, )](out, PUBLISHED=PUBLISHED, FAILURE=FAILURE, num_warps=4, num_ctas=2)
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("OP", ["release", "acquire", "reduce"])
+def test_shared_reuse_after_implicit_cluster_barrier(OP, device):
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit(noinline=True)
+    def increment(ptr, order: ttgl.constexpr):
+        ttgl.atomic_add(ptr, 1, sem=order)
+
+    @gluon.jit
+    def kernel(out, aux, OP: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1]])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=[[1]])
+        offsets = ttgl.arange(0, 256, layout)
+        old = ttgl.allocate_shared_memory(ttgl.int32, [256], shared, offsets)
+        ttgl.barrier(cluster=True)
+        peer_values = old.gather(offsets ^ 128, axis=0)
+        if OP == "reduce":
+            ttgl.store(aux, ttgl.sum(peer_values, 0))
+        else:
+            increment(aux, OP)
+        # Keep scratch disjoint from old so only the operation's implicit barrier orders reuse.
+        old._keep_alive()
+        new = ttgl.allocate_shared_memory(ttgl.int32, [256], shared, peer_values)
+        ttgl.store(out + offsets, new.load(layout))
+
+    out = torch.empty(256, device=device, dtype=torch.int32)
+    aux = torch.zeros(1, device=device, dtype=torch.int32)
+    kernel[(1, )](out, aux, OP, num_ctas=2)
+    torch.testing.assert_close(out, torch.arange(256, device=device, dtype=torch.int32) ^ 128)
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
 @pytest.mark.parametrize("FINISHED", [True, False])
 def test_cluster_barrier_publishes_only_observed_tensor_reads(FINISHED, device, run_wrapper, monkeypatch):
@@ -927,22 +1158,54 @@ def test_cluster_barrier_publishes_only_observed_tensor_reads(FINISHED, device, 
     kernel[(1, )](input_desc, out, FINISHED=FINISHED, num_warps=4, num_ctas=2)
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+def test_sharded_accesses_to_replicated_shared_memory(device):
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def kernel(out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1]])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=[[0]])
+        x = ttgl.arange(0, 256, layout)
+        ttgl.barrier(cluster=True)
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [256], shared, x)
+        ttgl.barrier(cluster=True)
+        values = smem.load(layout)
+        # Each CTA reads its half locally and overwrites that same half in both replicas.
+        hopper.cluster.barrier(relaxed=True)
+        smem.store(values + 1)
+        ttgl.barrier(cluster=True)
+        prefix = smem.slice(0, 128, dim=0)
+        ttgl.store(out + ttgl.arange(0, 128, layout), prefix.load(layout))
+
+    out = torch.empty(128, dtype=torch.int32, device=device)
+    kernel[(1, )](out, num_ctas=2)
+    torch.testing.assert_close(out, torch.arange(1, 129, dtype=torch.int32, device=device))
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
 @pytest.mark.parametrize(
-    "OP,FAILURE",
+    "MODE,BLOCK,SIZE_PER_THREAD,NUM_CTAS,FAILURE",
     [
-        pytest.param("gather", True, id="gather-missing-barrier"),
-        pytest.param("gather", False, id="gather-synchronized"),
-        pytest.param("scatter", False, id="scatter-synchronized"),
-        pytest.param("atomic", False, id="atomic-synchronized"),
+        pytest.param("lane-conflict", 128, 1, 1, True, id="conflicting-lanes"),
+        pytest.param("warp-conflict", 128, 1, 1, True, id="conflicting-warps"),
+        pytest.param("unique", 128, 1, 1, False, id="unique-destinations"),
+        pytest.param("same-thread", 256, 2, 1, True, id="conflicting-within-thread"),
+        pytest.param("unique", 1, 2, 1, False, id="replicated-registers-lanes-and-warps"),
+        pytest.param("identical", 128, 1, 1, False, id="identical-overlapping-values"),
+        pytest.param("cta-conflict", 256, 1, 2, True, id="conflicting-ctas"),
+        pytest.param("cta-identical", 256, 1, 2, False, id="identical-cross-cta-values"),
+        pytest.param("atomic", 128, 1, 1, False, id="colliding-atomics"),
     ],
 )
-def test_local_indexed_cross_cta_visibility(OP, FAILURE, device, run_wrapper, monkeypatch):
+def test_local_scatter_conflicting_values(MODE, BLOCK, SIZE_PER_THREAD, NUM_CTAS, FAILURE, device, run_wrapper,
+                                          monkeypatch):
     if run_wrapper:
-        result = run_in_process(test_local_indexed_cross_cta_visibility, (OP, FAILURE, device, False, monkeypatch))
+        result = run_in_process(test_local_scatter_conflicting_values,
+                                (MODE, BLOCK, SIZE_PER_THREAD, NUM_CTAS, FAILURE, device, False, monkeypatch))
         if FAILURE:
             assert_expected_cuda_failure(result.exc)
-            assert "Buffer being accessed has outstanding reads" in result.driver_stderr_output
+            assert "Non-atomic local scatter has conflicting values for the same destination" in result.driver_stderr_output
         else:
             assert result.exc is None
             assert result.driver_stderr_output == ""
@@ -953,48 +1216,93 @@ def test_local_indexed_cross_cta_visibility(OP, FAILURE, device, run_wrapper, mo
     knobs.refresh_knobs()
 
     @gluon.jit
-    def kernel(inp, out, layout: ttgl.constexpr, OP: ttgl.constexpr, FAILURE: ttgl.constexpr):
-        shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, order=[1, 0], cga_layout=[[0, 1]])
-        rows = ttgl.arange(0, 2, layout=ttgl.SliceLayout(1, layout))
-        cols = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
-        offsets = rows[:, None] * 32 + cols[None, :]
-        values = ttgl.load(inp + offsets)
-        smem = ttgl.allocate_shared_memory(ttgl.int32, [2, 32], shared_layout)
-        peer_cols = (cols ^ 16)[None, :] + rows[:, None] * 0
-        # Finish ConSan's untracked poison initialization before peer DSM access.
-        ttgl.barrier(cluster=True)
+    def kernel(output, MODE: ttgl.constexpr, BLOCK: ttgl.constexpr, SIZE_PER_THREAD: ttgl.constexpr):
+        cga_layout: ttgl.constexpr = default_cga_layout(ttgl.num_ctas(), 1)
+        layout: ttgl.constexpr = ttgl.BlockedLayout([SIZE_PER_THREAD], [32], [4], [0], cga_layout=cga_layout)
+        shared_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=cga_layout)
+        offsets = ttgl.arange(0, BLOCK, layout=layout)
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [BLOCK], shared_layout)
+        smem.store(ttgl.full([BLOCK], 0, ttgl.int32, layout))
+        ttgl.barrier(cluster=ttgl.num_ctas() > 1)
 
-        if FAILURE:
-            result = smem.gather(peer_cols, axis=1)
-            ttgl.store(out + offsets, result)
-            # Order every peer read before the stores without publishing it.
-            hopper.cluster.barrier(relaxed=True)
-            smem.store(values)
+        if MODE == "warp-conflict":
+            indices = offsets % 32
+        elif MODE == "cta-conflict" or MODE == "cta-identical":
+            indices = offsets % 128
+        elif MODE == "atomic":
+            indices = offsets * 0
+        elif MODE == "unique":
+            indices = offsets
         else:
-            smem.store(values)
-            ttgl.barrier(cluster=True)
-            if OP == "gather":
-                result = smem.gather(peer_cols, axis=1)
-                # Order peer DSM reads and keep allocations alive until they finish.
-                ttgl.barrier(cluster=True)
-            elif OP == "scatter":
-                smem.scatter(values, peer_cols, axis=1)
-                ttgl.barrier(cluster=True)
-                result = smem.load(layout)
-            else:
-                smem.atomic_scatter_add(values, peer_cols, axis=1)
-                ttgl.barrier(cluster=True)
-                result = smem.load(layout)
-            ttgl.store(out + offsets, result)
+            indices = offsets // 2
 
-    inp = torch.arange(64, dtype=torch.int32, device=device).reshape(2, 32)
-    out = torch.empty_like(inp)
-    layout = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0], cga_layout=[[0, 1]])
-    kernel[(1, )](inp, out, layout, OP=OP, FAILURE=FAILURE, num_warps=4, num_ctas=2)
+        values = offsets + 1
+        if MODE == "identical" or MODE == "cta-identical":
+            values = indices + 1
+        if MODE == "atomic":
+            smem.atomic_scatter_add(values, indices, axis=0)
+        else:
+            smem.scatter(values, indices, axis=0)
+        ttgl.barrier(cluster=ttgl.num_ctas() > 1)
+        ttgl.store(output + offsets, smem.load(layout))
+
+    output = torch.empty(BLOCK, device=device, dtype=torch.int32)
+    kernel[(1, )](output, MODE=MODE, BLOCK=BLOCK, SIZE_PER_THREAD=SIZE_PER_THREAD, num_warps=4, num_ctas=NUM_CTAS)
     if not FAILURE:
-        peer = inp.reshape(2, 2, 16).flip(1).reshape(2, 32)
-        expected = inp + peer if OP == "atomic" else peer
-        torch.testing.assert_close(out, expected)
+        expected = torch.zeros_like(output)
+        if MODE == "unique":
+            expected.copy_(torch.arange(1, BLOCK + 1, device=device, dtype=torch.int32))
+        elif MODE == "identical" or MODE == "cta-identical":
+            expected[:BLOCK // 2] = torch.arange(1, BLOCK // 2 + 1, device=device, dtype=torch.int32)
+        elif MODE == "atomic":
+            expected[0] = BLOCK * (BLOCK + 1) // 2
+        torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
+@pytest.mark.parametrize("op", ["gather", "scatter", "atomic"])
+@pytest.mark.parametrize("access", ["local", "peer", "synchronized"])
+def test_local_indexed_cross_cta_visibility(op, access, device, run_wrapper):
+    if run_wrapper and access == "peer":
+        result = run_in_process(test_local_indexed_cross_cta_visibility, (op, access, device, False))
+        assert_expected_cuda_failure(result.exc)
+        assert "Buffer being accessed has outstanding reads" in result.driver_stderr_output
+        return
+
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def kernel(indices, out, OP: ttgl.constexpr, ACCESS: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1]])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=[[1]])
+        x = ttgl.arange(0, 256, layout)
+        idx = ttgl.load(indices + x)
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [256], shared, value=x)
+        ttgl.barrier(cluster=True)
+        values = smem.gather(idx, axis=0) if OP == "gather" else smem.load(layout)
+        # A relaxed barrier orders the checks without publishing the reads.
+        hopper.cluster.barrier(relaxed=ACCESS != "synchronized")
+        if OP == "gather":
+            smem.store(values)
+        elif OP == "scatter":
+            smem.scatter(values, idx, axis=0)
+        elif ACCESS == "local":
+            # CTA 1's indices point into CTA 0, but its atomics are masked off.
+            smem.atomic_scatter_add(values, idx % 128, axis=0, mask=x < 128)
+        else:
+            smem.atomic_scatter_add(values, idx, axis=0)
+        ttgl.barrier(cluster=True)
+        ttgl.store(out + x, smem.load(layout))
+
+    x = torch.arange(256, dtype=torch.int32, device=device)
+    # In the peer cases, only the last lane of the last warp accesses the other CTA.
+    indices = x ^ 1 if access == "local" else torch.where(x % 128 == 127, x ^ 128, x)
+    out = torch.empty_like(x)
+    kernel[(1, )](indices, out, op, access, num_ctas=2)
+    expected = indices
+    if op == "atomic":
+        expected = x + (torch.where(x < 128, indices, 0) if access == "local" else indices)
+    torch.testing.assert_close(out, expected)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
@@ -1139,7 +1447,7 @@ def test_tma_interleave_kernel(FAILURE, device, run_wrapper, monkeypatch, num_ct
 
         hopper.fence_async_shared()
         tma.async_store(input_desc, [0, 0], smem.index(0))
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[smem])
 
     block_m = XBLOCK.value * num_ctas
     input = torch.randn((block_m, XBLOCK.value), device=device, dtype=torch.float16)
@@ -1380,7 +1688,7 @@ def test_tma_overlapping_operations(OP, SYNCHRONIZED, device, run_wrapper, monke
             mbarrier.wait(bars.index(1), 0)
 
         tma.async_store(output_desc, [0, 0], smem)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[smem])
         if not SYNCHRONIZED:
             mbarrier.wait(bars.index(0), 0)
         mbarrier.invalidate(bars.index(0))
@@ -1443,6 +1751,167 @@ def test_async_copy(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
     kernel[(1, )](input, FAILURE=FAILURE, num_warps=4, num_ctas=num_ctas)
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
+@pytest.mark.parametrize("num_ctas", [1, 2], ids=["1cta", "2ctas"])
+@pytest.mark.parametrize("CASE", [
+    "wait", "noinc", "committed", "missing_wait", "wrong_barrier", "after_arrive", "reused_buffer", "peer_read",
+    "peer_read_synced"
+])
+def test_async_copy_mbarrier_completion(CASE, num_ctas, device, run_wrapper, monkeypatch):
+    if CASE in ("peer_read", "peer_read_synced") and num_ctas == 1:
+        pytest.skip("Peer reads require two CTAs")
+    failure = CASE in ("missing_wait", "wrong_barrier", "after_arrive", "reused_buffer", "peer_read")
+    if run_wrapper:
+        result = run_in_process(test_async_copy_mbarrier_completion, (CASE, num_ctas, device, False, monkeypatch))
+        if failure:
+            assert_expected_cuda_failure(result.exc)
+            assert any(message in result.driver_stderr_output for message in (
+                "Buffer being accessed has outstanding writes",
+                "Accessing buffer with pending access. Pending access type: async_copy_global_to_shared",
+            ))
+        else:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def kernel(source, output, CASE: ttgl.constexpr):
+        block_x: ttgl.constexpr = XBLOCK * ttgl.num_ctas()
+        cga: ttgl.constexpr = default_cga_layout(ttgl.num_ctas(), 1)
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=cga)
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=cga)
+        offsets = ttgl.arange(0, block_x, layout)
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [2, block_x], shared)
+        bars = mbarrier.allocate_mbarrier(batch=2)
+        mbarrier.init(bars.index(0), count=128 if CASE == "noinc" else 1)
+        mbarrier.init(bars.index(1), count=1)
+        ampere.async_copy.async_load(smem.index(0), source + offsets)
+        if CASE == "committed":
+            ampere.async_copy.commit_group()
+        ampere.async_copy.mbarrier_arrive(bars.index(0), increment_count=CASE != "noinc")
+        if CASE != "noinc":
+            mbarrier.arrive(bars.index(0), count=1)
+        mbarrier.arrive(bars.index(1), count=1)
+
+        if CASE == "after_arrive":
+            ampere.async_copy.async_load(smem.index(1), source + offsets)
+        elif CASE == "reused_buffer":
+            mbarrier.wait(bars.index(0), 0, deps=[smem.index(0)])
+            ampere.async_copy.async_load(smem.index(0), source + offsets)
+        if CASE != "missing_wait":
+            mbarrier.wait(bars.index(1 if CASE == "wrong_barrier" else 0), 0, deps=[smem])
+        if CASE == "peer_read" or CASE == "peer_read_synced":
+            if CASE == "peer_read_synced":
+                ttgl.barrier(cluster=True)
+            else:
+                # Both local waits finish, without granting visibility to peer CTAs.
+                hopper.cluster.barrier(relaxed=True)
+            value = smem.index(0).gather(offsets ^ XBLOCK, axis=0)
+            ttgl.barrier(cluster=True)
+        else:
+            value = smem.index(1 if CASE == "after_arrive" else 0).load(layout)
+        ttgl.store(output + offsets, value)
+
+        ampere.async_copy.commit_group()
+        ampere.async_copy.wait_group(0)
+        for i in ttgl.static_range(2):
+            mbarrier.wait(bars.index(i), 0)
+            mbarrier.invalidate(bars.index(i))
+
+    source = torch.arange(XBLOCK.value * num_ctas, device=device, dtype=torch.int32)
+    output = torch.empty_like(source)
+    kernel[(1, )](source, output, CASE, num_warps=4, num_ctas=num_ctas)
+    if not failure:
+        expected = source.reshape(2, XBLOCK.value).flip(0).reshape(-1) if CASE == "peer_read_synced" else source
+        torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
+@pytest.mark.parametrize("MODE", ["group_before", "group_after", "non_acquiring", "mixed_tma"])
+def test_ws_async_copy_mbarrier_visibility(MODE, device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_ws_async_copy_mbarrier_visibility, (MODE, device, False, monkeypatch))
+        if MODE == "non_acquiring":
+            assert_expected_cuda_failure(result.exc)
+            assert "Buffer being accessed has outstanding writes" in result.driver_stderr_output
+        else:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def producer(source, output, smem, bars, input_desc, tma_smem, layout: ttgl.constexpr, MODE: ttgl.constexpr):
+        offsets = ttgl.arange(0, XBLOCK, layout)
+        if MODE == "mixed_tma":
+            mbarrier.expect(bars.index(0), input_desc.nbytes_per_cta)
+            tma.async_load(input_desc, [0, 0], bars.index(0), tma_smem)
+        ampere.async_copy.async_load(smem, source + offsets)
+        ampere.async_copy.commit_group()
+        if MODE == "group_before" or MODE == "mixed_tma":
+            ampere.async_copy.wait_group(0)
+        ampere.async_copy.mbarrier_arrive(bars.index(0), increment_count=False)
+        mbarrier.wait(bars.index(1), 0)
+        if MODE == "group_after":
+            # Empty groups must not overflow the retained age of the completed copy.
+            for _ in range(130):
+                ampere.async_copy.commit_group()
+            ampere.async_copy.wait_group(0)
+        ttgl.store(output + XBLOCK + offsets, smem.load(layout))
+        mbarrier.wait(bars.index(0), 0, deps=[smem])
+
+    @gluon.jit
+    def consumer(output, smem, bars, tma_smem, layout: ttgl.constexpr, MODE: ttgl.constexpr):
+        offsets = ttgl.arange(0, XBLOCK, layout)
+        mbarrier.wait(bars.index(0), 0, deps=[smem, tma_smem] if MODE == "mixed_tma" else [smem])
+        value = smem.load(layout)
+        if MODE == "mixed_tma":
+            rows: ttgl.constexpr = ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0])
+            for i in ttgl.static_range(32):
+                value += ttgl.convert_layout(ttgl.sum(tma_smem.slice(i, 1).load(rows), 0), layout)
+        ttgl.store(output + offsets, value)
+        # This partition issued no copies; its completion does not release the payload.
+        ampere.async_copy.mbarrier_arrive(bars.index(1), increment_count=False)
+
+    @gluon.jit
+    def kernel(source, output, input_desc, MODE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [XBLOCK], ttgl.SwizzledSharedLayout(1, 1, 1, [0]))
+        tma_smem = ttgl.allocate_shared_memory(ttgl.int32, [32, XBLOCK],
+                                               input_desc.layout) if MODE == "mixed_tma" else 0
+        bars = mbarrier.allocate_mbarrier(batch=2)
+        for i in ttgl.static_range(2):
+            # noinc emits one arrival for each of the partition's 128 threads.
+            mbarrier.init(bars.index(i), count=128 + (MODE == "mixed_tma" and i == 0))
+        ttgl.warp_specialize([
+            (producer, (source, output, smem, bars, input_desc, tma_smem, layout, MODE)),
+            (consumer, (output, smem, bars, tma_smem, layout, MODE)),
+        ], [4], [32])
+        for i in ttgl.static_range(2):
+            mbarrier.wait(bars.index(i), 0)
+            mbarrier.invalidate(bars.index(i))
+
+    source = torch.arange(XBLOCK.value, device=device, dtype=torch.int32)
+    output = torch.empty((2, XBLOCK.value), device=device, dtype=torch.int32)
+    input_desc = None
+    if MODE == "mixed_tma":
+        input_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(source.repeat(32, 1), [32, XBLOCK.value],
+                                                                      ttgl.NVMMASharedLayout(0, 32, rank=2))
+    kernel[(1, )](source, output, input_desc, MODE, num_warps=4, num_ctas=1)
+    if MODE != "non_acquiring":
+        expected = source.expand(2, -1).clone()
+        if MODE == "mixed_tma":
+            expected[0] *= 33
+        torch.testing.assert_close(output, expected)
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires ampere or newer")
 @pytest.mark.parametrize("FAILURE", [True, False])
 def test_tma_store(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
@@ -1472,10 +1941,10 @@ def test_tma_store(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
         val = ttgl.full([block_m, XBLOCK], 42, ttgl.float16, blocked_layout)
         tma.async_store(output_desc, [0, 0], smem.index(0))
         tma.async_store(output_desc, [0, 0], smem.index(1))
-        tma.store_wait(pendings=1)
+        tma.store_wait(pendings=1, deps=[smem.index(0)])
         smem.index(0).store(val)
         if not FAILURE:
-            tma.store_wait(pendings=0)
+            tma.store_wait(pendings=0, deps=[smem.index(1)])
         smem.index(1).store(val)
 
     block_m = XBLOCK.value * num_ctas
@@ -1484,6 +1953,76 @@ def test_tma_store(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
                                            cga_layout=default_cga_layout(num_ctas, 2))
     output_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(output, [block_m, XBLOCK.value], shared_layout)
     kernel[(1, )](output_desc, FAILURE=FAILURE, num_warps=4, num_ctas=num_ctas)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("FAILURE", [
+    pytest.param(True, id="reused-pending-source"),
+    pytest.param(False, id="stable-source"),
+])
+def test_tma_store_convert_layout_scratch(FAILURE, device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_tma_store_convert_layout_scratch, (FAILURE, device, False, monkeypatch))
+        if FAILURE:
+            assert_expected_cuda_failure(result.exc)
+            expected_error = "Accessing buffer with pending access. Pending access type: async_copy_shared_to_global"
+            assert expected_error in result.driver_stderr_output
+        else:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def kernel(output_desc, input, sink, iterations, FAILURE: ttgl.constexpr):
+        src_layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        dst_layout: ttgl.constexpr = ttgl.SliceLayout(1, ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0]))
+        src_offsets = ttgl.arange(0, 128, layout=src_layout)
+        dst_offsets = ttgl.arange(0, 128, layout=dst_layout)
+        persistent_page = ttgl.allocate_shared_memory(ttgl.int32, [128], output_desc.layout)
+        if not FAILURE:
+            stable_source_page = ttgl.allocate_shared_memory(ttgl.int32, [128], output_desc.layout)
+        store_sources = [persistent_page] if FAILURE else [persistent_page, stable_source_page]
+
+        for iteration in range(iterations):
+            base = iteration * 128
+
+            # On iteration 1, scratch aliases iteration 0's deallocated source
+            # while its asynchronous TMA read can still be pending.
+            value = ttgl.load(input + base + src_offsets)
+            converted = ttgl.convert_layout(value, dst_layout)
+            ttgl.store(sink + base + dst_offsets, converted)
+
+            # Keep an unrelated store pending so wait(1) does not complete the
+            # source transfer below.
+            tma.store_wait(1, deps=[persistent_page])
+            persistent_page.store(value)
+            hopper.fence_async_shared()
+            tma.async_store(output_desc, [2 * base], persistent_page)
+
+            tma.store_wait(1, deps=store_sources)
+            if FAILURE:
+                source_page = ttgl.allocate_shared_memory(ttgl.int32, [128], output_desc.layout, value)
+            else:
+                stable_source_page.store(value)
+                source_page = stable_source_page
+            hopper.fence_async_shared()
+            tma.async_store(output_desc, [2 * base + 128], source_page)
+            if FAILURE:
+                source_page._keep_alive()
+
+        tma.store_wait(0, deps=store_sources)
+
+    iterations = 2
+    output = torch.empty(iterations * 2 * 128, dtype=torch.int32, device=device)
+    input = torch.arange(iterations * 128, dtype=torch.int32, device=device)
+    sink = torch.empty_like(input)
+    shared_layout = ttgl.NVMMASharedLayout.get_default_for([128], ttgl.int32)
+    output_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(output, [128], shared_layout)
+    kernel[(1, )](output_desc, input, sink, iterations, FAILURE=FAILURE, num_warps=4)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
@@ -1570,7 +2109,7 @@ def test_tcgen5_mma(FAILURE, MEM_ACCESS_KIND, TWO_CTAS, device, run_wrapper, mon
                 ttgl.NVMMASharedLayout.get_default_for([block_m, block_n], input_desc.dtype,
                                                        cga_layout=acc_layout.cga_layout), res.to(input_desc.dtype))
             tma.async_store(output_desc, [0, 0], smemAcc)
-            tma.store_wait(0)
+            tma.store_wait(0, deps=[smemAcc])
         elif MEM_ACCESS_KIND == "tmem_store":
             acc.store(ttgl.full([block_m, block_n], 42, ttgl.float32, acc_blocked_layout))
 
@@ -1590,13 +2129,199 @@ def test_tcgen5_mma(FAILURE, MEM_ACCESS_KIND, TWO_CTAS, device, run_wrapper, mon
                   num_warps=4, num_ctas=num_ctas)
 
 
+@pytest.mark.skipif(not is_rubin(), reason="Early A release requires Rubin")
+@pytest.mark.parametrize("completion", ["a_read", "all"])
+@pytest.mark.parametrize("access", ["a", "b", "acc"])
+@pytest.mark.parametrize("warp_specialize", [False, True])
+def test_tcgen5_mma_early_a_release(completion, access, warp_specialize, device, run_wrapper, monkeypatch, num_ctas):
+    if run_wrapper:
+        result = run_in_process(test_tcgen5_mma_early_a_release,
+                                (completion, access, warp_specialize, device, False, monkeypatch, num_ctas))
+        if completion == "a_read" and access != "a":
+            assert_expected_cuda_failure(result.exc)
+            conflict = "writes" if access == "acc" else "reads"
+            assert f"Buffer being accessed has outstanding {conflict}" in result.driver_stderr_output
+        else:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def issue(a, b, acc, early, full):
+        blackwell.tcgen05_mma(a, b, acc, use_acc=False, multicast=True)
+        blackwell.tcgen05_commit(early, descs=(a, b), completion="a_read")
+        blackwell.tcgen05_commit(full, descs=(a, b))
+
+    @gluon.jit
+    def overwrite(a, b, acc, early, full, out, COMPLETION: ttgl.constexpr, ACCESS: ttgl.constexpr):
+        if COMPLETION == "a_read":
+            mbarrier.wait(early, 0)
+        else:
+            mbarrier.wait(full, 0)
+        if ACCESS == "a":
+            layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0],
+                                                        cga_layout=a.type.layout.cga_layout)
+            a.store(ttgl.full(a.shape, 0, a.dtype, layout))
+        elif ACCESS == "b":
+            layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0],
+                                                        cga_layout=b.type.layout.cga_layout)
+            b.store(ttgl.full(b.shape, 0, b.dtype, layout))
+        else:
+            value = acc.load()
+        mbarrier.wait(early, 0)
+        mbarrier.wait(full, 0)
+        if ACCESS != "acc":
+            value = acc.load()
+        result_layout: ttgl.constexpr = value.type.layout
+        m = ttgl.arange(0, acc.shape[0], ttgl.SliceLayout(1, result_layout))[:, None]
+        n = ttgl.arange(0, acc.shape[1], ttgl.SliceLayout(0, result_layout))[None, :]
+        ttgl.store(out + m * acc.shape[1] + n, value)
+
+    @gluon.jit
+    def kernel(out, COMPLETION: ttgl.constexpr, ACCESS: ttgl.constexpr, WS: ttgl.constexpr):
+        M: ttgl.constexpr = mma_block_m(ttgl.num_ctas())
+        N: ttgl.constexpr = mma_block_n(ttgl.num_ctas())
+        TWO_CTAS: ttgl.constexpr = ttgl.num_ctas() > 1
+        a_cga: ttgl.constexpr = mma_cga_layout(ttgl.num_ctas(), 0, TWO_CTAS)
+        b_cga: ttgl.constexpr = mma_cga_layout(ttgl.num_ctas(), 1, TWO_CTAS)
+        a_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=a_cga)
+        b_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=b_cga)
+        a = ttgl.allocate_shared_memory(
+            ttgl.float16, [M, 128], ttgl.NVMMASharedLayout.get_default_for([M, 128], ttgl.float16, cga_layout=a_cga),
+            ttgl.full([M, 128], 1, ttgl.float16, a_layout))
+        b = ttgl.allocate_shared_memory(
+            ttgl.float16, [128, N], ttgl.NVMMASharedLayout.get_default_for([128, N], ttgl.float16, cga_layout=b_cga),
+            ttgl.full([128, N], 1, ttgl.float16, b_layout))
+        acc_layout: ttgl.constexpr = blackwell.TensorMemoryLayout([128, 128], col_stride=1,
+                                                                  cga_layout=mma_cga_layout(ttgl.num_ctas(),
+                                                                                            2), two_ctas=TWO_CTAS)
+        acc = blackwell.allocate_tensor_memory(ttgl.float32, [M, N], acc_layout)
+        early = mbarrier.allocate_mbarrier()
+        full = mbarrier.allocate_mbarrier()
+        count: ttgl.constexpr = blackwell.tcgen05_mma_barrier_count([a, b], True, TWO_CTAS)
+        mbarrier.init(early, count=count)
+        mbarrier.init(full, count=count)
+        hopper.fence_async_shared()
+        if ttgl.num_ctas() > 1:
+            hopper.cluster.barrier(relaxed=True)
+        if WS:
+            ttgl.warp_specialize([(issue, (a, b, acc, early, full)),
+                                  (overwrite, (a, b, acc, early, full, out, COMPLETION, ACCESS))], [4], [32])
+        else:
+            issue(a, b, acc, early, full)
+            overwrite(a, b, acc, early, full, out, COMPLETION, ACCESS)
+        mbarrier.invalidate(early)
+        mbarrier.invalidate(full)
+
+    output = torch.empty((mma_block_m(num_ctas), mma_block_n(num_ctas)), device=device)
+    kernel[(1, )](output, completion, access, warp_specialize, num_ctas=num_ctas, num_warps=4)
+    torch.testing.assert_close(output, torch.full_like(output, 128), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not is_rubin(), reason="Early A release requires Rubin")
+@pytest.mark.parametrize("completion", ["a_read", "all"])
+@pytest.mark.parametrize("access",
+                         ["a", "b", "a_scale", "b_scale", "copy_src", "tmem_a", "alias", "stale", "missing_wait"])
+def test_tcgen5_mma_early_a_release_scope(completion, access, device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_tcgen5_mma_early_a_release_scope, (completion, access, device, False, monkeypatch))
+        if completion == "a_read" and access != "a":
+            assert_expected_cuda_failure(result.exc)
+            assert "Buffer being accessed has outstanding reads" in result.driver_stderr_output
+        else:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def kernel(COMPLETION: ttgl.constexpr, ACCESS: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+        shared: ttgl.constexpr = ttgl.NVMMASharedLayout(128, 8, rank=2)
+        a = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], shared,
+                                        ttgl.full([128, 128], 1, ttgl.float8e5, layout))
+        b = ttgl.allocate_shared_memory(ttgl.float8e5, [128, 128], shared,
+                                        ttgl.full([128, 128], 1, ttgl.float8e5, layout))
+        if ACCESS == "alias":
+            b = a
+        acc = blackwell.allocate_tensor_memory(ttgl.float32, [128, 128],
+                                               blackwell.TensorMemoryLayout([128, 128], col_stride=1))
+        scales: ttgl.constexpr = blackwell.TensorMemoryScalesLayout()
+        a_scale = blackwell.allocate_tensor_memory(ttgl.uint8, [128, 4], scales)
+        b_scale = blackwell.allocate_tensor_memory(ttgl.uint8, [128, 4], scales)
+        a_scale.store(ttgl.full(a_scale.shape, 127, ttgl.uint8, a_scale.get_reg_layout()))
+        b_scale.store(ttgl.full(b_scale.shape, 127, ttgl.uint8, b_scale.get_reg_layout()))
+        if ACCESS == "tmem_a":
+            a_tensor = blackwell.allocate_tensor_memory(ttgl.float8e5, [128, 128],
+                                                        blackwell.TensorMemoryLayout([128, 128], col_stride=1))
+            a_tensor.store(ttgl.full(a_tensor.shape, 1, ttgl.float8e5, a_tensor.get_reg_layout()))
+        if ACCESS == "copy_src":
+            src = ttgl.allocate_shared_memory(ttgl.int32, [128, 32], ttgl.NVMMASharedLayout(128, 32, rank=2),
+                                              ttgl.full([128, 32], 0, ttgl.int32, layout))
+            dst = blackwell.allocate_tensor_memory(ttgl.int32, [128, 32],
+                                                   blackwell.TensorMemoryLayout([128, 32], col_stride=1))
+        early = mbarrier.allocate_mbarrier()
+        full = mbarrier.allocate_mbarrier()
+        mbarrier.init(early, count=1)
+        mbarrier.init(full, count=1)
+        hopper.fence_async_shared()
+        if ACCESS == "copy_src":
+            blackwell.tcgen05_copy(src, dst)
+        if ACCESS == "tmem_a":
+            blackwell.tcgen05_mma_scaled(a_tensor, b, acc, a_scale, b_scale, "e5m2", "e5m2", use_acc=False)
+        else:
+            blackwell.tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, "e5m2", "e5m2", use_acc=False)
+        blackwell.tcgen05_commit(early, completion="a_read")
+        blackwell.tcgen05_commit(full)
+        if ACCESS == "stale":
+            # The first commit must not release a subsequent MMA's A read.
+            blackwell.tcgen05_mma_scaled(a, b, acc, a_scale, b_scale, "e5m2", "e5m2", use_acc=True)
+        if COMPLETION == "a_read":
+            if ACCESS != "missing_wait":
+                mbarrier.wait(early, 0)
+        else:
+            if ACCESS == "stale":
+                blackwell.tcgen05_commit(full)
+                mbarrier.wait(full, 1)
+            else:
+                mbarrier.wait(full, 0)
+        if ACCESS == "a_scale":
+            a_scale.store(ttgl.full(a_scale.shape, 127, ttgl.uint8, a_scale.get_reg_layout()))
+        elif ACCESS == "b_scale":
+            b_scale.store(ttgl.full(b_scale.shape, 127, ttgl.uint8, b_scale.get_reg_layout()))
+        elif ACCESS == "tmem_a":
+            a_tensor.store(ttgl.full(a_tensor.shape, 0, ttgl.float8e5, a_tensor.get_reg_layout()))
+        elif ACCESS == "copy_src":
+            src.store(ttgl.full(src.shape, 0, ttgl.int32, layout))
+        elif ACCESS == "b":
+            b.store(ttgl.full(b.shape, 0, ttgl.float8e5, layout))
+        else:
+            a.store(ttgl.full(a.shape, 0, ttgl.float8e5, layout))
+        mbarrier.wait(early, 0)
+        if ACCESS != "stale":
+            mbarrier.wait(full, 0)
+        mbarrier.invalidate(early)
+        mbarrier.invalidate(full)
+
+    kernel[(1, )](completion, access, num_warps=4)
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
 @pytest.mark.parametrize("FAILURE", [True, False])
 @pytest.mark.parametrize("MEM_ACCESS_KIND", ["local_store", "tmem_load"])
-def test_tcgen5_copy(FAILURE, MEM_ACCESS_KIND, device, run_wrapper, monkeypatch, num_ctas):
+@pytest.mark.parametrize("PRED", [True, False])
+def test_tcgen5_copy(FAILURE, MEM_ACCESS_KIND, PRED, device, run_wrapper, monkeypatch, num_ctas):
     if run_wrapper:
-        result = run_in_process(test_tcgen5_copy, (FAILURE, MEM_ACCESS_KIND, device, False, monkeypatch, num_ctas))
-        if FAILURE:
+        result = run_in_process(test_tcgen5_copy,
+                                (FAILURE, MEM_ACCESS_KIND, PRED, device, False, monkeypatch, num_ctas))
+        if FAILURE and PRED:
             assert_expected_cuda_failure(result.exc)
             if MEM_ACCESS_KIND == "local_store":
                 assert "Buffer being accessed has outstanding reads" in result.driver_stderr_output
@@ -1611,8 +2336,8 @@ def test_tcgen5_copy(FAILURE, MEM_ACCESS_KIND, device, run_wrapper, monkeypatch,
     monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
     knobs.refresh_knobs()
 
-    @gluon.jit
-    def kernel(input, output, FAILURE: ttgl.constexpr, MEM_ACCESS_KIND: ttgl.constexpr):
+    @gluon.jit(do_not_specialize=["pred"])
+    def kernel(input, output, pred, FAILURE: ttgl.constexpr, MEM_ACCESS_KIND: ttgl.constexpr):
         block_m: ttgl.constexpr = XBLOCK * ttgl.num_ctas()
         cga_layout: ttgl.constexpr = default_cga_layout(ttgl.num_ctas(), 2)
         tmem_layout: ttgl.constexpr = blackwell.TensorMemoryLayout((128, XBLOCK), col_stride=1, cga_layout=cga_layout)
@@ -1630,7 +2355,7 @@ def test_tcgen5_copy(FAILURE, MEM_ACCESS_KIND, device, run_wrapper, monkeypatch,
         mbarrier.init(bar, count=1)
         # An earlier synchronous reader must not impersonate the tensor core.
         ttgl.store(output + offs, smem.load(reg_layout))
-        blackwell.tcgen05_copy(smem, tmem)
+        blackwell.tcgen05_copy(smem, tmem, pred=pred)
         blackwell.tcgen05_commit(bar)
         if not FAILURE:
             mbarrier.wait(bar, 0)
@@ -1646,7 +2371,7 @@ def test_tcgen5_copy(FAILURE, MEM_ACCESS_KIND, device, run_wrapper, monkeypatch,
     input = torch.arange(XBLOCK.value * XBLOCK.value * num_ctas, device=device,
                          dtype=torch.int32).reshape(XBLOCK.value * num_ctas, XBLOCK.value)
     output = torch.empty_like(input)
-    kernel[(1, )](input, output, FAILURE=FAILURE, MEM_ACCESS_KIND=MEM_ACCESS_KIND, num_warps=4, num_ctas=num_ctas)
+    kernel[(1, )](input, output, PRED, FAILURE=FAILURE, MEM_ACCESS_KIND=MEM_ACCESS_KIND, num_warps=4, num_ctas=num_ctas)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
@@ -1777,6 +2502,14 @@ def test_ws_join_write_visibility(device, monkeypatch, num_ctas):
         offsets = ttgl.arange(0, block_x, layout)
         ttgl.store(output + offsets, smem.load(layout))
 
+    if num_ctas == 1:
+        # ConSan must initialize its lock before the worker first acquires it,
+        # including when a user-supplied allocator returns nonzero storage.
+        def allocate(size, alignment, stream):
+            return torch.full((size, ), 1, dtype=torch.int8, device=device)
+
+        monkeypatch.setattr(_allocation._profile_allocator, "_allocator", allocate)
+
     output = torch.empty((XBLOCK.value * num_ctas, ), device=device, dtype=torch.int32)
     kernel[(1, )](output, num_warps=4, num_ctas=num_ctas)
     torch.testing.assert_close(output, torch.full_like(output, 7))
@@ -1811,7 +2544,7 @@ def test_ws_join_publishes_to_async_peer(FENCE_LOCATION, device, monkeypatch):
         if FENCE_LOCATION == "consumer":
             hopper.fence_async_shared()
         tma.async_store(output_desc, [0, 0], smem)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[smem])
 
     output = torch.empty((XBLOCK.value, XBLOCK.value), device=device, dtype=torch.float16)
     shared_layout = ttgl.NVMMASharedLayout(128, 16, rank=2)
@@ -1821,14 +2554,7 @@ def test_ws_join_publishes_to_async_peer(FENCE_LOCATION, device, monkeypatch):
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
-@pytest.mark.parametrize("FENCE", [False, True], ids=["missing", "present"])
-def test_ws_join_publishes_proxy_generation(FENCE, device, run_wrapper, monkeypatch):
-    if not FENCE and run_wrapper:
-        result = run_in_process(test_ws_join_publishes_proxy_generation, (FENCE, device, False, monkeypatch))
-        assert_expected_cuda_failure(result.exc)
-        assert "Async shared-memory access is missing fence_async_shared" in result.driver_stderr_output
-        return
-
+def test_ws_join_read_read_no_proxy_fence(device, monkeypatch):
     monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
     monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
     knobs.refresh_knobs()
@@ -1844,27 +2570,28 @@ def test_ws_join_publishes_proxy_generation(FENCE, device, run_wrapper, monkeypa
         ttgl.store(sink + offsets_m * XBLOCK + offsets_n, smem.load(layout))
 
     @gluon.jit
-    def kernel(output_desc, sink, FENCE: ttgl.constexpr):
+    def kernel(output_desc, sink):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1, XBLOCK], [32, 1], [4, 1], [0, 1])
         shared_layout: ttgl.constexpr = ttgl.NVMMASharedLayout(128, 16, rank=2)
         initial = ttgl.full([XBLOCK, XBLOCK], 42, ttgl.float16, layout)
         smem = ttgl.allocate_shared_memory(ttgl.float16, [XBLOCK, XBLOCK], shared_layout, initial)
+        # Fence the initialization write before either reader accesses smem.
         hopper.fence_async_shared()
         ttgl.warp_specialize([
             (default_partition, ()),
             (reader, (smem, sink, layout)),
         ], [4], [32])
-        if FENCE:
-            hopper.fence_async_shared()
+        # TMA store reads smem. A preceding generic read needs no intervening fence.
         tma.async_store(output_desc, [0, 0], smem)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[smem])
 
     output = torch.empty((XBLOCK.value, XBLOCK.value), device=device, dtype=torch.float16)
     sink = torch.empty_like(output)
     shared_layout = ttgl.NVMMASharedLayout(128, 16, rank=2)
     output_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(output, [XBLOCK.value, XBLOCK.value], shared_layout)
-    kernel[(1, )](output_desc, sink, FENCE=FENCE, num_warps=4)
+    kernel[(1, )](output_desc, sink, num_warps=4)
     torch.testing.assert_close(output, torch.full_like(output, 42))
+    torch.testing.assert_close(sink, output)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
@@ -2210,15 +2937,79 @@ def test_multibuffered_loop(FAILURE, device, run_wrapper, monkeypatch, num_ctas)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
+def test_tma_subslice_warp_specialized_reuse(device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_tma_subslice_warp_specialized_reuse, (device, False, monkeypatch))
+        assert result.exc is None
+        assert result.driver_stderr_output == ""
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def producer(desc, shared, ready, empty, ITERATIONS: ttgl.constexpr):
+        for iteration in range(ITERATIONS):
+            mbarrier.wait(empty, (iteration + 1) % 2)
+            mbarrier.expect(ready, 2 * desc.nbytes_per_cta)
+            # Each issuer fills 64 rows in each physical CTA's allocation.
+            tma.async_load(desc, [0, 0], ready, shared.slice(0, 128, dim=0))
+            tma.async_load(desc, [128, 0], ready, shared.slice(128, 128, dim=0))
+
+    @gluon.jit
+    def consumer(shared, ready, empty, output, ITERATIONS: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=[[1, 0]])
+        rows = ttgl.arange(0, 256, layout=ttgl.SliceLayout(1, layout))
+        cols = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, layout))
+        offsets = rows[:, None] * 64 + cols[None, :]
+        for iteration in range(ITERATIONS):
+            mbarrier.wait(ready, iteration % 2)
+            # Both issuers must complete before either consumer reads.
+            ttgl.barrier(cluster=True)
+            values = shared.load(layout)
+            ttgl.store(output + iteration * 256 * 64 + offsets, values)
+            # Fence each owner's reads before publishing them to remote writers.
+            hopper.fence_async_shared()
+            ttgl.barrier(cluster=True)
+            mbarrier.arrive(empty)
+
+    @gluon.jit
+    def kernel(desc, output, ITERATIONS: ttgl.constexpr):
+        shared = ttgl.allocate_shared_memory(ttgl.float16, [256, 64], desc.layout)
+        ready = mbarrier.allocate_mbarrier()
+        empty = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(empty, count=1)
+        ttgl.warp_specialize([
+            (consumer, (shared, ready, empty, output, ITERATIONS)),
+            (producer, (desc, shared, ready, empty, ITERATIONS)),
+        ], [1], [32])
+        mbarrier.invalidate(ready)
+        mbarrier.invalidate(empty)
+
+    iterations = 16
+    input = torch.randn((256, 64), device=device, dtype=torch.float16)
+    output = torch.empty((iterations, 256, 64), device=device, dtype=torch.float16)
+    layout = ttgl.NVMMASharedLayout(128, 16, rank=2, cga_layout=[[1, 0]])
+    desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(input, [128, 64], layout)
+    kernel[(1, )](desc, output, iterations, num_warps=4, num_ctas=2)
+    torch.testing.assert_close(output, input.unsqueeze(0).expand_as(output), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
 @pytest.mark.parametrize("FAILURE", [True, False])
-def test_tma_tcgen05_mma_multicast_loop(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
+@pytest.mark.parametrize("SPLIT_A", [False, True])
+def test_tma_tcgen05_mma_multicast_loop(FAILURE, SPLIT_A, device, run_wrapper, monkeypatch, num_ctas):
     if num_ctas == 1:
         pytest.skip("Need at least 2 CTAs for 2CTA mode in this test")
     if run_wrapper:
-        result = run_in_process(test_tma_tcgen05_mma_multicast_loop, (FAILURE, device, False, monkeypatch, num_ctas))
+        result = run_in_process(test_tma_tcgen05_mma_multicast_loop,
+                                (FAILURE, SPLIT_A, device, False, monkeypatch, num_ctas))
         if FAILURE:
             assert_expected_cuda_failure(result.exc)
-            assert "Buffer being accessed has outstanding" in result.driver_stderr_output
+            assert re.search(r"Buffer being accessed has outstanding writes\. Operand: [AB]\b",
+                             result.driver_stderr_output)
         else:
             assert result.exc is None
             assert result.driver_stderr_output == ""
@@ -2229,7 +3020,7 @@ def test_tma_tcgen05_mma_multicast_loop(FAILURE, device, run_wrapper, monkeypatc
     knobs.refresh_knobs()
 
     @gluon.jit
-    def kernel(a_desc, b_desc, FAILURE: ttgl.constexpr):
+    def kernel(a_desc, b_desc, FAILURE: ttgl.constexpr, SPLIT_A: ttgl.constexpr):
         num_k_tiles: ttgl.constexpr = 1 if FAILURE else 4
         block_m: ttgl.constexpr = mma_block_m(ttgl.num_ctas())
         block_n: ttgl.constexpr = mma_block_n(ttgl.num_ctas())
@@ -2254,19 +3045,21 @@ def test_tma_tcgen05_mma_multicast_loop(FAILURE, device, run_wrapper, monkeypatc
                                                                             acc.type.layout.two_ctas)
         mbarrier.init(mma_bar, count=mma_bar_count)
 
-        phase_tma = 0
-        phase_mma = 0
         for k in range(num_k_tiles):
             offs_k = k * XBLOCK
-            mbarrier.expect(tma_bar, a_desc.nbytes_per_cta + b_desc.nbytes_per_cta)
-            tma.async_load(a_desc, [0, offs_k], tma_bar, smemA, multicast=True)
+            phase = k % 2
+            mbarrier.expect(tma_bar, a_desc.nbytes_per_cta * (2 if SPLIT_A else 1) + b_desc.nbytes_per_cta)
+            if SPLIT_A:
+                # Each issuer writes a disjoint half of each destination CTA's tile.
+                tma.async_load(a_desc, [0, offs_k], tma_bar, smemA.slice(0, block_m // 2))
+                tma.async_load(a_desc, [block_m // 2, offs_k], tma_bar, smemA.slice(block_m // 2, block_m // 2))
+            else:
+                tma.async_load(a_desc, [0, offs_k], tma_bar, smemA, multicast=True)
             tma.async_load(b_desc, [offs_k, 0], tma_bar, smemB, multicast=True)
             if not FAILURE:
-                mbarrier.wait(tma_bar, phase_tma, deps=[smemA, smemB])
+                mbarrier.wait(tma_bar, phase, deps=[smemA, smemB])
             blackwell.tcgen05_mma(smemA, smemB, acc, use_acc=k != 0, multicast=True, mbarriers=[mma_bar])
-            mbarrier.wait(mma_bar, phase_mma, deps=[smemA, smemB])
-            phase_tma = (phase_tma + 1) % 2
-            phase_mma = (phase_mma + 1) % 2
+            mbarrier.wait(mma_bar, phase, deps=[smemA, smemB])
 
         mbarrier.invalidate(tma_bar)
         mbarrier.invalidate(mma_bar)
@@ -2277,14 +3070,14 @@ def test_tma_tcgen05_mma_multicast_loop(FAILURE, device, run_wrapper, monkeypatc
     a = torch.randn((block_m, XBLOCK.value * num_k_tiles), device=device, dtype=torch.float16)
     b = torch.randn((XBLOCK.value * num_k_tiles, block_n), device=device, dtype=torch.float16)
     a_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(
-        a, [block_m, XBLOCK.value],
+        a, [block_m // 2 if SPLIT_A else block_m, XBLOCK.value],
         ttgl.NVMMASharedLayout.get_default_for([block_m, XBLOCK.value], ttgl.float16,
                                                cga_layout=mma_cga_layout(num_ctas, 0, True)))
     b_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(
         b, [XBLOCK.value, block_n],
         ttgl.NVMMASharedLayout.get_default_for([XBLOCK.value, block_n], ttgl.float16,
                                                cga_layout=mma_cga_layout(num_ctas, 1, True)))
-    kernel[(1, )](a_desc, b_desc, FAILURE=FAILURE, num_warps=4, num_ctas=num_ctas)
+    kernel[(1, )](a_desc, b_desc, FAILURE=FAILURE, SPLIT_A=SPLIT_A, num_warps=4, num_ctas=num_ctas)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
@@ -2331,6 +3124,9 @@ def test_tma_tcgen05_mma_missing_multicast(device, run_wrapper, monkeypatch, num
         for k in range(num_k_tiles):
             offs_k = k * XBLOCK
             mbarrier.expect(tma_bar, a_desc.nbytes_per_cta + b_desc.nbytes_per_cta)
+            # Arm every recipient before multicast. A relaxed rendezvous
+            # keeps the previous iteration's MMA reads local to each pair.
+            hopper.cluster.barrier(relaxed=True)
             tma.async_load(a_desc, [0, offs_k], tma_bar, smemA, multicast=True)
             tma.async_load(b_desc, [offs_k, 0], tma_bar, smemB, multicast=True)
             mbarrier.wait(tma_bar, phase_tma, deps=[smemA, smemB])
@@ -2606,7 +3402,7 @@ def test_fence_async_shared_across_warp_specialize(FENCE_LOCATION, device, run_w
         if FENCE_LOCATION == "consumer":
             hopper.fence_async_shared()
         tma.async_store(output_desc, [0, 0], smem)
-        tma.store_wait(0)
+        tma.store_wait(0, deps=[smem])
 
     @gluon.jit
     def kernel(output_desc, ready, FENCE_LOCATION: ttgl.constexpr):
@@ -2880,6 +3676,9 @@ def test_ws_two_loads_one_bar(FAILURE, device, run_wrapper, monkeypatch, num_cta
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper")
 @pytest.mark.parametrize("MISSING_BAR", ["none", "0", "1", "2", "3"])
 def test_ws_two_loads_two_bars_loop(MISSING_BAR, device, run_wrapper, monkeypatch, num_ctas):
+    if num_ctas == 4 and MISSING_BAR == "3" and "H100" in torch.cuda.get_device_name(device):
+        # PTXAS 12.9 can clobber the ConSan lock pointer across a device call.
+        pytest.skip("PTXAS miscompiles the ConSan lock release on H100")
     if run_wrapper:
         result = run_in_process(test_ws_two_loads_two_bars_loop, (MISSING_BAR, device, False, monkeypatch, num_ctas))
         if MISSING_BAR != "none":
@@ -3782,12 +4581,12 @@ def test_barrier_underflow(device, run_wrapper, monkeypatch, num_ctas):
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper")
-@pytest.mark.parametrize("ASYNC", [False, True], ids=["generic", "async-copy"])
+@pytest.mark.parametrize("ACCESS", ["generic", "async-copy", "convert-layout"])
 @pytest.mark.parametrize("INVALIDATE", [False, True], ids=["live", "invalidated"])
-def test_payload_reuse_requires_barrier_invalidation(ASYNC, INVALIDATE, device, run_wrapper, monkeypatch):
+def test_payload_reuse_requires_barrier_invalidation(ACCESS, INVALIDATE, device, run_wrapper, monkeypatch):
     if run_wrapper and not INVALIDATE:
         result = run_in_process(test_payload_reuse_requires_barrier_invalidation,
-                                (ASYNC, INVALIDATE, device, False, monkeypatch))
+                                (ACCESS, INVALIDATE, device, False, monkeypatch))
         assert_expected_cuda_failure(result.exc)
         assert "Shared memory reused before barrier invalidation" in result.driver_stderr_output
         return
@@ -3797,7 +4596,7 @@ def test_payload_reuse_requires_barrier_invalidation(ASYNC, INVALIDATE, device, 
     knobs.refresh_knobs()
 
     @gluon.jit
-    def kernel(source, output, ASYNC: ttgl.constexpr, INVALIDATE: ttgl.constexpr):
+    def kernel(source, output, ACCESS: ttgl.constexpr, INVALIDATE: ttgl.constexpr):
         layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
         smem_layout: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0])
         barrier = mbarrier.allocate_mbarrier()
@@ -3806,22 +4605,28 @@ def test_payload_reuse_requires_barrier_invalidation(ASYNC, INVALIDATE, device, 
             mbarrier.invalidate(barrier)
 
         offsets = ttgl.arange(0, XBLOCK, layout=layout)
-        if ASYNC:
+        if ACCESS == "async-copy":
             smem = ttgl.allocate_shared_memory(ttgl.int32, [XBLOCK], smem_layout)
             ampere.async_copy.async_load(smem, source + offsets)
             ampere.async_copy.commit_group()
             ampere.async_copy.wait_group(0)
+        elif ACCESS == "convert-layout":
+            dst_layout: ttgl.constexpr = ttgl.SliceLayout(1, ttgl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0]))
+            dst_offsets = ttgl.arange(0, XBLOCK, layout=dst_layout)
+            values = ttgl.load(source + offsets)
+            ttgl.store(output + dst_offsets, ttgl.convert_layout(values, dst_layout))
         else:
             values = ttgl.full([XBLOCK], 7, ttgl.int32, layout)
             smem = ttgl.allocate_shared_memory(ttgl.int32, [XBLOCK], smem_layout, values)
-        ttgl.store(output + offsets, smem.load(layout))
+        if ACCESS != "convert-layout":
+            ttgl.store(output + offsets, smem.load(layout))
 
     source = torch.arange(XBLOCK.value, device=device, dtype=torch.int32)
     output = torch.empty_like(source)
-    compiled = kernel.warmup(source, output, ASYNC=ASYNC, INVALIDATE=INVALIDATE, grid=(1, ), num_warps=4, num_ctas=1)
+    compiled = kernel.warmup(source, output, ACCESS=ACCESS, INVALIDATE=INVALIDATE, grid=(1, ), num_warps=4, num_ctas=1)
     assert compiled.metadata.shared == XBLOCK.value * source.element_size()
-    kernel[(1, )](source, output, ASYNC=ASYNC, INVALIDATE=INVALIDATE, num_warps=4, num_ctas=1)
-    expected = source if ASYNC else torch.full_like(source, 7)
+    kernel[(1, )](source, output, ACCESS=ACCESS, INVALIDATE=INVALIDATE, num_warps=4, num_ctas=1)
+    expected = torch.full_like(source, 7) if ACCESS == "generic" else source
     torch.testing.assert_close(output, expected)
 
 
@@ -3877,17 +4682,22 @@ def test_async_copy_mbarrier_arrive_requires_init(INITIALIZE, device, run_wrappe
     def kernel(INITIALIZE: ttgl.constexpr):
         barrier = mbarrier.allocate_mbarrier()
         if INITIALIZE:
-            mbarrier.init(barrier, count=1)
+            mbarrier.init(barrier, count=128)
         ampere.async_copy.mbarrier_arrive(barrier, increment_count=False)
+        if INITIALIZE:
+            mbarrier.wait(barrier, 0)
+            mbarrier.invalidate(barrier)
 
     kernel[(1, )](INITIALIZE=INITIALIZE, num_warps=4, num_ctas=1)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper")
+@pytest.mark.parametrize("COPY_KIND", ["tma", "cp_async"])
 @pytest.mark.parametrize("WAIT", [False, True], ids=["outstanding-completion", "waited-completion"])
-def test_barrier_invalidate_requires_completion_wait(WAIT, device, run_wrapper, monkeypatch):
+def test_barrier_invalidate_requires_completion_wait(WAIT, COPY_KIND, device, run_wrapper, monkeypatch):
     if run_wrapper and not WAIT:
-        result = run_in_process(test_barrier_invalidate_requires_completion_wait, (WAIT, device, False, monkeypatch))
+        result = run_in_process(test_barrier_invalidate_requires_completion_wait,
+                                (WAIT, COPY_KIND, device, False, monkeypatch))
         assert_expected_cuda_failure(result.exc)
         assert "Buffer being accessed has outstanding reads" in result.driver_stderr_output
         return
@@ -3897,12 +4707,20 @@ def test_barrier_invalidate_requires_completion_wait(WAIT, device, run_wrapper, 
     knobs.refresh_knobs()
 
     @gluon.jit
-    def kernel(input_desc, WAIT: ttgl.constexpr):
+    def kernel(input_desc, source, WAIT: ttgl.constexpr, COPY_KIND: ttgl.constexpr):
         smem = ttgl.allocate_shared_memory(ttgl.float16, [XBLOCK, XBLOCK], input_desc.layout)
         barrier = mbarrier.allocate_mbarrier()
         mbarrier.init(barrier, count=1)
-        mbarrier.expect(barrier, input_desc.nbytes_per_cta)
-        tma.async_load(input_desc, [0, 0], barrier, smem)
+        if COPY_KIND == "tma":
+            mbarrier.expect(barrier, input_desc.nbytes_per_cta)
+            tma.async_load(input_desc, [0, 0], barrier, smem)
+        else:
+            layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+            rows = ttgl.arange(0, XBLOCK, ttgl.SliceLayout(1, layout))[:, None]
+            cols = ttgl.arange(0, XBLOCK, ttgl.SliceLayout(0, layout))[None, :]
+            ampere.async_copy.async_load(smem, source + rows * XBLOCK + cols)
+            ampere.async_copy.mbarrier_arrive(barrier)
+            mbarrier.arrive(barrier, count=1)
         if WAIT:
             mbarrier.wait(barrier, 0, deps=[smem])
         mbarrier.invalidate(barrier)
@@ -3910,7 +4728,78 @@ def test_barrier_invalidate_requires_completion_wait(WAIT, device, run_wrapper, 
     source = torch.randn((XBLOCK.value, XBLOCK.value), device=device, dtype=torch.float16)
     smem_layout = ttgl.NVMMASharedLayout(128, 16, rank=2, cga_layout=[])
     input_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(source, [XBLOCK.value, XBLOCK.value], smem_layout)
-    kernel[(1, )](input_desc, WAIT=WAIT, num_warps=4, num_ctas=1)
+    kernel[(1, )](input_desc, source, WAIT=WAIT, COPY_KIND=COPY_KIND, num_warps=4, num_ctas=1)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires blackwell or newer")
+@pytest.mark.parametrize("WIDTH", [pytest.param(32, id="bit31"), pytest.param(64, id="bit35")])
+@pytest.mark.parametrize("WAIT", [False, True], ids=["outstanding", "waited"])
+def test_consan_visibility_high_thread_bits(WIDTH, WAIT, device, run_wrapper, monkeypatch):
+    if run_wrapper and not WAIT:
+        result = run_in_process(test_consan_visibility_high_thread_bits, (WIDTH, WAIT, device, False, monkeypatch))
+        assert_expected_cuda_failure(result.exc)
+        assert "Buffer being accessed has outstanding reads" in result.driver_stderr_output
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def partition(barrier, clc_result, markers, INDEX: ttgl.constexpr, N: ttgl.constexpr):
+        if INDEX == N - 1:
+            if N == 8:
+                mbarrier.expect(barrier, 16)
+                clc.try_cancel(clc_result, barrier)
+            else:
+                blackwell.tcgen05_commit(barrier)
+        ttgl.store(markers + INDEX, INDEX)
+
+    @gluon.jit
+    def kernel(input_desc, markers, N: ttgl.constexpr, WAIT: ttgl.constexpr):
+        smem = ttgl.allocate_shared_memory(ttgl.float16, [16, 64], input_desc.layout)
+        clc_result = ttgl.allocate_shared_memory(ttgl.int64, [2], ttgl.SwizzledSharedLayout(1, 1, 1, [0]))
+        barrier = mbarrier.allocate_mbarrier()
+        mbarrier.init(barrier, count=1)
+        # Enable TMA and TC peers, completing both phases before the workers.
+        mbarrier.expect(barrier, input_desc.nbytes_per_cta)
+        tma.async_load(input_desc, [0, 0], barrier, smem)
+        mbarrier.wait(barrier, 0, deps=[smem])
+        blackwell.tcgen05_commit(barrier)
+        mbarrier.wait(barrier, 1)
+
+        # Eight base threads use CLC bit 31; twelve use TC bit 35.
+        # Fill whole worker warpgroups so padding cannot change the thread IDs.
+        ttgl.warp_specialize([
+            (partition, (barrier, clc_result, markers, i, N)) for i in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11) if i < N
+        ], [1] * (N - 2) + [2])
+        # Joining base partitions does not acquire the async completion.
+        if WAIT:
+            mbarrier.wait(barrier, 0, deps=[clc_result])
+        mbarrier.invalidate(barrier)
+
+    source = torch.zeros((16, 64), device=device, dtype=torch.float16)
+    input_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(source, [16, 64],
+                                                                  ttgl.NVMMASharedLayout(128, 16, rank=2))
+    num_partitions = 8 if WIDTH == 32 else 12
+    markers = torch.full((num_partitions, ), -1, device=device, dtype=torch.int32)
+    compiled = kernel.warmup(input_desc, markers, N=num_partitions, WAIT=WAIT, grid=(1, ), num_warps=4, num_ctas=1)
+    # ConSan is inserted after saved TTGIR. Check the actual reader helper,
+    # not an integer that could also occur in unrelated range metadata.
+    reader_helpers = re.findall(r"^define [^\n]*@(__triton_consan_set_read_visibility_[^(]+)\([^\n]*\n(.*?)^}",
+                                compiled.asm["llir"], re.MULTILINE | re.DOTALL)
+    assert reader_helpers
+    assert all(f"x1x{WIDTH}x1xI{WIDTH}" in name for name, _ in reader_helpers)
+    worker_helpers = [body for name, body in reader_helpers if "_nw2_" in name]
+    assert len(worker_helpers) == 1
+    clear_reader_mask = (1 << 31) - 1 if WIDTH == 32 else ~(1 << 35)
+    assert re.search(rf"^\s+%\S+ = and i{WIDTH} %[^,\s]+, {clear_reader_mask}(?:,|\s*$)", worker_helpers[0],
+                     re.MULTILINE)
+
+    if is_compile_warmup():
+        return
+    kernel[(1, )](input_desc, markers, N=num_partitions, WAIT=WAIT, num_warps=4, num_ctas=1)
+    torch.testing.assert_close(markers, torch.arange(num_partitions, device=device, dtype=torch.int32))
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
@@ -4429,3 +5318,194 @@ def test_mma_read_local_alloc_write(run_wrapper, monkeypatch, num_ctas):
     BLOCK_K = 64
     A = torch.randn((BLOCK_M, K), device="cuda", dtype=torch.float16)
     load_local_alloc_mma_write_after_read_kernel[(1, )](A, K, BLOCK_M, BLOCK_N, BLOCK_K, num_ctas=num_ctas)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("failure", ["none", "read", "write", "copy", "invalidate", "bytes"])
+def test_bulk_async_load_synchronization(failure, device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_bulk_async_load_synchronization, (failure, device, False, monkeypatch))
+        if failure == "none":
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        else:
+            assert_expected_cuda_failure(result.exc)
+            if failure in ("read", "write", "copy"):
+                assert "outstanding writes" in result.driver_stderr_output
+            elif failure == "invalidate":
+                assert "outstanding" in result.driver_stderr_output
+            else:
+                assert "Deadlock detected" in result.driver_stderr_output
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def kernel(src, out, FAILURE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0])
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [128], shared)
+        bar = hopper.mbarrier.allocate_mbarrier()
+        hopper.mbarrier.init(bar, count=1)
+        hopper.mbarrier.expect(bar, 16 if FAILURE == "bytes" else 512)
+        hopper.bulk.async_load(smem, src, 128, bar)
+        if FAILURE == "write":
+            smem.store(ttgl.full((128, ), 0, ttgl.int32, layout))
+        elif FAILURE == "copy":
+            hopper.bulk.async_load(smem, src, 128, bar)
+        elif FAILURE == "invalidate":
+            hopper.mbarrier.invalidate(bar)
+        if FAILURE != "read":
+            hopper.mbarrier.wait(bar, phase=0)
+        values = smem.load(layout)
+        ttgl.store(out + ttgl.arange(0, 128, layout), values)
+        if FAILURE != "invalidate":
+            hopper.mbarrier.invalidate(bar)
+
+    src = torch.arange(128, device=device, dtype=torch.int32)
+    out = torch.empty_like(src)
+    kernel[(1, )](src, out, failure)
+    torch.testing.assert_close(src, out)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+def test_cluster_reduction_reuses_bulk_load_storage(device):
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def kernel(src, out):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1]])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=[[1]])
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [256], shared)
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        mbarrier.expect(bar, smem.nbytes_per_cta)
+        hopper.bulk.async_load(smem, src, 256, bar)
+        mbarrier.wait(bar, phase=0)
+        values = smem.load(layout)
+        # The reduction reuses smem and synchronizes before reading peer scratch.
+        ttgl.store(out, ttgl.sum(values, 0))
+        mbarrier.invalidate(bar)
+
+    src = torch.arange(256, device=device, dtype=torch.int32)
+    out = torch.empty((), device=device, dtype=torch.int32)
+    kernel[(1, )](src, out, num_ctas=2)
+    torch.testing.assert_close(out, src.sum(dtype=src.dtype))
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("op", ["bulk", "tma"])
+@pytest.mark.parametrize("race", ["first-read", "second-read", "reuse-after-read", "reuse-after-write", None])
+def test_multicast_load_reuse(op, race, device, run_wrapper):
+    if race is not None and run_wrapper:
+        result = run_in_process(test_multicast_load_reuse, (op, race, device, False))
+        assert_expected_cuda_failure(result.exc)
+        expected = "outstanding reads" if race == "reuse-after-read" else "outstanding writes"
+        assert expected in result.driver_stderr_output
+        return
+
+    knobs.compilation.instrumentation_mode = "consan"
+
+    @gluon.jit
+    def kernel(src, out, shared: ttgl.constexpr, OP: ttgl.constexpr, RACE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=[[0], [0]])
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [256], shared)
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        values = ttgl.full([256], 0, ttgl.int32, layout)
+        for phase in ttgl.static_range(2):
+            mbarrier.expect(bar, smem.nbytes_per_cta)
+            if OP == "bulk":
+                hopper.bulk.async_load(smem, src + phase * 256, 256, bar, multicast=True)
+            else:
+                tma.async_load(src, [phase * 256], bar, smem, multicast=True)
+            mbarrier.wait(bar, phase)
+            if phase == 0 and RACE == "reuse-after-write":
+                hopper.cluster.barrier(relaxed=True)
+            else:
+                # Each CTA waits for its own shard, then reads both shards.
+                hopper.cluster.barrier(relaxed=RACE == ("first-read", "second-read")[phase])
+                values += smem.load(layout)
+                hopper.cluster.barrier(relaxed=RACE == "reuse-after-read")
+        ttgl.store(out + ttgl.arange(0, 256, layout), values)
+        mbarrier.invalidate(bar)
+
+    src = torch.arange(512, dtype=torch.int32, device=device)
+    out = torch.empty_like(src[:256])
+    shared = ttgl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=1, cga_layout=[[1], [0]])
+    arg = gluon.nvidia.hopper.TensorDescriptor.from_tensor(src, [256], shared) if op == "tma" else src
+    kernel[(1, )](arg, out, shared, op, race, num_ctas=4)
+    if race is None:
+        torch.testing.assert_close(out, src[:256] + src[256:])
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("wait", [False, True])
+@pytest.mark.parametrize("pred", [False, True])
+def test_bulk_async_store_missing_wait(wait, pred, device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_bulk_async_store_missing_wait, (wait, pred, device, False, monkeypatch))
+        if wait or not pred:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        else:
+            assert_expected_cuda_failure(result.exc)
+            assert "Pending access type: async_copy_shared_to_global" in result.driver_stderr_output
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def kernel(out, pred, WAIT: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [128], ttgl.SwizzledSharedLayout(1, 1, 1, [0]),
+                                           ttgl.full((128, ), 7, ttgl.int32, layout))
+        hopper.bulk.async_store(out, smem, 128, pred=pred)
+        if WAIT:
+            hopper.bulk.store_wait(0, deps=[smem])
+        smem.store(ttgl.full((128, ), 9, ttgl.int32, layout))
+        hopper.bulk.store_wait(0, read_only=False, deps=[smem])
+        ttgl.store(out + 128 + ttgl.arange(0, 128, layout), smem.load(layout))
+
+    out = torch.full((256, ), -1, device=device, dtype=torch.int32)
+    kernel[(1, )](out, pred, wait)
+    torch.testing.assert_close(out[:128], torch.full_like(out[:128], 7 if pred else -1))
+    torch.testing.assert_close(out[128:], torch.full_like(out[128:], 9))
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("pendings", [0, 1])
+def test_bulk_async_store_false_predicate_queue(pendings, device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_bulk_async_store_false_predicate_queue, (pendings, device, False, monkeypatch))
+        if pendings == 0:
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        else:
+            assert_expected_cuda_failure(result.exc)
+            assert "Pending access type: async_copy_shared_to_global" in result.driver_stderr_output
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def kernel(out, pred, PENDINGS: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [128], ttgl.SwizzledSharedLayout(1, 1, 1, [0]),
+                                           ttgl.full((128, ), 7, ttgl.int32, layout))
+        hopper.bulk.async_store(out, smem, 128)
+        hopper.bulk.async_store(out + 128, smem, 128, pred=pred)
+        hopper.bulk.store_wait(PENDINGS, deps=[smem])
+        smem.store(ttgl.full((128, ), 9, ttgl.int32, layout))
+        hopper.bulk.store_wait(0, read_only=False, deps=[smem])
+        ttgl.store(out + 128 + ttgl.arange(0, 128, layout), smem.load(layout))
+
+    out = torch.empty(256, device=device, dtype=torch.int32)
+    kernel[(1, )](out, False, pendings)
+    torch.testing.assert_close(out[:128], torch.full_like(out[:128], 7))
+    torch.testing.assert_close(out[128:], torch.full_like(out[128:], 9))

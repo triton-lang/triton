@@ -4,9 +4,10 @@
 include "mlir/IR/OpBase.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 
-def UpcastFpOpInterface : OpInterface<"UpcastFpOpInterface"> {
+def CastFpOpInterface : OpInterface<"CastFpOpInterface"> {
     let description = [{
-        This interface is for operations that upcast floating-point numbers.
+        This interface is for operations that cast floating-point numbers,
+        either upcasting or downcasting.
     }];
 
     let cppNamespace = "::mlir::triton::gpu";
@@ -42,11 +43,23 @@ def InferMemDescTypeOpWithLayoutEquivalence : InferTypeOpAdaptorBase<[{
   }
 }]>;
 
+def MemWaitOpInterface : OpInterface<"MemWaitOpInterface"> {
+  let cppNamespace = "::mlir::triton::gpu";
+  let methods = [
+    InterfaceMethod<"Whether this wait may complete writes to global memory.",
+                    "bool", "getMayCompleteGlobalWrites">
+  ];
+}
+
 def MBarrierOpInterface : OpInterface<"MBarrierOpInterface"> {
   let description = [{
     Interface for operations that use mbarrier synchronization primitives.
     Returns the barrier memdesc operand (or null if absent), allowing
     backend-agnostic barrier identification without direct dialect dependencies.
+  }];
+
+  let verify = [{
+    return ::mlir::triton::gpu::verifyMBarrierOpInterface($_op);
   }];
 
   let cppNamespace = "::mlir::triton::gpu";
@@ -72,6 +85,16 @@ def MBarrierOpInterface : OpInterface<"MBarrierOpInterface"> {
         if (::mlir::Value barrier = $_op.getBarrier())
           return {barrier};
         return {};
+      }]
+    >,
+    InterfaceMethod<
+      /*desc=*/"Whether each warp publishes its prior effects through its own arrival.",
+      /*retType=*/"bool",
+      /*methodName=*/"isPerWarp",
+      /*args=*/(ins),
+      /*methodBody=*/[{}],
+      /*defaultImplementation=*/[{
+        return false;
       }]
     >
   ];
