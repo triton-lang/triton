@@ -561,6 +561,9 @@ class CodeGenerator(ast.NodeVisitor):
     # By design, only non-kernel functions can return
     def visit_Return(self, node):
         ret_value = self.visit(node.value)
+        if self.is_kernel and _unwrap_if_constexpr(ret_value) is not None:
+            raise CompilationError(self.jit_fn.src, node,
+                                   "Kernels cannot return values. Use tl.store to write results.")
         if ret_value is None:
             ret_value = language.constexpr(None)
         self.return_vals.append(ret_value)

@@ -1641,6 +1641,31 @@ def test_for_loop_operand_extension(jit, operand, src_dtype, iv_dtype):
     assert expected_op in extensions[0]
 
 
+def test_kernel_return_value():
+
+    @triton.jit
+    def kernel(x):
+        return x + 1
+
+    with pytest.raises(CompilationError, match="Kernels cannot return values"):
+        run_parser(kernel, args=(42, ))
+
+
+def test_kernel_return_none():
+
+    @triton.jit
+    def helper(x):
+        return x + 1
+
+    @triton.jit
+    def kernel(x):
+        if helper(x) > 0:
+            return
+        return None
+
+    assert run_parser(kernel, args=(42, )).verify()
+
+
 @pytest.mark.interpreter
 def test_constexpr_return():
 
