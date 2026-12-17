@@ -2879,3 +2879,27 @@ def test_min_max_nan_keep_dims(axis, keep_dims, op, propagate_nan, device):
     layout = ttgl.BlockedLayout([1, 2], [4, THREADS_PER_WARP // 4], [4, 1], [1, 0])
     kernel[(1, )](x, values, axis, keep_dims, op, mode, layout)
     torch.testing.assert_close(values, expected_values, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("participation,credits", [("partition", 1), ("warp", 8), ("thread", 256)])
+def test_cluster_relaxed_mbarrier_phases(participation, credits):
+    from triton.experimental.gluon.language.nvidia.hopper import mbarrier
+
+    @gluon.jit
+    def kernel(issuers: ttgl.constexpr, count: ttgl.constexpr):
+        bar = mbarrier.allocate_mbarrier(batch=1, two_ctas=True).index(0)
+        mbarrier.init(bar, count=count)
+        ttgl.barrier(cluster=True)
+        for i in range(6):
+            # Skip both operations on the initial iteration.
+            mbarrier.arrive(bar, count=count, participation=issuers, pred=i > 0, cluster_relaxed=True)
+            mbarrier.wait(bar, (i - 1) & 1, pred=i > 0, cluster_relaxed=True)
+            ttgl.barrier(cluster=True)
+
+    k = kernel[(1, )](participation, credits, num_ctas=2, num_warps=8)
+    torch.cuda.synchronize()
+    ptx = k.asm['ptx']
+    assert "mbarrier.arrive.relaxed.cluster.shared::cluster" in ptx
+    assert "mbarrier.try_wait.parity.relaxed.cluster.shared::cta" in ptx
+    assert "tcgen05.fence" not in ptx

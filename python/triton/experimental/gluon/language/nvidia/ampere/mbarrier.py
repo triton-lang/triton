@@ -91,7 +91,7 @@ def invalidate(mbarrier, _semantic=None):
 
 
 @builtin
-def wait(mbarrier, phase, pred=True, deps=(), _semantic=None):
+def wait(mbarrier, phase, pred=True, deps=(), *, cluster_relaxed=False, _semantic=None):
     """
     Wait until the mbarrier object completes its current phase.
 
@@ -99,12 +99,15 @@ def wait(mbarrier, phase, pred=True, deps=(), _semantic=None):
         mbarrier (shared_memory_descriptor): The barrier object to wait on.
         phase (int): The phase index to wait for.
         pred (bool): Predicate. Operation is skipped if predicate is False. Defaults to True.
+        cluster_relaxed (bool): Wait at cluster scope without a general memory acquire (SM90+).
         deps (Sequence[shared_memory_descriptor]): Dependent allocations barrier is waiting on. Used to track liveness of dependent allocations. Defaults to ().
     """
     phase = _semantic.to_tensor(phase)
     pred = _semantic.to_tensor(pred)
     deps = [x.handle for x in deps]
-    _semantic.builder.create_mbarrier_wait(mbarrier.handle, phase.handle, pred.handle, deps)
+    cluster_relaxed = _unwrap_if_constexpr(cluster_relaxed)
+    _semantic.builder.create_mbarrier_wait(mbarrier.handle, phase.handle, pred.handle, deps,
+                                           cluster_relaxed=cluster_relaxed)
 
 
 @builtin

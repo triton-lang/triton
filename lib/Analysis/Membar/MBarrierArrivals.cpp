@@ -26,7 +26,7 @@ struct BarrierUses {
     if (auto init = dyn_cast<InitBarrierOp>(op))
       inits.push_back(init);
     else if (auto arrive = dyn_cast<ArriveBarrierOp>(op);
-             arrive && !arrive.getPerWarp())
+             arrive && !arrive.getPerWarp() && !arrive.getClusterRelaxed())
       arrivals.push_back(arrive);
     else if (auto expect = dyn_cast<BarrierExpectOp>(op);
              expect && !expect.getPerWarp())

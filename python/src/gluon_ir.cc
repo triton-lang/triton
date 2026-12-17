@@ -1109,13 +1109,15 @@ void init_gluon_ir(py::module_ &m) {
       .def(
           "create_mbarrier_wait",
           [](GluonOpBuilder &self, Value memDesc, Value phase, Value pred,
-             std::vector<Value> &deps, ttng::MBarrierPhaseType phaseType) {
+             std::vector<Value> &deps, ttng::MBarrierPhaseType phaseType,
+             bool clusterRelaxed) {
             self.create<ttng::WaitBarrierOp>(memDesc, phase, pred, phaseType,
-                                             deps);
+                                             deps, clusterRelaxed);
           },
           py::arg("memDesc"), py::arg("phase"), py::arg("pred"),
           py::arg("deps"),
-          py::arg("phase_type") = ttng::MBarrierPhaseType::PRIMARY)
+          py::arg("phase_type") = ttng::MBarrierPhaseType::PRIMARY,
+          py::arg("cluster_relaxed") = false)
       .def("create_mbarrier_test_wait_report",
            [](GluonOpBuilder &self, Value memDesc, Value phase,
               Value pred) -> std::pair<Value, Value> {
@@ -1127,16 +1129,19 @@ void init_gluon_ir(py::module_ &m) {
       .def(
           "create_mbarrier_arrive",
           [](GluonOpBuilder &self, Value memDesc, uint32_t count, Value pred,
-             std::optional<int> fromCTA, uint32_t multicastCTA) {
+             std::optional<int> fromCTA, uint32_t multicastCTA,
+             bool clusterRelaxed, bool perWarp, bool perThread) {
             IntegerAttr fromCTAAttr =
                 fromCTA ? self.getBuilder().getI32IntegerAttr(*fromCTA)
                         : IntegerAttr();
-            self.create<ttng::ArriveBarrierOp>(memDesc, count, pred,
-                                               fromCTAAttr, multicastCTA);
+            self.create<ttng::ArriveBarrierOp>(
+                memDesc, count, pred, fromCTAAttr, multicastCTA, perWarp,
+                clusterRelaxed, perThread);
           },
           py::arg("memDesc"), py::arg("count"), py::arg("pred"),
           (py::arg("from_cta").none() = py::none()),
-          py::arg("multicast_cta") = 0)
+          py::arg("multicast_cta") = 0, py::arg("cluster_relaxed") = false,
+          py::arg("per_warp") = false, py::arg("per_thread") = false)
       .def(
           "create_cluster_barrier",
           [](GluonOpBuilder &self,

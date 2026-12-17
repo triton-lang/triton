@@ -396,6 +396,8 @@ struct WaitBarrierOpConversion
             LLVM::NVIDIA::getLeaderCTAPredicate(loc, rewriter, barrierTy))
       pred = pred ? b.and_(pred, *leaderPred) : *leaderPred;
 
+    if (op.getClusterRelaxed() && targetInfo->getComputeCapability() < 90)
+      return op.emitOpError("cluster_relaxed requires SM90 or newer");
     bool predicated = pred && !matchPattern(pred, m_NonZero());
     std::string ptx;
     if (targetInfo->getComputeCapability() < 90) {
@@ -428,6 +430,8 @@ struct WaitBarrierOpConversion
           op.getPhaseType() ==
               triton::nvidia_gpu::MBarrierPhaseType::CONDITIONAL)
         phaseType = ".phase_type::conditional";
+      if (op.getClusterRelaxed())
+        phaseType += ".relaxed.cluster";
 
       if (!predicated) {
         ptx = R"(
@@ -542,16 +546,23 @@ struct BarrierTestWaitReportOpConversion
 struct ArriveBarrierOpConversion
     : public ConvertOpToLLVMPattern<triton::nvidia_gpu::ArriveBarrierOp> {
   bool supportsMBarrierMulticast;
+  int computeCapability;
   ArriveBarrierOpConversion(LLVMTypeConverter &typeConverter,
                             PatternBenefit benefit,
-                            bool supportsMBarrierMulticast)
+                            bool supportsMBarrierMulticast,
+                            int computeCapability)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        supportsMBarrierMulticast(supportsMBarrierMulticast) {}
+        supportsMBarrierMulticast(supportsMBarrierMulticast),
+        computeCapability(computeCapability) {}
 
   LogicalResult
   matchAndRewrite(triton::nvidia_gpu::ArriveBarrierOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (op.getClusterRelaxed() && computeCapability < 90)
+      return op.emitOpError("cluster_relaxed requires SM90 or newer");
     unsigned count = op.getCount();
+    if (op.getPerThread())
+      count /= 32 * ttg::lookupNumWarps(op);
     if (op.getPerWarp()) {
       unsigned numWarps = ttg::lookupNumWarps(op);
       if (count % numWarps != 0)
@@ -585,6 +596,8 @@ struct ArriveBarrierOpConversion
       barrierPtr = lowering.barrierPtr;
       multicastMask = lowering.multicastMask;
       isCrossClusterBarrier = true;
+    } else if (op.getPerThread()) {
+      pred = b.i1_val(true);
     } else {
       pred = b.icmp_eq(id, b.i32_val(0));
     }
@@ -596,6 +609,7 @@ struct ArriveBarrierOpConversion
     // TODO: Add phase result as needed.
     std::stringstream ptxAsm;
     ptxAsm << "@$0 mbarrier.arrive."
+           << (op.getClusterRelaxed() ? "relaxed.cluster." : "")
            << (isCrossClusterBarrier ? "shared::cluster" : "shared::cta");
     if (multicastMask)
       ptxAsm << ".multicast::cluster::32b";
@@ -802,7 +816,8 @@ void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
   patterns.add<BarrierExpectConversion>(typeConverter, benefit,
                                         supportsMBarrierMulticast);
   patterns.add<ArriveBarrierOpConversion>(typeConverter, benefit,
-                                          supportsMBarrierMulticast);
+                                          supportsMBarrierMulticast,
+                                          targetInfo.getComputeCapability());
   patterns.add<CLCTryCancelOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<CLCLoadResultOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<CLCIsCanceledOpConversion>(typeConverter, benefit, targetInfo);

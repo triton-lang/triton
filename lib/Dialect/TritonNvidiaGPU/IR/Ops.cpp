@@ -517,6 +517,17 @@ static LogicalResult verifyBarrierCGALayout(Operation *op, Value barrier,
 
 // -- ArriveBarrierOp --
 LogicalResult ArriveBarrierOp::verify() {
+  if (getClusterRelaxed() && (isMulticast() || getFromCTA()))
+    return emitOpError("cluster_relaxed requires direct routing");
+  if (getPerThread() && (!getClusterRelaxed() || getPerWarp()))
+    return emitOpError(
+        "per_thread requires a cluster_relaxed, non-per_warp arrival");
+  if (getClusterRelaxed() && (getPerWarp() || getPerThread())) {
+    unsigned issuers = gpu::lookupNumWarps(*this) * (getPerThread() ? 32 : 1);
+    if (getCount() % issuers)
+      return emitOpError(
+          "arrival count must be divisible by the number of issuers");
+  }
   if (getCount() < 1)
     return emitOpError("count must be greater than or equal to 1");
   if (getPerWarp() && gpu::lookupNumWarps(*this) <= 1)

@@ -401,7 +401,8 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
     Optional<I1>:$pred,
     DefaultValuedAttr<TTNG_MBarrierPhaseTypeAttr,
                       "::mlir::triton::nvidia_gpu::MBarrierPhaseType::PRIMARY">:$phaseType,
-    Variadic<TTG_MemDescType>:$deps
+    Variadic<TTG_MemDescType>:$deps,
+    UnitAttr:$cluster_relaxed
   );
 
   let builders = [
@@ -505,7 +506,9 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     Optional<I1>:$pred,
     OptionalAttr<I32Attr>:$fromCTA,
     DefaultValuedOptionalAttr<I32Attr, "0">:$multicastCTA,
-    UnitAttr:$per_warp
+    UnitAttr:$per_warp,
+    UnitAttr:$cluster_relaxed,
+    UnitAttr:$per_thread
   );
 
   let assemblyFormat = [{
