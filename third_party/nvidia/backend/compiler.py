@@ -82,6 +82,13 @@ def get_ptx_version_from_options(options, arch: int):
     if ptx_version is None:
         cuda_version = get_ptxas(arch).version
         ptx_version = ptx_get_version(cuda_version)
+        # ptxas 13.5.79 was backported to 3.9.x for a Vera Rubin (sm_107)
+        # miscompilation fix. Don't let CUDA 13.5 also raise the inferred
+        # PTX version for other architectures, including sm_12x; Rubin is
+        # the only target that moves from PTX 9.4 to 9.5. An explicitly
+        # requested ptx_version still takes precedence above.
+        if arch != 107:
+            ptx_version = min(ptx_version, 94)
     return ptx_version
 
 
