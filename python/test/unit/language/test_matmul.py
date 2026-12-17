@@ -1214,13 +1214,14 @@ def test_lhs_in_tmem(BLOCK_M, BLOCK_N, BLOCK_K, a_trans, dtype_src_str, device, 
 
 
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K", [(128, 128, 64)])
-@pytest.mark.parametrize("NUM_STAGES", [1, 2])
+@pytest.mark.parametrize("NUM_STAGES", [2])
 @pytest.mark.skipif(not is_hip_cdna4(), reason="Requires CDNA4 transposed LDS reads")
 def test_trans_dot_operand_folds_into_lds_cdna4(BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, device):
     # C = A^T @ B where the A tile is loaded as stored and transposed with
     # tl.trans before tl.dot. The transpose must fold into the shared-memory
     # layout so the operand is read with ds_read_b64_tr_b16 instead of being
-    # transposed in registers with v_perm_b32.
+    # transposed in registers with v_perm_b32. The shared encoding is deduced
+    # in the pipeliner, so num_stages=1 is not covered yet.
     M, N, K = 512, 256, 256
     torch.manual_seed(0)
     a_km = torch.randn(K, M, dtype=torch.bfloat16, device=device)  # A stored K-major

@@ -4,6 +4,7 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/CGAEncodingAttr.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "llvm/Support/Debug.h"
 
 #undef DEBUG_TYPE
@@ -94,6 +95,45 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
 
   return true;
 }
+
+// Returns the vectorization of `regTy`'s layout if it holds an MFMA dot
+// operand of `mfmaEnc` in transposed orientation, and 0 otherwise. The
+// layout is transposed iff it contains a single MFMA operand tile
+// transposed into the loaded tile's orientation.
+static unsigned getVecIfTransposedOperand(RankedTensorType regTy,
+                                          ttg::AMDMfmaEncodingAttr mfmaEnc,
+                                          unsigned opIdx) {
+  if (regTy.getRank() != 2 || opIdx >= 2)
+    return 0;
+  auto regLL = ttg::toLinearLayout(regTy);
+
+  // In the loaded tile's orientation the operand's K dim is dim 0 for operand
+  // A and dim 1 for operand B. The register contiguity along it gives the
+  // operand's kWidth.
+  auto outNames = llvm::to_vector(regLL.getOutDimNames());
+  auto measured =
+      opIdx == 0 ? regLL : regLL.transposeOuts({outNames[1], outNames[0]});
+  unsigned kWidth = measured.getNumConsecutiveInOut();
+  if (kWidth < 2)
+    return 0;
+
+  auto instrShape = mfmaEnc.getInstrShape();
+  SmallVector<int64_t> tileShape =
+      opIdx == 0 ? SmallVector<int64_t>{instrShape[0], instrShape[2]}
+                 : SmallVector<int64_t>{instrShape[2], instrShape[1]};
+  auto *ctx = regTy.getContext();
+  auto tileDotEnc =
+      ttg::DotOperandEncodingAttr::get(ctx, opIdx, mfmaEnc, kWidth);
+  auto kReg = StringAttr::get(ctx, "register");
+  auto kLane = StringAttr::get(ctx, "lane");
+  auto tileLL = ttg::toLinearLayout(tileShape, tileDotEnc)
+                    .sublayout({kReg, kLane}, outNames);
+  auto transposedTileLL = transposeLinearLayout(tileLL, {1, 0});
+  if (!divideLeft(regLL, transposedTileLL).has_value())
+    return 0;
+  return kWidth;
+}
+
 
 std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
     Operation *loadOp, tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
@@ -208,9 +248,18 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
         if (auto mfmaEnc = getDotEncoding<ttg::AMDMfmaEncodingAttr>(
                 userResult, &opIdx, &vecSize)) {
           LDBG("deduced opIdx: " << opIdx << "; deduced vecSize: " << vecSize);
+          // If the dot consumes the loaded tile transposed (e.g. through
+          // tl.trans), compose the shared layout for the transposed operand
+          // with its vectorization.
+          bool needTrans = false;
+          if (unsigned transVec = getVecIfTransposedOperand(
+                  cast<RankedTensorType>(userResType), mfmaEnc, opIdx)) {
+            needTrans = true;
+            vecSize = transVec;
+          }
           tempAttr = mfmaEnc.composeSharedLayoutForOperand(
               cgaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
-              /*needTrans=*/false);
+              needTrans);
           LDBG("Deduced shared encoding candidate from mfma layout: "
                << tempAttr);
           sharedEncs.push_back(tempAttr);
