@@ -336,6 +336,11 @@ template <typename CondT> void check(CondT &&cond, const char *msg) {
     throw py::value_error(msg);
 }
 
+tt::MemSemanticAttr getSemAttr(MLIRContext *ctx,
+                               std::optional<tt::MemSemantic> sem) {
+  return sem ? tt::MemSemanticAttr::get(ctx, *sem) : tt::MemSemanticAttr();
+}
+
 tt::MemSyncScopeAttr getScopeAttr(MLIRContext *ctx,
                                   std::optional<tt::MemSyncScope> scope) {
   return scope ? tt::MemSyncScopeAttr::get(ctx, *scope)
@@ -1110,14 +1115,15 @@ void init_gluon_ir(py::module_ &m) {
           "create_mbarrier_wait",
           [](GluonOpBuilder &self, Value memDesc, Value phase, Value pred,
              std::vector<Value> &deps, ttng::MBarrierPhaseType phaseType,
-             bool clusterRelaxed) {
-            self.create<ttng::WaitBarrierOp>(memDesc, phase, pred, phaseType,
-                                             deps, clusterRelaxed);
+             std::optional<tt::MemSemantic> sem, bool cluster) {
+            self.create<ttng::WaitBarrierOp>(
+                memDesc, phase, pred, phaseType, deps,
+                getSemAttr(self.getContext(), sem), cluster);
           },
           py::arg("memDesc"), py::arg("phase"), py::arg("pred"),
           py::arg("deps"),
           py::arg("phase_type") = ttng::MBarrierPhaseType::PRIMARY,
-          py::arg("cluster_relaxed") = false)
+          py::arg("sem") = py::none(), py::arg("cluster") = false)
       .def("create_mbarrier_test_wait_report",
            [](GluonOpBuilder &self, Value memDesc, Value phase,
               Value pred) -> std::pair<Value, Value> {
@@ -1130,18 +1136,20 @@ void init_gluon_ir(py::module_ &m) {
           "create_mbarrier_arrive",
           [](GluonOpBuilder &self, Value memDesc, uint32_t count, Value pred,
              std::optional<int> fromCTA, uint32_t multicastCTA,
-             bool clusterRelaxed, bool perWarp, bool perThread) {
+             std::optional<tt::MemSemantic> sem, bool cluster, bool perWarp,
+             bool perThread) {
             IntegerAttr fromCTAAttr =
                 fromCTA ? self.getBuilder().getI32IntegerAttr(*fromCTA)
                         : IntegerAttr();
             self.create<ttng::ArriveBarrierOp>(
                 memDesc, count, pred, fromCTAAttr, multicastCTA, perWarp,
-                clusterRelaxed, perThread);
+                getSemAttr(self.getContext(), sem), cluster, perThread);
           },
           py::arg("memDesc"), py::arg("count"), py::arg("pred"),
           (py::arg("from_cta").none() = py::none()),
-          py::arg("multicast_cta") = 0, py::arg("cluster_relaxed") = false,
-          py::arg("per_warp") = false, py::arg("per_thread") = false)
+          py::arg("multicast_cta") = 0, py::arg("sem") = py::none(),
+          py::arg("cluster") = false, py::arg("per_warp") = false,
+          py::arg("per_thread") = false)
       .def(
           "create_cluster_barrier",
           [](GluonOpBuilder &self,

@@ -90,8 +90,22 @@ def invalidate(mbarrier, _semantic=None):
     _semantic.builder.create_mbarrier_inval(mbarrier.handle)
 
 
+def _mbarrier_ordering(sem, scope, default_sem, semantic):
+    sem = _unwrap_if_constexpr(sem)
+    scope = _unwrap_if_constexpr(scope)
+    if sem is None and scope is None:
+        return None, False
+    if sem is None:
+        sem = default_sem
+    if not isinstance(sem, str) or sem not in (default_sem, "relaxed"):
+        raise ValueError(f'mbarrier sem must be "{default_sem}" or "relaxed"')
+    if scope is not None and (not isinstance(scope, str) or scope not in ("cta", "cluster")):
+        raise ValueError('mbarrier scope must be "cta" or "cluster"')
+    return semantic._str_to_sem(sem), scope == "cluster"
+
+
 @builtin
-def wait(mbarrier, phase, pred=True, deps=(), *, cluster_relaxed=False, _semantic=None):
+def wait(mbarrier, phase, pred=True, deps=(), *, sem=None, scope=None, _semantic=None):
     """
     Wait until the mbarrier object completes its current phase.
 
@@ -99,15 +113,15 @@ def wait(mbarrier, phase, pred=True, deps=(), *, cluster_relaxed=False, _semanti
         mbarrier (shared_memory_descriptor): The barrier object to wait on.
         phase (int): The phase index to wait for.
         pred (bool): Predicate. Operation is skipped if predicate is False. Defaults to True.
-        cluster_relaxed (bool): Wait at cluster scope without a general memory acquire (SM90+).
         deps (Sequence[shared_memory_descriptor]): Dependent allocations barrier is waiting on. Used to track liveness of dependent allocations. Defaults to ().
+        sem (str): "acquire" (default) or "relaxed" (SM90+) to wait for phase completion without acquiring memory.
+        scope (str): Synchronization scope, "cta" (default) or "cluster" (SM90+).
     """
     phase = _semantic.to_tensor(phase)
     pred = _semantic.to_tensor(pred)
     deps = [x.handle for x in deps]
-    cluster_relaxed = _unwrap_if_constexpr(cluster_relaxed)
-    _semantic.builder.create_mbarrier_wait(mbarrier.handle, phase.handle, pred.handle, deps,
-                                           cluster_relaxed=cluster_relaxed)
+    sem, cluster = _mbarrier_ordering(sem, scope, "acquire", _semantic)
+    _semantic.builder.create_mbarrier_wait(mbarrier.handle, phase.handle, pred.handle, deps, sem=sem, cluster=cluster)
 
 
 @builtin

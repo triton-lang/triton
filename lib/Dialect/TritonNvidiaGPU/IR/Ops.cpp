@@ -470,6 +470,13 @@ Type BarrierExpectOp::getPredicateOperandTypeLike() {
 }
 
 // -- WaitBarrierOp --
+LogicalResult WaitBarrierOp::verify() {
+  if (getSem() && getSem() != MemSemantic::ACQUIRE &&
+      getSem() != MemSemantic::RELAXED)
+    return emitOpError("wait semantics must be acquire or relaxed");
+  return success();
+}
+
 LogicalResult WaitBarrierOp::canonicalize(WaitBarrierOp op,
                                           PatternRewriter &rewriter) {
   // Dependencies keep allocations live even when the wait is predicated off.
@@ -517,12 +524,15 @@ static LogicalResult verifyBarrierCGALayout(Operation *op, Value barrier,
 
 // -- ArriveBarrierOp --
 LogicalResult ArriveBarrierOp::verify() {
-  if (getClusterRelaxed() && (isMulticast() || getFromCTA()))
-    return emitOpError("cluster_relaxed requires direct routing");
-  if (getPerThread() && (!getClusterRelaxed() || getPerWarp()))
-    return emitOpError(
-        "per_thread requires a cluster_relaxed, non-per_warp arrival");
-  if (getClusterRelaxed() && (getPerWarp() || getPerThread())) {
+  if (getSem() && getSem() != MemSemantic::RELEASE &&
+      getSem() != MemSemantic::RELAXED)
+    return emitOpError("arrival semantics must be release or relaxed");
+  if ((getSem() == MemSemantic::RELAXED || getPerThread()) &&
+      (isMulticast() || getFromCTA()))
+    return emitOpError("relaxed or per_thread arrivals require direct routing");
+  if (getPerThread() && getPerWarp())
+    return emitOpError("per_thread and per_warp are mutually exclusive");
+  if (getPerThread() || (getSem() && getPerWarp())) {
     unsigned issuers = gpu::lookupNumWarps(*this) * (getPerThread() ? 32 : 1);
     if (getCount() % issuers)
       return emitOpError(

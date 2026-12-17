@@ -2882,24 +2882,29 @@ def test_min_max_nan_keep_dims(axis, keep_dims, op, propagate_nan, device):
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("scope", ["cta", "cluster"])
+@pytest.mark.parametrize("arrive_sem, wait_sem", [("release", "acquire"), ("relaxed", "relaxed")])
 @pytest.mark.parametrize("participation,credits", [("partition", 1), ("warp", 8), ("thread", 256)])
-def test_cluster_relaxed_mbarrier_phases(participation, credits):
+def test_mbarrier_phases(participation, credits, arrive_sem, wait_sem, scope):
     from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 
     @gluon.jit
-    def kernel(issuers: ttgl.constexpr, count: ttgl.constexpr):
-        bar = mbarrier.allocate_mbarrier(batch=1, two_ctas=True).index(0)
+    def kernel(issuers: ttgl.constexpr, count: ttgl.constexpr, arrive_sem: ttgl.constexpr, wait_sem: ttgl.constexpr,
+               scope: ttgl.constexpr):
+        cluster: ttgl.constexpr = scope == "cluster"
+        bar = mbarrier.allocate_mbarrier(batch=1, two_ctas=cluster).index(0)
         mbarrier.init(bar, count=count)
-        ttgl.barrier(cluster=True)
+        ttgl.barrier(cluster=cluster)
         for i in range(6):
             # Skip both operations on the initial iteration.
-            mbarrier.arrive(bar, count=count, participation=issuers, pred=i > 0, cluster_relaxed=True)
-            mbarrier.wait(bar, (i - 1) & 1, pred=i > 0, cluster_relaxed=True)
-            ttgl.barrier(cluster=True)
+            mbarrier.arrive(bar, count=count, participation=issuers, pred=i > 0, sem=arrive_sem, scope=scope)
+            mbarrier.wait(bar, (i - 1) & 1, pred=i > 0, sem=wait_sem, scope=scope)
+            ttgl.barrier(cluster=cluster)
 
-    k = kernel[(1, )](participation, credits, num_ctas=2, num_warps=8)
+    num_ctas = 2 if scope == "cluster" else 1
+    k = kernel[(1, )](participation, credits, arrive_sem, wait_sem, scope, num_ctas=num_ctas, num_warps=8)
     torch.cuda.synchronize()
     ptx = k.asm['ptx']
-    assert "mbarrier.arrive.relaxed.cluster.shared::cluster" in ptx
-    assert "mbarrier.try_wait.parity.relaxed.cluster.shared::cta" in ptx
+    assert f"mbarrier.arrive.{arrive_sem}.{scope}.shared::{scope}" in ptx
+    assert f"mbarrier.try_wait.parity.{wait_sem}.{scope}.shared::cta" in ptx
     assert "tcgen05.fence" not in ptx

@@ -1219,6 +1219,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 """)
 
 
+@filecheck_test
+@gluon.jit
+def test_mbarrier_ordering_defaults():
+    bar = mbarrier.allocate_mbarrier()
+    # CHECK: ttng.arrive_barrier {{.*}} sem release {cluster}
+    mbarrier.arrive(bar, scope="cluster")
+    # CHECK: ttng.wait_barrier {{.*}} sem acquire {cluster}
+    mbarrier.wait(bar, 0, scope="cluster")
+    # CHECK: ttng.arrive_barrier {{.*}} sem relaxed :
+    mbarrier.arrive(bar, sem="relaxed")
+    # CHECK: ttng.wait_barrier {{.*}} sem acquire :
+    mbarrier.wait(bar, 1, scope="cta")
+
+
+@pytest.mark.parametrize("op, sem, scope", [
+    ("arrive", "acquire", "cta"),
+    ("wait", "release", "cta"),
+    ("arrive", "release", "gpu"),
+    ("wait", "acquire", "sys"),
+])
+def test_mbarrier_invalid_sem_scope(op, sem, scope):
+
+    @gluon.jit
+    def kernel(op: ttgl.constexpr, sem: ttgl.constexpr, scope: ttgl.constexpr):
+        bar = mbarrier.allocate_mbarrier()
+        if op == "arrive":
+            mbarrier.arrive(bar, sem=sem, scope=scope)
+        else:
+            mbarrier.wait(bar, 0, sem=sem, scope=scope)
+
+    with pytest.raises(CompilationError, match="mbarrier (sem|scope) must be"):
+        run_parser(kernel, *make_args(op, sem, scope), target=BLACKWELL_TARGET)
+
+
 @gluon.jit
 def mbarrier_from_cta_kernel():
     bar = mbarrier.allocate_mbarrier()

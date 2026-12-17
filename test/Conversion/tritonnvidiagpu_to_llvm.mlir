@@ -121,6 +121,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
+  // CHECK-LABEL: explicit_mbarrier_ordering
+  tt.func @explicit_mbarrier_ordering(%bar: !ttg.memdesc<1xi64, #shared0, #smem>, %phase: i32) {
+    // CHECK: mbarrier.arrive.release.cta.shared::cta.b64
+    // CHECK: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64
+    ttng.arrive_barrier %bar, 1 sem release : !ttg.memdesc<1xi64, #shared0, #smem>
+    ttng.wait_barrier %bar, %phase sem acquire : !ttg.memdesc<1xi64, #shared0, #smem>
+    // Cluster scope does not change the barrier's local address space.
+    // CHECK: mbarrier.arrive.release.cluster.shared::cta.b64
+    // CHECK: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64
+    ttng.arrive_barrier %bar, 1 sem release {cluster} : !ttg.memdesc<1xi64, #shared0, #smem>
+    ttng.wait_barrier %bar, %phase sem acquire {cluster} : !ttg.memdesc<1xi64, #shared0, #smem>
+    tt.return
+  }
+
   // CHECK-LABEL: arrive_barrier_pred
   // CHECK-DAG: [[C127:%.*]] = llvm.mlir.constant(127 : i32)
   // CHECK-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)

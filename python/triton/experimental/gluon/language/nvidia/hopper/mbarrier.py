@@ -1,4 +1,5 @@
-from ..ampere.mbarrier import MBarrierLayout, allocate_mbarrier, init, invalidate, wait
+from triton._C.libtriton import ir
+from ..ampere.mbarrier import MBarrierLayout, _mbarrier_ordering, allocate_mbarrier, init, invalidate, wait
 from ..._core import _unwrap_if_constexpr, builtin
 
 __all__ = [
@@ -32,7 +33,7 @@ def expect(mbarrier, bytes_per_cta=None, pred=True, *, from_cta=None, _semantic=
 
 
 @builtin
-def arrive(mbarrier, *, count=1, pred=True, from_cta=None, cluster_relaxed=False, participation="partition",
+def arrive(mbarrier, *, count=1, pred=True, from_cta=None, sem=None, scope=None, participation="partition",
            _semantic=None):
     """
     Arrive at an mbarrier with a specified count.
@@ -40,9 +41,10 @@ def arrive(mbarrier, *, count=1, pred=True, from_cta=None, cluster_relaxed=False
     Args:
         mbarrier (shared_memory_descriptor): Barrier to be signalled.
         count (int): Total credits per issuing CTA partition. Defaults to 1.
-        cluster_relaxed (bool): Signal at cluster scope without a general memory release.
-        participation (str): In cluster-relaxed mode, divide count between
-            "warp" leaders or all "thread" lanes. Default is "partition".
+        sem (str): "release" (default) or "relaxed" to signal without a memory release.
+        scope (str): Synchronization scope, "cta" (default) or "cluster". The barrier descriptor determines routing.
+        participation (str): Divide count between "warp" leaders or all "thread" lanes.
+            Default is "partition". The count must be divisible by the number of issuers.
         pred (bool): Scalar predicate. Operation is skipped if predicate is False. Defaults to True.
         from_cta (int, optional): Mask of CTA-ID bits preserved when routing the arrival, in
             ``[0, num_ctas - 1]``. Defaults to ``num_ctas - 1``, which arrives from each CTA to itself; ``0``
@@ -52,13 +54,12 @@ def arrive(mbarrier, *, count=1, pred=True, from_cta=None, cluster_relaxed=False
     multicast_cta = 0
     from_cta = _unwrap_if_constexpr(from_cta)
     pred = _semantic.to_tensor(pred)
-    cluster_relaxed = _unwrap_if_constexpr(cluster_relaxed)
+    sem, cluster = _mbarrier_ordering(sem, scope, "release", _semantic)
     participation = _unwrap_if_constexpr(participation)
     if participation not in ("partition", "warp", "thread"):
         raise ValueError("invalid mbarrier arrival participation")
-    if participation != "partition" and not cluster_relaxed:
-        raise ValueError("explicit participation requires cluster_relaxed")
-    if cluster_relaxed and from_cta is not None:
-        raise ValueError("cluster_relaxed does not support from_cta routing")
-    _semantic.builder.create_mbarrier_arrive(mbarrier.handle, count, pred.handle, from_cta, multicast_cta,
-                                             cluster_relaxed, participation == "warp", participation == "thread")
+    if from_cta is not None and (sem == ir.MEM_SEMANTIC.RELAXED or participation != "partition"):
+        raise ValueError("relaxed or distributed arrivals do not support from_cta routing")
+    _semantic.builder.create_mbarrier_arrive(mbarrier.handle, count, pred.handle, from_cta, multicast_cta, sem=sem,
+                                             cluster=cluster, per_warp=participation == "warp",
+                                             per_thread=participation == "thread")

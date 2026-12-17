@@ -22,11 +22,12 @@ struct BarrierUses {
   bool closed = true;
 
   bool add(Operation *op) {
-    // A group with a per-warp contribution already has finalized counts.
+    // Explicitly distributed arrivals already have finalized counts.
     if (auto init = dyn_cast<InitBarrierOp>(op))
       inits.push_back(init);
     else if (auto arrive = dyn_cast<ArriveBarrierOp>(op);
-             arrive && !arrive.getPerWarp() && !arrive.getClusterRelaxed())
+             arrive && !arrive.getPerWarp() && !arrive.getPerThread() &&
+             arrive.getSem() != MemSemantic::RELAXED)
       arrivals.push_back(arrive);
     else if (auto expect = dyn_cast<BarrierExpectOp>(op);
              expect && !expect.getPerWarp())
