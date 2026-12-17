@@ -382,8 +382,8 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
     Blocks the program progress until the mbarrier object in `alloc` completes
     the requested phase.
 
-    The optional `sem` selects acquire or relaxed ordering. The `cluster`
-    flag widens the synchronization scope from CTA to cluster. A wait
+    The optional `sem` selects acquire or relaxed ordering. The optional
+    `scope` selects CTA (default) or cluster synchronization. A wait
     always polls a local shared-memory address, regardless of scope.
 
     `phase` is the phase/parity value to wait for. `phaseType` selects either
@@ -405,31 +405,33 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
                       "::mlir::triton::nvidia_gpu::MBarrierPhaseType::PRIMARY">:$phaseType,
     Variadic<TTG_MemDescType>:$deps,
     OptionalAttr<TT_MemSemanticAttr>:$sem,
-    UnitAttr:$cluster
+    OptionalAttr<TTNG_MBarrierScopeAttr>:$scope
   );
 
   let builders = [
     OpBuilder<(ins "Value":$alloc, "Value":$phase),
     [{
     build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr),
-          /*phaseType=*/MBarrierPhaseType::PRIMARY, /*deps=*/{}, /*sem=*/MemSemanticAttr());
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, /*deps=*/{},
+          /*sem=*/MemSemanticAttr(), /*scope=*/MBarrierScopeAttr());
     }]>,
     OpBuilder<(ins "Value":$alloc, "Value":$phase, "Value":$pred),
     [{
     build($_builder, $_state, alloc, phase, pred,
-          /*phaseType=*/MBarrierPhaseType::PRIMARY,
-          /*deps=*/{}, /*sem=*/MemSemanticAttr());
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, /*deps=*/{},
+          /*sem=*/MemSemanticAttr(), /*scope=*/MBarrierScopeAttr());
     }]>,
     OpBuilder<(ins "Value":$alloc, "Value":$phase, "ValueRange":$deps),
     [{
     build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr),
-          /*phaseType=*/MBarrierPhaseType::PRIMARY, deps, /*sem=*/MemSemanticAttr());
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, deps,
+          /*sem=*/MemSemanticAttr(), /*scope=*/MBarrierScopeAttr());
     }]>,
   ];
 
   let assemblyFormat = [{
-    $alloc `,` $phase (`,` $pred^)? (`,` $phaseType^)? (`deps` $deps^)? (`sem` $sem^)?
-    attr-dict `:` qualified(type($alloc)) (`,` type($deps)^)?
+    $alloc `,` $phase (`,` $pred^)? (`,` $phaseType^)? (`deps` $deps^)?
+    (`sem` $sem^)? (`scope` $scope^)? attr-dict `:` qualified(type($alloc)) (`,` type($deps)^)?
   }];
 }
 
@@ -474,8 +476,8 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     of at least 1 and decreases the pending arrival count of the mbarrier by
     the specified count.
 
-    The optional `sem` selects release or relaxed ordering. The `cluster`
-    flag widens the synchronization scope from CTA to cluster independently
+    The optional `sem` selects release or relaxed ordering. The optional
+    `scope` selects CTA (default) or cluster synchronization independently
     of the address space used for routing the arrival.
 
     The `per_warp` flag selects an arrival from each of the
@@ -515,19 +517,21 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     DefaultValuedOptionalAttr<I32Attr, "0">:$multicastCTA,
     UnitAttr:$per_warp,
     OptionalAttr<TT_MemSemanticAttr>:$sem,
-    UnitAttr:$cluster,
+    OptionalAttr<TTNG_MBarrierScopeAttr>:$scope,
     UnitAttr:$per_thread
   );
 
   let assemblyFormat = [{
-    $alloc `,` $count (`,` $pred^)? (`sem` $sem^)? attr-dict `:` qualified(type($alloc))
+    $alloc `,` $count (`,` $pred^)? (`sem` $sem^)? (`scope` $scope^)?
+    attr-dict `:` qualified(type($alloc))
   }];
 
   let builders = [
     OpBuilder<(ins "Value":$alloc, "uint32_t":$count,
                    CArg<"Value", "Value()">:$pred), [{
       build($_builder, $_state, alloc, count, pred, /*fromCTA=*/IntegerAttr(),
-            /*multicastCTA=*/0u, /*per_warp=*/false, /*sem=*/MemSemanticAttr());
+            /*multicastCTA=*/0u, /*per_warp=*/false, /*sem=*/MemSemanticAttr(),
+            /*scope=*/MBarrierScopeAttr());
     }]>
   ];
 

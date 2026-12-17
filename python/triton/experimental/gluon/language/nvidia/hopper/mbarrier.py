@@ -1,5 +1,5 @@
-from triton._C.libtriton import ir
-from ..ampere.mbarrier import MBarrierLayout, _mbarrier_ordering, allocate_mbarrier, init, invalidate, wait
+from triton._C.libtriton import gluon_ir, ir
+from ..ampere.mbarrier import MBarrierLayout, allocate_mbarrier, init, invalidate
 from ..._core import _unwrap_if_constexpr, builtin
 
 __all__ = [
@@ -32,6 +32,43 @@ def expect(mbarrier, bytes_per_cta=None, pred=True, *, from_cta=None, _semantic=
     _semantic.builder.create_mbarrier_expect(mbarrier.handle, bytes_per_cta, pred.handle, from_cta)
 
 
+def _mbarrier_ordering(sem, scope, default_sem, semantic):
+    sem = _unwrap_if_constexpr(sem)
+    scope = _unwrap_if_constexpr(scope)
+    if sem is None and scope is None:
+        return None, None
+    if sem is None:
+        sem = default_sem
+    if not isinstance(sem, str) or sem not in (default_sem, "relaxed"):
+        raise ValueError(f'mbarrier sem must be "{default_sem}" or "relaxed"')
+    if scope is None:
+        scope = "cta"
+    scopes = {"cta": gluon_ir.MBARRIER_SCOPE.CTA, "cluster": gluon_ir.MBARRIER_SCOPE.CLUSTER}
+    if not isinstance(scope, str) or scope not in scopes:
+        raise ValueError('mbarrier scope must be "cta" or "cluster"')
+    return semantic._str_to_sem(sem), scopes[scope]
+
+
+@builtin
+def wait(mbarrier, phase, pred=True, deps=(), *, sem=None, scope=None, _semantic=None):
+    """
+    Wait until the mbarrier completes the requested phase.
+
+    Args:
+        mbarrier (shared_memory_descriptor): The barrier to wait on.
+        phase (int): The phase parity to wait for.
+        pred (bool): Skip the wait if False. Defaults to True.
+        deps (Sequence[shared_memory_descriptor]): Allocations to keep live until the wait completes.
+        sem (str): "acquire" (default) or "relaxed" to wait without acquiring memory.
+        scope (str): Synchronization scope, "cta" (default) or "cluster".
+    """
+    phase = _semantic.to_tensor(phase)
+    pred = _semantic.to_tensor(pred)
+    deps = [x.handle for x in deps]
+    sem, scope = _mbarrier_ordering(sem, scope, "acquire", _semantic)
+    _semantic.builder.create_mbarrier_wait(mbarrier.handle, phase.handle, pred.handle, deps, sem=sem, scope=scope)
+
+
 @builtin
 def arrive(mbarrier, *, count=1, pred=True, from_cta=None, sem=None, scope=None, participation="partition",
            _semantic=None):
@@ -54,12 +91,12 @@ def arrive(mbarrier, *, count=1, pred=True, from_cta=None, sem=None, scope=None,
     multicast_cta = 0
     from_cta = _unwrap_if_constexpr(from_cta)
     pred = _semantic.to_tensor(pred)
-    sem, cluster = _mbarrier_ordering(sem, scope, "release", _semantic)
+    sem, scope = _mbarrier_ordering(sem, scope, "release", _semantic)
     participation = _unwrap_if_constexpr(participation)
     if participation not in ("partition", "warp", "thread"):
         raise ValueError("invalid mbarrier arrival participation")
     if from_cta is not None and (sem == ir.MEM_SEMANTIC.RELAXED or participation != "partition"):
         raise ValueError("relaxed or distributed arrivals do not support from_cta routing")
     _semantic.builder.create_mbarrier_arrive(mbarrier.handle, count, pred.handle, from_cta, multicast_cta, sem=sem,
-                                             cluster=cluster, per_warp=participation == "warp",
+                                             scope=scope, per_warp=participation == "warp",
                                              per_thread=participation == "thread")

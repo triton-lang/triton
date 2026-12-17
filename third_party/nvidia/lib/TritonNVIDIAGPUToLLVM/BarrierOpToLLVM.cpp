@@ -377,10 +377,12 @@ template <typename Op>
 FailureOr<std::string> getMBarrierOrdering(Op op,
                                            const NVIDIA::TargetInfo &target,
                                            MemSemantic defaultSem) {
-  if (!op.getSem() && !op.getCluster())
+  if (!op.getSem() && !op.getScope())
     return std::string();
   auto sem = op.getSem().value_or(defaultSem);
-  if ((op.getCluster() || sem == MemSemantic::RELAXED) &&
+  auto scope = op.getScope().value_or(nvidia_gpu::MBarrierScope::CTA);
+  if ((scope == nvidia_gpu::MBarrierScope::CLUSTER ||
+       sem == MemSemantic::RELAXED) &&
       target.getComputeCapability() < 90)
     return op.emitOpError(
         "cluster scope and relaxed ordering require SM90 or newer");
@@ -388,8 +390,8 @@ FailureOr<std::string> getMBarrierOrdering(Op op,
     return op.emitOpError("relaxed ordering requires PTX 8.6 or newer");
   if (target.getPtxVersion() < 80)
     return op.emitOpError("explicit ordering requires PTX 8.0 or newer");
-  return "." + stringifyMemSemantic(sem).str() +
-         (op.getCluster() ? ".cluster" : ".cta");
+  return "." + stringifyMemSemantic(sem).str() + "." +
+         stringifyMBarrierScope(scope).str();
 }
 
 struct WaitBarrierOpConversion

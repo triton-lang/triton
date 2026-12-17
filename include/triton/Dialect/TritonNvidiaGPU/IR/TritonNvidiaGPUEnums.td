@@ -3,6 +3,15 @@
 
 include "mlir/IR/EnumAttr.td"
 
+def TTNG_MBarrierScopeAttr : I32EnumAttr<
+    "MBarrierScope", "mbarrier synchronization scope",
+    [
+        I32EnumAttrCase<"CTA", 0, "cta">,
+        I32EnumAttrCase<"CLUSTER", 1, "cluster">,
+    ]> {
+  let cppNamespace = "::mlir::triton::nvidia_gpu";
+}
+
 def TTNG_MBarrierPhaseTypeAttr : I32EnumAttr<
     "MBarrierPhaseType", "",
     [
