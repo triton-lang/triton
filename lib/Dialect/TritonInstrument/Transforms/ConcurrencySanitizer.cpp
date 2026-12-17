@@ -1236,7 +1236,7 @@ private:
   void instrumentBarrierWait(Operation *op, const tti::BarrierWaitInfo &info,
                              int thread, int baseThread,
                              tti::FunctionBuilder &funcBuilder) {
-    auto [alloc, phase, pred, done] = info;
+    auto [alloc, phase, pred, done, acquireShared, acquireTensor] = info;
     ImplicitLocOpBuilder wb(op->getLoc(), op);
     pred = tti::maybeAnd(wb, pred, hooks.getIssuerCTAPred(wb, op));
     Value lock = auxData.lock.at(op).value;
@@ -1253,8 +1253,8 @@ private:
     if (ok)
       tti::createAssertInThread(
           wb, ok, "Deadlock detected while waiting on an mbarrier");
-    // Post-wait: transfer the waited phase's visible writes and reads to all
-    // peer threads, and clear waiting for this barrier.
+    // All waits clear deadlock state. A tcgen05 acquire on a relaxed wait
+    // transfers only TMEM, leaving shared and async proxy accesses alone.
     assert(!auxData.barriers.empty() &&
            "barrier descriptors must exist when instrumenting wait");
     wb.setInsertionPointAfter(op);
@@ -1262,13 +1262,21 @@ private:
       pred = tti::maybeAnd(wb, pred, done);
     tti::ExperimentalLockAcquireOp::create(wb, lock, pred);
     funcBuilder.awaitReports(wb, op, pred);
-    for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {
+    auto transfer = [&](MemType memType) {
       funcBuilder.createTransferVisibleAccessesCall(
           wb, alloc, phase, getThreadPeersMask(thread, auxData.threadLayout),
           pred, memType, op);
+    };
+    if (acquireShared)
+      transfer(MemType::SHARED_MEM);
+    if (acquireTensor)
+      transfer(MemType::TENSOR_MEM);
+    if (acquireShared) {
+      funcBuilder.createCompleteBarrierWaitCall(wb, alloc, phase, baseThread,
+                                                pred, op);
+    } else {
+      funcBuilder.createClearWaitingCall(wb, alloc, baseThread, pred, op);
     }
-    funcBuilder.createCompleteBarrierWaitCall(wb, alloc, phase, baseThread,
-                                              pred, op);
     tti::ExperimentalLockReleaseOp::create(wb, lock, pred);
   }
 
@@ -1628,7 +1636,12 @@ private:
         funcBuilder.createVerifyBarrierInitializedCall(b, barrier, combinedPred,
                                                        op, recipientCTAs);
       if (barrierInfo.trackingMode ==
-          MemEffectsOpInfo::BarrierTrackingMode::Frontier) {
+          MemEffectsOpInfo::BarrierTrackingMode::TensorMemory) {
+        funcBuilder.createTrackVisibleAccessesCall(
+            b, barrier, thread, combinedPred, MemType::TENSOR_MEM, op,
+            recipientCTAs);
+      } else if (barrierInfo.trackingMode ==
+                 MemEffectsOpInfo::BarrierTrackingMode::Frontier) {
         // If the op has barriers, we treat it as a commit emitted for each
         // barrier.
         for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {

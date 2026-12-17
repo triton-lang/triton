@@ -47,6 +47,16 @@
 // RUN: %{mma_inputs} %t/tcgen05-mma-relay.mlir | sed '/ttng.tc_gen5_fence/d' | %{tmem_ptx} > %t/auto-relay.ptx
 // RUN: FileCheck %s --check-prefixes=MMA-COMMIT,RELAY < %t/auto-relay.ptx
 // RUN: FileCheck %s --check-prefixes=RELAY-INIT,LD-ACQUIRE < %t/auto-relay.ptx
+// The relay supplies only the relaxed endpoint's fence. The other endpoint
+// and the final consumer must get their fences from completion inference.
+// RUN: %{mma_inputs} %t/tcgen05-mma-relay.mlir | sed '/before = false/d; s/signal, 1 :/signal, 1 sem relaxed scope cta :/' | %{tmem_ptx} > %t/relaxed-arrive.ptx
+// RUN: FileCheck %s --check-prefixes=MMA-COMMIT,RELAY < %t/relaxed-arrive.ptx
+// RUN: FileCheck %s --check-prefix=RELAXED-ARRIVE < %t/relaxed-arrive.ptx
+// RUN: FileCheck %s --check-prefixes=RELAY-INIT,LD-ACQUIRE < %t/relaxed-arrive.ptx
+// RUN: %{mma_inputs} %t/tcgen05-mma-relay.mlir | sed '/before = true/d; /wait_barrier .*ready/{n;d;}; /wait_barrier .*complete/s/ :/ sem relaxed scope cta :/' | %{tmem_ptx} > %t/relaxed-wait.ptx
+// RUN: FileCheck %s --check-prefixes=MMA-COMMIT,RELAY < %t/relaxed-wait.ptx
+// RUN: FileCheck %s --check-prefix=RELAXED-WAIT < %t/relaxed-wait.ptx
+// RUN: FileCheck %s --check-prefixes=RELAY-INIT,LD-ACQUIRE < %t/relaxed-wait.ptx
 
 //--- mma-partition.mlir
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
@@ -395,6 +405,8 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 // PTX ISA 9.7.18.6.4.4, composed example. The MMA warp observes completion
 // on the first mbarrier and signals the reader on the second.
 module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // RELAXED-WAIT: mbarrier.try_wait.parity.relaxed.cta.
+  // RELAXED-ARRIVE: mbarrier.arrive.relaxed.cta.
   // RELAY: mbarrier.try_wait.parity.{{.*}}[[DONE]]],
   // RELAY-NEXT: @!complete bra.uni waitLoop
   // RELAY-NOT: tcgen05.fence
