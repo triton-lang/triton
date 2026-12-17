@@ -229,10 +229,10 @@ getMBarrierArrivals(Operation *op, OpBuilder &builder) {
       multicast = true;
       sourceBroadcastMask = broadcastMask;
     }
-    arrivals.push_back({arrive.getBarrier(), pred,
-                        static_cast<int32_t>(arrive.getCount()),
-                        std::move(multicastMasks), multicast,
-                        sourceBroadcastMask, /*publishClock=*/true});
+    arrivals.push_back(
+        {arrive.getBarrier(), pred, static_cast<int32_t>(arrive.getCount()),
+         std::move(multicastMasks), multicast, sourceBroadcastMask,
+         /*publishClock=*/arrive.getSem() != MemSemantic::RELAXED});
     return arrivals;
   }
 
@@ -337,9 +337,9 @@ instrumentMBarrierOps(ModuleOp module,
       builder.setInsertionPointAfter(op);
       Value pred =
           wait.getPred() ? wait.getPred() : trueValue(builder, op->getLoc());
-      ExperimentalGSanMBarrierWaitOp::create(builder, op->getLoc(), scratch,
-                                             wait.getBarrier(), wait.getPhase(),
-                                             pred);
+      ExperimentalGSanMBarrierWaitOp::create(
+          builder, op->getLoc(), scratch, wait.getBarrier(), wait.getPhase(),
+          pred, /*acquireClock=*/wait.getSem() != MemSemantic::RELAXED);
       ttg::BarrierOp::create(builder, op->getLoc(), ttg::AddrSpace::Local);
       continue;
     }

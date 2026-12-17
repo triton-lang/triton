@@ -835,9 +835,10 @@ GSAN_DEVICE void recordMBarrierArrival(GlobalState *globals, void *scratch,
   }
 }
 
-GSAN_DEVICE void acquireMBarrierPhase(GlobalState *globals, void *scratch,
-                                      uint32_t offset, uint32_t ownerRank,
-                                      uint32_t waitPhase, Location loc) {
+GSAN_DEVICE void waitMBarrierPhase(GlobalState *globals, void *scratch,
+                                   uint32_t offset, uint32_t ownerRank,
+                                   uint32_t waitPhase, bool acquireClock,
+                                   Location loc) {
   assert_msg(loc, waitPhase < 2, "Invalid GSan mbarrier wait phase");
   auto *table = reinterpret_cast<MBarrierTable *>(scratch);
   auto *barrier = getMBarrierState(
@@ -850,6 +851,10 @@ GSAN_DEVICE void acquireMBarrierPhase(GlobalState *globals, void *scratch,
              "Invalid GSan mbarrier phase state");
   assert_msg(loc, phase.complete,
              "GSan mbarrier wait observed an incomplete phase");
+  if (!acquireClock) {
+    clusterLockRelease(barrier->lock);
+    return;
+  }
   for (int source = 0; source < kMaxClusterCTAs; ++source)
     clocks[source] = phase.clocks[source];
   clusterLockRelease(barrier->lock);
@@ -1623,12 +1628,13 @@ __triton_gsan_mbarrier_arrive(void *globalState, void *scratch, unsigned offset,
 extern "C" GSAN_DEVICE void
 __triton_gsan_mbarrier_wait(void *globalState, void *scratch, unsigned offset,
                             int pred, unsigned ownerRank, unsigned phase,
-                            const char *file, unsigned line) {
+                            int acquireClock, const char *file, unsigned line) {
   if (!pred)
     return;
   auto loc = gsan::Location{file, line};
-  gsan::acquireMBarrierPhase(reinterpret_cast<gsan::GlobalState *>(globalState),
-                             scratch, offset, ownerRank, phase, loc);
+  gsan::waitMBarrierPhase(reinterpret_cast<gsan::GlobalState *>(globalState),
+                          scratch, offset, ownerRank, phase, acquireClock != 0,
+                          loc);
 }
 
 extern "C" GSAN_DEVICE void

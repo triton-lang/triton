@@ -119,6 +119,28 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #smem = #ttg.shared_memory
 
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  // CHECK-LABEL: tt.func @mbarrier_relaxed
+  tt.func @mbarrier_relaxed(%phase: i32) {
+    %barrier = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    ttng.init_barrier %barrier, 1 : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // CHECK: tti.experimental_gsan_mbarrier_arrive
+    // CHECK-SAME: publishClock = false
+    // CHECK: ttng.arrive_barrier
+    ttng.arrive_barrier %barrier, 1 sem relaxed scope cluster : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // CHECK: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+    // CHECK: tti.experimental_gsan_mbarrier_wait
+    // CHECK-SAME: acquireClock = false
+    ttng.wait_barrier %barrier, %phase sem relaxed scope cluster : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#mbarrier_pair = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
   // CHECK-LABEL: tt.func @mbarrier_warp_specialized
   tt.func @mbarrier_warp_specialized(%pred: i1) {
     // CHECK: %[[SCRATCH:.*]] = ttg.global_scratch_alloc

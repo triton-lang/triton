@@ -110,7 +110,7 @@ getOrCreateGSanRuntimeFunction(ConversionPatternRewriter &rewriter,
     argTys = {ptr_ty(ctx), ptr_ty(ctx), i32_ty, i32_ty,      i32_ty,
               i32_ty,      i32_ty,      i32_ty, ptr_ty(ctx), i32_ty};
   } else if (funcName == kGSanMBarrierWaitRuntimeFn) {
-    argTys = {ptr_ty(ctx), ptr_ty(ctx), i32_ty,      i32_ty,
+    argTys = {ptr_ty(ctx), ptr_ty(ctx), i32_ty,      i32_ty, i32_ty,
               i32_ty,      i32_ty,      ptr_ty(ctx), i32_ty};
   } else if (funcName == kGSanLoadTensorRuntimeFn ||
              funcName == kGSanStoreTensorRuntimeFn ||
@@ -1449,7 +1449,8 @@ struct GSanMBarrierWaitOpConversion
     b.call(runtimeFunc,
            ValueRange{*gsanGlobalStatePtr, scratch, offset,
                       b.zext(i32_ty, pred), ctaRank, adaptor.getPhase(),
-                      sourceLoc.file, sourceLoc.line});
+                      b.i32_val(op.getAcquireClock()), sourceLoc.file,
+                      sourceLoc.line});
     rewriter.eraseOp(op);
     return success();
   }

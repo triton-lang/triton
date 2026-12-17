@@ -1236,7 +1236,7 @@ private:
   void instrumentBarrierWait(Operation *op, const tti::BarrierWaitInfo &info,
                              int thread, int baseThread,
                              tti::FunctionBuilder &funcBuilder) {
-    auto [alloc, phase, pred, done] = info;
+    auto [alloc, phase, pred, done, acquire] = info;
     ImplicitLocOpBuilder wb(op->getLoc(), op);
     pred = tti::maybeAnd(wb, pred, hooks.getIssuerCTAPred(wb, op));
     Value lock = auxData.lock.at(op).value;
@@ -1253,8 +1253,8 @@ private:
     if (ok)
       tti::createAssertInThread(
           wb, ok, "Deadlock detected while waiting on an mbarrier");
-    // Post-wait: transfer the waited phase's visible writes and reads to all
-    // peer threads, and clear waiting for this barrier.
+    // All waits clear deadlock state. Only acquire waits import the phase's
+    // visible reads and writes, including async proxy accesses.
     assert(!auxData.barriers.empty() &&
            "barrier descriptors must exist when instrumenting wait");
     wb.setInsertionPointAfter(op);
@@ -1262,13 +1262,17 @@ private:
       pred = tti::maybeAnd(wb, pred, done);
     tti::ExperimentalLockAcquireOp::create(wb, lock, pred);
     funcBuilder.awaitReports(wb, op, pred);
-    for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {
-      funcBuilder.createTransferVisibleAccessesCall(
-          wb, alloc, phase, getThreadPeersMask(thread, auxData.threadLayout),
-          pred, memType, op);
+    if (acquire) {
+      for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {
+        funcBuilder.createTransferVisibleAccessesCall(
+            wb, alloc, phase, getThreadPeersMask(thread, auxData.threadLayout),
+            pred, memType, op);
+      }
+      funcBuilder.createCompleteBarrierWaitCall(wb, alloc, phase, baseThread,
+                                                pred, op);
+    } else {
+      funcBuilder.createClearWaitingCall(wb, alloc, baseThread, pred, op);
     }
-    funcBuilder.createCompleteBarrierWaitCall(wb, alloc, phase, baseThread,
-                                              pred, op);
     tti::ExperimentalLockReleaseOp::create(wb, lock, pred);
   }
 

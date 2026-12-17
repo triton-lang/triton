@@ -246,15 +246,17 @@ def TTI_ExperimentalGSanMBarrierWaitOp
     : TTI_Op<"experimental_gsan_mbarrier_wait",
              [MemoryEffects<[MemRead<GlobalMemory>,
                              MemWrite<GlobalMemory>]>]> {
-  let summary = "Acquire GSan clocks after an mbarrier wait";
+  let summary = "Check the completed mbarrier phase and optionally acquire GSan clocks";
   let description = [{
-    Acquires the clocks published to the completed mbarrier phase, excluding
+    Relaxed waits only check phase completion. Acquire waits also import
+    the clocks published to the completed mbarrier phase, excluding
     each publisher's current epoch. Global-memory handoffs that rely solely on
     an mbarrier may therefore be conservatively reported as races.
     This operation is internal to GSan instrumentation.
   }];
   let arguments = (ins TT_Ptr:$scratch, TTG_MemDescType:$barrier,
-                       I32:$phase, I1:$pred);
+                       I32:$phase, I1:$pred,
+                       DefaultValuedAttr<BoolAttr, "true">:$acquireClock);
   let assemblyFormat = [{
     $scratch `,` $barrier `,` $phase `,` $pred attr-dict `:` type($scratch) `,`
     qualified(type($barrier))

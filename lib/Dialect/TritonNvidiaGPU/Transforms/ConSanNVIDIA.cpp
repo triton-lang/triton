@@ -85,8 +85,9 @@ public:
       return BarrierWaitInfo{poll.getBarrier(), poll.getPhase(), poll.getPred(),
                              poll.getWaitComplete()};
     if (auto waitOp = dyn_cast<ttng::WaitBarrierOp>(op))
-      return BarrierWaitInfo{waitOp.getBarrier(), waitOp.getPhase(),
-                             waitOp.getPred()};
+      return BarrierWaitInfo{
+          waitOp.getBarrier(), waitOp.getPhase(), waitOp.getPred(), /*done=*/{},
+          /*acquire=*/waitOp.getSem() != MemSemantic::RELAXED};
     return std::nullopt;
   }
 
@@ -290,8 +291,11 @@ public:
       info->pred = storeOp.getPred();
     if (auto arriveOp = dyn_cast<ttng::ArriveBarrierOp>(op)) {
       info->pred = arriveOp.getPred();
+      using Mode = MemEffectsOpInfo::BarrierTrackingMode;
+      auto mode = arriveOp.getSem() == MemSemantic::RELAXED ? Mode::PhaseOnly
+                                                            : Mode::Frontier;
       info->barriers.push_back(
-          {arriveOp.getBarrier(), nullptr, (int)arriveOp.getCount()});
+          {arriveOp.getBarrier(), nullptr, (int)arriveOp.getCount(), mode});
     }
     if (auto arriveOp = dyn_cast<ttng::AsyncCopyMbarrierArriveOp>(op)) {
       int count = arriveOp.getNoIncrement() ? ttg::lookupNumWarps(op) * 32 : 0;

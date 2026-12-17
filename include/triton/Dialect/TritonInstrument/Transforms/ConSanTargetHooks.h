@@ -32,6 +32,7 @@ struct MemEffectsOpInfo {
     Frontier,
     EffectWrites,
     AsyncCopies,
+    PhaseOnly, // Count relaxed arrivals without publishing memory accesses.
   };
   struct Effects {
     struct StaticSharedBuffer {
@@ -97,6 +98,7 @@ struct BarrierWaitInfo {
   Value phase;
   Value pred;
   Value done{}; // Null for blocking waits.
+  bool acquire = true;
 };
 
 struct BarrierInvalidateInfo {
