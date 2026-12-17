@@ -217,10 +217,13 @@ void MembarCFGBuilder<Model>::addRegion(MembarCFG<Facts> &cfg, Region &region) {
     Operation *term = block.getTerminator();
     Block *thenBlock = getThreadGuardThenBlock(term);
     for (Operation &op : block) {
-      // A disabled wait only keeps its dependent allocations live.
-      if (auto wait = dyn_cast<nvidia_gpu::WaitBarrierOp>(&op);
-          wait && wait.getPred() && matchPattern(wait.getPred(), m_Zero()))
-        continue;
+      // A disabled wait or poll cannot observe a completed phase.
+      if (isa<nvidia_gpu::WaitBarrierOp, nvidia_gpu::BarrierTestWaitReportOp>(
+              &op)) {
+        Value pred = cast<PredicatedOpInterface>(&op).getPredicateOperand();
+        if (pred && matchPattern(pred, m_Zero()))
+          continue;
+      }
       Node<Facts> node{.op = &op, .loopDepth = depth, .body = body};
       if (!isa<CallOpInterface>(&op)) {
         // Calls link to the callee's effects, including its scratch.

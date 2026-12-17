@@ -137,11 +137,21 @@ static Type getPipelinedOperand(Operation *op, Value value) {
   return {};
 }
 
+// A successful primary-phase poll observes the same completion as a
+// blocking wait. The consumer can be on the exit path of a polling loop.
+static Value getWaitBarrier(Operation *op) {
+  if (auto wait = dyn_cast<WaitBarrierOp>(op))
+    return wait.getAlloc();
+  if (auto poll = dyn_cast<BarrierTestWaitReportOp>(op))
+    return poll.getAlloc();
+  return {};
+}
+
 TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
   // A wait observes a phase. Its dependencies only keep allocations live.
   // All other SharedKind::Barrier accesses can signal a peer.
-  if (isa<WaitBarrierOp>(op))
+  if (getWaitBarrier(op))
     return {.observesPeer = true};
   if (auto wait = dyn_cast<TMEMWaitOp>(op)) {
     SyncKind kind = wait.getKind() == TMEMWaitKind::LOAD ? SyncKind::WaitLoad
@@ -337,8 +347,8 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
   SmallVector<Wait> waits;
   SmallVector<unsigned> issues;
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
-    if (auto wait = dyn_cast<WaitBarrierOp>(node.op))
-      waits.push_back({unsigned(id), counter(wait.getAlloc())});
+    if (Value bar = getWaitBarrier(node.op))
+      waits.push_back({unsigned(id), counter(bar)});
     else if (isa<MMAv5OpInterface, TMEMCopyOp>(node.op))
       issues.push_back(id);
   }
@@ -364,7 +374,7 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
     if (singleCTA)
       walkEdges(cfg, node, 0u,
                 [&](unsigned at, unsigned, bool) -> std::optional<unsigned> {
-                  if (isa<WaitBarrierOp>(cfg.nodes[at].op))
+                  if (getWaitBarrier(cfg.nodes[at].op))
                     later.insert(at);
                   return 0;
                 });
@@ -381,21 +391,52 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
       }
     }
   }
+  // A launch publishes to workers, and a worker return publishes to the
+  // parent. Each rendezvous is both a signal and a wait at the same CFG
+  // point. Add them after counter matching since neither uses an mbarrier.
+  for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
+    if (!isa<gpu::WarpSpecializeOp, gpu::WarpReturnOp>(node.op))
+      continue;
+    signals[id].consumers.push_back(waits.size());
+    waits.push_back({unsigned(id), nullptr});
+    waits.back().incoming.push_back(id);
+  }
+
   // Keep the signal as a vertex in both directions. Expanding every
   // producer/consumer pair here can make the relay graph cubic.
-  for (auto [index, wait] : llvm::enumerate(waits))
-    walkEdges(cfg, cfg.nodes[wait.id], 0u,
-              [&](unsigned id, unsigned, bool) -> std::optional<unsigned> {
-                const auto &node = cfg.nodes[id];
-                if (!node.effects.tensor.accesses.empty())
-                  wait.uses.push_back(id);
-                if (isa<ArriveBarrierOp, BarrierExpectOp>(node.op) &&
-                    signals.count(id)) {
-                  wait.relays.push_back(id);
-                  signals.at(id).producers.push_back(index);
-                }
-                return 0;
-              });
+  for (auto [index, wait] : llvm::enumerate(waits)) {
+    auto relay = [&](unsigned id) {
+      auto it = signals.find(id);
+      if (it == signals.end())
+        return;
+      wait.relays.push_back(id);
+      it->second.producers.push_back(index);
+    };
+    const auto &source = cfg.nodes[wait.id];
+    bool launch = isa<gpu::WarpSpecializeOp>(source.op);
+    walkEdges(
+        cfg, source, 0u,
+        [&](unsigned id, unsigned,
+            bool canExitWorker) -> std::optional<unsigned> {
+          const auto &node = cfg.nodes[id];
+          // A parent wait follows the default warps. Only the launch's
+          // own wait can enter a new worker partition.
+          if (node.inWorker != (launch || canExitWorker))
+            return std::nullopt;
+          if (isa<gpu::WarpReturnOp>(node.op)) {
+            // The parent already observes completions it passed in.
+            if (!launch)
+              relay(id);
+            return std::nullopt;
+          }
+          if (!node.effects.tensor.accesses.empty())
+            wait.uses.push_back(id);
+          if (isa<ArriveBarrierOp, BarrierExpectOp, gpu::WarpSpecializeOp>(
+                  node.op))
+            relay(id);
+          return 0;
+        });
+  }
 
   SmallVector<Demand> demands;
   DenseSet<std::pair<unsigned, unsigned>> emitted;

@@ -1847,6 +1847,100 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !input = !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>
 !acc = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:107"} {
+  // The poll observes a peer's native store. Only the successful exit
+  // needs a fence, not every pass through the polling loop.
+  // TMEM-LABEL: @poll_peer_store
+  // TMEM: ttg.warp_specialize
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttng.barrier_test_wait_report
+  // TMEM-NEXT: cf.cond_br
+  // TMEM: ttng.tc_gen5_fence {before = false}
+  // TMEM-NEXT: ttng.tmem_load
+  tt.func @poll_peer_store() -> tensor<128x128xf32, #blocked> {
+    %zero = arith.constant 0 : i32
+    %acc = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %bar = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %bar, 1 : !bar
+    %out = ttg.warp_specialize(%acc, %bar)
+    default {
+      cf.br ^poll
+    ^poll:
+      %done, %report = ttng.barrier_test_wait_report %bar, %zero : !bar -> (i1, i1)
+      cf.cond_br %done, ^read, ^poll
+    ^read:
+      %value = ttng.tmem_load %acc : !acc -> tensor<128x128xf32, #blocked>
+      ttg.warp_yield %value : tensor<128x128xf32, #blocked>
+    }
+    partition0(%tile: !acc, %ready: !bar) num_warps(4) {
+      %true = arith.constant true
+      %data = arith.constant dense<1.0> : tensor<128x128xf32, #blocked>
+      ttng.tmem_store %data, %tile, %true : tensor<128x128xf32, #blocked> -> !acc
+      ttng.arrive_barrier %ready, 1 : !bar
+      ttg.warp_return
+    } : (!acc, !bar) -> tensor<128x128xf32, #blocked>
+    tt.return %out : tensor<128x128xf32, #blocked>
+  }
+
+  // There is no peer transfer. Match the poll to the MMA's commit in
+  // this role, just as for a blocking wait.
+  // TMEM-LABEL: @poll_mma_completion
+  // TMEM: ttng.tc_gen5_mma
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttng.barrier_test_wait_report
+  // TMEM-NEXT: cf.cond_br
+  // TMEM: ttng.tc_gen5_fence {before = false}
+  // TMEM-NEXT: ttng.tmem_load
+  tt.func @poll_mma_completion(%a: !input, %b: !input) -> tensor<128x128xf32, #blocked> {
+    %true = arith.constant true
+    %false = arith.constant false
+    %zero = arith.constant 0 : i32
+    %acc = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %bar = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %bar, 1 : !bar
+    ttng.tc_gen5_mma %a, %b, %acc, %false, %true, %bar[%true] {is_async} : !input, !input, !acc, !bar
+    cf.br ^poll
+  ^poll:
+    %done, %report = ttng.barrier_test_wait_report %bar, %zero : !bar -> (i1, i1)
+    cf.cond_br %done, ^read, ^poll
+  ^read:
+    %value = ttng.tmem_load %acc : !acc -> tensor<128x128xf32, #blocked>
+    tt.return %value : tensor<128x128xf32, #blocked>
+  }
+
+  // The default warps keep their own completion across the launch. A
+  // disabled worker poll cannot relay that completion back at the join.
+  // TMEM-LABEL: @mma_default_only
+  // TMEM: ttng.wait_barrier
+  // TMEM-NOT: ttng.tc_gen5_fence {before = true}
+  // TMEM: ttg.warp_specialize
+  // TMEM: partition0
+  // TMEM: ttng.barrier_test_wait_report
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttg.warp_return
+  // TMEM: ttng.tmem_load
+  tt.func @mma_default_only(%a: !input, %b: !input) -> tensor<128x128xf32, #blocked> {
+    %true = arith.constant true
+    %false = arith.constant false
+    %zero = arith.constant 0 : i32
+    %acc = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %bar = ttg.local_alloc : () -> !bar
+    ttng.init_barrier %bar, 1 : !bar
+    ttng.tc_gen5_mma %a, %b, %acc, %false, %true, %bar[%true] {is_async} : !input, !input, !acc, !bar
+    ttng.wait_barrier %bar, %zero : !bar
+    ttg.warp_specialize(%bar)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%ready: !bar) num_warps(1) {
+      %phase = arith.constant 0 : i32
+      %off = arith.constant false
+      %done, %report = ttng.barrier_test_wait_report %ready, %phase, %off : !bar -> (i1, i1)
+      ttg.warp_return
+    } : (!bar) -> ()
+    %value = ttng.tmem_load %acc : !acc -> tensor<128x128xf32, #blocked>
+    tt.return %value : tensor<128x128xf32, #blocked>
+  }
+
   // Forwarding the shared A read does not publish the accumulator.
   // TMEM-LABEL: @early_a_release
   // TMEM: ttng.tc_gen5_commit {{.*}} {early_a_release}
