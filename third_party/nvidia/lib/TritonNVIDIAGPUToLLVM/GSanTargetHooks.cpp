@@ -13,6 +13,13 @@ public:
   explicit NVIDIAGSanTargetHooks(const TargetInfo &targetInfo)
       : targetInfo(targetInfo) {}
 
+  Value createArgBuffer(ConversionPatternRewriter &rewriter, Location loc,
+                        Type ty) const override {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    return LLVM::AllocaOp::create(rewriter, loc, ptr_ty(rewriter.getContext()),
+                                  ty, b.i32_val(1), /*alignment=*/0);
+  }
+
   void emitInitCall(ConversionPatternRewriter &rewriter, Location loc,
                     LLVM::LLVMFuncOp func, ValueRange launchArgs,
                     ValueRange trailingArgs, int numThreads) const override {
@@ -26,6 +33,19 @@ public:
                            int numThreads) const override {
     emitCooperativeCall(rewriter, loc, func, launchArgs, trailingArgs,
                         numThreads);
+  }
+
+  // Lanes make independent progress, so a lane waiting on a runtime lock held
+  // by another lane of its warp cannot deadlock; emit the body inline.
+  SmallVector<Value> emitLockedLaneRegion(
+      ConversionPatternRewriter &rewriter, Location loc, Value pred,
+      TypeRange resultTys,
+      llvm::function_ref<SmallVector<Value>()> body) const override {
+    return body();
+  }
+
+  bool supportsUserAtomicRMW(RMWOp rmwOp, MemSemantic sem) const override {
+    return true;
   }
 
   Value emitUserAtomicRMW(ConversionPatternRewriter &rewriter, Location loc,

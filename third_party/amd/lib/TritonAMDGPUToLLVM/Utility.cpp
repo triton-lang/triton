@@ -240,6 +240,17 @@ Value shuffleCommon(Location loc, RewriterBase &rewriter, ISAFamily isaFamily,
 
 } // namespace
 
+std::optional<AtomicBinOp> matchAtomicOpForElemType(triton::RMWOp atomicOp,
+                                                    Type elemTy) {
+  if (isa<FloatType>(elemTy)) {
+    if (atomicOp == triton::RMWOp::MAX)
+      return AtomicBinOp::fmax;
+    if (atomicOp == triton::RMWOp::MIN)
+      return AtomicBinOp::fmin;
+  }
+  return matchAtomicOp(atomicOp);
+}
+
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                  ISAFamily isaFamily) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
