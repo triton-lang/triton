@@ -43,6 +43,11 @@ bool isHandledByGSan(Operation *op) {
           amdgpu::BufferAtomicRMWOp, amdgpu::BufferAtomicCASOp,
           amdgpu::BufferAtomicLoadOp, amdgpu::BufferAtomicStoreOp>(op))
     return true;
+  if (isa<amdgpu::AsyncTDMCopyGlobalToLocalOp,
+          amdgpu::AsyncTDMCopyLocalToGlobalOp,
+          amdgpu::AsyncTDMFusedCopyGlobalToLocalOp, amdgpu::AsyncTDMGatherOp,
+          amdgpu::AsyncTDMScatterOp>(op))
+    return true;
   return isa<tt::instrument::TritonInstrumentDialect>(op->getDialect());
 }
 
@@ -76,27 +81,13 @@ MemoryAccess getMemoryAccess(Operation *op) {
   return access;
 }
 
-// Warp specialization, explicit warp pipelining, and local (named, completion,
-// conditional, and cluster) barriers, which GSan does not support yet. The
-// barriers touch shared memory only, so the global-memory check misses them.
-bool usesLocalSynchronization(Operation *op) {
-  if (isa<ttg::WarpSpecializeOp, amdgpu::InitBarrierOp, amdgpu::WaitBarrierOp,
-          amdgpu::ArriveBarrierOp, amdgpu::AsyncCopyMbarrierArriveOp,
-          amdgpu::CondBarrierOp, amdgpu::ClusterBarrierArriveOp,
-          amdgpu::ClusterBarrierWaitOp>(op))
-    return true;
-  return op->hasAttr("triton.warp_pipeline.stage") ||
-         op->hasAttr("triton.warp_pipeline.pipelined_for");
-}
-
 // Reports an error for each operation GSan cannot check, and a warning for
 // each operation whose memory accesses GSan cannot see.
 LogicalResult rejectUnsupported(ModuleOp mod) {
   bool failed = false;
   mod.walk([&](Operation *op) {
-    if (usesLocalSynchronization(op)) {
-      op->emitError("GSan on AMD does not support warp specialization, warp "
-                    "pipelining, or local barriers yet");
+    if (isa<ttg::WarpSpecializeOp>(op)) {
+      op->emitError("GSan on AMD does not support warp specialization");
       failed = true;
       return;
     }
@@ -107,8 +98,8 @@ LogicalResult rejectUnsupported(ModuleOp mod) {
       op->emitError("GSan on AMD cannot check global-memory operation '")
           << op->getName()
           << "'; it would escape race detection (GSan instruments only "
-             "supported loads, stores, atomics, and direct async copies on "
-             "AMD)";
+             "supported loads, stores, atomics, direct async copies, "
+             "and TDM copies on AMD)";
       failed = true;
     } else if (access.unknown) {
       op->emitWarning("GSan cannot see memory accesses of '")
@@ -438,6 +429,44 @@ LogicalResult instrumentBufferAccess(Operation *op, Value base, Value offsets,
 }
 
 //===----------------------------------------------------------------------===//
+// TDM copies
+//===----------------------------------------------------------------------===//
+
+// Checks the logical footprint of a TDM copy before it.
+void instrumentTDM(Operation *op) {
+  OpBuilder builder(op);
+  Value zero = arith::ConstantIntOp::create(builder, op->getLoc(), 0, 32);
+  auto rectangular = [&](Value desc, bool isStore) {
+    auto descTy = cast<tt::TensorDescType>(desc.getType());
+    SmallVector<Value> coords(descTy.getShape().size(), zero);
+    // Positioned descriptors retain dynamic address, bounds and predicate.
+    tti::ExperimentalGSanTensorDescAccessOp::create(
+        builder, op->getLoc(), desc, coords, /*offsets=*/ValueRange{},
+        /*result=*/Value{}, /*pred=*/Value{}, isStore);
+  };
+  auto indexed = [&](Value desc, Value indices, bool isStore) {
+    auto ty = cast<RankedTensorType>(indices.getType());
+    if (ty.getElementType().isInteger(16))
+      indices = arith::ExtUIOp::create(builder, op->getLoc(),
+                                       ty.clone(builder.getI32Type()), indices);
+    tti::ExperimentalGSanIndexedTensorDescAccessOp::create(
+        builder, op->getLoc(), desc, indices, zero, Value{}, isStore);
+  };
+  if (auto fused = dyn_cast<amdgpu::AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
+    // Each member is a full logical transfer, regardless of its issue warps.
+    for (Value desc : fused.getDescs())
+      rectangular(desc, false);
+  } else if (auto gather = dyn_cast<amdgpu::AsyncTDMGatherOp>(op)) {
+    indexed(gather.getDesc(), gather.getSrcRowIndices(), false);
+  } else if (auto scatter = dyn_cast<amdgpu::AsyncTDMScatterOp>(op)) {
+    indexed(scatter.getDesc(), scatter.getDstRowIndices(), true);
+  } else {
+    rectangular(op->getOperand(0),
+                isa<amdgpu::AsyncTDMCopyLocalToGlobalOp>(op));
+  }
+}
+
+//===----------------------------------------------------------------------===//
 // Buffer atomics
 //===----------------------------------------------------------------------===//
 
@@ -548,7 +577,11 @@ struct TritonAMDGPUGSanInstrumentPass
     SmallVector<Operation *> accesses, atomics;
     mod.walk([&](Operation *op) {
       if (isa<amdgpu::BufferLoadOp, amdgpu::BufferStoreOp,
-              amdgpu::AsyncCopyLocalToGlobalOp>(op))
+              amdgpu::AsyncCopyLocalToGlobalOp,
+              amdgpu::AsyncTDMCopyGlobalToLocalOp,
+              amdgpu::AsyncTDMCopyLocalToGlobalOp,
+              amdgpu::AsyncTDMFusedCopyGlobalToLocalOp,
+              amdgpu::AsyncTDMGatherOp, amdgpu::AsyncTDMScatterOp>(op))
         accesses.push_back(op);
       else if (isa<amdgpu::BufferAtomicRMWOp, amdgpu::BufferAtomicCASOp,
                    amdgpu::BufferAtomicLoadOp, amdgpu::BufferAtomicStoreOp>(op))
@@ -576,12 +609,15 @@ struct TritonAMDGPUGSanInstrumentPass
                     op, store.getPtr(), store.getOffsets(), store.getSoffset(),
                     store.getMask(), /*isStore=*/true, axisInfo);
               })
-              .Default([&](Operation *op) {
-                auto copy = cast<amdgpu::AsyncCopyLocalToGlobalOp>(op);
+              .Case([&](amdgpu::AsyncCopyLocalToGlobalOp copy) {
                 OpBuilder b(copy);
                 tti::ExperimentalGSanTensorAccessOp::create(
                     b, copy.getLoc(), copy.getDst(), copy.getMask(),
                     /*isStore=*/true);
+                return success();
+              })
+              .Default([&](Operation *op) {
+                instrumentTDM(op);
                 return success();
               });
       if (::mlir::failed(result))
@@ -600,15 +636,23 @@ struct TritonAMDGPUGSanInstrumentPass
 // Hooks for the shared GSan instrumentation pass
 //===----------------------------------------------------------------------===//
 
-// GSan on AMD rejects multi-CTA kernels, so the shared pass never creates
-// cluster barriers.
 class AMDGSanInstrumentHooks : public tti::GSanInstrumentHooks {
 public:
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<amdgpu::TritonAMDGPUDialect>();
+  }
+
   bool clusterBarriersAcquire() const override { return false; }
 
+  // Cluster barriers only synchronize execution, so `relaxed` changes
+  // nothing. As in the cluster barriers of the LLVM lowering, a workgroup
+  // barrier first keeps a fast warp from passing two cluster signals while
+  // other warps have not reached the first one.
   void createClusterBarrier(OpBuilder &builder, Location loc,
-                            bool relaxed) const override {
-    llvm::report_fatal_error("GSan on AMD does not support multi-CTA kernels");
+                            bool /*relaxed*/) const override {
+    ttg::BarrierOp::create(builder, loc, ttg::AddrSpace::None);
+    amdgpu::ClusterBarrierArriveOp::create(builder, loc);
+    amdgpu::ClusterBarrierWaitOp::create(builder, loc);
   }
 };
 

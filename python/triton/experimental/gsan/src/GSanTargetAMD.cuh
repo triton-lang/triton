@@ -72,13 +72,14 @@ static constexpr uint32_t kWaveSize = 32;
 // so load/store checks use tensorAccessCooperative.
 static constexpr bool kWaveCooperativeTensorAccess = true;
 
-// AMD does not instrument descriptor accesses yet; these keep the shared
-// descriptor checks compiling with their TMA behavior.
-static constexpr bool kDescAccessIsAsyncProxy = true;
+// AMD has no separate async proxy, so TDM descriptor accesses are checked
+// against the generic clock.
+static constexpr bool kDescAccessIsAsyncProxy = false;
 
-GSAN_DEVICE TensorDescInfo decodeTensorDesc(const void *descriptor, int rank,
-                                            int bytesPerElem) {
-  return decodeTMADesc(descriptor, rank, bytesPerElem);
+// Descriptor accesses pass native TDM descriptors.
+GSAN_DEVICE TDMDescInfo decodeTensorDesc(const void *descriptor, int rank,
+                                         int bytesPerElem) {
+  return decodeTDMDesc(descriptor, rank, bytesPerElem);
 }
 
 GSAN_DEVICE uint64_t ballot(bool predicate) {
@@ -105,8 +106,22 @@ GSAN_DEVICE void atomicMaxRelaxedGpu(uint32_t *ptr, uint32_t value) {
                             __MEMORY_SCOPE_DEVICE);
 }
 
-// Only descriptor entry points, which AMD does not instrument yet, use this.
-template <typename F> GSAN_DEVICE void forEachLaneSerially(F &&f) { f(); }
+// Run f() for every active lane, one lane at a time (a "waterfall"), for entry
+// points that take blocking per-lane locks (see the GSanLibrary.cu header).
+// The running lane is chosen from a ballot, so it is wave-uniform.
+template <typename F> GSAN_DEVICE void forEachLaneSerially(F &&f) {
+  uint32_t laneId = getLaneId();
+  bool pending = true;
+  while (true) {
+    uint64_t mask = ballot(pending);
+    if (mask == 0)
+      break;
+    if (laneId == static_cast<uint32_t>(__builtin_ctzll(mask))) {
+      f();
+      pending = false;
+    }
+  }
+}
 
 // Workgroup-uniform hash of a key that is unique among live blocks (AQL
 // packet address, dispatch ID, workgroup ID). It only spreads blocks over the

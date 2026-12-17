@@ -8,8 +8,8 @@
 // - AMD: built as freestanding amdgcn C++ (identity = slot table entry, see
 //   SlotEntry in GSan.h). Lanes of a wave cannot spin on each other's locks,
 //   so load/store checks lock wave-cooperatively (tensorAccessCooperative)
-//   and other per-lane locking paths run lane by lane (compiler-emitted
-//   atomics).
+//   and other per-lane locking paths run lane by lane (forEachLaneSerially,
+//   and compiler-emitted atomics).
 
 namespace gsan {
 
@@ -421,7 +421,7 @@ GSAN_DEVICE bool tryAcquireShadow(ShadowCell *cell) {
 
 // Blocking lock. On AMD, callers must not spin here while another lane of the
 // same wave holds a shadow lock (no independent lane progress); see
-// tensorAccessCooperative.
+// forEachLaneSerially and tensorAccessCooperative.
 GSAN_DEVICE ShadowCell *acquireShadow(uintptr_t shadowAddr) {
   auto cell = reinterpret_cast<ShadowCell *>(shadowAddr);
   while (!tryAcquireShadow(cell)) {
