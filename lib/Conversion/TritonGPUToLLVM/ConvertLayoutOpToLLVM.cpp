@@ -439,12 +439,14 @@ struct SharedTransfer {
   ColumnAction permLoad;
   SmallVector<Value> inputs;
   int nReps;
+  bool mayBeRedundant;
 };
 
 SharedTransfer prepareTransfer(Location loc, RewriterBase &rewriter,
                                const LinearLayout &srcLayout,
                                const LinearLayout &dstLayout,
                                const SharedMemoryPack &pack,
+                               unsigned fixedLaneMask,
                                ArrayRef<SmallVector<Value>> inVals,
                                const TargetInfoBase &targetInfo) {
   auto *ctx = rewriter.getContext();
@@ -502,8 +504,13 @@ SharedTransfer prepareTransfer(Location loc, RewriterBase &rewriter,
       llvm::copy(pack.encode(loc, rewriter, field, value),
                  inputs.begin() + r * count + field.firstWord);
   }
-  return {std::move(storeCvt), std::move(loadCvt), std::move(permLoad),
-          std::move(inputs), nReps};
+  bool mayBeRedundant = mayHaveRedundantWriters(storeCvt, fixedLaneMask);
+  return {std::move(storeCvt),
+          std::move(loadCvt),
+          std::move(permLoad),
+          std::move(inputs),
+          nReps,
+          mayBeRedundant};
 }
 
 } // namespace
@@ -600,7 +607,7 @@ SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
     const LinearLayout &srcLayout, const LinearLayout &dstLayout,
     ArrayRef<SmallVector<Value>> inVals, ArrayRef<Type> elemTypes,
     ArrayRef<unsigned> offsets, Operation *sourceOp,
-    const TargetInfoBase &targetInfo, Value storePred) {
+    const TargetInfoBase &targetInfo, Value storePred, unsigned fixedLaneMask) {
   auto *ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   if (!storePred)
@@ -623,7 +630,8 @@ SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
   int maxReps = 0;
   for (const auto &pack : packs) {
     transfers.push_back(prepareTransfer(loc, rewriter, srcLayout, dstLayout,
-                                        pack, inVals, targetInfo));
+                                        pack, fixedLaneMask, inVals,
+                                        targetInfo));
     maxReps = std::max(maxReps, transfers.back().nReps);
   }
 
@@ -657,7 +665,8 @@ SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
                 /*paddingShifts=*/{}, zero, 0,
                 /*affineBlockOffset=*/{}, 0, laneId, warpId, rewriter,
                 targetInfo, /*maybeMaxVecElems=*/{},
-                makeSharedStoreEmitter(targetInfo, storePred));
+                makeSharedStoreEmitter(targetInfo, storePred,
+                                       transfer.mayBeRedundant));
     }
     emitBarrier();
     for (auto [transfer, pack] : llvm::zip_equal(transfers, packs)) {

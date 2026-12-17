@@ -639,6 +639,8 @@ class HIPBackend(BaseBackend):
         use_async_copy = is_async_copy_enabled(options.base_arch) and not gsan
         use_block_pingpong = is_pingpong_schedule_enabled(options.arch, use_async_copy) and not gsan
         amd.passes.ttgpuir.add_optimize_descriptor_encoding(pm)
+        if amd.supports_tdm(options.arch):
+            amd.passes.ttgpuir.add_expand_tdm_reduce(pm)
         amd.passes.ttgpuir.add_schedule_loops(pm, options.num_stages)
         amd.passes.ttgpuir.add_pipeline(pm, use_async_copy, use_block_pingpong)
         if use_async_copy:
@@ -736,6 +738,7 @@ class HIPBackend(BaseBackend):
             passes.gluon.add_canonicalizer(pm)
             passes.common.add_cse(pm)
         passes.ttgpuir.add_allocate_global_scratch_memory(pm)
+        amd.passes.ttgpuir.add_lower_global_reduce(pm)
         if is_enabled(options, "gsan"):
             pm.run(mod, 'make_llir.gsan_reserve_lds')
             _reserve_gsan_lds(mod, options)

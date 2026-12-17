@@ -78,6 +78,32 @@ def test_compile_only_sort_keeps_comparisons_boolean() -> None:
     assert "arith.extui" not in compiled.asm["ttgir"]
 
 
+def test_nvptx_codegen_reports_invalid_register_constraint():
+
+    @triton.jit
+    def kernel(out, CONSTRAINTS: tl.constexpr):
+        for index in tl.static_range(2):
+            value = tl.inline_asm_elementwise("mov.u32 $0, 1;", CONSTRAINTS[index], [], dtype=tl.int32, is_pure=True,
+                                              pack=1)
+            tl.store(out + index, value)
+
+    def compile_ptx(constraints):
+        src = ASTSource(kernel, signature={"out": "*i32", "CONSTRAINTS": "constexpr"},
+                        constexprs={"CONSTRAINTS": constraints})
+        return triton.compile(src, target=GPUTarget("cuda", 80, 32)).asm["ptx"]
+
+    with pytest.raises(RuntimeError, match="(?s)^Error encountered during llvm codegen:\n.*constraint 'Z'"):
+        compile_ptx(("=Z", "=r"))
+    with pytest.raises(RuntimeError) as exc:
+        compile_ptx(("=Z", "=Y"))
+    heading, diagnostics = str(exc.value).split("\n", 1)
+    assert heading == "Errors encountered during llvm codegen:"
+    assert heading not in diagnostics
+    for constraint in ("Z", "Y"):
+        assert f"could not allocate output register for constraint '{constraint}'" in diagnostics
+    assert "mov.u32" in compile_ptx(("=r", "=r"))
+
+
 def test_compile_only_sm100() -> None:
 
     @triton.jit
@@ -436,9 +462,7 @@ def test_compile_only_dot() -> None:
     assert re.search(pattern, str(ttgir)), "The TTGIR does not match the expected pattern."
 
     ptx = k.asm["ptx"]
-    pattern = (r"mov\.b32 	%r(?P<G>\d+), global_smem;"
-               r"(.|\n)*"
-               r"tcgen05\.alloc\.cta_group::1\.sync\.aligned\.shared::cta\.b32 \[%r(?P=G)], 64"
+    pattern = (r"tcgen05\.alloc\.cta_group::1\.sync\.aligned\.shared::cta\.b32 \[%r\d+], 64"
                r"(.|\n)*"
                r"tcgen05\.relinquish_alloc_permit\.cta_group::1\.sync\.aligned"
                r"(.|\n)*"
@@ -454,6 +478,8 @@ def test_compile_only_dot() -> None:
                r"(.|\n)*"
                r"tcgen05.wait::ld.sync.aligned")
     assert re.search(pattern, str(ptx)), "The PTX does not match the expected pattern."
+    # The tensor memory base address is read back from the last 4 bytes of shared memory.
+    assert f"[global_smem+{k.metadata.shared - 4}]" in ptx
     assert k.asm["cubin"] != b""
 
 

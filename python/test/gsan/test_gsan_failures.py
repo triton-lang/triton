@@ -309,8 +309,8 @@ def _gluon_mbarrier_current_epoch_kernel(payload_ptr, out_ptr, AFTER_ARRIVAL: gl
     payload_ptrs = payload_ptr + offsets * 0
     if not AFTER_ARRIVAL:
         gl.store(payload_ptrs, 1, mask=offsets == 128)
-    hopper.mbarrier.arrive(barrier, count=1)
-    hopper.mbarrier.wait(barrier, phase=0)
+    hopper.mbarrier.arrive(barrier, count=1, scope="cluster")
+    hopper.mbarrier.wait(barrier, phase=0, scope="cluster")
     if AFTER_ARRIVAL:
         gl.store(payload_ptrs, 1, mask=offsets == 128)
     hopper.cluster.barrier(relaxed=True)

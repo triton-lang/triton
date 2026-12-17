@@ -142,13 +142,14 @@ private:
   void convertScanValues(triton::ScanOp op, ScanValues &values,
                          const LinearLayout &src, const LinearLayout &dst,
                          ConversionPatternRewriter &rewriter,
-                         bool forceWarpShuffle = true,
-                         Value storePred = {}) const {
+                         bool forceWarpShuffle = true, Value storePred = {},
+                         unsigned fixedLaneMask = 0) const {
     if (src == dst)
       return;
     auto operands = convertLayoutValues(
         op.getLoc(), rewriter, op, src, dst, transposeValues(values),
-        getTypeConverter(), targetInfo, forceWarpShuffle, storePred);
+        getTypeConverter(), targetInfo, forceWarpShuffle, storePred,
+        fixedLaneMask);
     values = transposeValues(operands);
   }
 
@@ -307,7 +308,7 @@ private:
     // scan, then compute carries of each warp through shuffles. It enjoys fewer
     // arith instructions and more parallelism.
     convertScanValues(op, totals, interWarpTotalsLayout, totalsLayout, rewriter,
-                      /*forceWarpShuffle=*/false, storePred);
+                      /*forceWarpShuffle=*/false, storePred, segmentLaneMask);
 
     ScanLoweringHelper totalsHelper(totalsLayout, op.getAxis());
     emitScan(op, totalsHelper, totals, laneId, warpId, rewriter);

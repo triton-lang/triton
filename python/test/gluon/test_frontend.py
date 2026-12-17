@@ -1219,6 +1219,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 """)
 
 
+@filecheck_test
+@gluon.jit
+def test_mbarrier_ordering_defaults():
+    bar = mbarrier.allocate_mbarrier()
+    # CHECK: ttng.arrive_barrier {{.*}} sem release scope cluster :
+    mbarrier.arrive(bar, scope="cluster")
+    # CHECK: ttng.wait_barrier {{.*}} sem acquire scope cluster :
+    mbarrier.wait(bar, 0, scope="cluster")
+    # CHECK: ttng.arrive_barrier {{.*}} sem relaxed scope cta :
+    mbarrier.arrive(bar, sem="relaxed")
+    # CHECK: ttng.wait_barrier {{.*}} sem acquire scope cta :
+    mbarrier.wait(bar, 1, scope="cta")
+
+
+@pytest.mark.parametrize("op, sem, scope", [
+    ("arrive", "acquire", "cta"),
+    ("wait", "release", "cta"),
+    ("arrive", "release", "gpu"),
+    ("wait", "acquire", "sys"),
+])
+def test_mbarrier_invalid_sem_scope(op, sem, scope):
+
+    @gluon.jit
+    def kernel(op: ttgl.constexpr, sem: ttgl.constexpr, scope: ttgl.constexpr):
+        bar = mbarrier.allocate_mbarrier()
+        if op == "arrive":
+            mbarrier.arrive(bar, sem=sem, scope=scope)
+        else:
+            mbarrier.wait(bar, 0, sem=sem, scope=scope)
+
+    with pytest.raises(CompilationError, match="mbarrier (sem|scope) must be"):
+        run_parser(kernel, *make_args(op, sem, scope), target=BLACKWELL_TARGET)
+
+
 @gluon.jit
 def mbarrier_from_cta_kernel():
     bar = mbarrier.allocate_mbarrier()
@@ -1264,6 +1298,7 @@ def test_rubin_namespace_extends_blackwell():
     assert ttgl.nvidia.rubin is rubin
     assert rubin.TensorMemoryLayout is blackwell.TensorMemoryLayout
     assert rubin.allocate_tensor_memory is blackwell.allocate_tensor_memory
+    assert rubin.tcgen05_fence is blackwell.tcgen05_fence
     assert rubin.tcgen05_mma_scaled is blackwell.tcgen05_mma_scaled
     assert rubin.tma is not blackwell.tma
     assert rubin.cluster is blackwell.cluster
@@ -1571,6 +1606,11 @@ def test_ampere_mbarrier_arrive(target):
     run_parser(ampere_mbarrier_arrive_kernel, target=target)
 
 
+@pytest.mark.parametrize("op", [ampere_mbarrier.arrive, ampere_mbarrier.wait])
+def test_ampere_mbarrier_signature(op):
+    assert {"sem", "scope"}.isdisjoint(op.signature.parameters)
+
+
 def test_mbarrier_arrive_multicast_not_exposed_on_blackwell():
 
     @gluon.jit
@@ -1768,6 +1808,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
 }
 """)
+
+
+@gluon.jit
+def _rubin_tcgen05_fence_kernel():
+    # CHECK: ttng.tc_gen5_fence {before = true}
+    rubin.tcgen05_fence(sem="release")
+    # CHECK-NEXT: ttg.barrier
+    ttgl.barrier()
+    # CHECK-NEXT: ttng.tc_gen5_fence {before = false}
+    rubin.tcgen05_fence(sem="acquire")
+
+
+def test_tcgen05_fence_rubin():
+    run_filecheck_test(_rubin_tcgen05_fence_kernel, target=RUBIN_TARGET)
+
+
+@pytest.mark.parametrize("sem", ["relaxed", True])
+def test_tcgen05_fence_invalid_sem(sem):
+
+    @gluon.jit
+    def kernel(sem: ttgl.constexpr):
+        blackwell.tcgen05_fence(sem=sem)
+
+    with pytest.raises(CompilationError, match="sem must be 'release' or 'acquire'"):
+        run_parser(kernel, *make_args(sem), target=BLACKWELL_TARGET)
 
 
 @filecheck_test

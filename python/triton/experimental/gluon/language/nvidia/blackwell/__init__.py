@@ -39,6 +39,7 @@ __all__ = [
     "mma_v2",
     "mul2",
     "sub2",
+    "tcgen05_fence",
     "tensor_memory_descriptor",
     "tensor_memory_descriptor_type",
     "TensorMemoryLayout",
@@ -766,3 +767,24 @@ def tcgen05_commit(barrier, pred=True, descs=(), *, completion="all", _semantic=
     if completion not in ("all", "a_read"):
         raise ValueError("completion must be 'all' or 'a_read'")
     _semantic.builder.create_tcgen05_commit(barrier.handle, pred.handle, descs, completion == "a_read")
+
+
+@builtin
+def tcgen05_fence(*, sem, _semantic=None):
+    """Order tcgen05 operations across an explicit thread synchronization.
+
+    The compiler inserts fences for cross-thread dependencies it can infer
+    from TMEM loads and stores and from MMA and copy completion signaled
+    through mbarriers. Use explicit fences for handoffs it cannot infer,
+    including mbarrier operations with ``sem="relaxed"`` at either scope.
+
+    Use ``sem="release"`` before signaling other threads. The compiler waits
+    for pending TMEM loads and stores before issuing the fence.
+    Use ``sem="acquire"`` after waiting for the signal.
+
+    These semantics apply only to tcgen05 operations. The caller must still
+    synchronize the threads and wait for asynchronous MMA completion where required.
+    """
+    sem = _unwrap_if_constexpr(sem)
+    _check(isinstance(sem, str) and sem in ("release", "acquire"), lambda: "sem must be 'release' or 'acquire'")
+    _semantic.builder.create_tcgen05_fence(sem == "release")

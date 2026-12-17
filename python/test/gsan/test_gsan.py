@@ -704,8 +704,8 @@ def _gluon_mbarrier_sync_kernel(payload_ptr, counter_ptr, out_ptr):
         # Mbarriers only propagate completed epochs. A release closes the
         # writer's epoch; direct current-epoch handoffs are tested as failures.
         gl.atomic_add(counter_ptr, 1, sem="release", scope="gpu")
-        hopper.mbarrier.arrive(barrier, count=1)
-        hopper.mbarrier.wait(barrier, phase=iteration % 2)
+        hopper.mbarrier.arrive(barrier, count=1, scope="cluster")
+        hopper.mbarrier.wait(barrier, phase=iteration % 2, scope="cluster")
         value = gl.load(payload_ptrs, mask=offsets == 0, other=0)
         gl.store(out_ptrs, value, mask=offsets == 0)
         hopper.cluster.barrier(relaxed=True)
@@ -743,8 +743,8 @@ def _gluon_ws_mbarrier_partition(payload_ptr, counter_ptr, out_ptr, barrier, ind
     out_ptrs = out_ptr + index + offsets * 0
     gl.store(payload_ptrs, index + 1, mask=offsets == 128)
     gl.atomic_add(counter_ptr + index, 1, sem="release", scope="gpu")
-    hopper.mbarrier.arrive(barrier, count=1)
-    hopper.mbarrier.wait(barrier, phase=0)
+    hopper.mbarrier.arrive(barrier, count=1, scope="cluster")
+    hopper.mbarrier.wait(barrier, phase=0, scope="cluster")
     value = gl.load(payload_ptrs, mask=offsets == 0, other=0)
     gl.store(out_ptrs, value, mask=offsets == 0)
 
@@ -800,8 +800,8 @@ def _gluon_mbarrier_repeated_phases_kernel(markers, flags, iterations, EXPECT: g
         if EXPECT:
             hopper.mbarrier.expect(barrier, 0)
         else:
-            hopper.mbarrier.arrive(barrier)
-        hopper.mbarrier.wait(barrier, iteration % 2)
+            hopper.mbarrier.arrive(barrier, scope="cluster")
+        hopper.mbarrier.wait(barrier, iteration % 2, scope="cluster")
         hopper.cluster.barrier(relaxed=True)
     gl.store(markers + 2 + cta, 1, mask=elected)
     hopper.mbarrier.invalidate(barrier)
@@ -830,7 +830,12 @@ def test_gluon_mbarrier_repeated_phases_reuse_epochs_and_snapshots(with_gsan, ex
         assert 0 <= state.clock_buffer_head - release.epoch <= 4
         assert state.vector_clock[state.thread_id] == clocks[cta].epoch
     consumer = thread_state_from_smid(clocks[0].thread_id)
-    assert consumer.vector_clock[clocks[1].thread_id] == clocks[1].epoch - 1
+    peer_epoch = consumer.vector_clock[clocks[1].thread_id]
+    if expect:
+        # arrive.expect_tx has implicit CTA scope, even on a shared cluster barrier.
+        assert peer_epoch < clocks[1].epoch - 1
+    else:
+        assert peer_epoch == clocks[1].epoch - 1
 
 
 @triton.jit
@@ -844,7 +849,8 @@ def _gsan_warm_all_sms_kernel(markers, counter, num_sms: tl.constexpr):
 
 
 @gluon.jit
-def _gluon_mbarrier_transitive_clock_kernel(markers):
+def _gluon_mbarrier_transitive_clock_kernel(markers, ARRIVE_SEM: gl.constexpr, WAIT_SEM: gl.constexpr,
+                                            ARRIVE_SCOPE: gl.constexpr, WAIT_SCOPE: gl.constexpr):
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1], [2]])
     pairs01 = gl.allocate_shared_memory(gl.int64, [2], hopper.mbarrier.MBarrierLayout([[0], [1]]))
     pairs02 = gl.allocate_shared_memory(gl.int64, [2], hopper.mbarrier.MBarrierLayout([[1], [0]]))
@@ -852,12 +858,12 @@ def _gluon_mbarrier_transitive_clock_kernel(markers):
     hopper.mbarrier.init(pairs02, count=1)
     offsets = gl.arange(0, 512, layout)
     gl.store(markers + offsets // 128, 1, mask=offsets % 128 == 0)
-    # CTA 2 first acquires CTA 3's completed epoch, then passes it to CTA 0.
-    hopper.mbarrier.arrive(pairs01)
-    hopper.mbarrier.wait(pairs01, 0)
+    # Only an ordered first handoff lets CTA 2 pass CTA 3's epoch to CTA 0.
+    hopper.mbarrier.arrive(pairs01, sem=ARRIVE_SEM, scope=ARRIVE_SCOPE)
+    hopper.mbarrier.wait(pairs01, 0, sem=WAIT_SEM, scope=WAIT_SCOPE)
     hopper.cluster.barrier(relaxed=True)
-    hopper.mbarrier.arrive(pairs02)
-    hopper.mbarrier.wait(pairs02, 0)
+    hopper.mbarrier.arrive(pairs02, scope="cluster")
+    hopper.mbarrier.wait(pairs02, 0, scope="cluster")
     hopper.cluster.barrier(relaxed=True)
     hopper.mbarrier.invalidate(pairs01)
     hopper.mbarrier.invalidate(pairs02)
@@ -865,7 +871,17 @@ def _gluon_mbarrier_transitive_clock_kernel(markers):
 
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="requires Hopper or newer")
 @pytest.mark.gsan_fine_granularity("16-byte pools do not support atomics")
-def test_gluon_mbarrier_preserves_transitively_imported_clocks(with_gsan):
+@pytest.mark.parametrize("arrive_sem,wait_sem,arrive_scope,wait_scope", [
+    ("release", "acquire", "cluster", "cluster"),
+    ("relaxed", "acquire", "cluster", "cluster"),
+    ("release", "relaxed", "cluster", "cluster"),
+    ("relaxed", "relaxed", "cluster", "cluster"),
+    ("release", "acquire", "cta", "cluster"),
+    ("release", "acquire", "cluster", "cta"),
+    (None, None, None, None),
+])
+def test_gluon_mbarrier_preserves_transitively_imported_clocks(with_gsan, arrive_sem, wait_sem, arrive_scope,
+                                                               wait_scope):
     dtype = torch.int64 if with_gsan == 8 else torch.int32
     num_sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
     warm = torch.zeros(num_sms, dtype=dtype, device="cuda")
@@ -877,18 +893,24 @@ def test_gluon_mbarrier_preserves_transitively_imported_clocks(with_gsan):
         _gsan_warm_all_sms_kernel[(num_sms, )](warm, counter, num_sms, num_warps=1)
     stream.synchronize()
     # A host wait does not import this independent stream's GSan clock.
-    _gluon_mbarrier_transitive_clock_kernel[(1, )](markers, num_warps=4, num_ctas=4)
+    _gluon_mbarrier_transitive_clock_kernel[(1, )](markers, arrive_sem, wait_sem, arrive_scope, wait_scope, num_warps=4,
+                                                   num_ctas=4)
     torch.cuda.synchronize()
 
     clocks = [shadow_cell_from_address(markers.data_ptr() + i * markers.element_size()).write_clock for i in range(4)]
     assert len({clock.thread_id for clock in clocks}) == 4
     consumer = thread_state_from_smid(clocks[0].thread_id)
-    for clock in clocks[1:]:
+    ordered = (arrive_sem, wait_sem, arrive_scope, wait_scope) == ("release", "acquire", "cluster", "cluster")
+    for cta, clock in enumerate(clocks[1:], start=1):
         smid = clock.thread_id % num_sms
         previous = shadow_cell_from_address(warm.data_ptr() + smid * warm.element_size()).write_clock
         assert previous.thread_id == clock.thread_id
         assert previous.epoch + 1 == clock.epoch
-        assert consumer.vector_clock[clock.thread_id] == previous.epoch
+        # CTA 2 always signals CTA 0 directly in the ordered second handoff.
+        if cta == 2 or ordered:
+            assert consumer.vector_clock[clock.thread_id] == previous.epoch
+        else:
+            assert consumer.vector_clock[clock.thread_id] < previous.epoch
     # The zero CTA-layout bases predicate the waits onto the pair leaders.
     # CTA 1 acquires CTA 3 in the second phase, but neither CTA 1 nor CTA 3
     # executes a wait that could acquire CTA 2's newly completed epoch.

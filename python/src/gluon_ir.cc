@@ -336,6 +336,18 @@ template <typename CondT> void check(CondT &&cond, const char *msg) {
     throw py::value_error(msg);
 }
 
+tt::MemSemanticAttr getSemAttr(MLIRContext *ctx,
+                               std::optional<tt::MemSemantic> sem) {
+  return sem ? tt::MemSemanticAttr::get(ctx, *sem) : tt::MemSemanticAttr();
+}
+
+ttng::MBarrierScopeAttr
+getMBarrierScopeAttr(MLIRContext *ctx,
+                     std::optional<ttng::MBarrierScope> scope) {
+  return scope ? ttng::MBarrierScopeAttr::get(ctx, *scope)
+               : ttng::MBarrierScopeAttr();
+}
+
 tt::MemSyncScopeAttr getScopeAttr(MLIRContext *ctx,
                                   std::optional<tt::MemSyncScope> scope) {
   return scope ? tt::MemSyncScopeAttr::get(ctx, *scope)
@@ -365,6 +377,10 @@ void init_gluon_ir(py::module_ &m) {
       .value("PRIMARY", ttng::MBarrierPhaseType::PRIMARY)
       .value("CONDITIONAL", ttng::MBarrierPhaseType::CONDITIONAL)
       .export_values();
+
+  py::enum_<ttng::MBarrierScope>(m, "MBARRIER_SCOPE")
+      .value("CTA", ttng::MBarrierScope::CTA)
+      .value("CLUSTER", ttng::MBarrierScope::CLUSTER);
 
   py::class_<GluonOpBuilder, TritonOpBuilder>(m, "GluonOpBuilder",
                                               py::dynamic_attr())
@@ -1109,13 +1125,18 @@ void init_gluon_ir(py::module_ &m) {
       .def(
           "create_mbarrier_wait",
           [](GluonOpBuilder &self, Value memDesc, Value phase, Value pred,
-             std::vector<Value> &deps, ttng::MBarrierPhaseType phaseType) {
-            self.create<ttng::WaitBarrierOp>(memDesc, phase, pred, phaseType,
-                                             deps);
+             std::vector<Value> &deps, ttng::MBarrierPhaseType phaseType,
+             std::optional<tt::MemSemantic> sem,
+             std::optional<ttng::MBarrierScope> scope) {
+            self.create<ttng::WaitBarrierOp>(
+                memDesc, phase, pred, phaseType, deps,
+                getSemAttr(self.getContext(), sem),
+                getMBarrierScopeAttr(self.getContext(), scope));
           },
           py::arg("memDesc"), py::arg("phase"), py::arg("pred"),
           py::arg("deps"),
-          py::arg("phase_type") = ttng::MBarrierPhaseType::PRIMARY)
+          py::arg("phase_type") = ttng::MBarrierPhaseType::PRIMARY,
+          py::arg("sem") = py::none(), py::arg("scope") = py::none())
       .def("create_mbarrier_test_wait_report",
            [](GluonOpBuilder &self, Value memDesc, Value phase,
               Value pred) -> std::pair<Value, Value> {
@@ -1127,16 +1148,21 @@ void init_gluon_ir(py::module_ &m) {
       .def(
           "create_mbarrier_arrive",
           [](GluonOpBuilder &self, Value memDesc, uint32_t count, Value pred,
-             std::optional<int> fromCTA, uint32_t multicastCTA) {
+             std::optional<int> fromCTA, uint32_t multicastCTA,
+             std::optional<tt::MemSemantic> sem,
+             std::optional<ttng::MBarrierScope> scope) {
             IntegerAttr fromCTAAttr =
                 fromCTA ? self.getBuilder().getI32IntegerAttr(*fromCTA)
                         : IntegerAttr();
-            self.create<ttng::ArriveBarrierOp>(memDesc, count, pred,
-                                               fromCTAAttr, multicastCTA);
+            self.create<ttng::ArriveBarrierOp>(
+                memDesc, count, pred, fromCTAAttr, multicastCTA,
+                /*per_warp=*/false, getSemAttr(self.getContext(), sem),
+                getMBarrierScopeAttr(self.getContext(), scope));
           },
           py::arg("memDesc"), py::arg("count"), py::arg("pred"),
           (py::arg("from_cta").none() = py::none()),
-          py::arg("multicast_cta") = 0)
+          py::arg("multicast_cta") = 0, py::arg("sem") = py::none(),
+          py::arg("scope") = py::none())
       .def(
           "create_cluster_barrier",
           [](GluonOpBuilder &self,
@@ -1201,6 +1227,10 @@ void init_gluon_ir(py::module_ &m) {
               std::vector<Value> &descs, bool earlyARelease) {
              self.create<ttng::TCGen5CommitOp>(barrier, pred, descs,
                                                earlyARelease);
+           })
+      .def("create_tcgen05_fence",
+           [](GluonOpBuilder &self, bool before) {
+             self.create<ttng::TCGen5FenceOp>(before);
            })
 
       .def("create_prefetch_bulk",

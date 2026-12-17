@@ -503,6 +503,51 @@ TEST(MembarCut, OrderedWaitAndBarrier) {
   });
 }
 
+TEST(MembarCut, TMemHandoffAcrossExistingBarrier) {
+  auto cfg = linearCFG({0, 1, 1});
+  const SyncKind actions[] = {SyncKind::WaitLoad, SyncKind::TMemRelease,
+                              SyncKind::RegionBarrier, SyncKind::TMemAcquire};
+  Demand handoff{0, 2, SyncKind::WaitLoad, Path::TMemHandoff};
+  // Enumerate all ways to split the four steps across the two sites.
+  constexpr unsigned count = std::size(actions);
+  auto ordered = [](const llvm::BitVector &s) {
+    for (unsigned split = 0; split <= count; ++split) {
+      bool complete = true;
+      for (unsigned step = 0; step < count; ++step)
+        complete &= s[(step < split ? count : 2 * count) + step];
+      if (complete)
+        return true;
+    }
+    return false;
+  };
+  checkPlacements(cfg, handoff, ordered, actions);
+  // The fixed barrier follows the first insertion point. A release there
+  // can use it, but an acquire there is too early.
+  cfg.nodes[1].fixed.after = fullBarrier;
+  checkPlacements(
+      cfg, handoff,
+      [&](const llvm::BitVector &s) {
+        return ordered(s) || (s[count] && s[count + 1] && s[3 * count - 1]);
+      },
+      actions);
+}
+
+TEST(MembarCut, TMemPublicationAfterEarlyCTABarrier) {
+  // The only CTA barrier precedes the wait. Each warp must join its lanes
+  // after the release and publish independently.
+  auto cfg = linearCFG({0, 0, 0, 1});
+  cfg.nodes[1].fixed.after = fullBarrier;
+  cfg.nodes[2].fixed.after = bit(SyncKind::WaitStore);
+  const SyncKind actions[] = {SyncKind::TMemRelease, SyncKind::WarpBarrier};
+  Demand publish{0, 3, SyncKind::WaitStore, Path::TMemPublishWarp};
+  auto cut = solveMembarCut(cfg, {publish}, actions);
+  ASSERT_TRUE(cut);
+  EXPECT_EQ(cut->sites.count(), 2u);
+  publish.path = Path::TMemPublish;
+  EXPECT_EQ(findUncoveredSinks(cfg, {publish}, actions, cut->sites),
+            llvm::SmallVector<unsigned>{3});
+}
+
 TEST(MembarCut, SingleWarpPublicationAfterWait) {
   // A wait inserted at 1 precedes the fixed warp barrier. A wait at 2 is
   // too late to use it for publication.
