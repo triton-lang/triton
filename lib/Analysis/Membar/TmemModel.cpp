@@ -149,8 +149,14 @@ static Value getWaitBarrier(Operation *op) {
 
 TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
                              ArrayRef<MemoryAccess> accesses) {
-  // A wait observes a phase. Its dependencies only keep allocations live.
-  // All other SharedKind::Barrier accesses can signal a peer.
+  // Relaxed mbarriers only track phase progress. The caller supplies any
+  // TMEM fences. Wait dependencies only keep allocations live.
+  if (auto wait = dyn_cast<WaitBarrierOp>(op);
+      wait && wait.getSem() == MemSemantic::RELAXED)
+    return {};
+  if (auto arrive = dyn_cast<ArriveBarrierOp>(op);
+      arrive && arrive.getSem() == MemSemantic::RELAXED)
+    return {};
   if (getWaitBarrier(op))
     return {.observesPeer = true};
   if (auto wait = dyn_cast<TMEMWaitOp>(op)) {
@@ -347,7 +353,8 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
   SmallVector<Wait> waits;
   SmallVector<unsigned> issues;
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
-    if (Value bar = getWaitBarrier(node.op))
+    if (Value bar = getWaitBarrier(node.op);
+        bar && node.effects.tensor.observesPeer)
       waits.push_back({unsigned(id), counter(bar)});
     else if (isa<MMAv5OpInterface, TMEMCopyOp>(node.op))
       issues.push_back(id);
@@ -362,6 +369,10 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
     if (!isa<MMAv5OpInterface, TCGen5CommitOp, ArriveBarrierOp,
              BarrierExpectOp>(node.op))
+      continue;
+    // Only a publishing arrival can forward an earlier completion.
+    if (isa<ArriveBarrierOp>(node.op) &&
+        node.effects.tensor.boundary == TMemData::Boundary::None)
       continue;
     if (auto commit = dyn_cast<TCGen5CommitOp>(node.op);
         commit && commit.getEarlyARelease())

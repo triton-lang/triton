@@ -1411,6 +1411,49 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
+  // A relaxed wait observes completion without requesting a TMEM acquire.
+  // TMEM-LABEL: @relaxed_copy_wait
+  // TMEM: ttng.tc_gen5_commit
+  // TMEM: ttng.wait_barrier {{.*}} sem relaxed scope cta
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttg.inline_asm
+  tt.func @relaxed_copy_wait(%src: !scale_src) {
+    %zero = arith.constant 0 : i32
+    %s = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !scales
+    %done = ttg.local_alloc : () -> !publish_bar
+    ttng.init_barrier %done, 1 : !publish_bar
+    ttng.tmem_copy %src, %s : !scale_src, !scales
+    ttng.tc_gen5_commit %done : !publish_bar
+    ttng.wait_barrier %done, %zero sem relaxed scope cta : !publish_bar
+    ttg.inline_asm "// scales" {constraints = "r", pure = false} %s : (!scales) -> ()
+    tt.return
+  }
+
+  // A phase-only arrival between the copy wait and its consumer does not
+  // relay the completion. The original wait still needs its own acquire.
+  // TMEM-LABEL: @relaxed_arrival_after_copy
+  // TMEM: ttng.wait_barrier {{.*}} sem acquire scope cluster
+  // TMEM-NOT: ttng.tc_gen5_fence {before = true}
+  // TMEM: ttng.arrive_barrier {{.*}} sem relaxed scope cluster
+  // TMEM: ttng.wait_barrier {{.*}} sem acquire scope cluster
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = false}
+  // TMEM-NEXT: ttg.inline_asm
+  tt.func @relaxed_arrival_after_copy(%src: !scale_src) {
+    %zero = arith.constant 0 : i32
+    %s = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !scales
+    %done = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !publish_bar
+    %step = ttg.local_alloc {allocation.offset = 8 : i32} : () -> !publish_bar
+    ttng.init_barrier %done, 1 : !publish_bar
+    ttng.init_barrier %step, 1 : !publish_bar
+    ttng.tmem_copy %src, %s : !scale_src, !scales
+    ttng.tc_gen5_commit %done : !publish_bar
+    ttng.wait_barrier %done, %zero sem acquire scope cluster : !publish_bar
+    ttng.arrive_barrier %step, 1 sem relaxed scope cluster : !publish_bar
+    ttng.wait_barrier %step, %zero sem acquire scope cluster : !publish_bar
+    ttg.inline_asm "// consume scales" {constraints = "r", pure = false} %s : (!scales) -> ()
+    tt.return
+  }
+
   // CHECK-LABEL: @inline_asm_mbarrier_handoff
   // CHECK: ttng.wait_barrier
   // CHECK: ttng.tc_gen5_fence {before = false}
@@ -1588,6 +1631,50 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
       ttng.tmem_store %next, %tile, %true : !publish_data -> !publish_tmem
       ttg.warp_return
     } : (!publish_tmem, !publish_bar) -> !publish_data
+    tt.return %out : !publish_data
+  }
+
+  // Only the ready counter hands off the tile. Its explicit fences still
+  // drain the store and join the warp before its leader signals. The extra
+  // progress counter must not force an earlier release or a second acquire.
+  // CHECK-LABEL: @relaxed_mbarrier_handoff
+  // CHECK: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
+  // CHECK: ttng.wait_barrier {{.*}} sem relaxed scope cta
+  // CHECK-NOT: ttng.tc_gen5_fence
+  // CHECK: ttng.tmem_load
+  // CHECK: partition0
+  // CHECK: ttng.tmem_store
+  // CHECK-NOT: ttng.tc_gen5_fence
+  // CHECK: ttng.arrive_barrier {{.*}}, 128 sem relaxed scope cta {per_thread}
+  // CHECK: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 sem relaxed scope cluster {per_warp}
+  tt.func @relaxed_mbarrier_handoff() -> !publish_data {
+    %zero = arith.constant 0 : i32
+    %ready = ttg.local_alloc : () -> !publish_bar
+    %progress = ttg.local_alloc : () -> !publish_bar
+    %mem = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !publish_tmem
+    ttng.init_barrier %ready, 4 : !publish_bar
+    ttng.init_barrier %progress, 128 : !publish_bar
+    %out = ttg.warp_specialize(%mem, %ready, %progress)
+    default {
+      ttng.wait_barrier %ready, %zero sem relaxed scope cluster : !publish_bar
+      ttng.tc_gen5_fence {before = false}
+      ttng.wait_barrier %progress, %zero sem relaxed scope cta : !publish_bar
+      %value = ttng.tmem_load %mem : !publish_tmem -> !publish_data
+      ttg.warp_yield %value : !publish_data
+    }
+    partition0(%tile: !publish_tmem, %full: !publish_bar, %step: !publish_bar) num_warps(4) {
+      %true = arith.constant true
+      %data = arith.constant dense<1> : !publish_data
+      ttng.tmem_store %data, %tile, %true : !publish_data -> !publish_tmem
+      ttng.arrive_barrier %step, 128 sem relaxed scope cta {per_thread} : !publish_bar
+      ttng.tc_gen5_fence {before = true}
+      ttng.arrive_barrier %full, 4 sem relaxed scope cluster {per_warp} : !publish_bar
+      ttg.warp_return
+    } : (!publish_tmem, !publish_bar, !publish_bar) -> !publish_data
     tt.return %out : !publish_data
   }
 

@@ -60,6 +60,7 @@ def wait(mbarrier, phase, pred=True, deps=(), *, sem=None, scope=None, _semantic
         pred (bool): Skip the wait if False. Defaults to True.
         deps (Sequence[shared_memory_descriptor]): Allocations to keep live until the wait completes.
         sem (str): "acquire" (default) or "relaxed" to wait without acquiring memory.
+            For a TMEM handoff, call ``tcgen05_fence(sem="acquire")`` after a relaxed wait.
         scope (str): Synchronization scope, "cta" (default) or "cluster".
     """
     phase = _semantic.to_tensor(phase)
@@ -79,6 +80,7 @@ def arrive(mbarrier, *, count=1, pred=True, from_cta=None, sem=None, scope=None,
         mbarrier (shared_memory_descriptor): Barrier to be signalled.
         count (int): Total credits per issuing CTA partition. Defaults to 1.
         sem (str): "release" (default) or "relaxed" to signal without a memory release.
+            For a TMEM handoff, call ``tcgen05_fence(sem="release")`` before a relaxed arrival.
         scope (str): Synchronization scope, "cta" (default) or "cluster". The barrier descriptor determines routing.
         participation (str): Divide count between "warp" leaders or all "thread" lanes.
             Default is "partition". The count must be divisible by the number of issuers.

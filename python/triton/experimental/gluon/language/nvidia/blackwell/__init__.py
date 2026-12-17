@@ -775,7 +775,8 @@ def tcgen05_fence(*, sem, _semantic=None):
 
     The compiler inserts fences for cross-thread dependencies it can infer
     from TMEM loads and stores and from MMA and copy completion signaled
-    through mbarriers. Use explicit fences for handoffs it cannot infer.
+    through mbarriers. Use explicit fences for handoffs it cannot infer,
+    including mbarrier operations with ``sem="relaxed"`` at either scope.
 
     Use ``sem="release"`` before signaling other threads. The compiler waits
     for pending TMEM loads and stores before issuing the fence.

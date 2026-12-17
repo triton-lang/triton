@@ -34,9 +34,10 @@
 // stays in the same warp. The load's walk stops at the store because
 // the store's WaitStore also orders the load.
 //
-// For a nonlocal store followed by an mbarrier arrival:
+// For a nonlocal store followed by a release mbarrier arrival:
 // Each warp executes WaitStore and a release fence. A scalar arrival needs
 // bar.sync. For per-warp arrivals, bar.warp.sync joins each warp's lanes.
+// Relaxed arrivals and waits require explicit fences for a TMEM handoff.
 
 #include "triton/Analysis/BufferRegion.h"
 #include <cstdint>
