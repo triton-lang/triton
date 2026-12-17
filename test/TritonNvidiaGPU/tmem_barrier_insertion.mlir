@@ -1337,7 +1337,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: ttg.barrier local
   // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: {{.*}}tt.elementwise_inline_asm
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: {{.*}}ttng.tmem_load
   tt.func @elementwise_inline_asm_tmem_effects(%data: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
     %mem = ttng.tmem_alloc %data {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked>) -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
@@ -1346,15 +1348,95 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %result : tensor<128x128xf32, #blocked>
   }
 
-  // WAIT-LABEL: @inline_asm_no_tmem_effects
-  // WAIT: ttg.inline_asm
+  // The descriptor is both read and written. Assembly completes its own
+  // transfers, so only the native store and load need compiler-inserted waits.
+  // WAIT-LABEL: @inline_asm_tmem_effects
+  // WAIT: ttng.tmem_alloc
+  // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
+  // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
+  // WAIT-NEXT: ttg.inline_asm
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = true}
+  // WAIT-NEXT: ttg.barrier local
+  // WAIT-NEXT: ttng.tc_gen5_fence {before = false}
   // WAIT-NEXT: {{.*}}ttng.tmem_load
   // WAIT-NEXT: ttng.tmem_wait load
   // WAIT-NEXT: tt.return
-  tt.func @inline_asm_no_tmem_effects(%mem: !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>) -> tensor<128x128xf32, #blocked> {
-    ttg.inline_asm "// opaque descriptor" {constraints = "r", pure = false} %mem : (!ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>) -> ()
-    %result = ttng.tmem_load %mem : !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+  tt.func @inline_asm_tmem_effects(%data: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
+    %mem = ttng.tmem_alloc %data {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked>) -> !acc
+    ttg.inline_asm "// opaque descriptor" {constraints = "r", pure = false} %mem : (!acc) -> ()
+    %result = ttng.tmem_load %mem : !acc -> tensor<128x128xf32, #blocked>
     tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
+  // WAIT-LABEL: @inline_asm_no_tmem_effects
+  // WAIT: ttg.inline_asm
+  // WAIT-NEXT: {{.*}}ttng.tmem_load
+  tt.func @inline_asm_no_tmem_effects(%mem: !acc, %addr: i32) -> tensor<128x128xf32, #blocked> {
+    ttg.inline_asm "// scalar operand" {constraints = "r", pure = false} %addr : (i32) -> ()
+    %result = ttng.tmem_load %mem : !acc -> tensor<128x128xf32, #blocked>
+    tt.return %result : tensor<128x128xf32, #blocked>
+  }
+
+  // WAIT-LABEL: @inline_asm_disjoint_view
+  // WAIT: ttg.inline_asm
+  // WAIT-NEXT: ttng.tmem_store
+  // WAIT-NEXT: ttng.tmem_wait store
+  // WAIT-NEXT: tt.return
+  tt.func @inline_asm_disjoint_view(%data: tensor<128x64xf32, #blocked>) {
+    %true = arith.constant true
+    %parent = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %low = ttng.tmem_subslice %parent {offset = 0 : i32, dim = 1 : i32} : !acc -> !ttg.memdesc<128x64xf32, #tmem128, #ttng.tensor_memory, mutable, 128x128>
+    %high = ttng.tmem_subslice %parent {offset = 64 : i32, dim = 1 : i32} : !acc -> !ttg.memdesc<128x64xf32, #tmem128, #ttng.tensor_memory, mutable, 128x128>
+    ttg.inline_asm "// low half" {constraints = "r", pure = false} %low : (!ttg.memdesc<128x64xf32, #tmem128, #ttng.tensor_memory, mutable, 128x128>) -> ()
+    ttng.tmem_store %data, %high, %true : tensor<128x64xf32, #blocked> -> !ttg.memdesc<128x64xf32, #tmem128, #ttng.tensor_memory, mutable, 128x128>
+    tt.return
+  }
+
+  // TMEM-LABEL: @inline_asm_after_copy
+  // TMEM: ttng.wait_barrier
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = false}
+  // TMEM-NEXT: ttg.inline_asm
+  // TMEM-NEXT: tt.return
+  tt.func @inline_asm_after_copy(%src: !scale_src) {
+    %zero = arith.constant 0 : i32
+    %s = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !scales
+    %done = ttg.local_alloc : () -> !publish_bar
+    ttng.init_barrier %done, 1 : !publish_bar
+    ttng.tmem_copy %src, %s : !scale_src, !scales
+    ttng.tc_gen5_commit %done : !publish_bar
+    ttng.wait_barrier %done, %zero : !publish_bar
+    ttg.inline_asm "// consume scales" {constraints = "r", pure = false} %s : (!scales) -> ()
+    tt.return
+  }
+
+  // CHECK-LABEL: @inline_asm_mbarrier_handoff
+  // CHECK: ttng.wait_barrier
+  // CHECK: ttng.tc_gen5_fence {before = false}
+  // CHECK-NEXT: ttg.inline_asm
+  // CHECK: partition0
+  // CHECK: ttg.inline_asm
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
+  // CHECK-NEXT: ttg.barrier warp local
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 4 {per_warp}
+  tt.func @inline_asm_mbarrier_handoff() {
+    %zero = arith.constant 0 : i32
+    %mem = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !acc
+    %bar = ttg.local_alloc : () -> !publish_bar
+    ttng.init_barrier %bar, 1 : !publish_bar
+    ttg.warp_specialize(%mem, %bar)
+    default {
+      ttng.wait_barrier %bar, %zero : !publish_bar
+      ttg.inline_asm "// consume tile" {constraints = "r", pure = false} %mem : (!acc) -> ()
+      ttg.warp_yield
+    }
+    partition0(%tile: !acc, %ready: !publish_bar) num_warps(4) {
+      ttg.inline_asm "// produce tile" {constraints = "r", pure = false} %tile : (!acc) -> ()
+      ttng.arrive_barrier %ready, 1 : !publish_bar
+      ttg.warp_return
+    } : (!acc, !publish_bar) -> ()
+    tt.return
   }
 
   // TMEM-LABEL: @tmem_load_argument

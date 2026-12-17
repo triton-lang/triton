@@ -35,7 +35,7 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
   for (const auto &node : cfg.nodes) {
     allJoins |= node.effects.shared.threads.joins;
     const auto &tensor = node.effects.tensor;
-    if (tensor.nonLocal && tensor.issue == TMemData::Issue::Native)
+    if (tensor.nonLocal && tensor.issue != TMemData::Issue::None)
       peerTransfers = true;
   }
   Operation *entry = cfg.nodes.front().op;
@@ -109,8 +109,7 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
             if (dep == TMemData::Dependency::None)
               return rebound;
             Demand demand{source, sink, *need};
-            if (dep == TMemData::Dependency::Region &&
-                *need != SyncKind::RegionBarrier) {
+            if (dep == TMemData::Dependency::Region) {
               // A notification publishes to its peer. A conflicting TMEM
               // operation must itself acquire after the rendezvous.
               demand.path = in.tensor.accesses.empty() ? Path::TMemPublish
@@ -122,8 +121,8 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
             addDemand(demands, in.arrivalMode, demand);
             return rebound;
           },
-          // A TMEM wait can still need a later cross-warp rendezvous.
-          bit(*need) & fullBarrier, trackRebind);
+          // Neither a wait nor a release alone covers a cross-warp handoff.
+          0, trackRebind);
   }
   coalesceDemands(demands.required);
   coalesceDemands(demands.optional);

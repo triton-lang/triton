@@ -227,8 +227,10 @@ TMemData TMemModel::describe(Operation *op, FixedSync &fixed,
 std::optional<SyncKind> TMemData::firstAction() const {
   if (issue == Issue::None)
     return std::nullopt;
+  // Assembly completes its own async instructions. Its first compiler-side
+  // action for a handoff is the release itself, without a native ld/st wait.
   if (issue == Issue::Opaque)
-    return SyncKind::RegionBarrier;
+    return SyncKind::TMemRelease;
   return llvm::getSingleElement(accesses).isWrite ? SyncKind::WaitStore
                                                   : SyncKind::WaitLoad;
 }
@@ -237,9 +239,8 @@ TMemData::Dependency TMemData::observe(const TMemData &sink,
                                        bool rebound) const {
   if (sink.boundary == Boundary::WaitNonLocal && nonLocal)
     return Dependency::Region;
-  if ((sink.boundary == Boundary::WaitAll ||
-       sink.boundary == Boundary::Publish) &&
-      issue != Issue::Opaque)
+  if (sink.boundary == Boundary::Publish ||
+      (sink.boundary == Boundary::WaitAll && issue == Issue::Native))
     return Dependency::Warp;
   using Pipeline = TMemAccess::Pipeline;
   for (const auto &a : accesses)
