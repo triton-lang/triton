@@ -142,9 +142,6 @@ def Channel(T, alloc_fn):
         def release(self):
             if isinstance(self.mem, gl.shared_memory_descriptor):
                 self.mem._keep_alive()
-            # Peers may still access the barriers. Keep their storage live until kernel exit.
-            self.ready_bars._keep_alive()
-            self.empty_bars._keep_alive()
 
     @gluon.aggregate
     class Producer:
@@ -955,7 +952,8 @@ def attention_kernel(  #
     s1_chnl.init(num_producers=qk_mma_barrier_count)
     c0_chnl.init()
     c1_chnl.init()
-    exp_turnstile.init()
+    if config.use_exp2_turnstile:
+        exp_turnstile.init()
 
     chnls = (q_chnl, kv_chnl, o_chnl, epi_chnl, s0_chnl, s1_chnl, c0_chnl, c1_chnl, exp_turnstile)
     descs = (desc_q, desc_k, desc_v, desc_o)
