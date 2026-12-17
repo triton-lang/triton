@@ -2951,6 +2951,22 @@ def test_bank_conflicts(reg_layout, shared_layout, shape, bitwidth, ref_conflict
      ttgl.PaddedSharedLayout.with_identity_for([[64, 4]], [256, 64], [1, 0]), [256, 64], 16, 1),
     (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2]), k_width=4),
      ttgl.PaddedSharedLayout.with_identity_for([[64, 8]], [256, 64], [1, 0]), [256, 64], 16, 0),
+    # MN-contiguous layouts that lower to ds_read_b64_tr_b8 / ds_read_b64_tr_b16:
+    (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [16, 16, 64], True, [4, 1]),
+                           k_width=16), ttgl.SwizzledSharedLayout(16, 2, 8, order=[0, 1]), [128, 128], 8, 1),
+    (ttgl.DotOperandLayout(1, ttgl.amd.AMDMFMALayout(4, [32, 32, 16], True, [2, 2]),
+                           k_width=8), ttgl.SwizzledSharedLayout(8, 2, 8, order=[1, 0]), [128, 128], 8, 3),
+    (ttgl.DotOperandLayout(1, ttgl.amd.AMDMFMALayout(4, [32, 32, 16], True, [2, 2]),
+                           k_width=8), ttgl.SwizzledSharedLayout(8, 1, 16, order=[1, 0]), [64, 128], 16, 3),
+    (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [32, 32, 8], True, [2, 2]),
+                           k_width=4), ttgl.SwizzledSharedLayout(4, 1, 16, order=[0, 1]), [128, 64], 16, 3),
+    (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2]), k_width=8),
+     ttgl.PaddedSharedLayout([[512, 16]], [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [32, 0], [64, 0], [0, 16], [0, 32],
+                                           [0, 1], [0, 2], [0, 8], [0, 4]], [], [128, 64]), [128, 64], 16, 0),
+    (ttgl.DotOperandLayout(1, ttgl.amd.AMDMFMALayout(4, [16, 16, 64], True, [2, 2]), k_width=16),
+     ttgl.PaddedSharedLayout([[1024, 16]], [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [8, 0], [32, 0],
+                                            [64, 0], [1, 0], [2, 0], [4, 0], [16, 0]], [], [128, 128]), [128, 128
+                                                                                                         ], 8, 0),
 ])
 def test_bank_conflicts_amd(reg_layout, shared_layout, shape, bitwidth, ref_conflicts):
     dtype = {8: ttgl.int8, 16: ttgl.float16, 32: ttgl.float32}[bitwidth]
@@ -2964,6 +2980,51 @@ def test_bank_conflicts_amd(reg_layout, shared_layout, shape, bitwidth, ref_conf
         ttgl.static_assert(conflicts == ref_conflicts)
 
     run_parser(kernel, args=args, target=HIP_TARGET_CDNA4)
+
+
+@pytest.mark.parametrize("reg_layout, shared_layout, shape, bitwidth, ref_load, ref_store", [
+    # The load lowers to ds_read_b64_tr_b16; the store uses ds_write_b16.
+    (ttgl.BlockedLayout([1, 1], [2, 32], [4, 1], [1, 0]), ttgl.SwizzledSharedLayout(8, 1, 16,
+                                                                                    order=[1, 0]), [64, 64], 16, 1, 0),
+    (ttgl.BlockedLayout([1, 1], [16, 4], [4, 1], [1, 0]), ttgl.SwizzledSharedLayout(1, 1, 1,
+                                                                                    order=[1, 0]), [64, 64], 16, 3, 7),
+    # 128-bit accesses: ds_read_b128 and ds_write_b128 serve different lanes together.
+    (ttgl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0]), ttgl.SwizzledSharedLayout(4, 2, 8,
+                                                                                   order=[1, 0]), [64, 64], 32, 0, 1),
+    (ttgl.BlockedLayout([1, 4], [4, 16], [4, 1], [1, 0]),
+     ttgl.PaddedSharedLayout.with_identity_for([[64, 4]], [64, 64], [1, 0]), [64, 64], 32, 1, 0),
+])
+def test_bank_conflicts_amd_load_store(reg_layout, shared_layout, shape, bitwidth, ref_load, ref_store):
+    dtype = {8: ttgl.int8, 16: ttgl.float16, 32: ttgl.float32}[bitwidth]
+    args = (ttgl.distributed_type(dtype, shape,
+                                  reg_layout), ttgl.shared_memory_descriptor_type(dtype, shape, shared_layout,
+                                                                                  shape), ref_load, ref_store)
+
+    @gluon.jit
+    def kernel(reg_type: ttgl.constexpr, shared_type: ttgl.constexpr, ref_load: ttgl.constexpr,
+               ref_store: ttgl.constexpr):
+        load_conflicts: ttgl.constexpr = ttgl.bank_conflicts(reg_type, shared_type)
+        ttgl.static_assert(load_conflicts == ref_load)
+        store_conflicts: ttgl.constexpr = ttgl.bank_conflicts(reg_type, shared_type, is_load=False)
+        ttgl.static_assert(store_conflicts == ref_store)
+
+    run_parser(kernel, args=args, target=HIP_TARGET_CDNA4)
+
+
+def test_bank_conflicts_amd_store_matches_load_off_gfx950():
+    # On gfx950 this layout pair gives load 0 and store 1; other targets use the load count for both.
+    dtype, shape = ttgl.float32, [64, 64]
+    args = (ttgl.distributed_type(dtype, shape, ttgl.BlockedLayout([1, 8], [8, 8], [4, 1], [1, 0])),
+            ttgl.shared_memory_descriptor_type(dtype, shape, ttgl.SwizzledSharedLayout(4, 2, 8, order=[1, 0]), shape))
+
+    @gluon.jit
+    def kernel(reg_type: ttgl.constexpr, shared_type: ttgl.constexpr):
+        load_conflicts: ttgl.constexpr = ttgl.bank_conflicts(reg_type, shared_type)
+        store_conflicts: ttgl.constexpr = ttgl.bank_conflicts(reg_type, shared_type, is_load=False)
+        ttgl.static_assert(load_conflicts == 0)
+        ttgl.static_assert(store_conflicts == 0)
+
+    run_parser(kernel, args=args, target=HIP_TARGET_CDNA3)
 
 
 @pytest.mark.parametrize(

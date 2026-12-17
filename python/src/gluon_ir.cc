@@ -16,6 +16,7 @@
 #include "mlir/IR/Types.h"
 #include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/TargetInfo.h"
+#include "third_party/amd/lib/TritonAMDGPUToLLVM/Utility.h"
 #include "third_party/amd/lib/TritonAMDGPUTransforms/Utility.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Dialect/Gluon/IR/Dialect.h"
@@ -910,7 +911,7 @@ void init_gluon_ir(py::module_ &m) {
       .def("get_shared_bank_conflicts",
            [](GluonOpBuilder &self, Attribute regLayoutAttr,
               Attribute sharedLayoutAttr, std::vector<int64_t> &shape,
-              int bitwidth) -> int {
+              int bitwidth, bool isLoad) -> int {
              auto regLayout = ttg::toLinearLayout(shape, regLayoutAttr);
              auto smemLayout =
                  ttg::toLinearLayoutIgnoringPadding(shape, sharedLayoutAttr);
@@ -931,21 +932,41 @@ void init_gluon_ir(py::module_ &m) {
                  padded ? std::optional<int>(padded.getMinInterval())
                         : std::nullopt;
              auto cvt = regLayout.invertAndCompose(smemLayout);
+             // A local_load that lowers to ds_read_tr* reads one contiguous
+             // chunk per issuing lane and spreads it across lanes, so its
+             // conflicts depend on the addresses the lanes issue, not on the
+             // elements each lane receives. Only local_load uses ds_read_tr*.
+             if (auto issue =
+                     isLoad ? LLVM::AMD::getDsReadTrIssueLayout(
+                                  targetInfo, cvt, bitwidth, maybeMaxVecElems)
+                            : std::nullopt) {
+               auto kOffset = StringAttr::get(mod.getContext(), "offset");
+               auto offsetToCoords = smemLayout.sublayout(
+                   {kOffset}, llvm::to_vector(smemLayout.getOutDimNames()));
+               auto issueReg = issue->compose(offsetToCoords);
+               if (padded)
+                 return bankConflictsMemDescPadded(issueReg, padded, bitwidth,
+                                                   numBanks);
+               return ttg::bankConflictsMemDesc(issueReg, smemLayout, bitwidth,
+                                                numBanks);
+             }
              auto [elemsPerVec, perm] = tt::largestVectorisation(
                  mod.getContext(), cvt, bitwidth, maybeMaxVecElems);
              constexpr int maxVecBitwidth = 128;
              auto vecBitwidth =
                  std::clamp(elemsPerVec * bitwidth, 32, maxVecBitwidth);
-             auto [dstTile, srcTile] =
+             auto [loadTile, storeTile] =
                  targetInfo.getSharedLdStTiles(vecBitwidth);
-             assert(srcTile.laneAddr.empty() && srcTile.laneMask.empty() &&
-                    "srcTile should be empty");
+             // Separate load and store estimates are only validated on gfx950;
+             // other targets use the load tile for both.
+             bool isGfx950 = targetInfo.getBaseArch() == "gfx950";
+             auto laneTile = isLoad || !isGfx950 ? loadTile : storeTile;
 
              if (padded)
                return bankConflictsMemDescPadded(regLayout, padded, bitwidth,
-                                                 numBanks, dstTile);
+                                                 numBanks, laneTile);
              return ttg::bankConflictsMemDesc(regLayout, smemLayout, bitwidth,
-                                              numBanks, dstTile);
+                                              numBanks, laneTile);
            })
       .def(
           "create_local_dealloc",
