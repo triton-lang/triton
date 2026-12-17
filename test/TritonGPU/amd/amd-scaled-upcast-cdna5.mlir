@@ -22,7 +22,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[V1:.+]] = llvm.insertelement %[[X]], %[[V0]][%{{.+}} : i32] : vector<4xi8>
     // CHECK: %[[SI:.+]] = llvm.bitcast %[[V1]] : vector<4xi8> to i32
     // CHECK: rocdl.cvt.scale.pk8.bf16.fp8 %{{.+}}, %[[SI]][8] : vector<8xbf16>
-    %7 = amdg.scaled_upcast_fp8 %arg0 scale %arg1 : tensor<32x128xf8E4M3FN, #blocked>, tensor<32x128xi8, #blocked> -> tensor<32x128xbf16, #blocked>
+    %7 = amdg.scaled_upcast_fp8 %arg0 scale %arg1 {axis = 1 : i32} : tensor<32x128xf8E4M3FN, #blocked>, tensor<32x128xi8, #blocked> -> tensor<32x128xbf16, #blocked>
     tt.store %arg2, %7 : tensor<32x128x!tt.ptr<bf16>, #blocked>
     tt.return
   }
@@ -120,8 +120,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   // STRICT-NOT: llvm.intr.umax
   // STRICT: llvm.return
   tt.func public @scaled_upcast_fp8_per_element_scale(%arg0: tensor<128x16xf8E5M2, #blocked>, %arg1: tensor<128x16xi8, #blocked>, %arg2: tensor<128x16x!tt.ptr<bf16>, #blocked>) {
-    %0 = amdg.scaled_upcast_fp8 %arg0 scale %arg1 : tensor<128x16xf8E5M2, #blocked>, tensor<128x16xi8, #blocked> -> tensor<128x16xbf16, #blocked>
+    %0 = amdg.scaled_upcast_fp8 %arg0 scale %arg1 {axis = 1 : i32} : tensor<128x16xf8E5M2, #blocked>, tensor<128x16xi8, #blocked> -> tensor<128x16xbf16, #blocked>
     tt.store %arg2, %0 : tensor<128x16x!tt.ptr<bf16>, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
+// Compact fp8 scale: one E8M0 scale per 32 output elements along the K axis.
+#unpacked = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#scale = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @cvt_scale_pk8_bf16_bf8_compact
+  tt.func public @cvt_scale_pk8_bf16_bf8_compact(%arg0: tensor<4x512xf8E5M2, #unpacked>, %arg1: tensor<4x16xi8, #scale>, %arg2: tensor<4x512x!tt.ptr<bf16>, #unpacked>) {
+    // A thread holds 64 K-consecutive values, so its eight pk8 groups split
+    // across two scale registers. The layout is not lane^16 broadcast, so each
+    // scale register is exchanged once (opSel 8) and reused by its four groups.
+    // CHECK: rocdl.permlanex16
+    // CHECK: %[[S0:.+]] = llvm.bitcast %{{.+}} : vector<4xi8> to i32
+    // CHECK-COUNT-4: rocdl.cvt.scale.pk8.bf16.bf8 %{{.+}}, %[[S0]][8] : vector<8xbf16>
+    // CHECK: rocdl.permlanex16
+    // CHECK: %[[S1:.+]] = llvm.bitcast %{{.+}} : vector<4xi8> to i32
+    // CHECK-COUNT-4: rocdl.cvt.scale.pk8.bf16.bf8 %{{.+}}, %[[S1]][8] : vector<8xbf16>
+    // CHECK-NOT: rocdl.cvt.scale.pk8.bf16.bf8
+    %0 = amdg.scaled_upcast_fp8 %arg0 scale %arg1 {axis = 1 : i32} : tensor<4x512xf8E5M2, #unpacked>, tensor<4x16xi8, #scale> -> tensor<4x512xbf16, #unpacked>
+    tt.store %arg2, %0 : tensor<4x512x!tt.ptr<bf16>, #unpacked>
     tt.return
   }
 }

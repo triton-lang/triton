@@ -14,11 +14,14 @@ using mlir::LLVM::AMD::upcast8xMxfp4_SW;
 // TODO: using if-then-else to replace ternary operator on template
 namespace {
 
-// For each v_cvt_scale_pk8 group of 8 fp4 (4 consecutive input bytes) that a
-// thread holds, return the index into the thread's scale registers of the scale
-// to apply to that group.
-SmallVector<int> computeFp4GroupScaleRegisters(amdgpu::ScaledUpcastFp4Op op,
-                                               int64_t numInputBytes) {
+// For each group of `groupSize` register-consecutive output values a thread
+// holds, return the index into the thread's scale registers of the scale to
+// apply to that group. Covers both expanded scales (one per output element,
+// where `computeScaleLayout` hands back the output layout itself and the map is
+// the identity) and compact scales.
+template <typename OpT>
+SmallVector<int> computeGroupScaleRegisters(OpT op, int64_t numOutputElems,
+                                            int64_t groupSize) {
   MLIRContext *ctx = op.getContext();
   auto outTy = op.getType();
   auto scaleTy = op.getScale().getType();
@@ -32,20 +35,19 @@ SmallVector<int> computeFp4GroupScaleRegisters(amdgpu::ScaledUpcastFp4Op op,
   auto kWarp = StringAttr::get(ctx, "warp");
   auto kBlock = StringAttr::get(ctx, "block");
 
-  auto outToScaleLL = amdgpu::ScaledUpcastFp4Op::computeScaleLayout(
-      outLL, axis, elementsPerScale);
+  auto outToScaleLL = OpT::computeScaleLayout(outLL, axis, elementsPerScale);
   assert(outToScaleLL && "expected valid scale layout after verifier");
   scaleLL = scaleLL.removeZeroBasesAlongDim(kReg);
 
-  // One intrinsic spans 8 fp4 values
-  int64_t numGroups = (2 * numInputBytes) / 8;
+  int64_t numGroups = numOutputElems / groupSize;
   SmallVector<int> groupScaleReg;
   groupScaleReg.reserve(numGroups);
   for (int g = 0; g < numGroups; ++g) {
-    auto scaleCoord = outToScaleLL->apply({{kReg, static_cast<int32_t>(8 * g)},
-                                           {kLane, 0},
-                                           {kWarp, 0},
-                                           {kBlock, 0}});
+    auto scaleCoord =
+        outToScaleLL->apply({{kReg, static_cast<int32_t>(groupSize * g)},
+                             {kLane, 0},
+                             {kWarp, 0},
+                             {kBlock, 0}});
     auto scaleReg = AMD::getRegFromCoordinates(scaleLL, scaleCoord, ctx);
     assert(scaleReg && "scale register mapping missing");
     groupScaleReg.push_back(*scaleReg);
@@ -272,8 +274,10 @@ struct ScaledUpcastFp4OpPattern
 
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     bool preShifted = scaleIsPreShifted(upcastOp.getScale().getType());
-    auto groupScaleReg =
-        computeFp4GroupScaleRegisters(upcastOp, inputVals.size());
+    // One conversion spans 8 fp4 values.
+    // Each input byte holds 2 fp4 values.
+    auto groupScaleReg = computeGroupScaleRegisters(
+        upcastOp, /*numOutputElems=*/2 * inputVals.size(), /*groupSize=*/8);
 
     if (targetInfo.supportsCvtPkScalePk8Upcast()) {
       // FP4/FP6 v_cvt_scale_pk8 with opSel=0 sources the scale for output
@@ -392,8 +396,6 @@ struct ScaledUpcastFp8OpPattern
     auto scaleVals =
         unpackUniqueTensorElements(loc, adaptor.getScale(), rewriter);
 
-    assert(inputVals.size() == scaleVals.size());
-
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     bool preShifted = scaleIsPreShifted(upcastOp.getScale().getType());
     SmallVector<Value> results;
@@ -403,6 +405,8 @@ struct ScaledUpcastFp8OpPattern
     bool broadcast = isScaleLane16Broadcast(upcastOp.getScale().getType());
     bool usePk8 = targetInfo.supportsCvtPkScalePk8Upcast() &&
                   (broadcast || targetInfo.supportsCvtPkScalePk8Block16());
+    bool useCvtPk4 = !usePk8 && targetInfo.supportsHwScaledUpcast() &&
+                     !targetInfo.supportsCvtPkScalePk8Upcast();
     // The op verifier guarantees whole register-consecutive groups for
     // hardware conversion paths.
     if (usePk8)
@@ -422,53 +426,70 @@ struct ScaledUpcastFp8OpPattern
         }
         return crossScaleVals[scaleIdx];
       };
+      // One conversion spans 8 fp8 values.
+      // Number of output elements equal to number of inputs.
+      auto groupScaleReg = computeGroupScaleRegisters(
+          upcastOp, /*numOutputElems=*/inputVals.size(), /*groupSize=*/8);
       for (int i = 0; i < inputVals.size(); i += 8) {
-        Value crossScale = getCrossScale(i);
+        int scaleIdx = groupScaleReg[i / 8];
+        Value crossScale = getCrossScale(scaleIdx);
         const auto &converted =
             elemType.isF16()
                 ? (isa<Float8E4M3FNType>(fp8ElemType)
                        ? upcast8xMxfp8fp4_HW<ROCDL::CvtPkScalePk8F16Fp8Op>(
-                             rewriter, loc, inputVals, i, scaleVals, i,
+                             rewriter, loc, inputVals, i, scaleVals, scaleIdx,
                              crossScale)
                        : upcast8xMxfp8fp4_HW<ROCDL::CvtPkScalePk8F16Bf8Op>(
-                             rewriter, loc, inputVals, i, scaleVals, i,
+                             rewriter, loc, inputVals, i, scaleVals, scaleIdx,
                              crossScale))
                 : (isa<Float8E4M3FNType>(fp8ElemType)
                        ? upcast8xMxfp8fp4_HW<ROCDL::CvtPkScalePk8Bf16Fp8Op>(
-                             rewriter, loc, inputVals, i, scaleVals, i,
+                             rewriter, loc, inputVals, i, scaleVals, scaleIdx,
                              crossScale)
                        : upcast8xMxfp8fp4_HW<ROCDL::CvtPkScalePk8Bf16Bf8Op>(
-                             rewriter, loc, inputVals, i, scaleVals, i,
+                             rewriter, loc, inputVals, i, scaleVals, scaleIdx,
                              crossScale));
 
         results.append(converted.begin(), converted.end());
       }
     } else if (targetInfo.supportsCvtPkScalePk2()) {
+      // One conversion spans 4 fp8 values.
+      // Number of output elements equal to number of inputs.
+      auto groupScaleReg = computeGroupScaleRegisters(
+          upcastOp, /*numOutputElems=*/inputVals.size(), /*groupSize=*/4);
       for (int i = 0; i < inputVals.size(); i += 4) {
+        Value scale = scaleVals[groupScaleReg[i / 4]];
         SmallVector<Value> converted =
             elemType.isF16()
                 ? (isa<Float8E4M3FNType>(fp8ElemType)
                        ? upcast4xMxfp8_HW<ROCDL::CvtScaleF32PkF16Fp8Op>(
-                             rewriter, loc, inputVals, i, scaleVals[i],
-                             preShifted)
+                             rewriter, loc, inputVals, i, scale, preShifted)
                        : upcast4xMxfp8_HW<ROCDL::CvtScaleF32PkF16Bf8Op>(
-                             rewriter, loc, inputVals, i, scaleVals[i],
-                             preShifted))
+                             rewriter, loc, inputVals, i, scale, preShifted))
                 : (isa<Float8E4M3FNType>(fp8ElemType)
                        ? upcast4xMxfp8_HW<ROCDL::CvtScaleF32PkBf16Fp8Op>(
-                             rewriter, loc, inputVals, i, scaleVals[i],
-                             preShifted)
+                             rewriter, loc, inputVals, i, scale, preShifted)
                        : upcast4xMxfp8_HW<ROCDL::CvtScaleF32PkBf16Bf8Op>(
-                             rewriter, loc, inputVals, i, scaleVals[i],
-                             preShifted));
+                             rewriter, loc, inputVals, i, scale, preShifted));
         results.append(converted.begin(), converted.end());
       }
     } else {
       // Software emulation: convert fp8 to f32, then multiply by scale.
       bool isE4M3FN = isa<Float8E4M3FNType>(fp8ElemType);
       bool toFp16 = elemType.isF16();
+      // A compact scale covers several elements, so materialize each scale
+      // once.
+      SmallVector<Value> scaleF32Vals(scaleVals.size());
+      // Converting one element a time, compute indexes anyway to support packed
+      // scales, which do not match 1 to 1 with input values. Number of output
+      // elements equal to number of inputs.
+      auto groupScaleReg = computeGroupScaleRegisters(
+          upcastOp, /*numOutputElems=*/inputVals.size(), /*groupSize=*/1);
       for (size_t i = 0; i < inputVals.size(); ++i) {
-        Value scaleF32 = scaleToF32(rewriter, loc, scaleVals[i], preShifted);
+        int scaleIdx = groupScaleReg[i];
+        Value &scaleF32 = scaleF32Vals[scaleIdx];
+        if (!scaleF32)
+          scaleF32 = scaleToF32(rewriter, loc, scaleVals[scaleIdx], preShifted);
         Value f32Val = convertF8ToF32_SW(rewriter, loc, inputVals[i], isE4M3FN);
         Value mulF32 = b.fmul(f32Val, scaleF32);
         if (toFp16) {
