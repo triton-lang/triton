@@ -329,6 +329,9 @@ def _e2m1_to_f32(value):
 
 
 def _mxfp_value_handle_to_float32(value_handle):
+    if value_handle.dtype == tl.bfloat16:
+        # BF16 has the exponent range of FP32. Going through FP16 loses large and small operands.
+        return (value_handle.data.astype(np.uint32) << 16).view(np.float32)
     if value_handle.dtype == tl.uint8:
         value_float = _e2m1_to_f32(value_handle.data)
     else:
@@ -389,7 +392,13 @@ def _prepare_dot_scaled_operand(value_handle, scale_handle, format_enum, k_pack,
         # rhs is in [K, N] layout, but rhs_scale is supplied as [N, K / group].
         scale = np.swapaxes(scale, -1, -2)
 
-    return value * scale
+    # Match DecomposeScaledBlocked: round the scale and the product before FP32 accumulation.
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        if compute_type == tl.float16:
+            return np.multiply(value, scale, dtype=np.float16).astype(np.float32)
+        product = value * scale
+    bits = _convert_float(product, tl.float32, tl.bfloat16, _ir.ROUNDING_MODE.RTNE)
+    return (bits.astype(np.uint32) << 16).view(np.float32)
 
 
 np_erf_fp32 = np.vectorize(_erf, otypes=[np.float32])
