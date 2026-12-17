@@ -203,8 +203,8 @@ private:
                                   ValueRange trailingArgs, int numThreads) {
     TritonLLVMOpBuilder b(loc, rewriter);
     SmallVector<Value> args(launchArgs);
-    args.append({getThreadId(rewriter, loc), b.i32_val(numThreads),
-                 b.i32_val(0)});
+    args.append(
+        {getThreadId(rewriter, loc), b.i32_val(numThreads), b.i32_val(0)});
     args.append(trailingArgs.begin(), trailingArgs.end());
     b.call(func, args);
   }
