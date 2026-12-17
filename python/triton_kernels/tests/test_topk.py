@@ -117,6 +117,18 @@ def test_topk_fpsan_masks_padded_experts(fresh_knobs, n_experts, k, apply_softma
     assert_equal(sparse_logits.indx, expected_indices)
 
 
+def test_topk_large_row_offset():
+    n_rows, n_cols, k = 2**17 + 1, 2**14, 4
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < n_rows * n_cols * 2 + 2 * 2**30:
+        pytest.skip("not enough GPU memory")
+    x = torch.empty((n_rows, n_cols), dtype=torch.bfloat16, device="cuda").normal_()
+    actual = topk(x, k, apply_softmax=False)
+    vals, indx = actual.vals[-64:], actual.indx[-64:]
+    assert_equal(torch.topk(x[-64:].float(), k, dim=1).values, vals.float())
+    assert_equal(x[-64:].gather(1, indx.long()), vals)
+
+
 def bench_topk(n_rows, n_cols, k, apply_softmax, all_gather=False):
     # setup distributed environment
     rank, world_size = 0, 1
