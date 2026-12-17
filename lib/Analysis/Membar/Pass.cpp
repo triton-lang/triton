@@ -77,6 +77,26 @@ placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
   return std::move(cut->sites);
 }
 
+// A role publishes its non-local transfers at warp_yield or warp_return.
+// Follow the expanded CFG through the join and any backedges so later launches
+// see these publications even when the parent never touches the allocation.
+DenseSet<Operation *> findPublishedLaunches(const MembarCFG<OpModel> &cfg) {
+  llvm::SmallSetVector<unsigned, 16> reached;
+  for (auto [id, node] : llvm::enumerate(cfg.nodes))
+    if (node.effects.tensor.nonLocal && node.effects.tensor.firstAction())
+      reached.insert(id);
+
+  DenseSet<Operation *> launches;
+  for (unsigned i = 0; i < reached.size(); ++i) {
+    const auto &node = cfg.nodes[reached[i]];
+    if (isa<gpu::WarpSpecializeOp>(node.op))
+      launches.insert(node.op);
+    for (Edge edge : node.next)
+      reached.insert(edge.to);
+  }
+  return launches;
+}
+
 template <typename T, typename Model, typename Discover>
 LogicalResult placeAcrossRoles(const CallGraph<T> &calls, Model &model,
                                Discover discover, ArrayRef<SyncKind> actions) {
@@ -134,12 +154,20 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
                     tmem ? &*tmem : nullptr);
   MembarCFGBuilder builder(model, module);
   for (auto function : moduleAllocation.getRoots()) {
+    SmallVector<Region *> bodies{&function.getFunctionBody()};
+    function.walk([&](gpu::WarpSpecializeOp ws) {
+      bodies.push_back(&ws.getDefaultRegion());
+      llvm::append_range(bodies, ws.getPartitionRegions());
+    });
+    DenseSet<Operation *> publishedLaunches;
     if (tmem) {
       // A completion may be observed and forwarded by different warp roles.
       // Place the acquire before the release at a relay. The regional solver
       // then sees that release and joins the lanes before an elected arrival.
       auto cfg =
           builder.build(function.getFunctionBody(), /*expandWarpRoles=*/true);
+      if (bodies.size() > 1)
+        publishedLaunches = findPublishedLaunches(cfg);
       auto demands = discoverTMemCompletions(cfg, regions);
       if (failed(placeRequired(function, cfg, demands,
                                {SyncKind::TMemAcquire, SyncKind::TMemRelease})))
@@ -147,16 +175,9 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
     }
     // Callee footprints are in kernel coordinates.
     Allocation &allocation = *moduleAllocation.getFuncData(function);
-    DenseSet<Operation *> publishedLaunches;
-    SmallVector<Region *> bodies{&function.getFunctionBody()};
-    function.walk([&](gpu::WarpSpecializeOp ws) {
-      bodies.push_back(&ws.getDefaultRegion());
-      llvm::append_range(bodies, ws.getPartitionRegions());
-    });
     for (Region *body : bodies) {
       auto cfg = builder.build(*body, /*expandWarpRoles=*/false);
-      // Model the launch rendezvous as a predecessor of each role when
-      // the parent had to publish a transfer before launching the roles.
+      // Model the launch rendezvous as a predecessor of each receiving role.
       if (auto ws = body->getParentOfType<gpu::WarpSpecializeOp>();
           ws && publishedLaunches.contains(ws)) {
         unsigned entry = cfg.nodes.size();
@@ -172,10 +193,6 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
           node.effects.arrivalMode = ArrivalMode::Either;
       auto [required, optional] =
           discoverDemands(cfg, allocation, sharedFilter);
-      for (const Demand &d : required)
-        if (d.path == Path::TMemRelease &&
-            isa<gpu::WarpSpecializeOp>(cfg.nodes[d.sink].op))
-          publishedLaunches.insert(cfg.nodes[d.sink].op);
       auto sites = placeRequired(function, cfg, required, actions);
       if (failed(sites))
         return failure();

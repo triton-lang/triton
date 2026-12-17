@@ -1481,6 +1481,82 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return %loaded : tensor<128x128xf32, #blocked>
   }
 
+  // There is no transfer in the parent. The first worker publishes at
+  // warp_return and the next default role must acquire after its launch.
+  // TMEM-LABEL: @tmem_between_launches
+  // TMEM: ttg.warp_specialize
+  // TMEM-NOT: ttng.tc_gen5_fence
+  // TMEM: ttng.tmem_store
+  // TMEM-NEXT: ttng.tmem_wait store
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = true}
+  // TMEM-NEXT: ttg.warp_return
+  // TMEM: ttg.warp_specialize
+  // TMEM: default
+  // TMEM: ttng.tc_gen5_fence {before = false}
+  // TMEM-NEXT: ttng.tmem_load
+  tt.func @tmem_between_launches() -> !publish_data {
+    %mem = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !publish_tmem
+    ttg.warp_specialize(%mem)
+    default {
+      ttg.warp_yield
+    }
+    partition0(%tile: !publish_tmem) num_warps(4) {
+      %true = arith.constant true
+      %value = arith.constant dense<1> : !publish_data
+      ttng.tmem_store %value, %tile, %true : !publish_data -> !publish_tmem
+      ttg.warp_return
+    } : (!publish_tmem) -> ()
+    %out = ttg.warp_specialize()
+    default {
+      %value = ttng.tmem_load %mem : !publish_tmem -> !publish_data
+      ttg.warp_yield %value : !publish_data
+    }
+    partition0() num_warps(4) {
+      ttg.warp_return
+    } : () -> !publish_data
+    tt.return %out : !publish_data
+  }
+
+  // The worker stores on iteration zero and the default role reads on
+  // iteration one. The only path between them crosses the loop backedge.
+  // TMEM-LABEL: @tmem_loop_carried_launch
+  // TMEM: ttg.warp_specialize
+  // TMEM: default
+  // TMEM: ttng.tc_gen5_fence {before = false}
+  // TMEM: ttng.tmem_load
+  // TMEM: partition0
+  // TMEM: ttng.tmem_store
+  // TMEM-NEXT: ttng.tmem_wait store
+  // TMEM-NEXT: ttng.tc_gen5_fence {before = true}
+  // TMEM-NEXT: ttg.warp_return
+  tt.func @tmem_loop_carried_launch() -> !publish_data {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %zero = arith.constant dense<0> : !publish_data
+    %mem = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !publish_tmem
+    %out = scf.for %i = %c0 to %c2 step %c1 iter_args(%prev = %zero) -> (!publish_data) : i32 {
+      %first = arith.cmpi eq, %i, %c0 : i32
+      %next = ttg.warp_specialize(%mem, %first)
+      default {
+        %value = scf.if %first -> (!publish_data) {
+          scf.yield %prev : !publish_data
+        } else {
+          %loaded = ttng.tmem_load %mem : !publish_tmem -> !publish_data
+          scf.yield %loaded : !publish_data
+        }
+        ttg.warp_yield %value : !publish_data
+      }
+      partition0(%tile: !publish_tmem, %write: i1) num_warps(4) {
+        %data = arith.constant dense<1> : !publish_data
+        ttng.tmem_store %data, %tile, %write : !publish_data -> !publish_tmem
+        ttg.warp_return
+      } : (!publish_tmem, i1) -> !publish_data
+      scf.yield %next : !publish_data
+    }
+    tt.return %out : !publish_data
+  }
+
   // The load wait precedes the release fence. Each warp must still join
   // its lanes after the fence before telling the writer it can reuse the tile.
   // CHECK-LABEL: @tmem_load_release

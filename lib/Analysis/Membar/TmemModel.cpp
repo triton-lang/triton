@@ -324,7 +324,12 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
     unsigned id;
     const BufferRegionFootprint *counter;
     SmallVector<unsigned, 2> uses;
-    SmallVector<std::pair<unsigned, unsigned>, 2> relays; // Signal, next wait.
+    SmallVector<unsigned, 2> relays;
+    SmallVector<unsigned, 2> incoming;
+  };
+  struct Signal {
+    SmallVector<unsigned, 2> consumers;
+    SmallVector<unsigned, 2> producers;
   };
   auto counter = [&](Value value) {
     return regions.getKernelFootprint(regions.getFootprint(value));
@@ -343,7 +348,7 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
   // Match physical slots across views, calls and warp role arguments. An
   // unknown descriptor can match any slot. Within a single CTA and role,
   // a later phase cannot notify an earlier wait unless a backedge reaches it.
-  DenseMap<unsigned, SmallVector<unsigned, 2>> signals;
+  DenseMap<unsigned, Signal> signals;
   for (auto [id, node] : llvm::enumerate(cfg.nodes)) {
     if (!isa<MMAv5OpInterface, TCGen5CommitOp, ArriveBarrierOp,
              BarrierExpectOp>(node.op))
@@ -369,31 +374,40 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
         if (singleCTA && node.body == cfg.nodes[wait.id].body &&
             !later.contains(wait.id))
           continue;
-        if (mayOverlap(slot, wait.counter, BufferRegionView::sameAllocation))
-          signals[id].push_back(index);
+        if (mayOverlap(slot, wait.counter, BufferRegionView::sameAllocation)) {
+          signals[id].consumers.push_back(index);
+          wait.incoming.push_back(id);
+        }
       }
     }
   }
-  for (Wait &wait : waits)
+  // Keep the signal as a vertex in both directions. Expanding every
+  // producer/consumer pair here can make the relay graph cubic.
+  for (auto [index, wait] : llvm::enumerate(waits))
     walkEdges(cfg, cfg.nodes[wait.id], 0u,
               [&](unsigned id, unsigned, bool) -> std::optional<unsigned> {
                 const auto &node = cfg.nodes[id];
                 if (!node.effects.tensor.accesses.empty())
                   wait.uses.push_back(id);
-                if (isa<ArriveBarrierOp, BarrierExpectOp>(node.op))
-                  for (unsigned next : signals[id])
-                    wait.relays.emplace_back(id, next);
+                if (isa<ArriveBarrierOp, BarrierExpectOp>(node.op) &&
+                    signals.count(id)) {
+                  wait.relays.push_back(id);
+                  signals.at(id).producers.push_back(index);
+                }
                 return 0;
               });
 
   SmallVector<Demand> demands;
+  DenseSet<std::pair<unsigned, unsigned>> emitted;
   for (unsigned id : issues) {
     const auto &issue = cfg.nodes[id];
     llvm::SmallSetVector<unsigned, 8> reached, needed;
+    llvm::SmallDenseSet<unsigned> reachedSignals, neededSignals;
     auto notify = [&](unsigned at) {
       auto it = signals.find(at);
-      if (it != signals.end())
-        reached.insert(it->second.begin(), it->second.end());
+      if (it != signals.end() && reachedSignals.insert(at).second)
+        reached.insert(it->second.consumers.begin(),
+                       it->second.consumers.end());
     };
     // An attached commit covers the MMA itself as well as earlier issues.
     notify(id);
@@ -409,26 +423,33 @@ SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
 
     // Follow relays to a fixed point, then retain only paths ending in an
     // overlapping access. A relay need not touch tensor memory itself.
-    SmallVector<SmallVector<std::pair<unsigned, unsigned>, 2>> incoming(
-        waits.size());
     for (unsigned i = 0; i < reached.size(); ++i) {
       unsigned index = reached[i];
       const Wait &wait = waits[index];
       for (unsigned use : wait.uses)
         if (needsAcquire(issue, cfg.nodes[use])) {
-          demands.push_back({wait.id, use, SyncKind::TMemAcquire});
+          if (emitted.insert({wait.id, use}).second)
+            demands.push_back({wait.id, use, SyncKind::TMemAcquire});
           needed.insert(index);
         }
-      for (auto [signal, next] : wait.relays) {
-        incoming[next].emplace_back(index, signal);
-        reached.insert(next);
-      }
+      for (unsigned signal : wait.relays)
+        notify(signal);
     }
+    // Reachability is issue-specific even when the demand was already
+    // emitted for another issue. Only trace relays on this issue's paths.
     for (unsigned i = 0; i < needed.size(); ++i)
-      for (auto [prev, signal] : incoming[needed[i]]) {
-        demands.push_back(
-            {waits[prev].id, signal, SyncKind::TMemAcquire, Path::TMemRelease});
-        needed.insert(prev);
+      for (unsigned signal : waits[needed[i]].incoming) {
+        if (!neededSignals.insert(signal).second)
+          continue;
+        for (unsigned prev : signals.at(signal).producers) {
+          if (!reached.contains(prev))
+            continue;
+          unsigned source = waits[prev].id;
+          if (emitted.insert({source, signal}).second)
+            demands.push_back(
+                {source, signal, SyncKind::TMemAcquire, Path::TMemRelease});
+          needed.insert(prev);
+        }
       }
   }
   coalesceDemands(demands);
