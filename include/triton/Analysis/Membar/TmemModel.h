@@ -13,10 +13,13 @@
 //     │   └── [j]                    TMemAccess
 //     │       ├── footprint          const BufferRegionFootprint*
 //     │       ├── isWrite            bool                 True if the op may write
+//     │       ├── mmaOperand         Type                 Pipelined accumulator or scale
 //     │       ├── pipeline           Pipeline             None | Conditional | Unconditional
 //     │       └── wordToWarp         const LinearLayout*  Issuing warp per word, if known
-//     ├── issue                      TMemData::Issue      None | RegionLocal | MayCrossRegions | Opaque
-//     └── boundary                   TMemData::Boundary   None | WaitAll | WaitNonLocal
+//     ├── issue                      TMemData::Issue      None | Native | Opaque
+//     ├── boundary                   TMemData::Boundary   None | WaitAll | Publish | WaitNonLocal
+//     ├── nonLocal                   bool                 Another role can access these words
+//     └── observesPeer               bool                 Can observe a publication by a peer
 // clang-format on
 //
 // For a native TMEM store followed by a load
@@ -24,18 +27,16 @@
 // store.observe(load, rebound)        TMemData::Dependency
 // ├── None     Disjoint words or pipelined accesses within one warp.
 // ├── Warp     Same-warp reducing load. WaitStore suffices.
-// └── Region   Warps may differ. WaitStore must precede a region barrier.
+// └── Region   Warps may differ. WaitStore, release, synchronize and acquire.
 //
 // For a pipelined load(tile) followed by an unconditional store(tile),
 // observe returns Covered if tile keeps the same binding and each word
 // stays in the same warp. The load's walk stops at the store because
 // the store's WaitStore also orders the load.
 //
-// For a MayCrossRegions store followed by an mbarrier arrival:
-// - Scalar arrival: Each warp executes WaitStore, then the warps synchronize
-//   with bar.sync before the arrival.
-// - Per-warp arrival: Each warp executes WaitStore and arrives independently.
-//   No extra bar.sync is needed.
+// For a nonlocal store followed by an mbarrier arrival:
+// Each warp executes WaitStore and a release fence. A scalar arrival needs
+// bar.sync. For per-warp arrivals, bar.warp.sync joins each warp's lanes.
 
 #include "triton/Analysis/BufferRegion.h"
 #include <cstdint>
@@ -61,6 +62,8 @@ struct TMemAccess {
   const BufferRegionFootprint *footprint;
   // Overlapping accesses conflict when at least one writes.
   bool isWrite;
+  // Only matching accumulator or scale layouts can use the MMA pipeline.
+  Type mmaOperand;
   // Conditional transfers can be predicated off or optimized away. Only an
   // unconditional transfer can cover an earlier transfer's completion.
   enum class Pipeline : uint8_t { None, Conditional, Unconditional };
@@ -75,16 +78,16 @@ struct TMemAccess {
 
 struct TMemData {
   enum class Issue : uint8_t {
-    None,            // MMA and copies complete through their own mbarriers.
-    RegionLocal,     // Only this region can access the transfer's TMEM words.
-    MayCrossRegions, // Another region may access or reuse those words.
-    Opaque,          // Inline asm may use multiple warps and descriptors.
+    None,   // MMA and copies complete through their own mbarriers.
+    Native, // TMEM loads and stores complete through tcgen05.wait.
+    Opaque, // Inline asm may use multiple warps and descriptors.
   };
   enum class Boundary : uint8_t {
     None,
     // Each warp finishes its pending accesses to TMEM.
-    // This assumes the next op provides bar.sync or stronger synchronization.
     WaitAll,
+    // A role or cluster rendezvous can hand off completed transfers.
+    Publish,
     // Order accesses that may cross regions before signaling peers.
     WaitNonLocal,
   };
@@ -96,6 +99,9 @@ struct TMemData {
   Issue issue = Issue::None;
   // Handoffs can require ordering without touching the same words.
   Boundary boundary = Boundary::None;
+  // Both native transfers and MMA/copy can consume a peer's publication.
+  bool nonLocal = false;
+  bool observesPeer = false;
 
   std::optional<SyncKind> firstAction() const;
   // Called only for a producer with a first action.

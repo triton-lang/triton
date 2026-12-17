@@ -1202,6 +1202,10 @@ void init_gluon_ir(py::module_ &m) {
              self.create<ttng::TCGen5CommitOp>(barrier, pred, descs,
                                                earlyARelease);
            })
+      .def("create_tcgen05_fence",
+           [](GluonOpBuilder &self, bool before) {
+             self.create<ttng::TCGen5FenceOp>(before);
+           })
 
       .def("create_prefetch_bulk",
            [](GluonOpBuilder &self, Value ptr, Value numBytes, Value pred) {

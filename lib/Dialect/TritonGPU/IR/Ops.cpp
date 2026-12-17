@@ -51,6 +51,14 @@ void InlineAsmOp::getEffects(
     return;
   effects.emplace_back(MemoryEffects::Read::get());
   effects.emplace_back(MemoryEffects::Write::get());
+  // Model each TMEM view just like elementwise inline assembly. Shared
+  // memory synchronization remains the threadwise assembly caller's job.
+  for (OpOperand &operand : getOperation()->getOpOperands()) {
+    auto desc = dyn_cast<MemDescType>(operand.get().getType());
+    if (desc && isa<nvidia_gpu::TensorMemorySpaceAttr>(desc.getMemorySpace()))
+      cast<DialectInlineAsmInterface>(&desc.getDialect())
+          ->getOperandEffects(operand, effects);
+  }
 }
 
 Speculation::Speculatability InlineAsmOp::getSpeculatability() {

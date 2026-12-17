@@ -1904,6 +1904,11 @@ void TCGen5MMAScaledOp::build(OpBuilder &builder, OperationState &state,
 
 bool TCGen5MMAScaledOp::isAsync() { return getIsAsync(); }
 
+// -- TCGen5FenceOp --
+LogicalResult TCGen5FenceOp::verify() {
+  return verifyTcgen05Target(getOperation());
+}
+
 // -- TMEMWaitOp --
 LogicalResult TMEMWaitOp::verify() {
   return verifyTcgen05Target(getOperation());
