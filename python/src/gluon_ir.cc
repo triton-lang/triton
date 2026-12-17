@@ -940,7 +940,6 @@ void init_gluon_ir(py::module_ &m) {
                                                 bitwidth);
 
              tt::AMD::TargetInfo targetInfo(arch->str());
-             int numBanks = targetInfo.getSharedMemoryBanks();
              auto padded =
                  dyn_cast<ttg::PaddedSharedEncodingAttr>(sharedLayoutAttr);
              auto maybeMaxVecElems =
@@ -952,6 +951,7 @@ void init_gluon_ir(py::module_ &m) {
              constexpr int maxVecBitwidth = 128;
              auto vecBitwidth =
                  std::clamp(elemsPerVec * bitwidth, 32, maxVecBitwidth);
+             int numBanks = targetInfo.getSharedMemoryBanks(vecBitwidth);
              auto [dstTile, srcTile] =
                  targetInfo.getSharedLdStTiles(vecBitwidth);
              assert(srcTile.laneAddr.empty() && srcTile.laneMask.empty() &&

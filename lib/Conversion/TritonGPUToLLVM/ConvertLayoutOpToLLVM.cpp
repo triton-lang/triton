@@ -454,9 +454,9 @@ SharedTransfer prepareTransfer(Location loc, RewriterBase &rewriter,
   // width to choose the swizzle and the target's load/store tiles.
   unsigned count = pack.type.getNumElements();
   int bitwidth = count * pack.type.getElementTypeBitWidth();
-  int numBanks = targetInfo.getSharedMemoryBanks();
   int32_t vecBitwidth =
       triton::gpu::getVecBitwidthLdSt(srcLayout, dstLayout, bitwidth);
+  int numBanks = targetInfo.getSharedMemoryBanks(vecBitwidth);
   auto [dstTile, srcTile] = targetInfo.getSharedLdStTiles(vecBitwidth);
   auto smem = optimalSwizzlingLdSt(srcLayout, dstLayout, bitwidth, numBanks,
                                    srcTile, dstTile);
