@@ -5463,6 +5463,21 @@ def test_tma_descriptor_layout_rank():
         TensorDescriptor.from_tensor(tensor, [2, 32, 64], layout)
 
 
+def test_tma_descriptor_allow_small_alloc():
+    tensor = MockTensor(ttgl.float16, (128, 128))
+    layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16, rank=2)
+
+    default = TensorDescriptor.from_tensor(tensor, [128, 64], layout)
+    assert default.allow_small_alloc is False
+
+    enabled = TensorDescriptor.from_tensor(tensor, [128, 64], layout, allow_small_alloc=True)
+    assert enabled.allow_small_alloc is True
+
+    constructed = TensorDescriptor(tensor, list(tensor.shape), list(tensor.stride()), [128, 64], layout,
+                                   allow_small_alloc=True)
+    assert constructed.allow_small_alloc is True
+
+
 def test_non_scalar_loop_bounds():
 
     @gluon.jit
