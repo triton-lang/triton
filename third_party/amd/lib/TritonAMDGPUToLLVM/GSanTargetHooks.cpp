@@ -2,6 +2,7 @@
 #include "AtomicRMWOpsEmitter.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
+#include "Utility.h"
 #include "python/triton/experimental/gsan/src/GSan.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -132,7 +133,7 @@ public:
                           Type valueElemTy, Value ptr, Value val, RMWOp rmwOp,
                           MemSemantic sem, MemSyncScope scope,
                           Value pred) const override {
-    auto binOp = matchAtomicOp(rmwOp);
+    auto binOp = LLVM::AMD::matchAtomicOpForElemType(rmwOp, valueElemTy);
     auto ordering = getMemoryOrdering(sem);
     if (!binOp || !ordering)
       llvm_unreachable("supportsUserAtomicRMW rejects this atomic RMW");

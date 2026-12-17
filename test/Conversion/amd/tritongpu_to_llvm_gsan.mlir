@@ -60,6 +60,23 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // Float max/min RMWs lower to LLVM's floating-point atomics.
+  // CHECK-LABEL: llvm.func @atomic_rmw_float_max_min
+  tt.func public @atomic_rmw_float_max_min(%ptrs: tensor<128x!tt.ptr<f32>, #blocked>, %vals: tensor<128xf32, #blocked>, %mask: tensor<128xi1, #blocked>) {
+    // CHECK: llvm.call @__triton_gsan_atomic_begin_scalar(
+    // CHECK: llvm.atomicrmw fmax %{{.*}}, %{{.*}} syncscope("agent") monotonic {{.*}}: !llvm.ptr<1>, f32
+    %0 = tt.atomic_rmw max, relaxed, gpu, %ptrs, %vals, %mask : (tensor<128x!tt.ptr<f32>, #blocked>, tensor<128xf32, #blocked>, tensor<128xi1, #blocked>) -> tensor<128xf32, #blocked>
+    // CHECK: llvm.call @__triton_gsan_atomic_begin_scalar(
+    // CHECK: llvm.atomicrmw fmin %{{.*}}, %{{.*}} syncscope("agent") monotonic {{.*}}: !llvm.ptr<1>, f32
+    %1 = tt.atomic_rmw min, relaxed, gpu, %ptrs, %vals, %mask : (tensor<128x!tt.ptr<f32>, #blocked>, tensor<128xf32, #blocked>, tensor<128xi1, #blocked>) -> tensor<128xf32, #blocked>
+    tt.return
+  }
+}
+
+// -----
+
 module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   // Float CAS is performed on the integer bits (LLVM cmpxchg needs an integer
   // type). A failed CAS still reads, so acquire is kept on failure.

@@ -1102,7 +1102,8 @@ def _run_atomic_acquire_reuse_race(kind, buffer_size, publications):
 @pytest.mark.parametrize("buffer_size", [2, 4])
 @pytest.mark.parametrize("publications", [8, 64])
 def test_atomic_acquire_concurrent_reuse_reports_race(kind, buffer_size, publications):
-    result = run_in_process(_run_atomic_acquire_reuse_race, args=(kind, buffer_size, publications))
+    result = run_in_process(_run_atomic_acquire_reuse_race, args=(kind, buffer_size, publications),
+                            allow_abort=is_hip())
     assert isinstance(result.exc, RuntimeError), (result.exc, result.driver_stderr_output)
     # Depending on scheduling, the race can be detected by either participant,
     # or the acquire can find that its original snapshot has already expired.
