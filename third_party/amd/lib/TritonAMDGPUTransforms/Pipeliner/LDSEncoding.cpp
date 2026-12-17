@@ -134,7 +134,6 @@ static unsigned getVecIfTransposedOperand(RankedTensorType regTy,
   return kWidth;
 }
 
-
 std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
     Operation *loadOp, tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
     const TargetFeatures &targetFeatures, const tt::AMD::TargetInfo &targetInfo,
