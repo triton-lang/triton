@@ -1483,7 +1483,7 @@ LinearLayout chooseScaledWmmaScaleLayout(
   auto nonOpSelLayout =
       combineCtaCgaWithShape(ctaLayout, cgaLayout, dotOperandShape);
 
-  // Scales of an operand as tall as the warp already fill all lanes.
+  // If the non-K dim equals the warp size, scales already fill all lanes.
   if (depth == 1)
     return nonOpSelLayout;
 
