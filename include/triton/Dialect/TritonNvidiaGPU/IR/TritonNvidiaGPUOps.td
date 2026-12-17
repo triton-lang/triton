@@ -480,7 +480,7 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     `scope` selects CTA (default) or cluster synchronization independently
     of the address space used for routing the arrival.
 
-    The `per_warp` flag selects an arrival from each of the
+    The compiler-owned `per_warp` flag selects an arrival from each of the
     execution region's warps. The count is the total decrement per source CTA
     and target barrier and must be divisible by the warp count. Membar
     inserts the required warp synchronization before each warp contributes its
@@ -517,8 +517,7 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     DefaultValuedOptionalAttr<I32Attr, "0">:$multicastCTA,
     UnitAttr:$per_warp,
     OptionalAttr<TT_MemSemanticAttr>:$sem,
-    OptionalAttr<TTNG_MBarrierScopeAttr>:$scope,
-    UnitAttr:$per_thread
+    OptionalAttr<TTNG_MBarrierScopeAttr>:$scope
   );
 
   let assemblyFormat = [{

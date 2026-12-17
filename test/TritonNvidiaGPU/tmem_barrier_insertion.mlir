@@ -1638,6 +1638,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // drain the store and join the warp before its leader signals. The extra
   // progress counter must not force an earlier release or a second acquire.
   // CHECK-LABEL: @relaxed_mbarrier_handoff
+  // CHECK: ttng.init_barrier {{.*}}, 4 :
   // CHECK: ttng.wait_barrier {{.*}} sem relaxed scope cluster
   // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK: ttng.wait_barrier {{.*}} sem relaxed scope cta
@@ -1646,7 +1647,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK: partition0
   // CHECK: ttng.tmem_store
   // CHECK-NOT: ttng.tc_gen5_fence
-  // CHECK: ttng.arrive_barrier {{.*}}, 128 sem relaxed scope cta {per_thread}
+  // CHECK: ttng.arrive_barrier {{.*}} sem relaxed scope cta
   // CHECK: ttng.tmem_wait store
   // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier warp local
@@ -1656,8 +1657,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %ready = ttg.local_alloc : () -> !publish_bar
     %progress = ttg.local_alloc : () -> !publish_bar
     %mem = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !publish_tmem
-    ttng.init_barrier %ready, 4 : !publish_bar
-    ttng.init_barrier %progress, 128 : !publish_bar
+    ttng.init_barrier %ready, 1 : !publish_bar
+    ttng.init_barrier %progress, 1 : !publish_bar
     %out = ttg.warp_specialize(%mem, %ready, %progress)
     default {
       ttng.wait_barrier %ready, %zero sem relaxed scope cluster : !publish_bar
@@ -1670,9 +1671,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
       %true = arith.constant true
       %data = arith.constant dense<1> : !publish_data
       ttng.tmem_store %data, %tile, %true : !publish_data -> !publish_tmem
-      ttng.arrive_barrier %step, 128 sem relaxed scope cta {per_thread} : !publish_bar
+      ttng.arrive_barrier %step, 1 sem relaxed scope cta : !publish_bar
       ttng.tc_gen5_fence {before = true}
-      ttng.arrive_barrier %full, 4 sem relaxed scope cluster {per_warp} : !publish_bar
+      ttng.arrive_barrier %full, 1 sem relaxed scope cluster : !publish_bar
       ttg.warp_return
     } : (!publish_tmem, !publish_bar, !publish_bar) -> !publish_data
     tt.return %out : !publish_data

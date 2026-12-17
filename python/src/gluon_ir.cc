@@ -1150,21 +1150,19 @@ void init_gluon_ir(py::module_ &m) {
           [](GluonOpBuilder &self, Value memDesc, uint32_t count, Value pred,
              std::optional<int> fromCTA, uint32_t multicastCTA,
              std::optional<tt::MemSemantic> sem,
-             std::optional<ttng::MBarrierScope> scope, bool perWarp,
-             bool perThread) {
+             std::optional<ttng::MBarrierScope> scope) {
             IntegerAttr fromCTAAttr =
                 fromCTA ? self.getBuilder().getI32IntegerAttr(*fromCTA)
                         : IntegerAttr();
             self.create<ttng::ArriveBarrierOp>(
-                memDesc, count, pred, fromCTAAttr, multicastCTA, perWarp,
-                getSemAttr(self.getContext(), sem),
-                getMBarrierScopeAttr(self.getContext(), scope), perThread);
+                memDesc, count, pred, fromCTAAttr, multicastCTA,
+                /*per_warp=*/false, getSemAttr(self.getContext(), sem),
+                getMBarrierScopeAttr(self.getContext(), scope));
           },
           py::arg("memDesc"), py::arg("count"), py::arg("pred"),
           (py::arg("from_cta").none() = py::none()),
           py::arg("multicast_cta") = 0, py::arg("sem") = py::none(),
-          py::arg("scope") = py::none(), py::arg("per_warp") = false,
-          py::arg("per_thread") = false)
+          py::arg("scope") = py::none())
       .def(
           "create_cluster_barrier",
           [](GluonOpBuilder &self,

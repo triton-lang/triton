@@ -1608,7 +1608,7 @@ def test_ampere_mbarrier_arrive(target):
 
 @pytest.mark.parametrize("op", [ampere_mbarrier.arrive, ampere_mbarrier.wait])
 def test_ampere_mbarrier_signature(op):
-    assert {"sem", "scope", "participation"}.isdisjoint(op.signature.parameters)
+    assert {"sem", "scope"}.isdisjoint(op.signature.parameters)
 
 
 def test_mbarrier_arrive_multicast_not_exposed_on_blackwell():

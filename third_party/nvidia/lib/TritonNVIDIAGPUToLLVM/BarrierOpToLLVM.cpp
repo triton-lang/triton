@@ -586,8 +586,6 @@ struct ArriveBarrierOpConversion
     if (failed(ordering))
       return failure();
     unsigned count = op.getCount();
-    if (op.getPerThread())
-      count /= 32 * ttg::lookupNumWarps(op);
     if (op.getPerWarp()) {
       unsigned numWarps = ttg::lookupNumWarps(op);
       if (count % numWarps != 0)
@@ -621,8 +619,6 @@ struct ArriveBarrierOpConversion
       barrierPtr = lowering.barrierPtr;
       multicastMask = lowering.multicastMask;
       isCrossClusterBarrier = true;
-    } else if (op.getPerThread()) {
-      pred = b.i1_val(true);
     } else {
       pred = b.icmp_eq(id, b.i32_val(0));
     }

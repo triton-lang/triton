@@ -114,13 +114,6 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
               // operation must itself acquire after the rendezvous.
               demand.path = in.tensor.accesses.empty() ? Path::TMemPublish
                                                        : Path::TMemHandoff;
-              // Every reader contributes a credit. The counter itself
-              // joins them after their individual TMEM drains and releases.
-              if (auto arrive = dyn_cast_or_null<nvidia_gpu::ArriveBarrierOp>(
-                      cfg.nodes[sink].op);
-                  arrive && arrive.getPerThread() &&
-                  demand.path == Path::TMemPublish)
-                demand.path = Path::TMemRelease;
             } else if (in.tensor.boundary == TMemData::Boundary::Publish &&
                        out.tensor.nonLocal) {
               demand.path = Path::TMemRelease;

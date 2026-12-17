@@ -386,10 +386,6 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   }
 
   threads = {};
-  // Every lane signals its own work. There is no leader to rendezvous with.
-  if (auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op);
-      arrive && arrive.getPerThread())
-    return {.pending = ThreadEffects::AnyIssuer};
   if (auto issuer = publicationIssuer(op)) {
     threads.pending = issuer;
     // Routed signals have no guaranteed participant. Direct signals join

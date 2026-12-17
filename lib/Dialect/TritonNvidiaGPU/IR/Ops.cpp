@@ -527,17 +527,8 @@ LogicalResult ArriveBarrierOp::verify() {
   if (getSem() && getSem() != MemSemantic::RELEASE &&
       getSem() != MemSemantic::RELAXED)
     return emitOpError("arrival semantics must be release or relaxed");
-  if ((getSem() == MemSemantic::RELAXED || getPerThread()) &&
-      (isMulticast() || getFromCTA()))
-    return emitOpError("relaxed or per_thread arrivals require direct routing");
-  if (getPerThread() && getPerWarp())
-    return emitOpError("per_thread and per_warp are mutually exclusive");
-  if (getPerThread() || (getSem() && getPerWarp())) {
-    unsigned issuers = gpu::lookupNumWarps(*this) * (getPerThread() ? 32 : 1);
-    if (getCount() % issuers)
-      return emitOpError(
-          "arrival count must be divisible by the number of issuers");
-  }
+  if (getSem() == MemSemantic::RELAXED && (isMulticast() || getFromCTA()))
+    return emitOpError("relaxed arrivals require direct routing");
   if (getCount() < 1)
     return emitOpError("count must be greater than or equal to 1");
   if (getPerWarp() && gpu::lookupNumWarps(*this) <= 1)
