@@ -1060,8 +1060,7 @@ static bool isRegionBranchUseInSlice(OpOperand &use,
   RegionBranchSuccessorMapping mapping;
   rbi.getSuccessorOperandInputMapping(mapping);
   auto it = mapping.find(&use);
-  return it != mapping.end() &&
-         llvm::all_of(it->second, [&](Value v) {
+  return it != mapping.end() && llvm::all_of(it->second, [&](Value v) {
            return slice.contains(v) || v.use_empty();
          });
 }
