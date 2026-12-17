@@ -49,6 +49,7 @@ class BuildHelperArgs:
     amd_codegen_path: Optional[str]
     ptxas_path: Optional[str]
     ptxas_blackwell_path: Optional[str]
+    ptxas_rubin_path: Optional[str]
     cuobjdump_path: Optional[str]
     nvdisasm_path: Optional[str]
     cudacrt_path: Optional[str]
@@ -751,6 +752,16 @@ def get_nvidia_toolchain_packages():
             dst_path="bin/ptxas-blackwell",
             override_attr="ptxas_blackwell_path",
         ),
+        # Vera Rubin needs a newer ptxas; keep it separate so Hopper and
+        # Blackwell stay on the assemblers this branch shipped with.
+        NvidiaToolchainPackage(
+            name="nvcc-rubin",
+            component="cuda_nvcc",
+            version=versions["ptxas-rubin"],
+            src_path=f"bin/ptxas{exe}",
+            dst_path="bin/ptxas-rubin",
+            override_attr="ptxas_rubin_path",
+        ),
         NvidiaToolchainPackage(
             name="cuobjdump",
             component="cuda_cuobjdump",
@@ -839,6 +850,11 @@ def add_common_args(parser: argparse.ArgumentParser):
         default="",
         help="Path override for TRITON_PTXAS_BLACKWELL_PATH",
     )
+    parser.add_argument(
+        "--triton-ptxas-rubin-path",
+        default="",
+        help="Path override for TRITON_PTXAS_RUBIN_PATH",
+    )
     parser.add_argument("--triton-cuobjdump-path", default="", help="Path override for TRITON_CUOBJDUMP_PATH")
     parser.add_argument("--triton-nvdisasm-path", default="", help="Path override for TRITON_NVDISASM_PATH")
     parser.add_argument("--triton-cudacrt-path", default="", help="Path override for TRITON_CUDACRT_PATH")
@@ -863,6 +879,7 @@ def normalize_parsed_args(parsed_args) -> BuildHelperArgs:
         amd_codegen_path=_normalize_optional_path(parsed_args.triton_amd_codegen_path),
         ptxas_path=_normalize_optional_path(parsed_args.triton_ptxas_path),
         ptxas_blackwell_path=_normalize_optional_path(parsed_args.triton_ptxas_blackwell_path),
+        ptxas_rubin_path=_normalize_optional_path(parsed_args.triton_ptxas_rubin_path),
         cuobjdump_path=_normalize_optional_path(parsed_args.triton_cuobjdump_path),
         nvdisasm_path=_normalize_optional_path(parsed_args.triton_nvdisasm_path),
         cudacrt_path=_normalize_optional_path(parsed_args.triton_cudacrt_path),

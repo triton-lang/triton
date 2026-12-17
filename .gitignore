@@ -67,6 +67,7 @@ cuobjdump
 nvdisasm
 ptxas
 ptxas-blackwell
+ptxas-rubin
 
 # Third-party include
 third_party/nvidia/backend/include
