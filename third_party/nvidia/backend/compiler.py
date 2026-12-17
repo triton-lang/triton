@@ -41,6 +41,11 @@ def min_dot_size(target: GPUTarget):
 def get_ptxas(arch: int) -> knobs.NvidiaTool:
     if arch < 90:
         return knobs.nvidia.ptxas
+    if arch == 107:
+        # Vera Rubin needs ptxas 13.5.79 for a mixed FP16/BF16
+        # miscompilation fix. Match it exactly so sm_12x doesn't also get
+        # the newer assembler (or the PTX 9.5 inferred from it).
+        return knobs.nvidia.ptxas_rubin
     # The ptxas-blackwell name is misleading; keep it until legacy ptxas is removed.
     return knobs.nvidia.ptxas_blackwell
 
