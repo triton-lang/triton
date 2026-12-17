@@ -556,6 +556,19 @@ def test_multi_cta_startup(shape):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("num_ctas", [2, 4])
+@pytest.mark.parametrize("default_alloc", [False, True])
+def test_profile_scratch_multi_cluster(num_ctas, default_alloc):
+    """
+    A launch with several clusters must request profile scratch for every CTA,
+    with a custom profile allocator and with the default one.
+    """
+    stderr_str = _run_consan_subprocess("profile_scratch_multi_cluster", num_ctas, 3, default_alloc)
+    assert "device assertion failed" not in stderr_str, \
+        f"Unexpected ConSan violation in stderr:\n{stderr_str}"
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("FAILURE", [True, False])
 def test_consan_tdm_store(FAILURE):
     """
