@@ -142,9 +142,9 @@ def Channel(T, alloc_fn):
         def release(self):
             if isinstance(self.mem, gl.shared_memory_descriptor):
                 self.mem._keep_alive()
-            for i in gl.static_range(self.num_buffers):
-                mbarrier.invalidate(self.ready_bars.index(i))
-                mbarrier.invalidate(self.empty_bars.index(i))
+            # Peers may still access the barriers. Keep their storage live until kernel exit.
+            self.ready_bars._keep_alive()
+            self.empty_bars._keep_alive()
 
     @gluon.aggregate
     class Producer:
