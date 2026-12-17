@@ -1171,7 +1171,10 @@ def multi_cta_startup():
 
 
 def profile_scratch_multi_cluster():
-    num_ctas, grid, default_alloc = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "True"
+    num_ctas, grid_x, grid_y = map(int, sys.argv[2:5])
+    default_alloc = sys.argv[5] == "True"
+    grid = (grid_x, grid_y, 1)
+    num_programs = grid_x * grid_y
     cga_layout = tuple((1 << i, 0) for i in range(num_ctas.bit_length() - 1))
     rows, cols = 8 * num_ctas, 32
 
@@ -1184,20 +1187,21 @@ def profile_scratch_multi_cluster():
         return ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0], cga_layout=[list(b) for b in cga_layout])
 
     @gluon.jit
-    def kernel(output, M: ttgl.constexpr, N: ttgl.constexpr, CGA_LAYOUT: ttgl.constexpr):
+    def kernel(output, GRID_X: ttgl.constexpr, M: ttgl.constexpr, N: ttgl.constexpr, CGA_LAYOUT: ttgl.constexpr):
         layout: ttgl.constexpr = blocked_layout(ttgl.num_warps(), CGA_LAYOUT)
         row = ttgl.arange(0, M, ttgl.SliceLayout(1, layout))
         col = ttgl.arange(0, N, ttgl.SliceLayout(0, layout))
-        offsets = ttgl.program_id(0) * M * N + row[:, None] * N + col[None, :]
+        pid = ttgl.program_id(0) + GRID_X * ttgl.program_id(1)
+        offsets = pid * M * N + row[:, None] * N + col[None, :]
         smem = ttgl.allocate_shared_memory(ttgl.int32, [M, N], shared_layout(CGA_LAYOUT))
         smem.store(offsets)
         ttgl.store(output + offsets, smem.load(layout))
 
-    output = torch.full((grid, rows, cols), -1, dtype=torch.int32, device="cuda")
-    kwargs = dict(M=rows, N=cols, CGA_LAYOUT=cga_layout, num_warps=4, num_ctas=num_ctas)
-    profile_scratch_size = kernel.warmup(output, grid=(grid, ), **kwargs).metadata.profile_scratch_size
+    output = torch.full((num_programs, rows, cols), -1, dtype=torch.int32, device="cuda")
+    kwargs = dict(GRID_X=grid_x, M=rows, N=cols, CGA_LAYOUT=cga_layout, num_warps=4, num_ctas=num_ctas)
+    profile_scratch_size = kernel.warmup(output, grid=grid, **kwargs).metadata.profile_scratch_size
     assert profile_scratch_size > 0
-    expected_size = grid * num_ctas * profile_scratch_size
+    expected_size = num_programs * num_ctas * profile_scratch_size
     requested = []
 
     # Reject a wrong size before the kernel can write past the buffer.
@@ -1217,17 +1221,23 @@ def profile_scratch_multi_cluster():
 
         active_driver.allocate_default_profile_scratch = allocate
     else:
+        # Using the workgroup count instead of the cluster count for gridX
+        # increases the scratch stride between grid rows by a factor of num_ctas.
+        # Reserve a guard region to detect out-of-bounds writes safely.
+        scratch = torch.full((expected_size * num_ctas, ), -1, dtype=torch.int8, device="cuda")
 
         def allocate(size, alignment, stream):
             check_size(size)
-            return alloc_fn(size, alignment, stream)
+            return scratch[:size]
 
         set_profile_allocator(allocate)
 
-    kernel[(grid, )](output, **kwargs)
+    kernel[grid](output, **kwargs)
     torch.cuda.synchronize()
     assert requested == [expected_size], requested
-    expected = torch.arange(grid * rows * cols, dtype=torch.int32).view(grid, rows, cols)
+    if not default_alloc:
+        assert (scratch[expected_size:] == -1).all(), "ConSan wrote past the requested profile scratch"
+    expected = torch.arange(output.numel(), dtype=torch.int32).view_as(output)
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
