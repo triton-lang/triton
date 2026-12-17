@@ -1,10 +1,12 @@
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory-nv=compute-capability=103 --triton-nvidia-gpu-membar='compute-capability=103 ptx-version=87' --convert-triton-gpu-to-llvm=compute-capability=103 --convert-warp-specialize-to-llvm --convert-nv-gpu-to-llvm -allow-unregistered-dialect | FileCheck %s
-// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv=compute-capability=103 --test-print-buffer-region -allow-unregistered-dialect -verify-diagnostics=only-expected -o /dev/null
+// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory-nv=compute-capability=103 --triton-tensor-memory-allocation --triton-nvidia-gpu-membar='compute-capability=103 ptx-version=87' --convert-triton-gpu-to-llvm=compute-capability=103 --convert-warp-specialize-to-llvm --convert-nv-gpu-to-llvm -allow-unregistered-dialect | FileCheck %s
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv=compute-capability=103 --triton-tensor-memory-allocation --test-print-buffer-region -allow-unregistered-dialect -verify-diagnostics=only-expected -o /dev/null
 
 
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1, CGALayout = [[0, 0]]>
 
-module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32, ttg.tensor_memory_base_smem_offset = 4 : i32, ttg.tensor_memory_size = 128 : i32, "ttng.two-ctas" = true} {
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32, "ttng.two-ctas" = true} {
+  // CHECK: ttg.shared = 8 : i32
+  // CHECK-SAME: ttg.tensor_memory_base_smem_offset = 4 : i32
   // CHECK-LABEL: @automatic_tmem_lifecycle
   // CHECK-DAG: %[[OFFSET:.+]] = llvm.mlir.constant(4 : i32) : i32
   // CHECK-DAG: %[[SHMEM:.+]] = llvm.mlir.addressof @global_smem : !llvm.ptr<3>
@@ -20,18 +22,17 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num
   // CHECK-NEXT: nvvm.cluster.wait
   // CHECK: tcgen05.dealloc.cta_group::2.sync.aligned.b32
   // CHECK-NOT: nvg.tensor_memory_base
-  llvm.func @automatic_tmem_lifecycle() attributes {allocation.offset = 0 : i32, nvvm.kernel = 1 : ui1, nvvm.maxntid = array<i32: 256>} {
+  tt.func @automatic_tmem_lifecycle() {
     ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
     default {
       ttg.warp_yield
     }
     partition0() num_warps(4) {
-      %0 = nvg.tensor_memory_base
-      %1 = llvm.ptrtoint %0 : !llvm.ptr<6> to i32
-      "use"(%1) : (i32) -> ()
+      %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      ttg.inline_asm "// $0" {constraints = "r", pure = false} %a : (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>) -> ()
       ttg.warp_return
     } : () -> ()
-    llvm.return
+    tt.return
   }
 
   // CHECK-LABEL: @tmem_pipeline_stage_subslice_index
@@ -53,7 +54,7 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 2 : i32, "ttg.num
 #blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
 
-module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.tensor_memory_base_smem_offset = 0 : i32, ttg.tensor_memory_size = 64 : i32} {
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // Each warp overwrites its own words of %a. One wait drains the chain
   // even when the store to %c is predicated off.
   // CHECK-LABEL: @tmem_store_wait_chain
@@ -69,23 +70,16 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
     %true = arith.constant true
     %false = arith.constant false
     %data = arith.constant dense<0.0> : tensor<128x16xf32, #blocked>
-    %a = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
-    %b = ttng.tmem_alloc {tensor_memory_col_offset = 16 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
-    %c = ttng.tmem_alloc {tensor_memory_col_offset = 32 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %b = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %c = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %c, %false : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     tt.return
   }
-}
 
-// -----
-
-#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
-#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
-
-module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // %a and %b may alias, so wait before the second store.
   // CHECK-LABEL: @tmem_store_wait_unknown
   // CHECK: tcgen05.st.sync.aligned
@@ -109,7 +103,7 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
 #mixed = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [0, 1]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
 
-module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.tensor_memory_base_smem_offset = 8192 : i32, ttg.tensor_memory_size = 64 : i32} {
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // Layout conversion and reduction lower to CTA barriers. All three
   // disjoint TMEM stores complete together before return.
   // CHECK-LABEL: @tmem_store_wait_scratch_boundaries
@@ -131,9 +125,9 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
     %values = tt.load %ptrs : tensor<128x!tt.ptr<f32>, #ttg.slice<{dim = 1, parent = #blocked}>>
     %column = tt.expand_dims %values {axis = 1 : i32} : tensor<128xf32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<128x1xf32, #blocked>
     %data = tt.broadcast %column : tensor<128x1xf32, #blocked> -> tensor<128x16xf32, #blocked>
-    %a = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
-    %b = ttng.tmem_alloc {tensor_memory_col_offset = 16 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
-    %c = ttng.tmem_alloc {tensor_memory_col_offset = 32 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %b = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %c = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     %converted = ttg.convert_layout %data : tensor<128x16xf32, #blocked> -> tensor<128x16xf32, #mixed>
     ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -156,7 +150,7 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1>
 
-module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.tensor_memory_base_smem_offset = 8 : i32, ttg.tensor_memory_size = 64 : i32} {
+module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // The counter cannot publish these private tiles. Each warp pipelines
   // its stores and load of %b and drains both kinds of transfer at exit.
   // CHECK-LABEL: @tmem_store_wait_publication
@@ -184,9 +178,9 @@ module attributes {"ttg.target" = "cuda:103", "ttg.num-ctas" = 1 : i32, "ttg.num
     %data = arith.constant dense<0.0> : tensor<128x16xf32, #blocked>
     %bar = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
     ttng.init_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
-    %a = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
-    %b = ttng.tmem_alloc {tensor_memory_col_offset = 16 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
-    %c = ttng.tmem_alloc {tensor_memory_col_offset = 32 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %a = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %b = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
+    %c = ttng.tmem_alloc : () -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     ttng.tmem_store %data, %a, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
     ttg.barrier local
     ttng.tmem_store %data, %b, %true : tensor<128x16xf32, #blocked> -> !ttg.memdesc<128x16xf32, #tmem, #ttng.tensor_memory, mutable>
