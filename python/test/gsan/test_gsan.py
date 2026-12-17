@@ -13,6 +13,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.language.nvidia import hopper
 from triton.experimental.gluon.language.amd.cdna4 import async_copy as cdna4_async_copy
+from triton.experimental.gluon.language.amd.cdna5.async_copy import global_to_shared
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from triton._internal_testing import (is_blackwell, is_cuda, is_hip, is_hip_cdna5, is_ampere_or_newer,
@@ -24,8 +25,8 @@ from triton._C.libtriton.gsan_testing import AtomicScope, ScalarClock
 from triton.experimental.gsan._testing import shadow_granularity as get_shadow_granularity
 from triton.experimental.gsan._testing_utils import (atomic_poll, load_one_i32, shadow_cell_from_address, store_one_i32,
                                                      thread_state_from_smid)
-from gsan_helpers import (THREADS_PER_WARP, _assert_buffer_ops, _assert_no_gsan_runtime_output, _assert_shadow_mask,
-                          _shadow_cells_for_tensor, _write_blocks_kernel, amd_global_load_to_shared, run_clean)
+from gsan_helpers import (THREADS_PER_WARP, _assert_no_gsan_runtime_output, _assert_shadow_mask,
+                          _shadow_cells_for_tensor, _write_blocks_kernel, run_clean)
 
 # GSan runs on NVIDIA GPUs and on AMD gfx1250.
 requires_gsan = pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="GSan requires CUDA or AMD gfx1250")
@@ -2475,10 +2476,11 @@ def test_buffer_ops_disjoint_or_launch_ordered_accesses_do_not_race(with_gsan, c
     # Atomics need a pool finer than 16 bytes.
     with torch.cuda.use_mem_pool(create_mem_pool(shadow_granularity=4)):
         arrived = torch.zeros(1, dtype=torch.int32, device="cuda")
-    _assert_buffer_ops(_buffer_write_blocks_kernel.warmup(data, arrived, BLOCK=block, num_warps=1, grid=(2, )),
-                       "buffer_store")
-    _assert_buffer_ops(_buffer_read_other_block_kernel.warmup(data, out, BLOCK=block, num_warps=1, grid=(2, )),
-                       "buffer_load", "buffer_store")
+    write_ttgir = _buffer_write_blocks_kernel.warmup(data, arrived, BLOCK=block, num_warps=1, grid=(2, )).asm["ttgir"]
+    assert "amdg.buffer_store " in write_ttgir
+    read_ttgir = _buffer_read_other_block_kernel.warmup(data, out, BLOCK=block, num_warps=1, grid=(2, )).asm["ttgir"]
+    assert "amdg.buffer_load " in read_ttgir
+    assert "amdg.buffer_store " in read_ttgir
     _buffer_write_blocks_kernel[(2, )](data, arrived, BLOCK=block, num_warps=1)
     _buffer_read_other_block_kernel[(2, )](data, out, BLOCK=block, num_warps=1)
     torch.cuda.synchronize()
@@ -2516,9 +2518,12 @@ def test_buffer_atomic_release_acquire_handoff_does_not_race(with_gsan, capfd, c
     flag = torch.zeros(2, dtype=torch.int32, device="cuda")
     out = torch.zeros_like(payload)
     args = (payload, flag, out, consumer_op)
-    compiled = _buffer_atomic_handoff_kernel.warmup(*args, BLOCK=block, num_warps=1, grid=(2, ))
-    _assert_buffer_ops(compiled, "buffer_load", "buffer_store", "buffer_atomic_rmw",
-                       *(["buffer_atomic_cas"] if consumer_op == "cas" else []))
+    ttgir = _buffer_atomic_handoff_kernel.warmup(*args, BLOCK=block, num_warps=1, grid=(2, )).asm["ttgir"]
+    assert "amdg.buffer_load " in ttgir
+    assert "amdg.buffer_store " in ttgir
+    assert "amdg.buffer_atomic_rmw " in ttgir
+    if consumer_op == "cas":
+        assert "amdg.buffer_atomic_cas " in ttgir
     _buffer_atomic_handoff_kernel[(2, )](*args, BLOCK=block, num_warps=1)
     torch.cuda.synchronize()
     assert torch.equal(out, torch.arange(block, dtype=torch.int32, device="cuda") + 1000)
@@ -2544,8 +2549,9 @@ def test_buffer_atomic_results_are_preserved(with_gsan, capfd):
     old = torch.full_like(idx, -1)
     cas_old = torch.full_like(idx, -1)
     args = (counter, cas, old, cas_old)
-    _assert_buffer_ops(_buffer_atomic_results_kernel.warmup(*args, BLOCK=block, num_warps=1, grid=(1, )),
-                       "buffer_atomic_rmw", "buffer_atomic_cas")
+    ttgir = _buffer_atomic_results_kernel.warmup(*args, BLOCK=block, num_warps=1, grid=(1, )).asm["ttgir"]
+    assert "amdg.buffer_atomic_rmw " in ttgir
+    assert "amdg.buffer_atomic_cas " in ttgir
     _buffer_atomic_results_kernel[(1, )](*args, BLOCK=block, num_warps=1)
     torch.cuda.synchronize()
     active = idx < block - 8
@@ -2713,8 +2719,9 @@ def test_buffer_packed_fp4_bytes_preserved(with_gsan, capfd, explicit_buffer):
     for mode in ("", "gsan"):
         triton.knobs.compilation.instrumentation_mode = mode
         dst.zero_()
-        compiled = kernel[(1, )](*args, num_warps=1)
-        _assert_buffer_ops(compiled, "buffer_load", "buffer_store")
+        ttgir = kernel[(1, )](*args, num_warps=1).asm["ttgir"]
+        assert "amdg.buffer_load " in ttgir
+        assert "amdg.buffer_store " in ttgir
         torch.cuda.synchronize()
         assert torch.equal(src, dst)
     _assert_no_gsan_runtime_output(capfd)
@@ -2727,7 +2734,7 @@ def _gluon_amd_direct_async_kernel(src, dst, n_elements, soffset):
     index = gl.arange(0, 64, layout)
     mask = index % 2 == 0
     smem = gl.allocate_shared_memory(gl.int32, [64], shared)
-    amd_global_load_to_shared(smem, src + index + soffset, mask=mask & (index + soffset < n_elements), other=0)
+    global_to_shared(smem, src + index + soffset, mask=mask & (index + soffset < n_elements), other=0)
     cdna4_async_copy.commit_group()
     cdna4_async_copy.wait_group(0)
     gl.store(dst + index, smem.load(layout))

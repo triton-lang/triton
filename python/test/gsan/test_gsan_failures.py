@@ -6,6 +6,7 @@ import triton
 import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+from triton.experimental.gluon.language.amd.cdna5.async_copy import global_to_shared
 from triton.experimental.gluon.language.nvidia import hopper
 from triton.experimental.gluon.language.nvidia.blackwell import (
     TensorMemoryLayout,
@@ -18,8 +19,7 @@ from triton._internal_testing import is_blackwell, is_cuda, is_hip, is_hip_cdna5
 from triton.experimental.gsan import configure, create_mem_pool
 from triton.experimental.gsan._testing_utils import atomic_poll, shadow_cell_from_address
 from triton.tools.tensor_descriptor import TensorDescriptor
-from gsan_helpers import (THREADS_PER_WARP, _assert_buffer_ops, _run_failure_case, amd_global_load_to_shared, run_clean,
-                          run_with_gsan)
+from gsan_helpers import THREADS_PER_WARP, _run_failure_case, run_clean, run_with_gsan
 
 pytestmark = pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="requires CUDA or AMD gfx1250 backend")
 requires_amd_gsan = pytest.mark.skipif(not is_hip_cdna5(), reason="requires AMD gfx1250")
@@ -1348,8 +1348,10 @@ def _run_buffer_race_case(kind: str) -> None:
     scratch = torch.zeros_like(target)
     counter = torch.zeros(1, dtype=torch.int32, device="cuda")
     args = (target, scratch, counter)
-    compiled = _buffer_race_kernel.warmup(*args, KIND=kind, BLOCK=block, num_warps=1, grid=(2, ))
-    _assert_buffer_ops(compiled, "buffer_load" if kind != "waw" else "buffer_store", "buffer_store")
+    ttgir = _buffer_race_kernel.warmup(*args, KIND=kind, BLOCK=block, num_warps=1, grid=(2, )).asm["ttgir"]
+    assert "amdg.buffer_store " in ttgir
+    if kind != "waw":
+        assert "amdg.buffer_load " in ttgir
     _buffer_race_kernel[(2, )](*args, KIND=kind, BLOCK=block, num_warps=1)
     torch.cuda.synchronize()
 
@@ -1430,9 +1432,11 @@ def _run_buffer_atomic_handoff_case(producer_sem: str, consumer_sem: str, consum
     counter = torch.zeros(1, dtype=torch.int32, device="cuda")
     scratch = torch.full((2, ), -1, dtype=torch.int32, device="cuda")
     args = (payload, flag, counter, scratch, producer_sem, consumer_sem, consumer_op)
-    compiled = _buffer_atomic_handoff_kernel.warmup(*args, num_warps=1, grid=(2, ))
-    _assert_buffer_ops(compiled, "buffer_atomic_rmw", "buffer_load",
-                       *(["buffer_atomic_cas"] if consumer_op == "cas" else []))
+    ttgir = _buffer_atomic_handoff_kernel.warmup(*args, num_warps=1, grid=(2, )).asm["ttgir"]
+    assert "amdg.buffer_atomic_rmw " in ttgir
+    assert "amdg.buffer_load " in ttgir
+    if consumer_op == "cas":
+        assert "amdg.buffer_atomic_cas " in ttgir
     _buffer_atomic_handoff_kernel[(2, )](*args, num_warps=1)
     torch.cuda.synchronize()
 
@@ -1518,7 +1522,7 @@ def _amd_direct_async_handoff_kernel(payload, flag, output, ORDERED: gl.constexp
         while gl.atomic_add(flag, 0, sem="acquire" if ORDERED else "relaxed") == 0:
             pass
         smem = gl.allocate_shared_memory(gl.int32, [64], shared)
-        amd_global_load_to_shared(smem, payload + index)
+        global_to_shared(smem, payload + index)
         gl.amd.cdna4.async_copy.commit_group()
         gl.amd.cdna4.async_copy.wait_group(0)
         gl.store(output + index, smem.load(layout))
@@ -1539,7 +1543,7 @@ def test_gsan_amd_direct_async_read_after_write():
     # The relaxed flag forces the writer to run first without ordering its
     # payload.  The async issue must report a source-located RAW diagnostic.
     _run_failure_case("amd direct async raw", runner=_run_amd_direct_async_handoff,
-                      source_function=_amd_direct_async_handoff_kernel.fn, marker="amd_global_load_to_shared",
+                      source_function=_amd_direct_async_handoff_kernel.fn, marker="global_to_shared(",
                       error="Read after write race detected", runner_args=(False, ))
 
 

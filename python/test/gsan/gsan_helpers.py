@@ -24,14 +24,6 @@ if is_hip():
     os.environ.setdefault("HSA_DISABLE_COREDUMP_ON_EXCEPTION", "1")
 
 THREADS_PER_WARP = gl.constexpr(32)
-# Pointer-based direct global-to-LDS copies on AMD.
-amd_global_load_to_shared = gl.amd.cdna5.async_copy.global_to_shared
-
-
-def _assert_buffer_ops(compiled, *ops) -> None:
-    ttgir = compiled.asm["ttgir"]
-    for op in ops:
-        assert f"amdg.{op} " in ttgir, f"expected amdg.{op} in TTGIR:\n{ttgir}"
 
 
 def _assert_no_gsan_runtime_output(capfd) -> None:
