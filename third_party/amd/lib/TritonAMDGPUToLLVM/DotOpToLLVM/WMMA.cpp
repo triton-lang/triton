@@ -200,7 +200,22 @@ Value getOperandVals(ConversionPatternRewriter &rewriter,
     outCoords.push_back({dim1, nCoord});
   }
 
-  auto inDims = dotLayout.pseudoinvert().apply(outCoords);
+  // The caller asks for coordinates as seen by warp 0. With a kWarp parent a
+  // warp basis also moves K, so the same K coordinate is reachable from a
+  // register bit and from a warp bit; drop the warp K component before
+  // inverting so the answer is always this wave's own register.
+  LinearLayout invLayout = dotLayout;
+  if (wmmaLayout.hasKWarp()) {
+    auto bases = dotLayout.getBases();
+    auto kWarpDim = StringAttr::get(ctx, "warp");
+    int kOut = (opIdx == 0) ? rank - 1 : rank - 2;
+    for (auto &basis : bases[kWarpDim])
+      basis[kOut] = 0;
+    invLayout =
+        LinearLayout(std::move(bases), llvm::to_vector(dotLayout.getOutDims()),
+                     /*requireSurjective=*/false);
+  }
+  auto inDims = invLayout.pseudoinvert().apply(outCoords);
 
   // inDims are ("register", "lane") of the chunk start; offset the register to
   // this instruction's part of the chunk.
@@ -656,6 +671,19 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
                 (bElemType == triton::ScaleDotElemType::E3M2);
   if (isFp6A || isFp6B)
     return op.emitError("NYI: FP6 scaled dot");
+
+  // kWarp reorders K per warp for A and B only; the scale layouts keep the
+  // plain K order, so each warp would apply the scales of another K step.
+  auto operandHasKWarp = [](RankedTensorType ty) {
+    auto dotEnc = dyn_cast<DotOperandEncodingAttr>(ty.getEncoding());
+    if (!dotEnc)
+      return false;
+    auto parent = dyn_cast<AMDWmmaEncodingAttr>(dotEnc.getParent());
+    return parent && parent.hasKWarp();
+  };
+  if (wmmaLayout.hasKWarp() || operandHasKWarp(aTensorTy) ||
+      operandHasKWarp(bTensorTy))
+    return op.emitError("NYI: scaled dot with a kWarp WMMA layout");
 
   Type scaledAElemType =
       LLVM::AMD::scaleDotElemTypeToMLIRType(op.getContext(), op.getAElemType());
