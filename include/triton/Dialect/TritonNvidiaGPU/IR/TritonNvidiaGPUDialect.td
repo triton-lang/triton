@@ -45,6 +45,15 @@ def TritonNvidiaGPU_Dialect : Dialect {
     "mlir::gpu::GPUDialect",
   ];
 
+  let extraClassDeclaration = [{
+    bool isTmemLayoutCompatible(RankedTensorType regType, gpu::MemDescType memType,
+                                int maxNReg);
+
+    private:
+      gpu::VerifiedLayouts<std::tuple<RankedTensorType, gpu::MemDescType, int>>
+          compatibleTmemLayouts;
+  }];
+
   let useDefaultAttributePrinterParser = 1;
   let useDefaultTypePrinterParser = 1;
 }
