@@ -44,3 +44,26 @@ tt.func @add_kernel_nounroll(%arg0: tensor<256x!tt.ptr<f32>>, %arg1: i32) {
   }
   tt.return
 }
+
+// -----
+
+tt.func @add_kernel_unroll_warp_specialize(%arg0: tensor<256x!tt.ptr<f32>>, %arg1: i32) {
+  %c1_i32 = arith.constant 1 : i32
+  %cst = arith.constant 0.000000e+00 : f32
+  %0 = tt.splat %c1_i32 : i32 -> tensor<256xi32>
+  %1 = tt.splat %cst : f32 -> tensor<256xf32>
+  // The main unrolled loop may stay warp-specialized, but the epilogue loop
+  // must not: its num_stages is forced to 1 and warp_specialize is removed.
+  // CHECK-LABEL: add_kernel_unroll_warp_specialize
+  // CHECK: scf.for
+  // CHECK: scf.for
+  // CHECK: tt.num_stages = 1 : i32{{$}}
+  // CHECK-NOT: tt.warp_specialize
+  %2:2 = scf.for %arg3 = %c1_i32 to %arg1 step %c1_i32 iter_args(%arg4 = %1, %arg5 = %arg0) -> (tensor<256xf32>, tensor<256x!tt.ptr<f32>>) : i32 {
+    %3 = tt.load %arg5 : tensor<256x!tt.ptr<f32>>
+    %4 = arith.addf %arg4, %3 : tensor<256xf32>
+    %5 = tt.addptr %arg5, %0 : tensor<256x!tt.ptr<f32>>, tensor<256xi32>
+    scf.yield %4, %5 : tensor<256xf32>, tensor<256x!tt.ptr<f32>>
+  } {tt.loop_unroll_factor = 2 : i32, tt.warp_specialize}
+  tt.return
+}
