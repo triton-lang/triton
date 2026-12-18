@@ -3098,7 +3098,7 @@ def async_load_and_write_back_kernel(a_ptr, out_ptr, M, N, BLOCK_M: ttgl.constex
     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
 
     buffer = ttgl.allocate_shared_memory(a_ptr.type.element_ty, [BLOCK_M, BLOCK_N], shared_layout)
-    ttgl.amd.cdna5.async_copy.global_to_shared(buffer, a_ptrs)
+    ttgl.amd.cdna5.async_copy.global_to_shared(buffer, a_ptrs, mask=mask)
     ttgl.amd.cdna5.async_copy.commit_group()
     ttgl.amd.cdna5.async_copy.wait_group(0)
 
@@ -3109,7 +3109,7 @@ def async_load_and_write_back_kernel(a_ptr, out_ptr, M, N, BLOCK_M: ttgl.constex
 
 
 ASYNC_COPY_TEST_PARAM_SIZE = pytest.mark.parametrize("M,N", [(128, 128), (1024, 1024), (1008, 1008)])
-# We require the vec size to determine if we can use async_copy (>=4bytes), if it's a coalesced layout just assume 16
+# For coalesced layouts assume 16 contiguous elements.
 ASYNC_COPY_TEST_PARAM_SHARED_LAYOUT = pytest.mark.parametrize("vec_size, shared_layout", [
     (16, ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])),
     (4, ttgl.SwizzledSharedLayout(4, 2, 4, [1, 0])),
@@ -3153,15 +3153,14 @@ def _test_runtime_async_copy_layouts(M, N, vec_size, shared_layout, dtype, use_m
         run_kernel = lambda: async_copy_mbarrier_kernel[grid](a.cuda(), out_handle, M, N, BLOCK_M, BLOCK_N,
                                                               shared_layout)
 
-    if (vec_size * dtype.itemsize) < 4:
-        # If we have less than 4 contiguous bytes we expect to abort compilation
+    if vec_size * dtype.itemsize == 2:
+        # 16 byte loads are not supported
         with pytest.raises(RuntimeError):
             run_kernel()
-    else:
-        run_kernel()
-        out_tri = out_handle.cpu()
-        out_ref = a.cpu()
-        assert torch.equal(out_tri, out_ref)
+        return
+
+    run_kernel()
+    assert torch.equal(out_handle.cpu(), a)
 
 
 @ASYNC_COPY_TEST_PARAM_SIZE
@@ -3391,14 +3390,15 @@ def async_copy_mbarrier_kernel(a_ptr, out_ptr, M, N, BLOCK_M: ttgl.constexpr, BL
     out_offs_n = pid_n * BLOCK_N + ttgl.arange(0, BLOCK_N, layout=ttgl.SliceLayout(0, BLOCKED_LAYOUT))
 
     a_ptrs = a_ptr + offs_m[:, None] * N + offs_n[None, :]
-    mask = (out_offs_m[:, None] < M) & (out_offs_n[None, :] < N)
+    maskLoad = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    maskStore = (out_offs_m[:, None] < M) & (out_offs_n[None, :] < N)
 
     mbar = ttgl.allocate_shared_memory(ttgl.int64, [1], ttgl.amd.cdna5.mbarrier.MBarrierLayout())
     buffer = ttgl.allocate_shared_memory(a_ptr.type.element_ty, [BLOCK_M, BLOCK_N], shared_layout)
     # NOTE: Setting count = NUM_WARPS * WARP_SIZE * 2 is only for testing purposes, in order to also exercise the ttgl.amd.cdna5.mbarrier.arrive API.
     # In practice, since we know that phase is initialized to 0, we can just set count = NUM_WARPS * WARP_SIZE and call directly ttgl.amd.cdna5.mbarrier.wait(mbar, 0).
     ttgl.amd.cdna5.mbarrier.init(mbar, count=NUM_WARPS * WARP_SIZE * 2)
-    ttgl.amd.cdna5.async_copy.global_to_shared(buffer, a_ptrs)
+    ttgl.amd.cdna5.async_copy.global_to_shared(buffer, a_ptrs, mask=maskLoad)
     ttgl.amd.cdna5.async_copy.mbarrier_arrive(mbar)
     prior_phase = ttgl.amd.cdna5.mbarrier.arrive(mbar)
     ttgl.amd.cdna5.mbarrier.wait(mbar, prior_phase)
@@ -3406,7 +3406,7 @@ def async_copy_mbarrier_kernel(a_ptr, out_ptr, M, N, BLOCK_M: ttgl.constexpr, BL
     res = buffer.load(BLOCKED_LAYOUT)
 
     out_ptrs = out_ptr + out_offs_m[:, None] * N + out_offs_n[None, :]
-    ttgl.store(out_ptrs, res, mask)
+    ttgl.store(out_ptrs, res, maskStore)
 
 
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", [(32, 32), (32, 64), (64, 64)])

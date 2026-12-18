@@ -1247,6 +1247,16 @@ struct AsyncCopyGlobalToLocalOpConversion
         AMD::addAsyncCopyAliasScope(asyncLoadOp);
     } else if (targetInfo.getISAFamily() == ISAFamily::CDNA5) {
       switch (vecBits) {
+      case 8:
+        if (multicastMask)
+          ROCDL::ClusterLoadAsyncToLDSB8Op::create(
+              rewriter, loc, srcPtr, shmemAddr, 0u, auxAttr, multicastMask,
+              nullptr, nullptr, nullptr);
+        else
+          ROCDL::GlobalLoadAsyncToLDSB8Op::create(rewriter, loc, srcPtr,
+                                                  shmemAddr, 0u, auxAttr,
+                                                  nullptr, nullptr, nullptr);
+        break;
       case 32:
         if (multicastMask)
           ROCDL::ClusterLoadAsyncToLDSB32Op::create(
