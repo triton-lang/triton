@@ -219,13 +219,24 @@ class Autotuner(KernelInterface):
             # would conflate e.g. +0.0 and -0.0, even with identical code.
             key = tuple((k, id(v)) for k, v in c.all_kwargs().items() if k != "num_stages")
             groups.setdefault(key, []).append(c)
-        # Preserve the original measurement order even for interleaved groups.
-        timings = {}
+        stage_caches = {}
         for group in groups.values():
             if len(group) > 1 and len({c.num_stages for c in group}) == len(group):
                 cache = {}
                 for c in group:
-                    timings[id(c)] = cache
+                    stage_caches[id(c)] = cache
+        return stage_caches
+
+    def _bench_configs(self, configs, args, kwargs):
+        stage_caches = self._group_stage_variants(configs, kwargs.get("grid"))
+        timings = {}
+        # Preserve the original measurement order even for interleaved groups.
+        for config in configs:
+            cache = stage_caches.get(id(config))
+            if cache is None:
+                timings[config] = self._bench(*args, config=config, **kwargs)
+            else:
+                timings[config] = self._bench_config(args, config, kwargs, cache)
         return timings
 
     def _bench(self, *args, config, **meta):
@@ -341,14 +352,7 @@ class Autotuner(KernelInterface):
 
                     def benchmark():
                         bench_start = time.time()
-                        stage_timings = self._group_stage_variants(pruned_configs, kwargs.get("grid"))
-                        timings = {}
-                        for config in pruned_configs:
-                            cache = stage_timings.get(id(config))
-                            if cache is None:
-                                timings[config] = self._bench(*args, config=config, **kwargs)
-                            else:
-                                timings[config] = self._bench_config(args, config, kwargs, cache)
+                        timings = self._bench_configs(pruned_configs, args, kwargs)
                         bench_end = time.time()
                         self.bench_time = bench_end - bench_start
                         self.cache[key] = builtins.min(timings, key=timings.get)
