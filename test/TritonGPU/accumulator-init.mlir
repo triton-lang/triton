@@ -470,3 +470,20 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %result : tensor<128x128xf32, #blocked>
   }
 }
+
+// -----
+// CHECK-LABEL: @runtime_predicated_mma_keeps_init
+// CHECK: ttng.tmem_alloc %{{.*}} : (tensor<128x128xf32, #blocked>)
+#blocked = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @runtime_predicated_mma_keeps_init(%a: !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>, %pred: i1) -> tensor<128x128xf32, #blocked> {
+    %false = arith.constant false
+    %zero = arith.constant dense<0.0> : tensor<128x128xf32, #blocked>
+    %acc, %tok = ttng.tmem_alloc %zero : (tensor<128x128xf32, #blocked>) -> (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %mma = ttng.tc_gen5_mma %a, %a, %acc[%tok], %false, %pred : !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>, !ttg.memdesc<128x128xf16, #shared, #ttg.shared_memory>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %res, %lt = ttng.tmem_load %acc[%mma] : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+    tt.return %res : tensor<128x128xf32, #blocked>
+  }
+}
