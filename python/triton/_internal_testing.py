@@ -164,9 +164,16 @@ def is_hip_rdna4():
     return target is not None and target.backend == 'hip' and 'gfx120' in target.arch
 
 
+CDNA5_ARCHS = ["gfx1250", "gfx1250-strict", "gfx1251"]
+
+
 def is_hip_cdna5():
     target = get_current_target()
-    return target is not None and target.backend == 'hip' and 'gfx1250' in target.arch
+    if target is None or target.backend != 'hip':
+        return False
+    # Defer to the backend so this stays in sync with ISAFamily::CDNA5
+    from triton.backends.amd.compiler import is_cdna5
+    return is_cdna5(target.arch)
 
 
 def is_hip_cdna3_or_newer():
@@ -182,7 +189,11 @@ def is_hip_rdna():
 
 
 def get_hip_lds_size():
-    return 163840 if is_hip_cdna4() else 65536
+    if is_hip_cdna4():
+        return 163840
+    if is_hip_cdna5():
+        return 327680
+    return 65536
 
 
 def is_xpu():

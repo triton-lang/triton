@@ -9,7 +9,7 @@ from itertools import product
 import triton
 import triton.language as tl
 from triton.backends.compiler import GPUTarget
-from triton._internal_testing import get_current_target, is_hip_cdna5, str_to_triton_dtype, numpy_random, to_triton, unwrap_tensor, float_dtypes, int_dtypes, uint_dtypes, create_mxfp_operand, create_mxfp_scale
+from triton._internal_testing import CDNA5_ARCHS, get_current_target, is_hip_cdna5, str_to_triton_dtype, numpy_random, to_triton, unwrap_tensor, float_dtypes, int_dtypes, uint_dtypes, create_mxfp_operand, create_mxfp_scale
 from triton.tools.mxfp import MXFP4Tensor, MXScaleTensor
 from triton.experimental import gluon
 import triton.experimental.gluon.language as ttgl
@@ -94,7 +94,7 @@ def get_test_gemm_shapes():
     ]
 
 
-@pytest.mark.parametrize("arch", ["gfx1250", "gfx1250-strict"])
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("a_dtype,b_dtype,k_dim,c_dtype", get_test_gemm_variants())
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N,BLOCK_K", get_test_gemm_block_mnk())
 def test_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd):
@@ -616,11 +616,12 @@ def gemm_3d_kernel(a_ptr, b_ptr, c_ptr,  #
     ttgl.store(c_ptr + offs_c, accumulator, mask=mask_c)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("a_dtype,b_dtype,k_dim", [
     ("float16", "float16", 32),
 ])
 @pytest.mark.parametrize("BLOCK_B,BLOCK_M,BLOCK_N,BLOCK_K", [(4, 32, 32, 32)])
-def test_compile_gemm_3d(a_dtype, b_dtype, k_dim, BLOCK_B, BLOCK_M, BLOCK_N, BLOCK_K):
+def test_compile_gemm_3d(a_dtype, b_dtype, k_dim, BLOCK_B, BLOCK_M, BLOCK_N, BLOCK_K, arch):
     if BLOCK_K < k_dim:
         pytest.skip("Skip tests where BLOCK_K < k_dim")
 
@@ -642,8 +643,7 @@ def test_compile_gemm_3d(a_dtype, b_dtype, k_dim, BLOCK_B, BLOCK_M, BLOCK_N, BLO
     }
     fn = gemm_3d_kernel
 
-    k = triton.compile(src=gluon._runtime.GluonASTSource(fn, signature, constexprs),
-                       target=GPUTarget("hip", 'gfx1250', 32))
+    k = triton.compile(src=gluon._runtime.GluonASTSource(fn, signature, constexprs), target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     wmma_pattern = "v_wmma_f32_16x16x32_f16"
@@ -862,6 +862,7 @@ def gemm_async_pipelined_kernel(a_ptr, b_ptr, c_ptr,  #
     ttgl.store(c_ptr + offs_c, accumulator, mask=mask_c)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N,BLOCK_K", [(m, n, k) for (m, n) in [(32, 32), (64, 64)] \
                                                                for k in [32, 64]])
 @pytest.mark.parametrize("NUM_BUFFERS", [2, 4])
@@ -869,7 +870,7 @@ def gemm_async_pipelined_kernel(a_ptr, b_ptr, c_ptr,  #
 @pytest.mark.parametrize("B_K_CONTIG", [True, False])
 @pytest.mark.parametrize("RESOLVE_PARTITION_CONFLICTS", [True, False])
 def test_compile_gemm_async_pipelined(BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS, ASYNC_LOAD_TYPE, B_K_CONTIG,
-                                      RESOLVE_PARTITION_CONFLICTS):
+                                      RESOLVE_PARTITION_CONFLICTS, arch):
     if RESOLVE_PARTITION_CONFLICTS:
         if ASYNC_LOAD_TYPE == "ASYNC_COPY":
             pytest.skip("AsyncCopy is not supported with partition shared layouts")
@@ -910,7 +911,7 @@ def test_compile_gemm_async_pipelined(BLOCK_M, BLOCK_N, BLOCK_K, NUM_BUFFERS, AS
         attrs = {k: [["tt.divisibility", 16]] for k in [(x, ) for x in range(11)]}
 
     k = triton.compile(src=gluon._runtime.GluonASTSource(fn, signature, constexprs, attrs=attrs),
-                       target=GPUTarget("hip", 'gfx1250', 32))
+                       target=GPUTarget("hip", arch, 32))
     ttgir = k.asm["ttgir"]
     amdgcn = k.asm["amdgcn"]
 
@@ -1069,13 +1070,14 @@ def gemm_async_kernel(a_ptr, b_ptr, c_ptr,  #
     ttgl.store(c_ptr + offs_c, accumulator, mask=mask_c)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N,BLOCK_K", [(32, 32, 32), (64, 64, 64), (128, 128, 64)])
 @pytest.mark.parametrize("a_dtype,b_dtype,k_dim", [
     ("bfloat16", "bfloat16", 32),
     ("float8_e5m2", "float8_e5m2", 64),
 ])
 @pytest.mark.parametrize("ASYNC_LOAD_TYPE", ["ASYNC_COPY", "TDM"])
-def test_compile_gemm_async(BLOCK_M, BLOCK_N, BLOCK_K, a_dtype, b_dtype, k_dim, ASYNC_LOAD_TYPE):
+def test_compile_gemm_async(BLOCK_M, BLOCK_N, BLOCK_K, a_dtype, b_dtype, k_dim, ASYNC_LOAD_TYPE, arch):
     if BLOCK_K < k_dim:
         pytest.skip("Skip tests where BLOCK_K < k_dim")
 
@@ -1101,7 +1103,7 @@ def test_compile_gemm_async(BLOCK_M, BLOCK_N, BLOCK_K, a_dtype, b_dtype, k_dim, 
             }, attrs=attrs, constexprs={
                 "stride_ak": 1, "stride_bn": 1, "stride_cn": 1, "BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N, "BLOCK_K":
                 BLOCK_K, "INSTR_SHAPE_K": k_dim, "K_WIDTH": 8, "USE_TDM": ASYNC_LOAD_TYPE == "TDM"
-            }), target=GPUTarget("hip", 'gfx1250', 32))
+            }), target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     if ASYNC_LOAD_TYPE == "TDM":
@@ -1767,11 +1769,12 @@ def tensor_host_tdm_copy_kernel(a_desc, b_ptr, M, N,  #
         ttgl.store(b_ptr + offs_b, a, mask=b_mask)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", [(32, 32), (32, 64), (64, 64), (1, 512), (256, 2)])
 @pytest.mark.parametrize("NUM_BUFFERS", [2])
 @pytest.mark.parametrize("NUM_WARPS", [4, 8])
 @pytest.mark.parametrize("ASYNC_LOAD_TYPE", ["ASYNC_COPY", "DEVICE_TDM", "HOST_TDM"])
-def test_compile_tensor_copy(BLOCK_M, BLOCK_N, NUM_BUFFERS, ASYNC_LOAD_TYPE, NUM_WARPS):
+def test_compile_tensor_copy(BLOCK_M, BLOCK_N, NUM_BUFFERS, ASYNC_LOAD_TYPE, NUM_WARPS, arch):
     attrs = None
     if ASYNC_LOAD_TYPE == "ASYNC_COPY":
         # AsyncCopy requires >= 32 bits per lane so we have to pass divisibility for arguments
@@ -1815,7 +1818,7 @@ def test_compile_tensor_copy(BLOCK_M, BLOCK_N, NUM_BUFFERS, ASYNC_LOAD_TYPE, NUM
 
     k = triton.compile(
         gluon._runtime.GluonASTSource(fn, signature, constexprs, attrs),
-        target=GPUTarget("hip", 'gfx1250', 32),
+        target=GPUTarget("hip", arch, 32),
         options={"num_warps": NUM_WARPS},
     )
     amdgcn = k.asm["amdgcn"]
@@ -2233,9 +2236,11 @@ def test_load_shared_fp4_repacked(src_shape, src_layout, shared_layout, wmma_lay
     torch.testing.assert_close(result.cpu(), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("DTYPE", list(_PARTITIONED_TDM_DTYPE_CONFIG.keys()))
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N,NUM_PARTITIONS,NUM_GROUPS,PARTITION_DIM", _PARTITIONED_TDM_PARAMS)
-def test_compile_partitioned_tdm_transpose_load(BLOCK_M, BLOCK_N, NUM_PARTITIONS, NUM_GROUPS, PARTITION_DIM, DTYPE):
+def test_compile_partitioned_tdm_transpose_load(BLOCK_M, BLOCK_N, NUM_PARTITIONS, NUM_GROUPS, PARTITION_DIM, DTYPE,
+                                                arch):
     """Check that LDS load from PartitionedSharedEncodingAttr lowers to ds_load_tr16 when appropriate."""
     _, triton_dtype, instr_k, ds_load_tr_re = _PARTITIONED_TDM_DTYPE_CONFIG[DTYPE]
     num_warps = 4
@@ -2262,7 +2267,7 @@ def test_compile_partitioned_tdm_transpose_load(BLOCK_M, BLOCK_N, NUM_PARTITIONS
     }
     k = triton.compile(
         src=gluon._runtime.GluonASTSource(partitioned_tdm_copy_kernel, signature, constexprs),
-        target=GPUTarget("hip", 'gfx1250', 32),
+        target=GPUTarget("hip", arch, 32),
         options={"num_warps": num_warps},
     )
     assert re.search(ds_load_tr_re, k.asm["amdgcn"]), \
@@ -2442,16 +2447,17 @@ def tensor_fill_kernel(a_ptr, M, N, BLOCK_M: ttgl.constexpr, BLOCK_N: ttgl.const
     ttgl.amd.cdna5.tdm.async_wait(0)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", [(32, 32), (32, 64), (64, 64)])
 @pytest.mark.parametrize("NUM_BUFFERS", [1, 2])
-def test_compile_tensor_fill(BLOCK_M, BLOCK_N, NUM_BUFFERS):
+def test_compile_tensor_fill(BLOCK_M, BLOCK_N, NUM_BUFFERS, arch):
     k = triton.compile(
         gluon._runtime.GluonASTSource(
             fn=tensor_fill_kernel, signature={
                 "a_ptr": "*fp16", "M": "i32", "N": "i32",  #
                 "BLOCK_M": "constexpr", "BLOCK_N": "constexpr", "NUM_BUFFERS": "constexpr"
             }, constexprs={"BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N, "NUM_BUFFERS": NUM_BUFFERS}),
-        target=GPUTarget("hip", 'gfx1250', 32))
+        target=GPUTarget("hip", arch, 32))
 
     amdgcn = k.asm["amdgcn"]
 
@@ -2627,12 +2633,13 @@ def tensor_descriptor_prefetch_nd_kernel_host_tdm(inp_desc, SPECULATIVE: ttgl.co
     ttgl.amd.cdna5.tdm.prefetch(inp_desc, offs, speculative=SPECULATIVE)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("ndim", [1, 2, 3, 4, 5])
 @pytest.mark.parametrize("INNER_BLOCK", [8, 256])
 @pytest.mark.parametrize("dtype", ["i8", "fp16", "fp32", "fp64"])
 @pytest.mark.parametrize("SPECULATIVE", [True, False])
 @pytest.mark.parametrize("TDM_TYPE", ["DEVICE_TDM", "HOST_TDM"])
-def test_compile_tensor_descriptor_prefetch_nd(dtype, ndim, INNER_BLOCK, SPECULATIVE, TDM_TYPE):
+def test_compile_tensor_descriptor_prefetch_nd(dtype, ndim, INNER_BLOCK, SPECULATIVE, TDM_TYPE, arch):
     SHARED_LAYOUT = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1,
                                               order=[ndim - 1 - i for i in range(ndim)])
 
@@ -2670,7 +2677,7 @@ def test_compile_tensor_descriptor_prefetch_nd(dtype, ndim, INNER_BLOCK, SPECULA
 
     k = triton.compile(
         gluon._runtime.GluonASTSource(fn, signature, constexprs),
-        target=GPUTarget("hip", 'gfx1250', 32),
+        target=GPUTarget("hip", arch, 32),
     )
     amdgcn = k.asm["amdgcn"]
 
@@ -2932,10 +2939,11 @@ def mxgemm_kernel(a_ptr, b_ptr, c_ptr, a_scale, b_scale, M, N, K, stride_am, str
     ttgl.store(c_ptrs, accumulator, mask=c_mask)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M, BLOCK_N, BLOCK_K", [(32, 32, 128), (64, 64, 128), (64, 64, 64)])
 @pytest.mark.parametrize("DTYPE_A", ["float8_e5m2", "float8_e4m3", "float4"])
 @pytest.mark.parametrize("DTYPE_B", ["float8_e5m2", "float8_e4m3", "float4"])
-def test_compile_mxgemm(BLOCK_M, BLOCK_N, BLOCK_K, DTYPE_A, DTYPE_B):
+def test_compile_mxgemm(BLOCK_M, BLOCK_N, BLOCK_K, DTYPE_A, DTYPE_B, arch):
     scale_block = 32
 
     triton_dtype_converter = {'float8_e5m2': "fp8e5", "float8_e4m3": "fp8e4nv", "float4": "u8"}
@@ -2953,7 +2961,7 @@ def test_compile_mxgemm(BLOCK_M, BLOCK_N, BLOCK_K, DTYPE_A, DTYPE_B):
                 "DTYPE_A": dot_scaled_dtype_converter[DTYPE_A], "DTYPE_B": dot_scaled_dtype_converter[DTYPE_B],
                 "SCALE_BLOCK": scale_block, "BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N, "BLOCK_K": BLOCK_K, "GROUP_SIZE_M":
                 1
-            }), target=GPUTarget("hip", 'gfx1250', 32))
+            }), target=GPUTarget("hip", arch, 32))
 
     amdgcn = k.asm["amdgcn"]
     pattern = "v_wmma_scale_f32_16x16x128_f8f6f4"
@@ -3284,11 +3292,12 @@ def scaled_wmma_scale_preshuffle(a_base, stride_am, stride_ak, a_scale, b_base, 
     ttgl.store(out, c)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("M, N, K", [(128, 128, 64), (128, 128, 128), (256, 256, 256)])
 @pytest.mark.parametrize("type_a", ["e5m2", "e2m1", "e4m3"])
 @pytest.mark.parametrize("type_b", ["e5m2", "e2m1", "e4m3"])
 @pytest.mark.parametrize("TRANSPOSED_WMMA", [True, False])
-def test_compile_wmma_scale_preshuffle(M, N, K, type_a, type_b, TRANSPOSED_WMMA):
+def test_compile_wmma_scale_preshuffle(M, N, K, type_a, type_b, TRANSPOSED_WMMA, arch):
     dtype_converter = {'e5m2': "fp8e5", "e4m3": "fp8e4nv", "e2m1": "u8"}
 
     signature = {
@@ -3303,7 +3312,7 @@ def test_compile_wmma_scale_preshuffle(M, N, K, type_a, type_b, TRANSPOSED_WMMA)
     }
     k = triton.compile(
         src=gluon._runtime.GluonASTSource(fn=scaled_wmma_scale_preshuffle, signature=signature, constexprs=constexprs),
-        target=GPUTarget("hip", 'gfx1250', 32))
+        target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     instr = "v_wmma_scale_f32_16x16x128_f8f6f4"
@@ -3409,8 +3418,9 @@ def async_copy_mbarrier_kernel(a_ptr, out_ptr, M, N, BLOCK_M: ttgl.constexpr, BL
     ttgl.store(out_ptrs, res, mask)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", [(32, 32), (32, 64), (64, 64)])
-def test_compile_async_copy_mbarrier(BLOCK_M, BLOCK_N):
+def test_compile_async_copy_mbarrier(BLOCK_M, BLOCK_N, arch):
     SHARED_LAYOUT = ttgl.SwizzledSharedLayout(8, 2, 4, [1, 0])
     signature = {
         "a_ptr": "*fp16", "out_ptr": "*fp16", "M": "i32", "N": "i32",  #
@@ -3421,7 +3431,7 @@ def test_compile_async_copy_mbarrier(BLOCK_M, BLOCK_N):
     attrs = {k: [["tt.divisibility", 16]] for k in [(x, ) for x in range(4)]}
     k = triton.compile(
         gluon._runtime.GluonASTSource(fn=async_copy_mbarrier_kernel, signature=signature, attrs=attrs,
-                                      constexprs=constexprs), target=GPUTarget("hip", 'gfx1250', 32))
+                                      constexprs=constexprs), target=GPUTarget("hip", arch, 32))
     pattern = ("global_load_async_to_lds", "ds_atomic_async_barrier_arrive_b64", "ds_atomic_barrier_arrive_rtn_b64",
                "s_sleep")
 
@@ -3481,10 +3491,11 @@ def tensor_async_copy_mbarrier_kernel(a_ptr, b_ptr, M, N,  #
         ttgl.store(b_ptr + offs_b, a, mask=mask_b)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", [(32, 32), (32, 64), (64, 64)])
 @pytest.mark.parametrize("NUM_BUFFERS", [1, 2])
 @pytest.mark.parametrize("NUM_WARPS", [4])
-def test_compile_tensor_copy_mbarrier(BLOCK_M, BLOCK_N, NUM_BUFFERS, NUM_WARPS):
+def test_compile_tensor_copy_mbarrier(BLOCK_M, BLOCK_N, NUM_BUFFERS, NUM_WARPS, arch):
     BLOCKED_LAYOUT = ttgl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
     signature = {
         "a_ptr": "*fp16", "b_ptr": "*fp16", "M": "i32", "N": "i32",  #
@@ -3498,7 +3509,7 @@ def test_compile_tensor_copy_mbarrier(BLOCK_M, BLOCK_N, NUM_BUFFERS, NUM_WARPS):
     attrs = []
     k = triton.compile(
         gluon._runtime.GluonASTSource(fn=tensor_async_copy_mbarrier_kernel, signature=signature, attrs=attrs,
-                                      constexprs=constexprs), target=GPUTarget("hip", 'gfx1250', 32))
+                                      constexprs=constexprs), target=GPUTarget("hip", arch, 32))
     pattern = ("tensor_load_to_lds", "ds_atomic_barrier_arrive_rtn_b64", "s_sleep")
 
     amdgcn = k.asm["amdgcn"]
@@ -4491,19 +4502,21 @@ def cluster_barrier_wait_kernel():
     ttgl.amd.cdna5.cluster.wait()
 
 
-def test_compile_cluster_barrier_arrive():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_cluster_barrier_arrive(arch):
     """Test that cluster barrier arrive operation compiles correctly."""
     k = triton.compile(src=gluon._runtime.GluonASTSource(cluster_barrier_arrive_kernel, {}, {}),
-                       target=GPUTarget("hip", 'gfx1250', 32), options={"num_ctas": 2})
+                       target=GPUTarget("hip", arch, 32), options={"num_ctas": 2})
     amdgcn = k.asm["amdgcn"]
     # Check that the ROCDL barrier signal instruction is present in the assembly
     assert "s_barrier_signal -3" in amdgcn
 
 
-def test_compile_cluster_barrier_wait():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_cluster_barrier_wait(arch):
     """Test that cluster barrier wait operation compiles correctly."""
     k = triton.compile(src=gluon._runtime.GluonASTSource(cluster_barrier_wait_kernel, {}, {}),
-                       target=GPUTarget("hip", 'gfx1250', 32), options={"num_ctas": 2})
+                       target=GPUTarget("hip", arch, 32), options={"num_ctas": 2})
     amdgcn = k.asm["amdgcn"]
     # Check that the ROCDL barrier wait instruction is present in the assembly
     assert "s_barrier_wait -3" in amdgcn
@@ -4539,9 +4552,10 @@ def ws_noinline_barrier_kernel():
     ], [4, 4])
 
 
-def test_compile_warp_specialize_noinline_barrier():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_warp_specialize_noinline_barrier(arch):
     k = triton.compile(src=gluon._runtime.GluonASTSource(ws_noinline_barrier_kernel, {}, {}),
-                       target=GPUTarget("hip", 'gfx1250', 32))
+                       target=GPUTarget("hip", arch, 32))
     assert re.search(r"call .*@\S+_ws\(.*ptr addrspace\(15\) @nbar", k.asm["llir"])
     amdgcn = k.asm["amdgcn"]
     assert "s_barrier_join m0" in amdgcn
@@ -4635,12 +4649,13 @@ def _tdm_scatter_multi_cta_layouts(block_n, cga_layout):
     return block_m, num_warps, 2**len(cga_layout), shared_layout, ttgl.SliceLayout(0, idx_parent_layout)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("NUM_INDICES", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("BLOCK_M", [16, 32])
 @pytest.mark.parametrize("BLOCK_N", [64, 128])
 @pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp8e5", "fp8e4nv"])
 @pytest.mark.parametrize("index_dtype", ["i16", "i32"])
-def test_compile_tdm_scatter(NUM_INDICES, BLOCK_M, BLOCK_N, dtype, index_dtype):
+def test_compile_tdm_scatter(NUM_INDICES, BLOCK_M, BLOCK_N, dtype, index_dtype, arch):
     """Test that TDM scatter compiles correctly."""
     # i16 indices: up to 16 per instruction, i32 indices: up to 8 per instruction
     max_indices_per_instr = 16 if index_dtype == "i16" else 8
@@ -4669,7 +4684,7 @@ def test_compile_tdm_scatter(NUM_INDICES, BLOCK_M, BLOCK_N, dtype, index_dtype):
     }
 
     k = triton.compile(gluon._runtime.GluonASTSource(tdm_scatter_kernel, signature, constexprs),
-                       target=GPUTarget("hip", 'gfx1250', 32))
+                       target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     # Verify the scatter uses tensor store from lds
@@ -4791,10 +4806,11 @@ def test_runtime_tdm_scatter(NUM_INDICES, BLOCK_M, BLOCK_N, dst_col_offset, dtyp
     torch.testing.assert_close(out_result, ref_out)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M", [16, 32, 64, 128, 256])
 @pytest.mark.parametrize("BLOCK_N", [16, 32, 64, 128, 256])
 @pytest.mark.parametrize("index_dtype", ["i16", "i32"])
-def test_compile_tdm_scatter_multiple_instructions(BLOCK_M, BLOCK_N, index_dtype):
+def test_compile_tdm_scatter_multiple_instructions(BLOCK_M, BLOCK_N, index_dtype, arch):
     """Test that TDM scatter emits the correct number of instructions for large BLOCK_M."""
     # i16 indices: up to 16 per instruction, i32 indices: up to 8 per instruction
     max_per_instr = 16 if index_dtype == "i16" else 8
@@ -4825,7 +4841,7 @@ def test_compile_tdm_scatter_multiple_instructions(BLOCK_M, BLOCK_N, index_dtype
     }
 
     k = triton.compile(gluon._runtime.GluonASTSource(tdm_scatter_kernel, signature, constexprs),
-                       target=GPUTarget("hip", 'gfx1250', 32))
+                       target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     expected_num_instructions = math.ceil(BLOCK_M / max_per_instr)
@@ -5085,13 +5101,14 @@ def tdm_gather_multi_cta_kernel(inp_ptr, out_ptr, src_row_indices_ptr, M_inp, N_
     ttgl.store(out_ptr + offs_m[:, None] * BLOCK_N + offs_n[None, :], gathered)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("NUM_INDICES", [1, 2, 4, 8, 16])
 @pytest.mark.parametrize("BLOCK_M", [16, 32])
 @pytest.mark.parametrize("BLOCK_N", [64, 128])
 @pytest.mark.parametrize("dtype", ["fp16", "bf16", "fp8e5", "fp8e4nv"])
 @pytest.mark.parametrize("index_dtype", ["i16", "i32"])
 @pytest.mark.parametrize("shared_layout", ["padded", "swizzled"])
-def test_compile_tdm_gather(NUM_INDICES, BLOCK_M, BLOCK_N, dtype, index_dtype, shared_layout):
+def test_compile_tdm_gather(NUM_INDICES, BLOCK_M, BLOCK_N, dtype, index_dtype, shared_layout, arch):
     """Test that TDM gather compiles correctly."""
     # i16 indices: up to 16 per instruction, i32 indices: up to 8 per instruction
     max_indices_per_instr = 16 if index_dtype == "i16" else 8
@@ -5128,20 +5145,21 @@ def test_compile_tdm_gather(NUM_INDICES, BLOCK_M, BLOCK_N, dtype, index_dtype, s
     }
 
     k = triton.compile(gluon._runtime.GluonASTSource(tdm_gather_kernel, signature, constexprs),
-                       target=GPUTarget("hip", 'gfx1250', 32))
+                       target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
     # Verify the gather uses tensor load to lds
     assert re.search("tensor_load_to_lds", amdgcn), "Expected tensor_load_to_lds instruction for TDM gather"
     assert re.search("s_wait_tensorcnt 0x0", amdgcn), "Expected s_wait_tensorcnt instruction"
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("CGALayout", [[[0, 0]],  # 1x1 cluster (single-cta)
                                        [[0, 1]],  # 1x2 cluster
                                        [[1, 0], [2, 0]],  # 4x1 cluster
                                        [[0, 1], [0, 2]],  # 1x4 cluster
                                        [[1, 0], [0, 1]],  # 2x2 cluster
                                        ])
-def test_compile_tdm_gather_multi_cta(CGALayout):
+def test_compile_tdm_gather_multi_cta(CGALayout, arch):
     """Test that TDM gather compiles for multi-CTA layouts."""
     BLOCK_M = 16
     BLOCK_N = 64
@@ -5178,7 +5196,7 @@ def test_compile_tdm_gather_multi_cta(CGALayout):
     }
 
     k = triton.compile(gluon._runtime.GluonASTSource(tdm_gather_multi_cta_kernel, signature, constexprs),
-                       target=GPUTarget("hip", 'gfx1250', 32), options={"num_warps": NUM_WARPS, "num_ctas": num_ctas})
+                       target=GPUTarget("hip", arch, 32), options={"num_warps": NUM_WARPS, "num_ctas": num_ctas})
     assert re.search("tensor_load_to_lds", k.asm["amdgcn"])
 
 
@@ -5288,11 +5306,12 @@ def test_runtime_tdm_gather_multi_cta(CGALayout, src_col_offset, physical_tail_c
     torch.testing.assert_close(out_d.cpu().view(torch.uint8), ref.view(torch.uint8))
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M", [16, 32, 64, 128, 256])
 @pytest.mark.parametrize("BLOCK_N", [16, 32, 64, 128, 256])
 @pytest.mark.parametrize("index_dtype", ["i16", "i32"])
 @pytest.mark.parametrize("shared_layout", ["padded", "swizzled"])
-def test_compile_tdm_gather_multiple_instructions(BLOCK_M, BLOCK_N, index_dtype, shared_layout):
+def test_compile_tdm_gather_multiple_instructions(BLOCK_M, BLOCK_N, index_dtype, shared_layout, arch):
     """Test that TDM gather emits the correct number of instructions for large BLOCK_M."""
     # i16 indices: up to 16 per instruction, i32 indices: up to 8 per instruction
     max_per_instr = 16 if index_dtype == "i16" else 8
@@ -5331,7 +5350,7 @@ def test_compile_tdm_gather_multiple_instructions(BLOCK_M, BLOCK_N, index_dtype,
     }
 
     k = triton.compile(gluon._runtime.GluonASTSource(tdm_gather_kernel, signature, constexprs),
-                       target=GPUTarget("hip", 'gfx1250', 32))
+                       target=GPUTarget("hip", arch, 32))
     amdgcn = k.asm["amdgcn"]
 
     expected_num_instructions = math.ceil(BLOCK_M / max_per_instr)
@@ -5727,11 +5746,13 @@ _TDM_GATHER_PARTITIONED_PARAMS = [
 ]
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N,NUM_PARTITIONS,NUM_GROUPS", _TDM_GATHER_PARTITIONED_PARAMS)
 @pytest.mark.parametrize("inner", ["swizzled", "padded"])
 @pytest.mark.parametrize("idx_dist", ["replicated", "split"])
 @pytest.mark.parametrize("index_dtype", ["i16", "i32"])
-def test_compile_tdm_gather_partitioned(BLOCK_M, BLOCK_N, NUM_PARTITIONS, NUM_GROUPS, inner, idx_dist, index_dtype):
+def test_compile_tdm_gather_partitioned(BLOCK_M, BLOCK_N, NUM_PARTITIONS, NUM_GROUPS, inner, idx_dist, index_dtype,
+                                        arch):
     """Test the number of TDM instructions a gather into a partitioned layout emits."""
     num_warps = 4
     SHARED_LAYOUT = _tdm_gather_partitioned_layout(BLOCK_M, BLOCK_N, NUM_PARTITIONS, NUM_GROUPS, inner)
@@ -5759,7 +5780,7 @@ def test_compile_tdm_gather_partitioned(BLOCK_M, BLOCK_N, NUM_PARTITIONS, NUM_GR
         "NUM_BUFFERS": 1,
     }
     k = triton.compile(gluon._runtime.GluonASTSource(tdm_gather_partitioned_kernel, signature, constexprs),
-                       target=GPUTarget("hip", 'gfx1250', 32), options={"num_warps": num_warps})
+                       target=GPUTarget("hip", arch, 32), options={"num_warps": num_warps})
     amdgcn = k.asm["amdgcn"]
 
     expected = _tdm_gather_partitioned_num_instructions(BLOCK_M, NUM_PARTITIONS, NUM_GROUPS, num_warps, idx_dist,
