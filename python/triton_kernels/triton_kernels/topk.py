@@ -50,6 +50,9 @@ def topk_forward(x, k, apply_softmax=True, dim=1, y_indx=None, n_rows=None, all_
         y_indx_bufs, y_indx, offset = make_empty(offset, (n_rows_out_max, k), torch.int16, dev, all_gather=all_gather,
                                                  symm_mem_pool=symm_mem_pool)
     else:
+        # Both the top-k gather and the dispatch metadata builder read packed indices.
+        # Pack only the selected experts, not the full logits.
+        y_indx = y_indx.contiguous()
         y_indx_bufs = (y_indx, )
     # create bitmatrix in transposed memory layout:
     n_cols_pad = cdiv(n_cols, BLOCK_N) * BLOCK_N
@@ -61,7 +64,8 @@ def topk_forward(x, k, apply_softmax=True, dim=1, y_indx=None, n_rows=None, all_
     pids = cdiv(n_rows_max, BLOCK_M)
     _topk_forward[(pids, )](
         x.storage.data,
-        x.stride(0),  # inputs
+        x.stride(0),
+        x.stride(1),  # inputs
         y_vals_bufs,
         y_indx_bufs,
         y_vals.stride(0),
@@ -92,10 +96,9 @@ def topk_backward(x, y_indx, dy_vals, k, n_rows, apply_softmax):
     n_expts_pad = triton.next_power_of_2(x.shape[-1])
     dx = torch.empty_like(x)
     _topk_backward[(dy_vals.shape[0], )](
-        y_indx, y_indx.stride(0), dy_vals, dy_vals.stride(0), x, x.stride(0),  # inputs
-        dx,  # outputs
-        dx.stride(0), x.shape[0], n_rows, x.shape[-1], APPLY_SOFTMAX=apply_softmax, N_EXPTS_ACT=k,
-        N_EXPTS_PAD=n_expts_pad)
+        y_indx, y_indx.stride(0), dy_vals, dy_vals.stride(0),  # selected experts
+        x, x.stride(0), x.stride(1), dx, dx.stride(0), dx.stride(1),  # logits and their gradient
+        x.shape[0], n_rows, x.shape[-1], APPLY_SOFTMAX=apply_softmax, N_EXPTS_ACT=k, N_EXPTS_PAD=n_expts_pad)
     return dx
 
 
