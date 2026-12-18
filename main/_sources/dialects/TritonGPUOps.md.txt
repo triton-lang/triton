@@ -313,10 +313,10 @@ descriptors contribute one operand; descriptors are passed as i32 addresses.
 Results are packed according to their explicit types and layouts. There is
 no elementwise broadcasting, chunking, or subword packing.
 
-Assembly with memory descriptor operands must be impure. Descriptor accesses
-are not modeled by the compiler. The caller must provide all synchronization
-for them, including barriers, fences, and asynchronous completion before
-storage reuse. Accesses must remain within the descriptor views.
+Assembly with memory descriptor operands must be impure. Each tensor
+memory descriptor is conservatively read and written. The assembly must
+complete its own asynchronous accesses. The caller remains responsible
+for shared memory synchronization. Accesses must stay within the views.
 Scalar results must be uniform and replicated tensor elements must agree.
 
 Traits: `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`

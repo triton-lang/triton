@@ -103,6 +103,7 @@
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tensor_memory_descriptor_type.html">triton.experimental.gluon.language.nvidia.rubin.tensor_memory_descriptor_type</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_commit.html">triton.experimental.gluon.language.nvidia.rubin.tcgen05_commit</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_copy.html">triton.experimental.gluon.language.nvidia.rubin.tcgen05_copy</a></li>
+<li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_fence.html">triton.experimental.gluon.language.nvidia.rubin.tcgen05_fence</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma.html">triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count.html">triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled.html">triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled</a></li>
@@ -240,19 +241,22 @@
 <tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_copy.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_copy" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_copy"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_copy</span></code></a></p></td>
 <td><p>Start an asynchronous copy from shared memory to tensor memory.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_mma</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_fence.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_fence" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_fence"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_fence</span></code></a></p></td>
+<td><p>Order tcgen05 operations across an explicit thread synchronization.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_mma</span></code></a></p></td>
 <td><p>Emit a 5th generation TensorCore MMA instruction.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_mma_barrier_count</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_barrier_count"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_mma_barrier_count</span></code></a></p></td>
 <td><p>Calculate the number of CTAs that will commit the tcgen05 MMA instruction.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_mma_scaled</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled.html#triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled" title="triton.experimental.gluon.language.nvidia.rubin.tcgen05_mma_scaled"><code class="xref py py-obj docutils literal notranslate"><span class="pre">tcgen05_mma_scaled</span></code></a></p></td>
 <td><p>Emit a 5th generation TensorCore MMA scaled instruction.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.TensorMemoryLayout.html#triton.experimental.gluon.language.nvidia.rubin.TensorMemoryLayout" title="triton.experimental.gluon.language.nvidia.rubin.TensorMemoryLayout"><code class="xref py py-obj docutils literal notranslate"><span class="pre">TensorMemoryLayout</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.TensorMemoryLayout.html#triton.experimental.gluon.language.nvidia.rubin.TensorMemoryLayout" title="triton.experimental.gluon.language.nvidia.rubin.TensorMemoryLayout"><code class="xref py py-obj docutils literal notranslate"><span class="pre">TensorMemoryLayout</span></code></a></p></td>
 <td><p>Describes the layout for tensor memory in Blackwell architecture.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.TensorMemoryScalesLayout.html#triton.experimental.gluon.language.nvidia.rubin.TensorMemoryScalesLayout" title="triton.experimental.gluon.language.nvidia.rubin.TensorMemoryScalesLayout"><code class="xref py py-obj docutils literal notranslate"><span class="pre">TensorMemoryScalesLayout</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.rubin.TensorMemoryScalesLayout.html#triton.experimental.gluon.language.nvidia.rubin.TensorMemoryScalesLayout" title="triton.experimental.gluon.language.nvidia.rubin.TensorMemoryScalesLayout"><code class="xref py py-obj docutils literal notranslate"><span class="pre">TensorMemoryScalesLayout</span></code></a></p></td>
 <td><p>Describes the layout for tensor memory scales in Rubin architecture.</p></td>
 </tr>
 </tbody>

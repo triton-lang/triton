@@ -162,10 +162,11 @@ used to generate assembly for large groups of per-thread elements.</p>
 per logical output followed by each input. Tuple entries are repeated for
 every element in their group. Use a string for explicitly numbered ties or
 clobbers.</p>
-<p>Descriptor operands require <code class="docutils literal notranslate"><span class="pre">is_pure=False</span></code>. The compiler does not model
-their memory accesses or insert synchronization for them. Callers must
-provide barriers, fences, and asynchronous completion before storage reuse.
-All accesses must stay within the descriptor views.</p>
+<p>Descriptor operands require <code class="docutils literal notranslate"><span class="pre">is_pure=False</span></code>. The compiler treats each
+tensor memory descriptor as both read and written when placing barriers
+and tcgen05 fences. Assembly must complete its own asynchronous accesses,
+including any required <code class="docutils literal notranslate"><span class="pre">tcgen05.wait</span></code> instructions. Callers provide shared
+memory synchronization. All accesses must stay within the descriptor views.</p>
 <p>Example:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="nd">@gluon</span><span class="o">.</span><span class="n">constexpr_function</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">add_bias</span><span class="p">(</span><span class="n">outputs</span><span class="p">,</span> <span class="n">inputs</span><span class="p">):</span>
