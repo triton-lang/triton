@@ -40,6 +40,10 @@ def is_blackwell():
     return is_cuda() and torch.cuda.get_device_capability()[0] == 10
 
 
+def is_sm12x():
+    return is_cuda() and torch.cuda.get_device_capability()[0] == 12
+
+
 def is_hopper():
     return is_cuda() and torch.cuda.get_device_capability()[0] == 9
 
@@ -363,6 +367,37 @@ def _attn_bwd_dq(dq, q, K, V,  #
     return dq
 
 
+# dQ reuses program_id(0) from dK/dV, so BLOCK_M2 must equal BLOCK_N1.
+# Otherwise the single launch grid cannot cover both token partitions.
+bwd_configs = [
+    triton.Config({
+        "BLOCK_M1": BLOCK_M1,
+        "BLOCK_N1": BLOCK_N1,
+        "BLOCK_M2": BLOCK_N1,
+        "BLOCK_N2": BLOCK_N2,
+    }, num_warps=4, num_stages=NUM_STAGES)
+    for BLOCK_M1 in [32, 64]
+    for BLOCK_N1 in [64, 128]
+    for BLOCK_N2 in [32, 64]
+    for NUM_STAGES in [1, 2, 3]
+    if BLOCK_N1 % BLOCK_M1 == 0 and BLOCK_N1 % BLOCK_N2 == 0
+]
+if not is_sm12x():
+    # Keep the original non-SM12 tuning path.  SM12x gets the wider search
+    # because its best tile and pipeline depth differ from Hopper's.
+    bwd_configs = [
+        triton.Config({
+            "BLOCK_M1": 32,
+            "BLOCK_N1": 128,
+            "BLOCK_M2": 128,
+            "BLOCK_N2": 32,
+        }, num_warps=4, num_stages=5),
+    ]
+if "PYTEST_VERSION" in os.environ:
+    bwd_configs = [bwd_configs[0]]
+
+
+@triton.autotune(configs=bwd_configs, key=["N_CTX", "HEAD_DIM", "CAUSAL"])
 @triton.jit
 def _attn_bwd(Q, K, V, sm_scale,  #
               DO,  #
@@ -582,8 +617,10 @@ class _attention(torch.autograd.Function):
         dv = torch.empty_like(v)
         BATCH, N_HEAD, N_CTX = q.shape[:3]
         PRE_BLOCK = 128
-        NUM_WARPS, NUM_STAGES = 4, 5
-        BLOCK_M1, BLOCK_N1, BLOCK_M2, BLOCK_N2 = 32, 128, 128, 32
+
+        def bwd_grid(META):
+            return (triton.cdiv(N_CTX, META["BLOCK_N1"]), 1, BATCH * N_HEAD)
+
         BLK_SLICE_FACTOR = 2
         RCP_LN2 = 1.4426950408889634  # = 1.0 / ln(2)
         arg_k = k
@@ -598,18 +635,13 @@ class _attention(torch.autograd.Function):
             BATCH, N_HEAD, N_CTX,  #
             BLOCK_M=PRE_BLOCK, HEAD_DIM=ctx.HEAD_DIM  #
         )
-        grid = (N_CTX // BLOCK_N1, 1, BATCH * N_HEAD)
-        _attn_bwd[grid](
+        _attn_bwd[bwd_grid](
             q, arg_k, v, ctx.sm_scale, do, dq, dk, dv,  #
             M, delta,  #
             q.stride(0), q.stride(1), q.stride(2), q.stride(3),  #
             N_HEAD, N_CTX,  #
-            BLOCK_M1=BLOCK_M1, BLOCK_N1=BLOCK_N1,  #
-            BLOCK_M2=BLOCK_M2, BLOCK_N2=BLOCK_N2,  #
             BLK_SLICE_FACTOR=BLK_SLICE_FACTOR,  #
             HEAD_DIM=ctx.HEAD_DIM,  #
-            num_warps=NUM_WARPS,  #
-            num_stages=NUM_STAGES,  #
             CAUSAL=ctx.causal,  #
         )
 
