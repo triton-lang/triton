@@ -674,6 +674,21 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// Row partitions leave the 65536 columns of each warp's tile undivided.
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_partitioned_rows(%desc: !tt.tensordesc<2x65536xi8, #partitioned>,
+                                %src: !ttg.memdesc<2x65536xi8, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{TDM tile dimension 1 (65536) exceeds maximum size of 65535}}
+    amdg.async_tdm_copy_local_to_global %desc from %src : !ttg.memdesc<2x65536xi8, #partitioned, #smem, mutable> -> !tt.tensordesc<2x65536xi8, #partitioned>
+    tt.return
+  }
+}
+
+// -----
+
 // warp_used_hint validation tests
 #shared_wb = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #smem_wb = #ttg.shared_memory
