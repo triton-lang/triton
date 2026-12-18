@@ -5,8 +5,6 @@
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
-#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "triton/Tools/StrUtil.h"
@@ -14,10 +12,6 @@
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
-
-using mlir::triton::nvidia_gpu::TensorMemoryEncodingAttr;
-using mlir::triton::nvidia_gpu::TensorMemoryScalesBlockRepOrder;
-using mlir::triton::nvidia_gpu::TensorMemoryScalesEncodingAttr;
 
 namespace mlir::triton::gpu {
 namespace {
@@ -1032,90 +1026,6 @@ LinearLayout SliceEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   return sliceLL.removeZeroBasesAlongDim(S("register"));
 }
 
-LinearLayout tensorMemoryToLinearLayout(ArrayRef<int64_t> shape,
-                                        TensorMemoryEncodingAttr encoding) {
-  // [Zeros in TMEM LinearLayouts]
-  // If there is a zero in bases rows=32,64 this means that there is
-  // broadcasting, i.e. the same tensor element is duplicated in different
-  // addressable blocks If the zero is in any other row/col (i.e. within a given
-  // warp-addressable tmem space) it means it is not defined
-
-  // We model packed layouts as having the rows/cols dimensions of bitWidth=16
-  // This means that a layout with unpacked=True is the same as one with
-  // unpacked=False
-  assert(shape.size() == 2);
-  auto *ctx = encoding.getContext();
-  auto kRow = S("row");
-  auto kCol = S("col");
-  auto dims = standardOutDimNames(ctx, 2);
-  auto cgaLayout = encoding.getCGALayout();
-  bool isM64TwoCTA = encoding.getBlockM() == 64 && encoding.getTwoCTAs();
-
-  auto blockM = encoding.getBlockM();
-  int32_t blockN = encoding.getBlockN();
-  assert(blockM == 64 || blockM == 128);
-  LinearLayout tile =
-      LinearLayout::zeros1D(encoding.getColStride(), kCol, dims[1]);
-
-  LinearLayout colLayout;
-  if (encoding.getFp4Padded()) {
-    // The physical low column bit selects the real/padded half, so the logical
-    // column bits start one bit later than they do for dense TMEM layouts.
-    colLayout *= LinearLayout::zeros1D(2, kCol, dims[1]);
-  }
-  colLayout *= LinearLayout::identity1D(
-      llvm::divideCeil(blockN, isM64TwoCTA ? 2 : 1), kCol, dims[1]);
-
-  if (blockM == 64 && !encoding.getTwoCTAs()) {
-    tile *= LinearLayout::identity1D(16, kRow, dims[0]) * colLayout;
-    auto bases = tile.getBases();
-    auto shapePerCTA = getShapePerCTA(cgaLayout.getCTASplitNum(), shape);
-    if (shapePerCTA[0] > blockM) {
-      bases[kRow].push_back({64, 0});
-    } else {
-      bases[kRow].push_back({0, blockN});
-    }
-    bases[kRow].push_back({16, 0});
-    bases[kRow].push_back({32, 0});
-    tile = LinearLayout(std::move(bases), dims);
-  } else {
-    tile *= LinearLayout::identity1D(blockM, kRow, dims[0]) * colLayout;
-    if (isM64TwoCTA) {
-      auto bases = tile.getBases();
-      bases[kRow].push_back({0, blockN / 2});
-      tile = LinearLayout(std::move(bases), dims);
-    }
-  }
-  return combineCtaCgaWithShape(tile, cgaLayout, shape);
-}
-
-LinearLayout
-tensorMemoryScalesToLinearLayout(ArrayRef<int64_t> shape,
-                                 TensorMemoryScalesEncodingAttr encoding) {
-  assert(shape.size() == 2);
-  auto *ctx = encoding.getContext();
-  auto kRow = S("row");
-  auto kCol = S("col");
-  auto dims = standardOutDimNames(ctx, 2);
-  auto cgaLayout = encoding.getCGALayout();
-  auto shapePerCTA = getShapePerCTA(cgaLayout.getCTASplitNum(), shape);
-
-  // https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-factor-a-layout-1x
-  auto tile = LinearLayout::identity1D(32, kRow, dims[0]) *
-              // Broadcasting along 'warps'
-              LinearLayout::zeros1D(4, kRow, dims[0]) *
-              LinearLayout::identity1D(4, kCol, dims[1]) *
-              LinearLayout::identity1D(2, kCol, dims[0]);
-  if (shapePerCTA[0] > tile.getOutDimSize(dims[0])) {
-    // Pair adjacent 64x4 pieces before applying blockRepOrder.
-    tile *= LinearLayout::identity1D(2, kCol, dims[0]);
-  }
-
-  if (encoding.getBlockRepOrder() == TensorMemoryScalesBlockRepOrder::K_THEN_MN)
-    tile = tile.transposeOuts({dims[1], dims[0]});
-  return combineCtaCgaWithShape(tile, cgaLayout, shape);
-}
-
 // Convert a PartitionedSharedEncodingAttr to a LinearLayout.
 //
 // PartitionedSharedEncoding splits a tensor along partitionDim into
@@ -1194,13 +1104,9 @@ LinearLayout TritonGPUDialect::toLinearLayout(ArrayRef<int64_t> shape,
            "shape must be a postive power of 2");
     if (auto shared = dyn_cast<SharedEncodingTrait>(layout)) {
       result = shared.toLinearLayout(shape);
-    } else if (auto tensorMemoryEncoding =
-                   dyn_cast<TensorMemoryEncodingAttr>(layout)) {
-      result = tensorMemoryToLinearLayout(shape, tensorMemoryEncoding);
-    } else if (auto tensorMemoryScalesEncoding =
-                   dyn_cast<TensorMemoryScalesEncodingAttr>(layout)) {
-      result =
-          tensorMemoryScalesToLinearLayout(shape, tensorMemoryScalesEncoding);
+    } else if (const auto *iface =
+                   DialectTensorMemoryInterface::forEncoding(layout)) {
+      result = iface->toLinearLayout(shape, layout);
     } else {
       assert(0 && "unknown layout");
     }
@@ -1215,25 +1121,9 @@ LinearLayout toLinearLayout(RankedTensorType type) {
 }
 
 LinearLayout toLinearLayout(MemDescType type) {
-  // For TMEM we instantiate the subview directly. This is possible
-  // as TMEM has no swizzling.
-  if (isa<nvidia_gpu::TensorMemorySpaceAttr>(type.getMemorySpace())) {
-    auto shape = dropPipeliningDim(type.getShape(), type.getEncoding());
-    auto allocShape =
-        dropPipeliningDim(type.getAllocShape(), type.getEncoding());
-    auto ll = toLinearLayout(allocShape, type.getEncoding());
-    auto outDims = llvm::to_vector(ll.getOutDimNames());
-    ll = ensureLayoutNotLargerThan(ll, outDims, shape);
-
-    auto kCol = StringAttr::get(type.getContext(), "col");
-    unsigned minCols = 32 / type.getElementTypeBitWidth();
-    // Keep padding declared by a complete allocation.
-    unsigned nCols =
-        shape == allocShape
-            ? ll.getInDimSize(kCol)
-            : 1u << llvm::bit_width(getInputBasisMask(ll, kCol, outDims));
-    return ll.resizeInDim(kCol, std::max(minCols, nCols));
-  }
+  if (const auto *iface =
+          DialectTensorMemoryInterface::forMemorySpace(type.getMemorySpace()))
+    return iface->toLinearLayout(type);
   // Shared memory needs the allocation shape so that invertAndCompose can trim
   // subviews. We also remove the first dimension of the allocation shape if
   // there was a call to memdesc_index.
@@ -1309,7 +1199,7 @@ LinearLayout toLinearLayoutIgnoringPadding(ArrayRef<int64_t> shape,
 
 LinearLayout toLinearLayoutIgnoringPadding(MemDescType type) {
   // TMEM subviews need their logical shape to trim the parent layout.
-  if (isa<nvidia_gpu::TensorMemorySpaceAttr>(type.getMemorySpace()))
+  if (DialectTensorMemoryInterface::forMemorySpace(type.getMemorySpace()))
     return toLinearLayout(type);
   auto encoding = type.getEncoding();
   return toLinearLayoutIgnoringPadding(

@@ -319,7 +319,7 @@ public:
     patterns.add<SwizzleShmemConvert>(context);
     patterns.add<FuseTransMMAV3Plus, ReshapeMemDesc>(context);
     patterns.add<RewriteMmaOperandViewsToMemDescForDotOp>(context);
-    ConvertLayoutOp::getCanonicalizationPatterns(patterns, context);
+    populateConvertLayoutCleanupPatterns(patterns);
     if (failed(applyPatternsGreedily(m, std::move(patterns))))
       signalPassFailure();
   }
