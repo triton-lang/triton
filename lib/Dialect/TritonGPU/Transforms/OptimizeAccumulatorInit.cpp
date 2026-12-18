@@ -16,6 +16,14 @@ namespace gpu {
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h.inc"
 
 namespace {
+static bool isConstBool(Value v, bool expected) {
+  if (auto cst = v.getDefiningOp<arith::ConstantOp>()) {
+    if (auto attr = dyn_cast<BoolAttr>(cst.getValueAttr()))
+      return attr.getValue() == expected;
+  }
+  return false;
+}
+
 class TMEMAllocWithUnusedInit
     : public OpRewritePattern<triton::nvidia_gpu::TMEMAllocOp> {
 public:
@@ -50,6 +58,8 @@ public:
     if (!flagConstOp)
       return failure();
     if (cast<IntegerAttr>(flagConstOp.getValue()).getInt() != 0)
+      return failure();
+    if (!isConstBool(mmaOp.getPredicate(), true))
       return failure();
     op.getSrcMutable().clear();
     return success();
@@ -259,7 +269,8 @@ public:
       }
       if (auto tc05MmaOp =
               dyn_cast<triton::nvidia_gpu::MMAv5OpInterface>(mmaOp);
-          tc05MmaOp && !accumulatorInitReachesMMA(tc05MmaOp)) {
+          tc05MmaOp && (!accumulatorInitReachesMMA(tc05MmaOp) ||
+                        !isConstBool(tc05MmaOp.getPredicate(), true))) {
         continue;
       }
       if (isConstantZeroTensor(accUse)) {
