@@ -1,7 +1,7 @@
 // RUN: triton-opt %s -split-input-file -tritonamdgpu-gsan-instrument -verify-diagnostics | FileCheck %s
 
 // GSan checks AMD buffer ops on the global addresses they access; see
-// GSanBufferAccess.h for the footprint rules.
+// GSanInstrument.cpp for the footprint rules.
 
 #blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
@@ -9,15 +9,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   // and the default bound.
   // CHECK-LABEL: @load_ptr_base
   // CHECK-SAME: (%[[BASE:[a-zA-Z0-9_]+]]: !tt.ptr<f32>, %[[OFF:[a-zA-Z0-9_]+]]: tensor<256xi32, #blocked>, %[[SOFF:[a-zA-Z0-9_]+]]: i32, %[[MASK:[a-zA-Z0-9_]+]]: tensor<256xi1, #blocked>)
-  // CHECK-DAG: %[[FOUR:.+]] = arith.constant dense<4> : tensor<256xi32, #blocked>
-  // CHECK-DAG: %[[VOFF:.+]] = arith.muli %[[OFF]], %[[FOUR]] : tensor<256xi32, #blocked>
-  // CHECK-DAG: %[[VOFF64:.+]] = arith.extui %[[VOFF]] : tensor<256xi32, #blocked> to tensor<256xi64, #blocked>
-  // CHECK-DAG: %[[SOFFB:.+]] = arith.muli %[[SOFF]], %{{.+}} : i32
-  // CHECK-DAG: %[[SOFF64:.+]] = arith.extui %[[SOFFB]] : i32 to i64
+  // CHECK-DAG: %[[OFF64:.+]] = arith.extui %[[OFF]] : tensor<256xi32, #blocked> to tensor<256xi64, #blocked>
+  // CHECK-DAG: %[[SOFF64:.+]] = arith.extui %[[SOFF]] : i32 to i64
   // CHECK-DAG: %[[SOFFT:.+]] = tt.splat %[[SOFF64]] : i64 -> tensor<256xi64, #blocked>
-  // CHECK-DAG: %[[BYTES:.+]] = arith.addi %[[SOFFT]], %[[VOFF64]] : tensor<256xi64, #blocked>
-  // CHECK-DAG: %[[SIZE:.+]] = arith.constant dense<4> : tensor<256xi64, #blocked>
-  // CHECK-DAG: %[[END:.+]] = arith.addi %[[BYTES]], %[[SIZE]] : tensor<256xi64, #blocked>
+  // CHECK-DAG: %[[ELEMS:.+]] = arith.addi %[[SOFFT]], %[[OFF64]] : tensor<256xi64, #blocked>
+  // CHECK-DAG: %[[FOUR:.+]] = arith.constant dense<4> : tensor<256xi64, #blocked>
+  // CHECK-DAG: %[[BYTES:.+]] = arith.muli %[[ELEMS]], %[[FOUR]] : tensor<256xi64, #blocked>
+  // CHECK-DAG: %[[END:.+]] = arith.addi %[[BYTES]], %{{.+}} : tensor<256xi64, #blocked>
   // CHECK-DAG: %[[BOUND:.+]] = arith.constant dense<2147483646> : tensor<256xi64, #blocked>
   // CHECK-DAG: %[[INB:.+]] = arith.cmpi ule, %[[END]], %[[BOUND]] : tensor<256xi64, #blocked>
   // CHECK-DAG: %[[EFF:.+]] = arith.andi %[[MASK]], %[[INB]] {{.*}}: tensor<256xi1, #blocked>
@@ -42,10 +40,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   // unsigned num_records.
   // CHECK-LABEL: @store_desc_base
   // CHECK-SAME: (%[[BASE:[a-zA-Z0-9_]+]]: !tt.ptr<f16>, %[[NUM:[a-zA-Z0-9_]+]]: i32, %[[OFF:[a-zA-Z0-9_]+]]: tensor<256xi32, #blocked>, %[[SOFF:[a-zA-Z0-9_]+]]: tensor<256xi32, #blocked>
-  // CHECK-DAG: %[[TWO:.+]] = arith.constant dense<2> : tensor<256xi32, #blocked>
-  // CHECK-DAG: %[[SOFFB:.+]] = arith.muli %[[SOFF]], %[[TWO]]
-  // CHECK-DAG: %[[SOFF64:.+]] = arith.extui %[[SOFFB]]
-  // CHECK-DAG: %[[BYTES:.+]] = arith.addi %[[SOFF64]], %{{.+}}
+  // CHECK-DAG: %[[SOFF64:.+]] = arith.extui %[[SOFF]] : tensor<256xi32, #blocked> to tensor<256xi64, #blocked>
+  // CHECK-DAG: %[[ELEMS:.+]] = arith.addi %[[SOFF64]], %{{.+}}
+  // CHECK-DAG: %[[TWO:.+]] = arith.constant dense<2> : tensor<256xi64, #blocked>
+  // CHECK-DAG: %[[BYTES:.+]] = arith.muli %[[ELEMS]], %[[TWO]]
   // CHECK-DAG: %[[NUM64:.+]] = arith.extui %[[NUM]] : i32 to i64
   // CHECK-DAG: %[[BOUND:.+]] = tt.splat %[[NUM64]] : i64 -> tensor<256xi64, #blocked>
   // CHECK-DAG: %[[INB:.+]] = arith.cmpi ule, %{{.+}}, %[[BOUND]]
@@ -85,19 +83,19 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   // num_records not known to be a multiple of 8 can cut an 8-byte element, so
   // each dword is checked separately.
   // CHECK-LABEL: @load_f64_partial_bound
-  // CHECK: %[[EIGHT:[a-zA-Z0-9_]+]] = arith.constant dense<8> : tensor<64xi32, #blocked>
-  // CHECK: %[[VOFF:[a-zA-Z0-9_]+]] = arith.muli %{{.+}}, %[[EIGHT]]
-  // CHECK: %[[BYTES:[a-zA-Z0-9_]+]] = arith.extui %[[VOFF]]
+  // CHECK: %[[OFF64:[a-zA-Z0-9_]+]] = arith.extui
+  // CHECK: %[[EIGHT:[a-zA-Z0-9_]+]] = arith.constant dense<8> : tensor<64xi64, #blocked>
+  // CHECK: %[[BYTES:[a-zA-Z0-9_]+]] = arith.muli %[[OFF64]], %[[EIGHT]]
   // CHECK: %[[END0:[a-zA-Z0-9_]+]] = arith.addi %[[BYTES]], %[[FOUR:[a-zA-Z0-9_]+]] :
   // CHECK: %[[INB0:[a-zA-Z0-9_]+]] = arith.cmpi ule, %[[END0]], %[[BOUND:[a-zA-Z0-9_]+]] {tt.constancy = dense<1> : tensor<1xi32>}
   // CHECK: %[[ADDR0:[a-zA-Z0-9_]+]] = tt.addptr %{{.+}}, %[[BYTES]] :
   // CHECK: %[[PTR0:[a-zA-Z0-9_]+]] = tt.bitcast %[[ADDR0]] {{.*}}-> tensor<64x!tt.ptr<i32>, #blocked>
+  // CHECK: tti.experimental_gsan_tensor_access %[[PTR0]], false, %[[INB0]]
   // CHECK: %[[START1:[a-zA-Z0-9_]+]] = arith.addi %[[BYTES]], %[[FOUR]] :
   // CHECK: %[[END1:[a-zA-Z0-9_]+]] = arith.addi %[[START1]], %[[FOUR]] :
   // CHECK: %[[INB1:[a-zA-Z0-9_]+]] = arith.cmpi ule, %[[END1]], %[[BOUND]] {tt.constancy = dense<1> : tensor<1xi32>}
   // CHECK: %[[ADDR1:[a-zA-Z0-9_]+]] = tt.addptr %{{.+}}, %[[START1]] :
   // CHECK: %[[PTR1:[a-zA-Z0-9_]+]] = tt.bitcast %[[ADDR1]] {{.*}}-> tensor<64x!tt.ptr<i32>, #blocked>
-  // CHECK: tti.experimental_gsan_tensor_access %[[PTR0]], false, %[[INB0]]
   // CHECK: tti.experimental_gsan_tensor_access %[[PTR1]], false, %[[INB1]]
   // CHECK-NOT: tti.experimental_gsan_tensor_access
   // CHECK: amdg.buffer_load

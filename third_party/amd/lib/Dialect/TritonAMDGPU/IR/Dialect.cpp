@@ -107,6 +107,10 @@ void mlir::triton::amdgpu::TritonAMDGPUDialect::initialize() {
 #include "Dialect/TritonAMDGPU/IR/TritonAMDGPUTypes.cpp.inc"
 
 namespace mlir::triton::amdgpu {
+int64_t getBufferOpElemBytes(Type elemTy) {
+  return std::max(8, getIntOrFloatOrPtrBitWidth(elemTy)) / 8;
+}
+
 Type getBufferElementType(Type base) {
   if (auto desc = dyn_cast<BufferDescType>(base))
     return desc.getElementType();

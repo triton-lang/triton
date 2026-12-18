@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
-from triton.experimental.gluon.language.amd.cdna5.async_copy import global_to_shared
+from triton.experimental.gluon.language.amd import cdna5
 from triton.experimental.gluon.language.nvidia import hopper
 from triton.experimental.gluon.language.nvidia.blackwell import (
     TensorMemoryLayout,
@@ -1522,9 +1522,9 @@ def _amd_direct_async_handoff_kernel(payload, flag, output, ORDERED: gl.constexp
         while gl.atomic_add(flag, 0, sem="acquire" if ORDERED else "relaxed") == 0:
             pass
         smem = gl.allocate_shared_memory(gl.int32, [64], shared)
-        global_to_shared(smem, payload + index)
-        gl.amd.cdna4.async_copy.commit_group()
-        gl.amd.cdna4.async_copy.wait_group(0)
+        cdna5.async_copy.global_to_shared(smem, payload + index)
+        cdna5.async_copy.commit_group()
+        cdna5.async_copy.wait_group(0)
         gl.store(output + index, smem.load(layout))
 
 

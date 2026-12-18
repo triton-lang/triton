@@ -12,8 +12,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.language.nvidia import hopper
-from triton.experimental.gluon.language.amd.cdna4 import async_copy as cdna4_async_copy
-from triton.experimental.gluon.language.amd.cdna5.async_copy import global_to_shared
+from triton.experimental.gluon.language.amd import cdna5
 from triton.tools.tensor_descriptor import TensorDescriptor
 
 from triton._internal_testing import (is_blackwell, is_cuda, is_hip, is_hip_cdna5, is_ampere_or_newer,
@@ -2734,9 +2733,9 @@ def _gluon_amd_direct_async_kernel(src, dst, n_elements, soffset):
     index = gl.arange(0, 64, layout)
     mask = index % 2 == 0
     smem = gl.allocate_shared_memory(gl.int32, [64], shared)
-    global_to_shared(smem, src + index + soffset, mask=mask & (index + soffset < n_elements), other=0)
-    cdna4_async_copy.commit_group()
-    cdna4_async_copy.wait_group(0)
+    cdna5.async_copy.global_to_shared(smem, src + index + soffset, mask=mask & (index + soffset < n_elements), other=0)
+    cdna5.async_copy.commit_group()
+    cdna5.async_copy.wait_group(0)
     gl.store(dst + index, smem.load(layout))
 
 
@@ -2764,9 +2763,9 @@ def _gsan_gfx1250_async_store_kernel(src, dst):
     index = gl.arange(0, 64, layout)
     values = gl.load(src + index)
     smem = gl.allocate_shared_memory(gl.int32, [64], gl.SwizzledSharedLayout(1, 1, 1, [0]), values)
-    gl.amd.cdna5.async_copy.shared_to_global(dst + index, smem, mask=index % 2 == 0)
-    gl.amd.cdna5.async_copy.commit_group()
-    gl.amd.cdna5.async_copy.wait_group(0)
+    cdna5.async_copy.shared_to_global(dst + index, smem, mask=index % 2 == 0)
+    cdna5.async_copy.commit_group()
+    cdna5.async_copy.wait_group(0)
 
 
 @requires_amd_gsan

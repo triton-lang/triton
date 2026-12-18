@@ -417,7 +417,7 @@ def TritonAMDGPUGSanInstrument : Pass<"tritonamdgpu-gsan-instrument", "mlir::Mod
 
     Buffer ops (`amdg.buffer_load`, `amdg.buffer_store`, and
     `amdg.buffer_atomic_*`) are checked on the addresses of the in-bounds,
-    unmasked elements they access (see GSanBufferAccess.h).
+    unmasked elements they access (see GSanInstrument.cpp).
     Loads and stores keep the original op and get a GSan check before it;
     atomics are replaced by GSan atomics, which perform the user atomic.
     A descriptor must come from an `amdg.make_buffer_desc` in the same
