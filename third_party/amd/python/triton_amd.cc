@@ -535,6 +535,10 @@ void init_triton_amd(py::module_ &m) {
     return mlir::triton::AMD::TargetInfo(arch).supportsTDM();
   });
 
+  m.def("get_shared_memory_size", [](const std::string &arch) {
+    return mlir::triton::AMD::TargetInfo(arch).getSharedMemorySize();
+  });
+
   m.def("need_extern_lib", [](llvm::Module *module, const std::string &lib) {
     for (llvm::Function &f : module->functions()) {
       if (f.hasExternalLinkage() && f.hasName() && !f.hasExactDefinition()) {

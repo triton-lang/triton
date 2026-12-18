@@ -730,8 +730,29 @@ class HIPBackend(BaseBackend):
         if is_enabled(options, "consan") and is_consan_supported(options.base_arch):
             passes.ttgpuir.add_prepare_consan_captures(pm, "amd")
         amd.passes.ttgpuir.add_allocate_shared_memory(pm, options.arch)
+        # Reject impossible kernels once the exact LDS allocation is known, before
+        # paying for LLVM lowering and code generation. Instrumentation may add LDS,
+        # so validate again after its passes run.
+        pm.run(mod, 'make_llir.allocate_shared_memory')
+
+        def check_shared_memory():
+            shared = mod.get_int_attr("ttg.shared")
+            max_shared = amd.get_shared_memory_size(options.arch)
+            if shared > max_shared:
+                from triton.runtime.errors import OutOfResources
+
+                raise OutOfResources(shared, max_shared, "shared memory")
+
+        check_shared_memory()
+
+        pm = ir.pass_manager(mod.context)
+        pm.enable_debug()
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
-        instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
+        if instrument(pm, point="ttgpuir-to-llvmir", context=mod.context):
+            pm.run(mod, 'make_llir.instrumentation')
+            check_shared_memory()
+            pm = ir.pass_manager(mod.context)
+            pm.enable_debug()
         amd.passes.ttgpuir.add_membar(pm, options.arch)
         if is_enabled(options, "consan") and is_consan_supported(options.base_arch):
             passes.ttgpuir.add_concurrency_sanitizer(pm)
