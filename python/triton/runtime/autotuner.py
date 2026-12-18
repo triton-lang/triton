@@ -177,19 +177,40 @@ class Autotuner(KernelInterface):
             return driver.active.get_benchmarker()
         return self._do_bench
 
-    def _stage_timings(self, configs, grid):
+    def _group_stage_variants(self, configs, grid):
         # num_stages can also be a kernel argument. Only compare variants
         # where it is purely a compiler option and nothing else changes.
-        if (type(self) is not Autotuner or type(self.fn) is not JITFunction or "num_stages" in self.fn.arg_names
-                or type(grid) is not tuple or any(type(dim) is not int for dim in grid)):
+        # yapf: disable
+        if (
+            type(self) is not Autotuner
+            or type(self.fn) is not JITFunction
+            or "num_stages" in self.fn.arg_names
+            or type(grid) is not tuple
+            or any(type(dim) is not int for dim in grid)
+        ):
             return {}
-        if (self.reset_to_zero or self.restore_value or self.user_defined_pre_hook or self.user_defined_post_hook
-                or self.fn.pre_run_hooks or self.fn.launch_metadata is not None or knobs.runtime.launch_enter_hook.calls
-                or knobs.runtime.launch_exit_hook.calls or knobs.compilation.instrumentation_mode
-                or knobs.runtime.jit_cache_hook is not None or knobs.runtime.jit_post_compile_hook is not None):
+        if (
+            self.reset_to_zero
+            or self.restore_value
+            or self.user_defined_pre_hook
+            or self.user_defined_post_hook
+            or self.fn.pre_run_hooks
+            or self.fn.launch_metadata is not None
+            or knobs.runtime.launch_enter_hook.calls
+            or knobs.runtime.launch_exit_hook.calls
+            or knobs.compilation.instrumentation_mode
+            or knobs.runtime.jit_cache_hook is not None
+            or knobs.runtime.jit_post_compile_hook is not None
+        ):
             return {}
-        if any(type(c) is not Config or c.pre_hook is not None or c.ir_override is not None for c in configs):
+        if any(
+            type(c) is not Config
+            or c.pre_hook is not None
+            or c.ir_override is not None
+            for c in configs
+        ):
             return {}
+        # yapf: enable
         if len({c.num_stages for c in configs}) < 2:
             return {}
         groups = {}
@@ -320,7 +341,7 @@ class Autotuner(KernelInterface):
 
                     def benchmark():
                         bench_start = time.time()
-                        stage_timings = self._stage_timings(pruned_configs, kwargs.get("grid"))
+                        stage_timings = self._group_stage_variants(pruned_configs, kwargs.get("grid"))
                         timings = {}
                         for config in pruned_configs:
                             cache = stage_timings.get(id(config))
