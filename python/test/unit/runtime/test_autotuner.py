@@ -369,6 +369,107 @@ def test_restore_value_with_user_pre_hook():
     assert launched[:2] == [32, 64]
 
 
+@pytest.mark.parametrize("case, expected", [
+    ("same", 1),
+    ("image", 2),
+    ("shared", 2),
+    ("argument", 2),
+    ("stage_argument", 3),
+    ("post_hook", 3),
+    ("jit_hook", 3),
+    ("restore", 3),
+    ("custom_budget", 3),
+    ("wrapped", 1),
+    ("grid", 3),
+    ("pre_hook", 3),
+    ("config_hook", 3),
+    ("hip", 3),
+])
+def test_stage_timings(monkeypatch, case, expected):
+    from collections import namedtuple
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    # Count timing loops independently of the initial launch and final winner.
+    driver = Mock()
+    driver.get_benchmarker.return_value = triton.testing.do_bench
+    driver.get_current_device.return_value = driver.get_current_stream.return_value = 0
+    di = driver.get_device_interface.return_value
+    di.Event.return_value.elapsed_time.return_value = 500.
+    monkeypatch.setattr(triton.runtime.driver, "_active", driver)
+    configs = [
+        triton.Config({"offset": -0.0 if case == "argument" and s == 3 else 0.0}, num_stages=s) for s in (2, 3, 4)
+    ]
+    if case == "config_hook":
+        configs[1].pre_hook = lambda args: None
+
+    @triton.jit
+    def regular(n, offset, x):
+        pass
+
+    @triton.jit
+    def stage_argument(n, offset, x, num_stages):
+        pass
+
+    def wrapped(fn, quantiles):
+        return triton.testing.do_bench(fn, quantiles=quantiles, rep=1 if case == "custom_budget" else 100)
+
+    tune = triton.autotune(configs=configs, key=["n"], pre_hook=Mock() if case == "pre_hook" else None,
+                           post_hook=Mock() if case == "post_hook" else None,
+                           do_bench=wrapped if case in ("wrapped", "custom_budget") else None,
+                           restore_value=["x"] if case == "restore" else None)
+    kernel = tune(stage_argument if case == "stage_argument" else regular)
+    if case == "jit_hook":
+        kernel.fn.add_pre_run_hook(lambda *args, **kwargs: None)
+    Metadata = namedtuple("Metadata", ["target", "hash", "num_stages", "shared"])
+    target = SimpleNamespace(backend="hip" if case == "hip" else "cuda")
+    launches = []
+
+    def launch(n, *, num_stages, **kwargs):
+        launches.append(num_stages)
+        image = b"other" if case == "image" and num_stages == 3 else b"same"
+        shared = 128 if case == "shared" and num_stages == 3 else 0
+        return SimpleNamespace(kernel=image, metadata=Metadata(target, str(num_stages), num_stages, shared),
+                               packed_metadata=(4, 1, shared))
+
+    monkeypatch.setattr(kernel.fn, "run", launch)
+    grid = (lambda meta: (1, )) if case == "grid" else (1, )
+    kernel[grid](128, x=None)
+    assert driver.get_empty_cache_for_benchmark.call_count == expected
+    assert di.synchronize.call_count == 3 + 2 * expected
+    assert list(kernel.configs_timings) == configs
+    assert kernel.best_config is configs[0]
+    if expected < 3:
+        assert launches.count(4) == 1
+    assert kernel.configs_timings[configs[0]] is not kernel.configs_timings[configs[-1]]
+    kernel[grid](128, x=None)
+    assert driver.get_empty_cache_for_benchmark.call_count == expected
+    kernel[grid](256, x=None)
+    assert driver.get_empty_cache_for_benchmark.call_count == 2 * expected
+
+
+def test_stage_reuse_cuda(device, monkeypatch):
+    if not torch.cuda.is_available() or not is_cuda():
+        pytest.skip("requires CUDA")
+    from unittest.mock import Mock
+    driver = triton.runtime.driver.active
+    measure = Mock(wraps=driver.get_empty_cache_for_benchmark)
+    monkeypatch.setattr(driver, "get_empty_cache_for_benchmark", measure)
+
+    @triton.autotune(configs=[triton.Config({}, num_stages=s) for s in (2, 3, 4)], key=[])
+    @triton.jit
+    def copy_kernel(x, y):
+        i = tl.arange(0, 128)
+        tl.store(y + i, tl.load(x + i))
+
+    x = torch.arange(128, device=device)
+    y = torch.empty_like(x)
+    copy_kernel[(1, )](x, y)
+    assert torch.equal(x, y)
+    assert measure.call_count == 1
+    assert len(copy_kernel.configs_timings) == 3
+
+
 def test_config_ir_override_changes_disk_cache_key():
     # Autotuner derives persisted result-cache keys from Config.__str__().
     first = triton.Config(kwargs={"BLOCK_SIZE": 32}, ir_override="first.ttir")
