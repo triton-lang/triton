@@ -1340,7 +1340,7 @@ LogicalResult AxisInfoAnalysis::visitOperation(
 
 void AxisInfoAnalysis::visitForOpInductionVar(
     scf::ForOp op, ArrayRef<dataflow::Lattice<AxisInfo> *> argLattices) {
-  ProgramPoint *programPoint = getProgramPointAfter(op);
+  ProgramPoint *programPoint = getProgramPointBefore(op.getBody());
   auto *lbLattice = getLatticeElementFor(programPoint, op.getLowerBound());
   auto *stepLattice = getLatticeElementFor(programPoint, op.getStep());
   // If lb or step is not yet ready, skip this operation for now.
@@ -1356,7 +1356,7 @@ void AxisInfoAnalysis::visitForOpInductionVar(
                              stepLattice->getValue().getDivisibility(0));
   auto inductionVar =
       AxisInfo(knownContiguity, knownDivisibility, knownConstancy);
-  (void)argLattices[0]->join(inductionVar);
+  propagateIfChanged(argLattices[0], argLattices[0]->join(inductionVar));
 }
 
 void AxisInfo::initPessimisticStateFromFunc(int argNumber,
