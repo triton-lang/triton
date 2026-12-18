@@ -25,16 +25,17 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/TypeUtilities.h"
 #include "triton/Analysis/Allocation.h"
-#include "triton/Conversion/TritonGPUToLLVM/ElementwiseOpToLLVMBase.h"
+#include "triton/Conversion/TritonGPUToLLVM/FpToFpOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include <optional>
 #include <type_traits>
 
 using namespace mlir;
+using namespace mlir::triton::gpu::fptofp;
 
 using mlir::getElementTypeOrSelf;
-using mlir::triton::gpu::ElementwiseOpConversionBase;
 using mlir::triton::gpu::MultipleOperandsRange;
 using triton::amdgpu::TargetFeatures;
 
@@ -44,61 +45,13 @@ namespace {
 // Conversion rules
 //===----------------------------------------------------------------------===//
 
-// Target feature that gates a rule. Rules are selected only through these
-// features, never through the ISA family, so supporting a new architecture
-// only requires describing its features in TargetFeatures.
-using FpCvtFeature = bool (TargetFeatures::*)() const;
+using FpCvtFeature = Rule<TargetFeatures>::Feature;
 
-// Rounding modes accepted by a rule.
-enum class CvtRounding {
-  RTNE,
-  RTZ,
-  // Any rounding mode; used by exact conversions.
-  Any,
-};
-
-// Converts a fixed number of values, given by the numElements of the rule that
-// uses it.
-using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
-                                       ArrayRef<Value>);
-
-// Converts a single value.
-using ScalarCvtImpl = Value (*)(Location, ConversionPatternRewriter &, Value);
-
-// A CvtImpl that applies `Convert` to each value on its own.
-template <ScalarCvtImpl Convert>
-SmallVector<Value> perElement(Location loc, ConversionPatternRewriter &rewriter,
-                              ArrayRef<Value> v) {
-  return llvm::map_to_vector(
-      v, [&](Value x) { return Convert(loc, rewriter, x); });
-}
-
-// A CvtImpl that runs `First` and then `Second` on its results.
 template <CvtImpl First, CvtImpl Second>
 SmallVector<Value> chain(Location loc, ConversionPatternRewriter &rewriter,
-                         ArrayRef<Value> v) {
-  return Second(loc, rewriter, First(loc, rewriter, v));
+                         ArrayRef<Value> values) {
+  return Second(loc, rewriter, First(loc, rewriter, values));
 }
-
-// One way of lowering a (src, dst, rounding) conversion. The rules themselves
-// are listed in getFpCvtRules, after the conversion routines they use.
-struct FpCvtRule {
-  TypeID srcTy;
-  TypeID dstTy;
-  CvtRounding rounding;
-  // Target feature this rule requires, or nullptr if it requires none and is
-  // therefore available on every target.
-  FpCvtFeature feature;
-  // Number of values converted by one call of `convert`.
-  size_t numElements;
-  // Only use the rule if a thread holds at least `numElements` contiguous
-  // values. Rules are always correct with fewer values, since missing inputs
-  // are padded with undef and their outputs dropped. Set this only for rules
-  // that are profitable just when fully filled and are followed by a cheaper
-  // rule for fewer values.
-  bool needsContiguousElements;
-  CvtImpl convert;
-};
 
 //===----------------------------------------------------------------------===//
 // Common utilities
@@ -223,12 +176,6 @@ Value checkIsNan(TritonLLVMOpBuilder &builder, Value v) {
   // bits 0 and 1 indicate signaling Nan and quiet Nan, respectively
   IntegerAttr controlBits = rewriter.getIntegerAttr(i32_ty, 0b11);
   return LLVM::IsFPClass::create(rewriter, loc, i1_ty, v, controlBits);
-}
-
-Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter, Value v) {
-
-  TritonLLVMOpBuilder b(loc, rewriter);
-  return b.fpext(f32_ty, v);
 }
 
 Value fp32ToFp16Rtne(Location loc, ConversionPatternRewriter &rewriter,
@@ -672,9 +619,6 @@ SmallVector<Value> fp8E4M3FnuzToBf16(Location loc,
 
 constexpr CvtImpl fp8E5M2FnuzToBf16 =
     chain<perElement<fp8E5M2FnuzToFp16>, perElement<fp16ToBf16Rtz>>;
-
-template <CvtImpl ToFp16>
-constexpr CvtImpl fp8ToFp32ViaFp16 = chain<ToFp16, perElement<fp16ToFp32>>;
 
 //===----------------------------------------------------------------------===//
 // Fp32 -> Fp16/Bf16 downcasts
@@ -1176,26 +1120,15 @@ Value fp32ToFp8E5M2Rtne(Location loc, ConversionPatternRewriter &rewriter,
   return b.trunc(i8_ty, b.lshr(i32_ty, i32, b.i32_val(21)));
 }
 
-// Truncates the two Fp16 values of `fp16x2` to OCP Bf8 (RTZ): Bf8 is the high
-// byte of an Fp16.
-SmallVector<Value> fp16x2ToFp8E5M2Rtz(Location loc,
-                                      ConversionPatternRewriter &rewriter,
-                                      Value fp16x2) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value bytes = b.bitcast(fp16x2, vec_ty(i8_ty, 4));
-  return {b.extract_element(i8_ty, bytes, b.i32_val(1)),
-          b.extract_element(i8_ty, bytes, b.i32_val(3))};
-}
-
 SmallVector<Value> fp16ToFp8E5M2Rtz(Location loc,
                                     ConversionPatternRewriter &rewriter,
                                     ArrayRef<Value> v) {
   assert(v.size() == 4);
-  SmallVector<Value> ret = fp16x2ToFp8E5M2Rtz(
+  SmallVector<Value> ret = getFp16HighBytes(
       loc, rewriter, packLLVector(loc, v.take_front(2), rewriter));
   llvm::append_range(
-      ret, fp16x2ToFp8E5M2Rtz(loc, rewriter,
-                              packLLVector(loc, v.take_back(2), rewriter)));
+      ret, getFp16HighBytes(loc, rewriter,
+                            packLLVector(loc, v.take_back(2), rewriter)));
   return ret;
 }
 
@@ -1208,8 +1141,8 @@ SmallVector<Value> fp32ToFp8E5M2Rtz(Location loc,
   Type v2f16Ty = vec_ty(f16_ty, 2);
   Value lo = ROCDL::CvtPkRtz::create(rewriter, loc, v2f16Ty, v[0], v[1]);
   Value hi = ROCDL::CvtPkRtz::create(rewriter, loc, v2f16Ty, v[2], v[3]);
-  SmallVector<Value> ret = fp16x2ToFp8E5M2Rtz(loc, rewriter, lo);
-  llvm::append_range(ret, fp16x2ToFp8E5M2Rtz(loc, rewriter, hi));
+  SmallVector<Value> ret = getFp16HighBytes(loc, rewriter, lo);
+  llvm::append_range(ret, getFp16HighBytes(loc, rewriter, hi));
   return ret;
 }
 
@@ -1217,51 +1150,7 @@ SmallVector<Value> fp32ToFp8E5M2Rtz(Location loc,
 // Conversion rule table
 //===----------------------------------------------------------------------===//
 
-bool acceptsRounding(CvtRounding accepted,
-                     std::optional<RoundingMode> rounding) {
-  switch (accepted) {
-  case CvtRounding::RTNE:
-    return rounding == RoundingMode::RTNE;
-  case CvtRounding::RTZ:
-    return rounding == RoundingMode::RTZ;
-  case CvtRounding::Any:
-    return true;
-  }
-  llvm_unreachable("unknown CvtRounding");
-}
-
-// Whether every finite value of `srcTy` is exactly representable in `dstTy`,
-// so the conversion never rounds. Unlike APFloat::isRepresentableBy, this
-// accounts for source normals that land in the destination's subnormal range
-// (e.g. f8E5M2FNUZ -> f16).
-bool isExactConversion(Type srcTy, Type dstTy) {
-  const llvm::fltSemantics &src = cast<FloatType>(srcTy).getFloatSemantics();
-  const llvm::fltSemantics &dst = cast<FloatType>(dstTy).getFloatSemantics();
-  // Exponent of the smallest subnormal.
-  auto minUlpExponent = [](const llvm::fltSemantics &sem) {
-    return llvm::APFloat::semanticsMinExponent(sem) -
-           static_cast<int>(llvm::APFloat::semanticsPrecision(sem)) + 1;
-  };
-  return llvm::APFloat::semanticsMaxExponent(src) <=
-             llvm::APFloat::semanticsMaxExponent(dst) &&
-         llvm::APFloat::semanticsPrecision(src) <=
-             llvm::APFloat::semanticsPrecision(dst) &&
-         minUlpExponent(src) >= minUlpExponent(dst);
-}
-
-template <typename SrcFPType, typename DstFPType>
-FpCvtRule rule(CvtRounding rounding, FpCvtFeature feature, size_t numElements,
-               CvtImpl convert, bool needsContiguousElements = false) {
-  return {TypeID::get<SrcFPType>(),
-          TypeID::get<DstFPType>(),
-          rounding,
-          feature,
-          numElements,
-          needsContiguousElements,
-          convert};
-}
-
-const SmallVector<FpCvtRule> &getFpCvtRules() {
+ArrayRef<Rule<TargetFeatures>> getFpCvtRules() {
   using F32 = Float32Type;
   using F16 = Float16Type;
   using BF16 = BFloat16Type;
@@ -1270,9 +1159,7 @@ const SmallVector<FpCvtRule> &getFpCvtRules() {
   using Fp8Fnuz = Float8E4M3FNUZType;
   using Bf8Fnuz = Float8E5M2FNUZType;
 
-  constexpr CvtRounding Exact = CvtRounding::Any;
-  constexpr CvtRounding RTNE = CvtRounding::RTNE;
-  constexpr CvtRounding RTZ = CvtRounding::RTZ;
+  using enum RoundingMode;
 
   constexpr FpCvtFeature Always = nullptr;
   constexpr FpCvtFeature FnuzHW = &TargetFeatures::supportsCvtFp8Fnuz;
@@ -1283,12 +1170,13 @@ const SmallVector<FpCvtRule> &getFpCvtRules() {
   constexpr FpCvtFeature ScaledPk8Down = &TargetFeatures::supportsCvtPkScalePk8;
   constexpr FpCvtFeature PkFp32ToFp16 =
       &TargetFeatures::supportsCvtPkFp32ToFp16Bf16;
+  constexpr auto Exact = std::nullopt;
 
   // The order of the rules matters: for a given (src, dst, rounding) the first
-  // rule whose feature is available on the target is used (see selectRule).
+  // rule whose feature is available on the target is used.
   // Rules are therefore listed from most to least preferred, and every
   // conversion ends with a rule that is always available.
-  static const SmallVector<FpCvtRule> rules = {
+  static const Rule<TargetFeatures> rules[] = {
       // Fp8 -> Fp16
       rule<Fp8Fnuz, F16>(Exact, FnuzHW, 4, unscaledFp8ToFp16<Fp8Fnuz>),
       rule<Fp8Fnuz, F16>(Exact, Always, 4, perElement<fp8E4M3FnuzToFp16>),
@@ -1326,23 +1214,25 @@ const SmallVector<FpCvtRule> &getFpCvtRules() {
 
       // Fp8 -> Fp32
       rule<Fp8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Fp8Fnuz>),
-      rule<Fp8Fnuz, F32>(Exact, Always, 4,
-                         fp8ToFp32ViaFp16<perElement<fp8E4M3FnuzToFp16>>),
+      rule<Fp8Fnuz, F32>(Exact, Always, 4, perElement<fp8E4M3FnuzToFp16>,
+                         {.finishOutput = fp16ToFp32}),
       rule<Fp8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Fp8Op>),
       rule<Fp8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Fp8Op>),
       rule<Fp8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Fp8>),
-      rule<Fp8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<fp8E4M3FnToFp16>),
+      rule<Fp8, F32>(Exact, Always, 4, fp8E4M3FnToFp16,
+                     {.finishOutput = fp16ToFp32}),
       rule<Bf8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Bf8Fnuz>),
-      rule<Bf8Fnuz, F32>(Exact, Always, 4,
-                         fp8ToFp32ViaFp16<perElement<fp8E5M2FnuzToFp16>>),
+      rule<Bf8Fnuz, F32>(Exact, Always, 4, perElement<fp8E5M2FnuzToFp16>,
+                         {.finishOutput = fp16ToFp32}),
       rule<Bf8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Bf8Op>),
       rule<Bf8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Bf8Op>),
       rule<Bf8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Bf8>),
-      rule<Bf8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<fp8E5M2ToFp16>),
+      rule<Bf8, F32>(Exact, Always, 4, fp8E5M2ToFp16,
+                     {.finishOutput = fp16ToFp32}),
 
       // Fp16/Bf16 -> Fp32
       rule<F16, F32>(Exact, Always, 4, perElement<extToFp32<F16>>),
@@ -1397,7 +1287,7 @@ const SmallVector<FpCvtRule> &getFpCvtRules() {
       rule<F32, BF16>(RTNE, Always, 1,
                       perElement<fp32ToBf16<RoundingMode::RTNE>>),
       rule<F32, BF16>(RTZ, Always, 2, packedFp32ToBf16Rtz,
-                      /*needsContiguousElements=*/true),
+                      {.needsContiguousElements = true}),
       rule<F32, BF16>(RTZ, Always, 1,
                       perElement<fp32ToBf16<RoundingMode::RTZ>>),
 
@@ -1412,7 +1302,7 @@ const SmallVector<FpCvtRule> &getFpCvtRules() {
       rule<F16, BF16>(RTNE, Always, 1,
                       viaFp32<F16, perElement<fp32ToBf16<RoundingMode::RTNE>>>),
       rule<F16, BF16>(RTZ, Always, 2, viaFp32<F16, packedFp32ToBf16Rtz>,
-                      /*needsContiguousElements=*/true),
+                      {.needsContiguousElements = true}),
       rule<F16, BF16>(RTZ, Always, 1,
                       viaFp32<F16, perElement<fp32ToBf16<RoundingMode::RTZ>>>),
 
@@ -1444,36 +1334,26 @@ const SmallVector<FpCvtRule> &getFpCvtRules() {
 // FpToFpOp lowering
 //===----------------------------------------------------------------------===//
 
-struct FpToFpOpConversion
-    : public ElementwiseOpConversionBase<triton::FpToFpOp, FpToFpOpConversion> {
-  explicit FpToFpOpConversion(LLVMTypeConverter &typeConverter,
-                              ModuleAxisInfoAnalysis &axisAnalysisPass,
-                              const AMD::TargetInfo &targetInfo,
-                              PatternBenefit benefit = patternBenefitDefault)
-      : ElementwiseOpConversionBase(typeConverter, axisAnalysisPass, benefit),
+class FpToFpOpConversion : public OpConversion {
+public:
+  FpToFpOpConversion(LLVMTypeConverter &typeConverter,
+                     ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                     const AMD::TargetInfo &targetInfo, PatternBenefit benefit)
+      : OpConversion(typeConverter, axisInfoAnalysis, benefit),
         targetFeatures(targetInfo.getArch()) {}
 
-  const FpCvtRule *selectRule(Type srcTy, Type dstTy,
-                              std::optional<RoundingMode> roundingMode,
-                              size_t maxElementsPerThread) const {
-    for (const FpCvtRule &rule : getFpCvtRules()) {
-      if (rule.srcTy != srcTy.getTypeID() || rule.dstTy != dstTy.getTypeID())
-        continue;
-      if (!acceptsRounding(rule.rounding, roundingMode))
-        continue;
-      if (rule.feature && !(targetFeatures.*rule.feature)())
-        continue;
-      if (rule.needsContiguousElements &&
-          maxElementsPerThread < rule.numElements)
-        continue;
-      // A rule that ignores the requested rounding mode is only correct if
-      // the conversion never rounds.
-      assert((rule.rounding != CvtRounding::Any ||
-              isExactConversion(srcTy, dstTy)) &&
-             "rule accepting any rounding mode must be an exact conversion");
-      return &rule;
-    }
-    return nullptr;
+private:
+  FailureOr<Converter> selectConverter(triton::FpToFpOp op) const override {
+    auto contiguousElements = getNumContiguousElementsPerThread(op);
+    if (!contiguousElements)
+      return op.emitError(
+          "Expected an operand with a distributed encoding attribute");
+
+    auto converter =
+        selectRule(op, getFpCvtRules(), targetFeatures, *contiguousElements);
+    if (succeeded(converter))
+      setFunctionAttributes(op);
+    return converter;
   }
 
   void setFunctionAttributes(triton::FpToFpOp op) const {
@@ -1507,64 +1387,6 @@ struct FpToFpOpConversion
     return elemsPerThread[order.back()];
   }
 
-  SmallVector<Value> createDestOps(triton::FpToFpOp op, OpAdaptor adaptor,
-                                   ConversionPatternRewriter &rewriter,
-                                   Type elemTy, MultipleOperandsRange operands,
-                                   Location loc) const {
-    auto b = TritonLLVMOpBuilder(loc, rewriter);
-    auto srcElementType = getElementTypeOrSelf(op.getSrc());
-    auto dstElementType = getElementTypeOrSelf(op.getResult());
-
-    auto roundingMode = op.getRounding();
-    // The verifier only allows a missing rounding mode for upcasts, which use
-    // exact rules, and for conversions that keep the bit width (Fp16 <-> Bf16),
-    // which default to RTNE.
-    if (!roundingMode && srcElementType.getIntOrFloatBitWidth() ==
-                             dstElementType.getIntOrFloatBitWidth())
-      roundingMode = RoundingMode::RTNE;
-
-    auto maybeMaxElementsPerThread = getNumContiguousElementsPerThread(op);
-    if (!maybeMaxElementsPerThread) {
-      op->emitError(
-          "Expected an operand with a distributed encoding attribute");
-      return SmallVector<Value>{};
-    }
-    const size_t maxElementsPerThread = maybeMaxElementsPerThread.value();
-
-    const FpCvtRule *rule = selectRule(srcElementType, dstElementType,
-                                       roundingMode, maxElementsPerThread);
-    if (rule == nullptr) {
-      // Report the rounding mode of the op, not the default chosen above.
-      std::string rmError;
-      if (auto opRounding = op.getRounding())
-        rmError = std::string(" with rounding mode ") +
-                  stringifyRoundingMode(*opRounding).str();
-      op->emitError("Unsupported conversion from ")
-          << srcElementType << " to " << dstElementType << rmError;
-      return SmallVector<Value>{};
-    }
-
-    setFunctionAttributes(op);
-
-    const size_t numElements = rule->numElements;
-
-    // Take the next numElements inputs, padding with undef if fewer are left.
-    SmallVector<Value> inVals;
-    inVals.reserve(numElements);
-    for (unsigned i = 0; i < std::min(numElements, operands.size()); i++) {
-      inVals.push_back(operands[i][0]);
-    }
-    if (inVals.size() < numElements)
-      inVals.resize(numElements,
-                    b.undef(typeConverter->convertType(srcElementType)));
-
-    SmallVector<Value> outVals = rule->convert(loc, rewriter, inVals);
-    assert(outVals.size() == inVals.size());
-    outVals.resize(std::min(numElements, operands.size()));
-    return outVals;
-  }
-
-private:
   TargetFeatures targetFeatures;
 };
 
