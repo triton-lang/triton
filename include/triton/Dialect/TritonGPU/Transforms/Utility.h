@@ -29,6 +29,9 @@ class FuncOp;
 namespace gpu {
 class SwizzledSharedEncodingAttr;
 
+// Layout cleanup includes rewrites in backend consumers of convert_layout.
+void populateConvertLayoutCleanupPatterns(RewritePatternSet &patterns);
+
 // True when `op` implements EfficientLayoutOpInterface and has pinned its
 // result layout.
 inline bool hasEfficientLayout(Operation *op) {
