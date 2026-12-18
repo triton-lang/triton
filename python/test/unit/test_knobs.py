@@ -476,6 +476,26 @@ def test_mir_swap_knobs_invalidate_cache_key(monkeypatch):
     assert len(keys) == 4
 
 
+def test_amd_small_tensor_range_knob_invalidates_cache_key(monkeypatch):
+    from triton._C.libtriton import get_cache_invalidating_env_vars
+
+    var = "AMDGCN_ANALYZE_SMALL_TENSOR_RANGE"
+    monkeypatch.delenv(var, raising=False)
+    unset = get_cache_invalidating_env_vars()
+    assert var in unset
+
+    monkeypatch.setenv(var, "0")
+    disabled = get_cache_invalidating_env_vars()
+    assert disabled[var] == "0"
+
+    monkeypatch.setenv(var, "1")
+    enabled = get_cache_invalidating_env_vars()
+    assert enabled[var] == "1"
+
+    keys = {str(sorted(env.items())) for env in (unset, disabled, enabled)}
+    assert len(keys) == 3
+
+
 def _loop_strength_reduction_kernel():
     from triton.backends.compiler import GPUTarget
     from triton.backends.nvidia import compiler
