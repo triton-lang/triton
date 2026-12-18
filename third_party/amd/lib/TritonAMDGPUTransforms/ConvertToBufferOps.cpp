@@ -96,9 +96,17 @@ bool isOffsetInBufferRange(triton::AddPtrOp addPtrOp,
 
 bool isFuncArgWith32bitPtrRange(mlir::Value value) {
   // Hints on a function argument (e.g. tl.multiple_of) are carried by a
-  // tt.annotate of the argument.
-  while (auto annotateOp = value.getDefiningOp<tt::AnnotateOp>())
-    value = annotateOp.getSrc();
+  // tt.annotate of the argument. A pointer bitcast from hoistPtrBitcasts
+  // doesn't move the address either.
+  while (Operation *def = value.getDefiningOp()) {
+    if (auto annotateOp = dyn_cast<tt::AnnotateOp>(def))
+      value = annotateOp.getSrc();
+    else if (auto bitcastOp = dyn_cast<tt::BitcastOp>(def);
+             bitcastOp && isa<tt::PointerType>(bitcastOp.getSrc().getType()))
+      value = bitcastOp.getSrc();
+    else
+      break;
+  }
   if (value.getDefiningOp())
     return false;
 
@@ -618,6 +626,47 @@ private:
   bool analyzeSmallTensorOfst;
 };
 
+// Bool loads and stores go through a pointer bitcast to i8 that comes after
+// the address add, bitcast(addptr(splat(p), off)), so the patterns above never
+// see an addptr at the pointer and the access stays a global one. When both
+// element types take the same number of bytes the bitcast can sit on the
+// scalar base instead, addptr(splat(bitcast(p)), off), same addresses.
+void hoistPtrBitcasts(ModuleOp mod) {
+  SmallVector<tt::BitcastOp> work;
+  mod.walk([&](tt::BitcastOp op) { work.push_back(op); });
+  auto byteWidth = [](Type t) -> unsigned {
+    return t.isIntOrFloat() ? (t.getIntOrFloatBitWidth() + 7) / 8 : 0;
+  };
+  for (auto op : work) {
+    auto srcTy = dyn_cast<RankedTensorType>(op.getSrc().getType());
+    auto dstTy = dyn_cast<RankedTensorType>(op.getType());
+    if (!srcTy || !dstTy)
+      continue;
+    auto srcPtr = dyn_cast<tt::PointerType>(srcTy.getElementType());
+    auto dstPtr = dyn_cast<tt::PointerType>(dstTy.getElementType());
+    if (!srcPtr || !dstPtr ||
+        srcPtr.getAddressSpace() != dstPtr.getAddressSpace())
+      continue;
+    unsigned bytes = byteWidth(srcPtr.getPointeeType());
+    if (!bytes || bytes != byteWidth(dstPtr.getPointeeType()))
+      continue;
+    auto addPtrOp = op.getSrc().getDefiningOp<tt::AddPtrOp>();
+    if (!addPtrOp)
+      continue;
+    auto splatOp = addPtrOp.getPtr().getDefiningOp<tt::SplatOp>();
+    if (!splatOp)
+      continue;
+    OpBuilder builder(op);
+    Location loc = op.getLoc();
+    Value base = tt::BitcastOp::create(builder, loc, dstPtr, splatOp.getSrc());
+    Value splat = tt::SplatOp::create(builder, loc, dstTy, base);
+    Value ptr =
+        tt::AddPtrOp::create(builder, loc, dstTy, splat, addPtrOp.getOffset());
+    op.getResult().replaceAllUsesWith(ptr);
+    op.erase();
+  }
+}
+
 } // anonymous namespace
 
 struct TritonAMDGPUConvertToBufferOpsPass
@@ -630,6 +679,7 @@ struct TritonAMDGPUConvertToBufferOpsPass
     RewritePatternSet patterns(context);
     ModuleOp mod = getOperation();
     TargetFeatures targetFeatures{llvm::StringRef(gfxArch)};
+    hoistPtrBitcasts(mod);
 
     // Collect assumptions in the function
     DenseMap<Value, SetVector<Operation *>> assumptions =
