@@ -123,11 +123,10 @@ class HeaderParser:
         if name in self.kernels:
             last: KernelLinkerMeta = self.kernels[name][-1]
 
-            for cur, new_ in zip(last.arg_ctypes, ker.arg_ctypes):
-                if cur != new_:
-                    raise LinkerError(
-                        f"Mismatched signature for kernel {name}: \n\texisting sig is: {','.join(last.arg_ctypes)}\n\tcurrent is: {','.join(ker.arg_ctypes)}"
-                    )
+            if last.arg_ctypes != ker.arg_ctypes:
+                raise LinkerError(
+                    f"Mismatched signature for kernel {name}: \n\texisting sig is: {','.join(last.arg_ctypes)}\n\tcurrent is: {','.join(ker.arg_ctypes)}"
+                )
 
         self.kernels[name].append(ker)
 
