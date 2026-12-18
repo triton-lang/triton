@@ -38,6 +38,21 @@ enum class DppCtrl : uint32_t {
 
 enum class MemoryOp { Load, Store };
 
+// An empty address space leaves the fence untagged to cover all spaces.
+void createAMDGPUMemoryFence(OpBuilder &builder, Location loc,
+                             AtomicOrdering ordering, StringRef syncScope,
+                             StringRef mmraAddrSpace);
+
+template <typename BarrierOp>
+void emitFencedBarrier(OpBuilder &builder, Location loc, StringRef syncScope,
+                       StringRef mmraAddrSpace) {
+  createAMDGPUMemoryFence(builder, loc, AtomicOrdering::release, syncScope,
+                          mmraAddrSpace);
+  BarrierOp::create(builder, loc);
+  createAMDGPUMemoryFence(builder, loc, AtomicOrdering::acquire, syncScope,
+                          mmraAddrSpace);
+}
+
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
                      mlir::triton::amdgpu::ISAFamily::Unknown);

@@ -2,6 +2,7 @@
 #include "AtomicRMWOpsEmitter.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
+#include "Utility.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -16,19 +17,6 @@ using mlir::triton::amdgpu::ISAFamily;
 using ::mlir::triton::gpu::MemDescType;
 
 namespace {
-
-static LLVM::FenceOp createAMDGPUMemoryFence(OpBuilder &builder, Location loc,
-                                             LLVM::AtomicOrdering ordering,
-                                             StringRef synchronizeAddrSpace) {
-  auto fence =
-      LLVM::FenceOp::create(builder, loc, ordering, /*syncscope=*/"workgroup");
-  if (!synchronizeAddrSpace.empty()) {
-    Attribute mmra = builder.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as",
-                                                        synchronizeAddrSpace);
-    fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), mmra);
-  }
-  return fence;
-}
 
 // Creates and returns the result Value of a single ds_read_tr* op for the
 // given (isaFamily, logicalBitWidth).
@@ -657,8 +645,19 @@ public:
     // which in WGP mode cover waves on the other CU. Atomics that rely on this
     // barrier for global ordering add them per wave through the
     // TargetInfo::{release,acquire}*AtomicBarrier hooks.
-    if (op.isWarp())
-      return failure();
+    if (op.isWarp()) {
+      // In a multi-warp region a warp barrier orders the LDS accesses of one
+      // warp, which the generic wavefront-scope lowering covers.
+      if (triton::gpu::lookupNumWarps(op) != 1)
+        return failure();
+      // In a single-warp region, a warp barrier may also need to order ordinary
+      // LDS accesses against LDS DMA operations (TDM or async copy). Use
+      // workgroup-scope fences so LLVM emits the required dscnt wait before
+      // an asynchronous transfer can overwrite data still being read from LDS.
+      targetInfo.warpSync(op->getLoc(), rewriter, /*syncScope=*/"workgroup");
+      rewriter.eraseOp(op);
+      return success();
+    }
     // Check no other memory addrspaces are selected.
     // TensorRead/Write are allowed but noop.
     auto mask = triton::gpu::AddrSpace::Local |
@@ -670,27 +669,19 @@ public:
       return failure();
     bool localBarrier = op.hasLocal();
     bool globalBarrier = op.hasGlobalRead() || op.hasGlobalWrite();
-    if (localBarrier || globalBarrier) {
-      StringRef mmraAddrSpace = "";
-      if (localBarrier && !globalBarrier)
-        mmraAddrSpace = "local";
-      else if (!localBarrier && globalBarrier)
-        mmraAddrSpace = "global";
-
-      // Local/global barriers use LLVM fences so the AMDGPU memory legalizer
-      // selects target-specific waits. Mixed local+global barriers are left
-      // untagged so LLVM conservatively synchronizes every relevant space.
-      createAMDGPUMemoryFence(rewriter, op->getLoc(),
-                              LLVM::AtomicOrdering::release, mmraAddrSpace);
-      ROCDL::SBarrierOp::create(rewriter, op->getLoc());
-      createAMDGPUMemoryFence(rewriter, op->getLoc(),
-                              LLVM::AtomicOrdering::acquire, mmraAddrSpace);
-      rewriter.eraseOp(op);
+    if (!localBarrier && !globalBarrier) {
+      rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
       return success();
     }
 
-    rewriter.replaceOpWithNewOp<ROCDL::SBarrierOp>(op);
-
+    // Tag single-space fences so the AMDGPU memory legalizer selects the
+    // corresponding waits. Leave mixed local+global fences untagged.
+    StringRef mmraAddrSpace;
+    if (localBarrier != globalBarrier)
+      mmraAddrSpace = localBarrier ? "local" : "global";
+    LLVM::AMD::emitFencedBarrier<ROCDL::SBarrierOp>(rewriter, op.getLoc(),
+                                                    "workgroup", mmraAddrSpace);
+    rewriter.eraseOp(op);
     return success();
   }
 

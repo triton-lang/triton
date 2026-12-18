@@ -27,6 +27,17 @@ FailureOr<triton::CacheModifier> getCacheModifier(Attribute cachePolicy) {
   return policy.getCacheModifier();
 }
 
+void createAMDGPUMemoryFence(OpBuilder &builder, Location loc,
+                             AtomicOrdering ordering, StringRef syncScope,
+                             StringRef mmraAddrSpace) {
+  auto fence = FenceOp::create(builder, loc, ordering, syncScope);
+  if (!mmraAddrSpace.empty()) {
+    auto mmra =
+        builder.getAttr<MMRATagAttr>("amdgpu-synchronize-as", mmraAddrSpace);
+    fence->setDiscardableAttr(LLVMDialect::getMmraAttrName(), mmra);
+  }
+}
+
 namespace {
 
 enum class ShflKind : uint32_t {
