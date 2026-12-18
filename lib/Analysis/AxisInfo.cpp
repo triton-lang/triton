@@ -752,6 +752,35 @@ private:
   };
 };
 
+class AndIOpAxisInfoVisitor final : public BinaryOpVisitorImpl<arith::AndIOp> {
+public:
+  using BinaryOpVisitorImpl<arith::AndIOp>::BinaryOpVisitorImpl;
+
+  AxisInfo
+  getAxisInfo(arith::AndIOp op,
+              ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto &mask = operands[i]->getValue().getConstantValue();
+      if (!mask || !mask->isMask())
+        continue;
+      const auto &input = operands[1 - i]->getValue();
+      if (mask->isAllOnes())
+        return input;
+      auto period = int64_t{1} << std::min(mask->countr_one(), kMaxDivisorLog2);
+      AxisInfo::DimVectorT contiguity, divisibility;
+      for (auto d = 0; d < input.getRank(); ++d) {
+        auto c = input.getContiguity(d);
+        auto div = gcd(input.getDivisibility(d), period);
+        auto maskedContiguity = gcd(c, div);
+        contiguity.push_back(maskedContiguity);
+        divisibility.push_back(c == maskedContiguity ? div : maskedContiguity);
+      }
+      return AxisInfo(contiguity, divisibility, input.getConstancy());
+    }
+    return BinaryOpVisitorImpl<arith::AndIOp>::getAxisInfo(op, operands);
+  }
+};
+
 class SplatOpAxisInfoVisitor final
     : public AxisInfoVisitorImpl<triton::SplatOp> {
 public:
@@ -1257,8 +1286,7 @@ AxisInfoAnalysis::AxisInfoAnalysis(DataFlowSolver &solver)
   visitors.append<ExpandDimsOpAxisInfoVisitor>();
   visitors.append<ReshapeOpAxisInfoVisitor>();
   visitors.append<CmpOpAxisInfoVisitor<arith::CmpIOp>>();
-  visitors.append<BinaryOpVisitorImpl<arith::AndIOp>,
-                  BinaryOpVisitorImpl<arith::OrIOp>,
+  visitors.append<AndIOpAxisInfoVisitor, BinaryOpVisitorImpl<arith::OrIOp>,
                   BinaryOpVisitorImpl<arith::XOrIOp>>();
   visitors.append<SelectOpAxisInfoVisitor<mlir::arith::SelectOp>>();
   visitors.append<ShLIOpAxisInfoVisitor, ShROpAxisInfoVisitor<arith::ShRUIOp>,
