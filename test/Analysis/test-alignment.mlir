@@ -868,6 +868,12 @@ tt.func @logic() {
   %9 = arith.ori %2, %4 : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [8], constant_value = <none>}}
   %10 = arith.xori %2, %4 : tensor<128xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [128], constant_value = 31}}
+  %mask = arith.constant dense<31> : tensor<128xi32>
+  // expected-remark @below {{contiguity = [32], divisibility = [32], constancy = [1], constant_value = <none>}}
+  %masked = arith.andi %0, %mask : tensor<128xi32>
+  // expected-remark @below {{contiguity = [32], divisibility = [32], constancy = [1], constant_value = <none>}}
+  %swapped = arith.andi %mask, %0 : tensor<128xi32>
   tt.return
 }
 
