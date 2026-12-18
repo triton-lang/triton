@@ -9,14 +9,15 @@ import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-from triton._internal_testing import is_cuda, is_hopper_or_newer
+from triton._internal_testing import is_cuda, is_hip_cdna5, is_hopper_or_newer
 from triton.experimental.gsan import create_mem_pool
 from triton.experimental.gsan._allocator import get_reserve_pointer
 from triton._C.libtriton.gsan_testing import POOL_RESERVE_SIZE_BYTES
 from triton.tools.tensor_descriptor import TensorDescriptor
-from test_gsan_failures import _raw_kernel, _run_failure_case
+from gsan_helpers import _run_failure_case
+from test_gsan_failures import _raw_kernel
 
-pytestmark = pytest.mark.skipif(not is_cuda(), reason="requires CUDA backend")
+pytestmark = pytest.mark.skipif(not (is_cuda() or is_hip_cdna5()), reason="requires CUDA or AMD gfx1250 backend")
 
 
 @contextlib.contextmanager
@@ -122,7 +123,9 @@ def test_write_once_rejects_invalid_cell_access(case, marker, error, shadow_gran
 @pytest.mark.parametrize("case,marker,error", [
     ("cross_kernel", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once"),
     ("cache_reuse", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once"),
-    ("alias", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once"),
+    pytest.param(
+        "alias", "gl.store(ptr + offsets, 3)", "Write-once memory written more than once", marks=pytest.mark.skipif(
+            not is_cuda(), reason="HIP write-once handle sharing awaits multi-process/peer-GPU support")),
     ("atomic_load", "value = gl.atomic_load", "Atomic operations on write-once memory are not supported"),
     ("atomic_store", "gl.atomic_store", "Atomic operations on write-once memory are not supported"),
     ("atomic_rmw", "gl.atomic_add", "Atomic operations on write-once memory are not supported"),
@@ -197,7 +200,13 @@ def _run_memory_category_boundary(pool_index, boundary, is_store):
         offset = pool_index * pool_size + (pool_size // 2 if boundary == "start" else pool_size)
         # A two-byte access straddles a real/shadow or real/reservation-end boundary.
         address = get_reserve_pointer() + offset - 1
-        _memory_category_boundary_kernel[(1, )](address, out, is_store)
+        # GSan checks a broadcast scalar access in one lane, but every warp
+        # performs the load, and the other warps do not wait for the check.
+        # On gfx1250 hardware the GSan trap has won that race in practice, but
+        # under the rocjitsu emulator the other warps' faulting loads end the
+        # dispatch first, so the GSan report is never printed. With one warp,
+        # the checking lane traps before any lane issues the load.
+        _memory_category_boundary_kernel[(1, )](address, out, is_store, num_warps=1)
         torch.cuda.synchronize()
 
 

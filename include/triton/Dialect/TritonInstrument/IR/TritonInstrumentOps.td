@@ -246,15 +246,17 @@ def TTI_ExperimentalGSanMBarrierWaitOp
     : TTI_Op<"experimental_gsan_mbarrier_wait",
              [MemoryEffects<[MemRead<GlobalMemory>,
                              MemWrite<GlobalMemory>]>]> {
-  let summary = "Acquire GSan clocks after an mbarrier wait";
+  let summary = "Check the completed mbarrier phase and optionally acquire GSan clocks";
   let description = [{
-    Acquires the clocks published to the completed mbarrier phase, excluding
+    Relaxed waits only check phase completion. Acquire waits also import
+    the clocks published to the completed mbarrier phase, excluding
     each publisher's current epoch. Global-memory handoffs that rely solely on
     an mbarrier may therefore be conservatively reported as races.
     This operation is internal to GSan instrumentation.
   }];
   let arguments = (ins TT_Ptr:$scratch, TTG_MemDescType:$barrier,
-                       I32:$phase, I1:$pred);
+                       I32:$phase, I1:$pred,
+                       DefaultValuedAttr<BoolAttr, "true">:$acquireClock);
   let assemblyFormat = [{
     $scratch `,` $barrier `,` $phase `,` $pred attr-dict `:` type($scratch) `,`
     qualified(type($barrier))
@@ -548,24 +550,6 @@ def TTI_DotI8Op : TTI_Op<"dot_i8", [
     $a `,` $b `,` $c `,` `aSigned` `=` $aSigned `,` `bSigned` `=` $bSigned
     attr-dict `:` type($a) `*` type($b) `->` type($d)
   }];
-  let hasVerifier = 1;
-}
-
-def TTI_DotI16Op : TTI_Op<"dot_i16", [
-  Pure,
-  DeclareOpInterfaceMethods<DotOpInterface>,
-  TypesMatchWith<"result's type matches accumulator's type", "d", "c", "$_self">
-]> {
-  let summary = "wrapping signed i16 dot with an i32 accumulator";
-  let description = [{
-    Multiplies signed i16 elements and accumulates modulo 2^32. Operands use
-    the K-width of an i8 MMAv2 dot so both bytes stay in the same thread.
-    The lowering reconstructs one accumulator fragment at a time.
-  }];
-  let arguments = (ins RankedTensorOf<[I16]>:$a, RankedTensorOf<[I16]>:$b,
-                       RankedTensorOf<[I32]>:$c);
-  let results = (outs RankedTensorOf<[I32]>:$d);
-  let assemblyFormat = "$a `,` $b `,` $c attr-dict `:` type($a) `*` type($b) `->` type($d)";
   let hasVerifier = 1;
 }
 

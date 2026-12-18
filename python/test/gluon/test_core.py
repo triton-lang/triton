@@ -313,7 +313,7 @@ def _inline_asm_shared_load(outputs, inputs):
 def _inline_asm_tmem_load(outputs, inputs):
     out, = outputs
     base, offsets = inputs
-    return ("{ .reg .u32 addr; tcgen05.fence::after_thread_sync; "
+    return ("{ .reg .u32 addr; "
             f"add.u32 addr, {base[0]}, {offsets[0]}; "
             "tcgen05.ld.sync.aligned.32x32b.x32.b32 {" + ",".join(out) + "}, [addr]; "
             "tcgen05.wait::ld.sync.aligned; }")
@@ -362,7 +362,8 @@ def test_inline_asm_memdesc_view(memory_space, threadwise, pack, device):
             cols = ttgl.arange(0, 32, layout=ttgl.SliceLayout(0, layout))
             offsets = (rows[:, None] * 64 + cols[None, :]) * 4
         if THREADWISE:
-            ttgl.barrier()
+            if not TMEM:
+                ttgl.barrier()
             result = ttgl.inline_asm(ASM, CONSTRAINTS, [view, offsets], offsets.type.with_element_ty(ttgl.float32))
         else:
             result = ttgl.inline_asm_elementwise(ASM, CONSTRAINTS, [view, offsets], ttgl.float32, False, PACK)
@@ -370,8 +371,13 @@ def test_inline_asm_memdesc_view(memory_space, threadwise, pack, device):
 
     x = torch.randn((128, 64), device=device)
     y = torch.empty((128, 32), device=device)
-    kernel[(1, )](x, y, memory_space == "tensor", threadwise, pack, asm, constraints)
+    k = kernel[(1, )](x, y, memory_space == "tensor", threadwise, pack, asm, constraints)
     torch.testing.assert_close(y, x[:, 32:], atol=0, rtol=0)
+    if memory_space == "tensor":
+        ptx = k.asm["ptx"]
+        release = ptx.index("tcgen05.fence::before_thread_sync")
+        acquire = ptx.index("tcgen05.fence::after_thread_sync")
+        assert ptx.index("tcgen05.wait::st") < release < acquire < ptx.index("tcgen05.ld.")
 
 
 @gluon.constexpr_function

@@ -1219,6 +1219,40 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 """)
 
 
+@filecheck_test
+@gluon.jit
+def test_mbarrier_ordering_defaults():
+    bar = mbarrier.allocate_mbarrier()
+    # CHECK: ttng.arrive_barrier {{.*}} sem release scope cluster :
+    mbarrier.arrive(bar, scope="cluster")
+    # CHECK: ttng.wait_barrier {{.*}} sem acquire scope cluster :
+    mbarrier.wait(bar, 0, scope="cluster")
+    # CHECK: ttng.arrive_barrier {{.*}} sem relaxed scope cta :
+    mbarrier.arrive(bar, sem="relaxed")
+    # CHECK: ttng.wait_barrier {{.*}} sem acquire scope cta :
+    mbarrier.wait(bar, 1, scope="cta")
+
+
+@pytest.mark.parametrize("op, sem, scope", [
+    ("arrive", "acquire", "cta"),
+    ("wait", "release", "cta"),
+    ("arrive", "release", "gpu"),
+    ("wait", "acquire", "sys"),
+])
+def test_mbarrier_invalid_sem_scope(op, sem, scope):
+
+    @gluon.jit
+    def kernel(op: ttgl.constexpr, sem: ttgl.constexpr, scope: ttgl.constexpr):
+        bar = mbarrier.allocate_mbarrier()
+        if op == "arrive":
+            mbarrier.arrive(bar, sem=sem, scope=scope)
+        else:
+            mbarrier.wait(bar, 0, sem=sem, scope=scope)
+
+    with pytest.raises(CompilationError, match="mbarrier (sem|scope) must be"):
+        run_parser(kernel, *make_args(op, sem, scope), target=BLACKWELL_TARGET)
+
+
 @gluon.jit
 def mbarrier_from_cta_kernel():
     bar = mbarrier.allocate_mbarrier()
@@ -1264,6 +1298,7 @@ def test_rubin_namespace_extends_blackwell():
     assert ttgl.nvidia.rubin is rubin
     assert rubin.TensorMemoryLayout is blackwell.TensorMemoryLayout
     assert rubin.allocate_tensor_memory is blackwell.allocate_tensor_memory
+    assert rubin.tcgen05_fence is blackwell.tcgen05_fence
     assert rubin.tcgen05_mma_scaled is blackwell.tcgen05_mma_scaled
     assert rubin.tma is not blackwell.tma
     assert rubin.cluster is blackwell.cluster
@@ -1571,6 +1606,11 @@ def test_ampere_mbarrier_arrive(target):
     run_parser(ampere_mbarrier_arrive_kernel, target=target)
 
 
+@pytest.mark.parametrize("op", [ampere_mbarrier.arrive, ampere_mbarrier.wait])
+def test_ampere_mbarrier_signature(op):
+    assert {"sem", "scope"}.isdisjoint(op.signature.parameters)
+
+
 def test_mbarrier_arrive_multicast_not_exposed_on_blackwell():
 
     @gluon.jit
@@ -1768,6 +1808,31 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   }
 }
 """)
+
+
+@gluon.jit
+def _rubin_tcgen05_fence_kernel():
+    # CHECK: ttng.tc_gen5_fence {before = true}
+    rubin.tcgen05_fence(sem="release")
+    # CHECK-NEXT: ttg.barrier
+    ttgl.barrier()
+    # CHECK-NEXT: ttng.tc_gen5_fence {before = false}
+    rubin.tcgen05_fence(sem="acquire")
+
+
+def test_tcgen05_fence_rubin():
+    run_filecheck_test(_rubin_tcgen05_fence_kernel, target=RUBIN_TARGET)
+
+
+@pytest.mark.parametrize("sem", ["relaxed", True])
+def test_tcgen05_fence_invalid_sem(sem):
+
+    @gluon.jit
+    def kernel(sem: ttgl.constexpr):
+        blackwell.tcgen05_fence(sem=sem)
+
+    with pytest.raises(CompilationError, match="sem must be 'release' or 'acquire'"):
+        run_parser(kernel, *make_args(sem), target=BLACKWELL_TARGET)
 
 
 @filecheck_test
@@ -2951,6 +3016,11 @@ def test_bank_conflicts(reg_layout, shared_layout, shape, bitwidth, ref_conflict
      ttgl.PaddedSharedLayout.with_identity_for([[64, 4]], [256, 64], [1, 0]), [256, 64], 16, 1),
     (ttgl.DotOperandLayout(0, ttgl.amd.AMDMFMALayout(4, [16, 16, 32], True, [2, 2]), k_width=4),
      ttgl.PaddedSharedLayout.with_identity_for([[64, 8]], [256, 64], [1, 0]), [256, 64], 16, 0),
+    # ds_read_b32 (32 effective banks on CDNA4)
+    (ttgl.BlockedLayout([1, 1], [64, 1], [2, 2], [1, 0]), ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]), [128, 2], 32, 1),
+    (ttgl.BlockedLayout([1, 1], [16, 4], [2, 2], [1, 0]), ttgl.SwizzledSharedLayout(1, 1, 8, [1, 0]), [128, 8], 32, 0),
+    (ttgl.DistributedLinearLayout([[4, 0]], [[0, 1], [0, 2], [0, 4], [0, 8], [2, 0], [1, 0]], [[0, 0], [0, 0]], [],
+                                  [8, 16]), ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]), [8, 16], 32, 1),
 ])
 def test_bank_conflicts_amd(reg_layout, shared_layout, shape, bitwidth, ref_conflicts):
     dtype = {8: ttgl.int8, 16: ttgl.float16, 32: ttgl.float32}[bitwidth]

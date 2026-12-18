@@ -462,9 +462,7 @@ def test_compile_only_dot() -> None:
     assert re.search(pattern, str(ttgir)), "The TTGIR does not match the expected pattern."
 
     ptx = k.asm["ptx"]
-    pattern = (r"mov\.b32 	%r(?P<G>\d+), global_smem;"
-               r"(.|\n)*"
-               r"tcgen05\.alloc\.cta_group::1\.sync\.aligned\.shared::cta\.b32 \[%r(?P=G)], 64"
+    pattern = (r"tcgen05\.alloc\.cta_group::1\.sync\.aligned\.shared::cta\.b32 \[%r\d+], 64"
                r"(.|\n)*"
                r"tcgen05\.relinquish_alloc_permit\.cta_group::1\.sync\.aligned"
                r"(.|\n)*"
@@ -480,6 +478,8 @@ def test_compile_only_dot() -> None:
                r"(.|\n)*"
                r"tcgen05.wait::ld.sync.aligned")
     assert re.search(pattern, str(ptx)), "The PTX does not match the expected pattern."
+    # The tensor memory base address is read back from the last 4 bytes of shared memory.
+    assert f"[global_smem+{k.metadata.shared - 4}]" in ptx
     assert k.asm["cubin"] != b""
 
 
@@ -608,19 +608,6 @@ def test_fp8_compiles_for_multiple_architectures_hip():
     src = ASTSource(fn=fp8_convert, signature={"src": "*fp32", "dst": "*fp8e5"}, constexprs={})
     triton.compile(src, target=GPUTarget("hip", "gfx950", 64))
     triton.compile(src, target=GPUTarget("hip", "gfx942", 64))
-
-
-@pytest.mark.parametrize("instrumentation_mode", ["gsan", "fpsan,gsan"])
-def test_gsan_unsupported_on_hip(instrumentation_mode):
-
-    @triton.jit
-    def kernel(out):
-        tl.store(out, 1)
-
-    src = ASTSource(fn=kernel, signature={"out": "*i32"})
-    with pytest.raises(ValueError, match="GSan instrumentation support on the AMD backend is WIP"):
-        triton.compile(src, target=GPUTarget("hip", "gfx950", 64),
-                       options={"instrumentation_mode": instrumentation_mode})
 
 
 def test_fp8_compiles_for_multiple_architectures_cuda():
