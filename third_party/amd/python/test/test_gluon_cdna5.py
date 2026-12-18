@@ -4560,6 +4560,23 @@ def test_runtime_cluster_barrier_arrive_and_wait():
     torch.cuda.synchronize()
 
 
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+@pytest.mark.parametrize("num_ctas", [1, 2, 4])
+def test_num_programs_multi_cta(num_ctas):
+
+    @gluon.jit
+    def kernel(output, GRID_X: ttgl.constexpr):
+        pid = ttgl.program_id(0) + GRID_X * ttgl.program_id(1)
+        ttgl.store(output + 3 * pid, ttgl.num_programs(0))
+        ttgl.store(output + 3 * pid + 1, ttgl.num_programs(1))
+        ttgl.store(output + 3 * pid + 2, ttgl.num_programs(2))
+
+    grid = (3, 2, 1)
+    output = torch.full((math.prod(grid), 3), -1, dtype=torch.int32, device="cuda")
+    kernel[grid](output, GRID_X=grid[0], num_ctas=num_ctas)
+    assert output.tolist() == [list(grid)] * math.prod(grid)
+
+
 # =============================================================================
 # TDM Scatter Mode Tests
 # =============================================================================
