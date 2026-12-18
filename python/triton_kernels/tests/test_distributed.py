@@ -1,6 +1,7 @@
 import contextlib
 import os
 import socket
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -106,6 +107,22 @@ def distributed_launcher(request, monkeypatch):
 # ------------------------------------------------------------
 # conversion kernels
 # ------------------------------------------------------------
+
+
+def test_convert_dp_to_ep_singleton_stride(device):
+    rows, width = 8, 32
+    pool = SymmetricMemoryPool(SimpleNamespace(world_size=1, local_rank=0))
+    pool.initialize_matmul(rows, width, width, 1, rows, torch.float32, device)
+    assignment = make_expt_assignment(1, rows, make_expt_dict_uniform(1, rows), device)
+    x = torch.arange(rows * width, dtype=torch.float32, device=device).view(rows, width)
+    ids = torch.arange(rows - 1, -1, -1, dtype=torch.int16, device=device)[None, :].T
+    assert ids.is_contiguous() and ids.stride(-1) != 1
+    gate = ids.flatten().int()
+
+    dispatched = convert_dp_to_ep(x, assignment, ids, gate, pool)
+    assert torch.equal(dispatched, x.flip(0))
+    combined = convert_ep_to_dp(dispatched, assignment, ids, gate, pool)
+    assert torch.equal(combined, x)
 
 
 @pytest.mark.parametrize("kernel", [_convert_dp_to_ep, _convert_ep_to_dp], ids=["dp_to_ep", "ep_to_dp"])

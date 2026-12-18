@@ -183,7 +183,9 @@ def convert_dp_to_ep(src, expt_assignment, expt_indx, gate_indx, symm_mem_pool: 
     assert symm_mem_pool.mesh.world_size == expt_bitmask.size(0)
     assert all(t.device == device for t in [expt_bitmask, expt_indx, gate_indx]), "all tensors must be on the same device"
     assert expt_bitmask.dtype == torch.int32, "expt_bitmask must be int32 bitmask words"
-    assert expt_bitmask.stride(-1) == 1 and expt_indx.stride(-1) == 1 and gate_indx.stride(-1) == 1
+    assert expt_bitmask.stride(-1) == 1 and gate_indx.stride(-1) == 1
+    # A packed [tokens, 1] view can have any column stride. The kernel only reads column zero.
+    assert expt_indx.stride(-1) == 1 or (n_expt_act == 1 and expt_indx.is_contiguous())
     assert n_tokens_local * symm_mem_pool.mesh.world_size <= n_tokens_global
     peer_bufs = symm_mem_pool.make_empty(
         region="dp_to_ep",
