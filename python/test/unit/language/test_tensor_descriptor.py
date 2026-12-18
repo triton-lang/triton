@@ -386,7 +386,11 @@ def test_tensor_descriptor_store_nd(dtype_str, num_ctas, ndim, INNER_BLOCK, devi
 
 
 @pytest.mark.interpreter
-def test_tensor_descriptor_padding(device):
+@pytest.mark.parametrize("dtype", [
+    torch.float32, torch.float16, torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e4m3fnuz,
+    torch.float8_e5m2fnuz
+] if is_interpreter() else [torch.float32])
+def test_tensor_descriptor_padding(device, dtype):
 
     @triton.jit
     def device_tma_load(in_ptr, out_ptr, IM, IN, YM, YN, M_BLOCK: tl.constexpr, N_BLOCK: tl.constexpr,
@@ -431,7 +435,9 @@ def test_tensor_descriptor_padding(device):
         pytest.skip("TDM load with padding on CDNA5 does not support non-zero padding.")
 
     input = torch.arange(IM * IN, device=device, dtype=torch.float32)
-    input = input.reshape(IM, IN)
+    if dtype.itemsize == 1:
+        input = input % 16  # Keep FP8 inputs finite.
+    input = input.reshape(IM, IN).to(dtype)
     out_device_tma = torch.zeros((OM, ON), device=device, dtype=torch.float32)
     out_host_tma = torch.zeros((OM, ON), device=device, dtype=torch.float32)
     dummy_block = [M_BLOCK, N_BLOCK]
@@ -440,12 +446,29 @@ def test_tensor_descriptor_padding(device):
     device_tma_load[grid](input, out_device_tma, IM, IN, OM, ON, M_BLOCK, N_BLOCK, padding)
     host_tma_load[grid](in_desc, out_host_tma, OM, ON, M_BLOCK, N_BLOCK)
     expected = torch.zeros((OM, ON), device=device, dtype=torch.float32)
-    expected[0:IN, 0:IM] = input
+    expected[:IM, :IN] = input.float()
     expected[:, IN:ON] = float('nan')
     expected[IM:OM, :] = float('nan')
 
     torch.testing.assert_close(expected, out_device_tma, equal_nan=True)
     torch.testing.assert_close(expected, out_host_tma, equal_nan=True)
+
+
+@pytest.mark.interpreter
+@pytest.mark.skipif(not is_interpreter(), reason="interpreter-only FP8 encoding")
+def test_tensor_descriptor_padding_finite_only(device):
+
+    @triton.jit
+    def load_row(ptr, out, row):
+        desc = tl.make_tensor_descriptor(ptr, [1, 32], [32, 1], [1, 32], padding_option="nan")
+        tl.store(out + tl.arange(0, 32), tl.reshape(desc.load([row, 0]), (32, )))
+
+    x = triton.reinterpret(torch.ones(32, dtype=torch.uint8, device=device), tl.float8e4b15)
+    out = triton.reinterpret(torch.zeros_like(x.base), tl.float8e4b15)
+    load_row[(1, )](x, out, 0)
+    torch.testing.assert_close(out.base, x.base)
+    with pytest.raises(triton.InterpreterError, match="no NaN encoding"):
+        load_row[(1, )](x, out, 1)
 
 
 @triton.jit(noinline=True)
