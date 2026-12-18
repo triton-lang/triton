@@ -1,5 +1,6 @@
-// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer --convert-scf-to-cf --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s
-// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer --convert-scf-to-cf --allocate-amdgpu-shared-memory --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s --check-prefix=NO-NV
+// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer=target=amd --convert-scf-to-cf --allocate-amdgpu-shared-memory --tritongpu-global-scratch-memory-allocation --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s
+// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer=target=amd --convert-scf-to-cf --allocate-amdgpu-shared-memory --tritongpu-global-scratch-memory-allocation --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s --check-prefix=NO-NV
+// RUN: triton-opt %s -split-input-file -tritoninstrument-global-sanitizer=target=amd | FileCheck %s --check-prefix=TTGIR
 
 // No NVIDIA-only constructs anywhere in the output.  The only inline asm is
 // empty (it keeps global_smem allocated).
@@ -152,6 +153,156 @@ module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32
     scf.for %i = %c0 to %n step %c1 : i32 {
       %loaded = tt.load %ptrs : tensor<128x!tt.ptr<f32>, #blocked>
     }
+    tt.return
+  }
+}
+
+// -----
+
+// Native AMD descriptors, including host arguments, are passed to the runtime
+// by value through private memory.
+#shared = #ttg.padded_shared<[128:+8] {order = [1, 0], shape = [128, 128]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @tdm_descriptor_checks(
+  // CHECK-SAME: [[DESC:%[a-zA-Z0-9_]+]]: !llvm.struct<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>
+  // CHECK: [[DESC_BUFFER:%[a-zA-Z0-9_]+]] = llvm.alloca {{.*}} x !llvm.struct<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)> : (i32) -> !llvm.ptr<5>
+  // CHECK: [[GENERIC:%[a-zA-Z0-9_]+]] = llvm.addrspacecast [[DESC_BUFFER]] : !llvm.ptr<5> to !llvm.ptr
+  // CHECK: llvm.store [[DESC]], [[GENERIC]]
+  // CHECK: llvm.call @__triton_gsan_load_tensor_desc({{%[^,]+}}, [[GENERIC]],
+  tt.func public @tdm_descriptor_checks(%desc: !tt.tensordesc<128x128xf16, #shared>) {
+    %zero = arith.constant 0 : i32
+    tti.experimental_gsan_tensordesc_access %desc[%zero, %zero], false : !tt.tensordesc<128x128xf16, #shared>
+    tt.return
+  }
+}
+
+// -----
+
+// TDM tile extents are unsigned 16-bit; 32768 must survive.
+#shared = #ttg.padded_shared<[128:+4] {order = [0], shape = [32768]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @tdm_unsigned_block_extent(
+  // CHECK: [[EXTENT:%[a-zA-Z0-9_]+]] = llvm.mlir.constant(-32768 : i16)
+  // CHECK: llvm.store [[EXTENT]],
+  // CHECK: llvm.call @__triton_gsan_load_tensor_desc(
+  tt.func public @tdm_unsigned_block_extent(%desc: !tt.tensordesc<32768xi8, #shared>) {
+    %zero = arith.constant 0 : i32
+    tti.experimental_gsan_tensordesc_access %desc[%zero], false : !tt.tensordesc<32768xi8, #shared>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#parent = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
+#idx = #ttg.slice<{dim = 1, parent = #parent}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @tdm_indexed_descriptor_checks(
+  // CHECK-SAME: [[DESC:%[a-zA-Z0-9_]+]]: !llvm.struct
+  // CHECK: [[BUFFER:%[a-zA-Z0-9_]+]] = llvm.alloca {{.*}} x !llvm.struct<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)> : (i32) -> !llvm.ptr<5>
+  // CHECK: [[GENERIC:%[a-zA-Z0-9_]+]] = llvm.addrspacecast [[BUFFER]] : !llvm.ptr<5> to !llvm.ptr
+  // CHECK: llvm.store [[DESC]], [[GENERIC]]
+  // CHECK: llvm.call @__triton_gsan_load_indexed_tensor_desc({{%[^,]+}}, [[GENERIC]],
+  tt.func public @tdm_indexed_descriptor_checks(%desc: !tt.tensordesc<16x64xi32, #shared>, %indices: tensor<16xi32, #idx>) {
+    %zero = arith.constant 0 : i32
+    tti.experimental_gsan_indexed_tensordesc_access %desc[%indices, %zero], false : !tt.tensordesc<16x64xi32, #shared>, tensor<16xi32, #idx>
+    tt.return
+  }
+}
+
+// -----
+
+// Replicated gfx1250 loads must check all recipient CTAs. A raw cluster
+// rendezvous must not add a NVIDIA cluster clock synchronization call.
+#replicated = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[0]]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @gfx1250_replicated_load
+  // CHECK-NOT: llvm.amdgcn.cluster.workgroup.id
+  // CHECK: llvm.call @__triton_gsan_load_tensor(
+  // CHECK-NOT: llvm.call @__triton_gsan_cluster_barrier_sync
+  // CHECK: llvm.return
+  tt.func public @gfx1250_replicated_load(%ptrs: tensor<128x!tt.ptr<f32>, #replicated>) {
+    %v = tt.load %ptrs : tensor<128x!tt.ptr<f32>, #replicated>
+    amdg.cluster_barrier_arrive
+    amdg.cluster_barrier_wait
+    tt.return
+  }
+}
+
+// -----
+
+// The lowering of atomics in multi-CTA kernels pairs its cluster barriers with
+// per-CTA fences, so GSan synchronizes the CTAs' clocks there, through AMD
+// cluster barriers. Otherwise a release atomic issued by one CTA would not
+// publish the stores of the other CTAs, and an acquire would not cover the
+// other CTAs' later accesses. AMD cluster barriers do not acquire, so before a
+// release only the CTAs that issue the atomic acquire the other CTAs' clocks;
+// all CTAs still publish.
+// Replicated in both CTAs, so the atomics issue from CTA 0.
+#replicated = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[0]]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: llvm.func @gfx1250_cluster_atomic_ordering
+  // CHECK: llvm.call @__triton_gsan_cluster_barrier_init(
+  // CHECK: rocdl.s.barrier.signal id = -3
+  // CHECK: rocdl.s.barrier.wait id = -3
+  // CHECK: llvm.call @__triton_gsan_cluster_barrier_sync(
+  // CHECK: rocdl.s.barrier.signal id = -3
+  // CHECK: llvm.call @__triton_gsan_atomic_begin
+
+  // TTGIR-LABEL: tt.func public @gfx1250_cluster_atomic_ordering
+  // TTGIR-NOT: ttng.cluster_barrier
+  // TTGIR: %[[SCRATCH:.*]] = ttg.global_scratch_alloc
+  // TTGIR-NEXT: tti.experimental_gsan_cluster_barrier_init %[[SCRATCH]]
+  // TTGIR-NEXT: ttg.barrier
+  // TTGIR-NEXT: amdg.cluster_barrier_arrive
+  // TTGIR-NEXT: amdg.cluster_barrier_wait
+  tt.func public @gfx1250_cluster_atomic_ordering(%ptrs: tensor<128x!tt.ptr<i32>, #replicated>) {
+    %ones = arith.constant dense<1> : tensor<128xi32, #replicated>
+
+    // Release: every CTA publishes its clock before the atomic, and only
+    // CTA 0, which issues the replicated atomic, acquires the others.
+    // TTGIR: %[[CTA:.*]] = tti.experimental_cluster_cta_id
+    // TTGIR: %[[REPLICA:.*]] = arith.andi %[[CTA]], %{{.*}} : i32
+    // TTGIR: %[[ISSUER:.*]] = arith.cmpi eq, %[[REPLICA]], %{{.*}} : i32
+    // TTGIR: amdg.cluster_barrier_wait
+    // TTGIR-NEXT: tti.experimental_gsan_cluster_barrier_sync %[[SCRATCH]], %[[ISSUER]]
+    // TTGIR-NEXT: ttg.barrier
+    // TTGIR-NEXT: amdg.cluster_barrier_arrive
+    // TTGIR-NEXT: amdg.cluster_barrier_wait
+    // TTGIR-NEXT: tti.experimental_gsan_atomic_rmw exch, release
+    %release = tt.atomic_rmw exch, release, gpu, %ptrs, %ones : (tensor<128x!tt.ptr<i32>, #replicated>, tensor<128xi32, #replicated>) -> tensor<128xi32, #replicated>
+
+    // Acquire: every CTA joins the clocks after the atomic.
+    // TTGIR-NEXT: tti.experimental_gsan_atomic_rmw add, acquire
+    // TTGIR-NEXT: ttg.barrier
+    // TTGIR-NEXT: amdg.cluster_barrier_arrive
+    // TTGIR-NEXT: amdg.cluster_barrier_wait
+    // TTGIR-NEXT: tti.experimental_gsan_cluster_barrier_sync %[[SCRATCH]] :
+    %acquire = tt.atomic_rmw add, acquire, gpu, %ptrs, %ones : (tensor<128x!tt.ptr<i32>, #replicated>, tensor<128xi32, #replicated>) -> tensor<128xi32, #replicated>
+
+    // Relaxed atomics order nothing.
+    // TTGIR: tti.experimental_gsan_atomic_rmw add, relaxed
+    // TTGIR-NOT: tti.experimental_gsan_cluster_barrier_sync
+    // TTGIR: tt.return
+    %relaxed = tt.atomic_rmw add, relaxed, gpu, %ptrs, %ones : (tensor<128x!tt.ptr<i32>, #replicated>, tensor<128xi32, #replicated>) -> tensor<128xi32, #replicated>
+    tt.return
+  }
+}
+
+// -----
+
+// Split across CTAs, so every CTA issues part of the atomic and acquires the
+// other CTAs' clocks before it.
+#split = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0], CGALayout = [[1]]}>
+module attributes {"ttg.instrumentation_mode" = "gsan", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // TTGIR-LABEL: tt.func public @gfx1250_cluster_split_release
+  // TTGIR: %[[SCRATCH:.*]] = ttg.global_scratch_alloc
+  // TTGIR: tti.experimental_gsan_cluster_barrier_sync %[[SCRATCH]] :
+  // TTGIR: tti.experimental_gsan_atomic_rmw exch, release
+  tt.func public @gfx1250_cluster_split_release(%ptrs: tensor<256x!tt.ptr<i32>, #split>) {
+    %ones = arith.constant dense<1> : tensor<256xi32, #split>
+    %release = tt.atomic_rmw exch, release, gpu, %ptrs, %ones : (tensor<256x!tt.ptr<i32>, #split>, tensor<256xi32, #split>) -> tensor<256xi32, #split>
     tt.return
   }
 }

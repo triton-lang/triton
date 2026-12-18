@@ -826,7 +826,7 @@ def test_pool_partial_and_atomic_access_restrictions(shadow_granularity, kind, m
                       source_function=_coarse_pool_access_kernel.fn, marker=marker, error=error, runner_args=(kind, ))
 
 
-@pytest.mark.skipif(not is_hopper_or_newer(), reason="TMA requires Hopper or newer")
+@pytest.mark.skipif(not (is_hopper_or_newer() or is_hip_cdna5()), reason="Requires TMA or TDM")
 @pytest.mark.parametrize("shadow_granularity", [4, 16], indirect=True)
 def test_pool_partial_tma_tail_restrictions(shadow_granularity):
     if shadow_granularity != 16:
@@ -960,7 +960,6 @@ def test_mbarrier_multicast_partial_wait_only_acquires_on_leader_ctas(shadow_gra
     )
 
 
-@pytest.mark.skipif(is_hip(), reason="AMD GSan does not support TDM yet")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_tma_read_after_write(shadow_granularity):
     _run_failure_case("tma_raw", shadow_granularity, runner=_run_tma_raw_case, source_function=_tma_raw_kernel.fn,
@@ -968,7 +967,6 @@ def test_tma_read_after_write(shadow_granularity):
                       error="Read after write race detected")
 
 
-@pytest.mark.skipif(is_hip(), reason="AMD GSan does not support TDM yet")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_host_tma_write_after_read(shadow_granularity):
     _run_failure_case("host_tma_war", shadow_granularity, runner=_run_host_tma_war_case,
@@ -977,7 +975,7 @@ def test_host_tma_write_after_read(shadow_granularity):
                       error="Write after read race detected")
 
 
-@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()), reason="Requires Blackwell or gfx1250 gather/scatter")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_host_tma_gather_write_after_read(shadow_granularity):
     _run_failure_case("host_tma_gather_war", shadow_granularity, runner=_run_host_tma_gather_war_case,
@@ -986,7 +984,7 @@ def test_host_tma_gather_write_after_read(shadow_granularity):
                       error="Write after read race detected")
 
 
-@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.skipif(not (is_blackwell() or is_hip_cdna5()), reason="Requires Blackwell or gfx1250 gather/scatter")
 @pytest.mark.gsan_fine_granularity("This race test uses scalar accesses or atomic synchronization")
 def test_host_tma_scatter_write_after_read(shadow_granularity):
     _run_failure_case("host_tma_scatter_war", shadow_granularity, runner=_run_host_tma_scatter_war_case,
@@ -1550,3 +1548,256 @@ def test_gsan_amd_direct_async_read_after_write():
 @requires_amd_gsan
 def test_gsan_amd_direct_async_release_acquire_handoff():
     run_clean(_run_amd_direct_async_handoff, True)
+
+
+@gluon.jit
+def _amd_tdm_handoff_kernel(payload, flag, output, KIND: gl.constexpr, ORDERED: gl.constexpr,
+                            COMPLETION: gl.constexpr = False):
+    parent: gl.constexpr = gl.BlockedLayout([16, 1], [1, 32], [1, 4], [1, 0])
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    row = gl.arange(0, 16, gl.SliceLayout(1, parent))
+    col = gl.arange(0, 64, gl.SliceLayout(0, parent))
+    ptrs = payload + row[:, None] * 64 + col[None, :]
+    desc = gl.amd.cdna5.tdm.make_tensor_descriptor(payload, [16, 64], [64, 1], [16, 64], shared)
+    if gl.program_id(0) == 0:
+        if KIND == "raw" or KIND == "fused":
+            gl.store(ptrs, 7)
+        elif KIND == "war":
+            gl.store(output + row[:, None] * 64 + col[None, :], gl.load(ptrs))
+        else:
+            gl.store(ptrs, 3)
+        gl.atomic_add(flag, 1, sem="release" if ORDERED else "relaxed")
+    else:
+        while gl.atomic_add(flag, 0, sem="acquire" if ORDERED else "relaxed") == 0:
+            pass
+        smem = gl.allocate_shared_memory(gl.int32, [16, 64], shared)
+        bar = gl.allocate_shared_memory(gl.int64, [1], gl.amd.cdna5.mbarrier.MBarrierLayout())
+        if COMPLETION:
+            gl.amd.cdna5.mbarrier.init(bar, count=gl.num_warps())
+        if KIND == "raw":
+            gl.amd.cdna5.tdm.async_gather(desc, row, smem, mbarrier=bar if COMPLETION else None)
+            if COMPLETION:
+                gl.amd.cdna5.mbarrier.wait(bar, 0)
+            else:
+                gl.amd.cdna5.tdm.async_wait(0)
+            gl.store(output + row[:, None] * 64 + col[None, :], smem.load(parent))
+        elif KIND == "fused":
+            out_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(output, [16, 64], [64, 1], [16, 64], shared)
+            other = gl.allocate_shared_memory(gl.int32, [16, 64], shared)
+            gl.amd.cdna5.tdm.async_load_fused([(out_desc, other, 3), (desc, smem, 12)])
+            gl.amd.cdna5.tdm.async_wait(0)
+            gl.store(output + row[:, None] * 64 + col[None, :], smem.load(parent))
+        else:
+            smem.store(gl.full([16, 64], 7, gl.int32, parent))
+            gl.amd.cdna5.tdm.async_scatter(desc, row, smem, mbarrier=bar if COMPLETION else None)
+            if COMPLETION:
+                gl.amd.cdna5.mbarrier.wait(bar, 0)
+            else:
+                gl.amd.cdna5.tdm.async_wait(0)
+
+
+@run_with_gsan
+def _run_amd_tdm_handoff(kind, ordered, completion=False):
+    payload = torch.full((16, 64), 1, dtype=torch.int32, device="cuda")
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    output = torch.zeros_like(payload)
+    _amd_tdm_handoff_kernel[(2, )](payload, flag, output, kind, ordered, completion)
+    torch.cuda.synchronize()
+    if kind in ("raw", "fused"):
+        torch.testing.assert_close(output, torch.full_like(output, 7))
+    else:
+        torch.testing.assert_close(payload, torch.full_like(payload, 7))
+        if kind == "war":
+            torch.testing.assert_close(output, torch.full_like(output, 1))
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
+@pytest.mark.parametrize("kind", ["raw", "war", "waw", "fused"])
+def test_gsan_gfx1250_tdm_unordered_handoff(kind, monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
+    marker = {
+        "raw": "tdm.async_gather", "war": "tdm.async_scatter", "waw": "tdm.async_scatter", "fused":
+        "tdm.async_load_fused"
+    }[kind]
+    error = {
+        "raw": "Read after write", "war": "Write after read", "waw": "Write after write", "fused": "Read after write"
+    }[kind] + " race detected"
+    _run_failure_case("amd advanced tdm " + kind, runner=_run_amd_tdm_handoff,
+                      source_function=_amd_tdm_handoff_kernel.fn, marker=marker, error=error, runner_args=(kind, False))
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
+@pytest.mark.parametrize("kind", ["raw", "war", "waw", "fused"])
+def test_gsan_gfx1250_tdm_ordered_handoff(kind):
+    run_clean(_run_amd_tdm_handoff, kind, True)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Completion barriers require AMD gfx1250")
+@pytest.mark.parametrize("kind", ["raw", "war", "waw"])
+@pytest.mark.parametrize("ordered", [False, True])
+def test_gsan_gfx1250_local_completion_barrier_handoff(kind, ordered, monkeypatch):
+    if ordered:
+        run_clean(_run_amd_tdm_handoff, kind, True, True)
+    else:
+        monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
+        marker = "tdm.async_gather" if kind == "raw" else "tdm.async_scatter"
+        error = {"raw": "Read after write", "war": "Write after read", "waw": "Write after write"}[kind]
+        # A local completion wait orders no producer in another logical block.
+        _run_failure_case("amd local completion " + kind, runner=_run_amd_tdm_handoff,
+                          source_function=_amd_tdm_handoff_kernel.fn, marker=marker, error=error + " race detected",
+                          runner_args=(kind, False, True))
+
+
+@gluon.jit
+def _amd_warp_pipeline_handoff_kernel(payload, flag, output, ORDERED: gl.constexpr):
+    offsets = gl.arange(0, 256, layout=gl.BlockedLayout([1], [32], [8], [0]))
+    if gl.program_id(0) == 0:
+        gl.store(payload + offsets, offsets)
+        gl.atomic_xchg(flag, 1, sem="release" if ORDERED else "relaxed")
+    else:
+        while gl.atomic_add(flag, 0, sem="acquire") != 1:
+            pass
+        for iteration in range(4):
+            with gl.amd.warp_pipeline_stage("read"):
+                values = gl.load(payload + offsets)
+            with gl.amd.warp_pipeline_stage("write"):
+                gl.store(output + iteration * 256 + offsets, values + iteration)
+
+
+@run_with_gsan
+def _run_amd_warp_pipeline_handoff(ordered):
+    payload = torch.zeros(256, dtype=torch.int32, device="cuda")
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    output = torch.zeros(4 * 256, dtype=torch.int32, device="cuda")
+    _amd_warp_pipeline_handoff_kernel[(2, )](payload, flag, output, ordered, num_warps=8)
+    torch.cuda.synchronize()
+    expected = torch.cat([torch.arange(256, dtype=torch.int32, device="cuda") + i for i in range(4)])
+    torch.testing.assert_close(output, expected)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="requires gfx1250 warp pipelining")
+def test_gsan_amd_warp_pipeline_repeated_handoff():
+    run_clean(_run_amd_warp_pipeline_handoff, True)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="requires gfx1250 warp pipelining")
+def test_gsan_amd_warp_pipeline_missing_release(monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
+    _run_failure_case("warp pipeline missing release", runner=_run_amd_warp_pipeline_handoff,
+                      source_function=_amd_warp_pipeline_handoff_kernel.fn, marker="values = gl.load",
+                      error="Read after write race detected", runner_args=(False, ))
+
+
+@gluon.jit
+def _gsan_gfx1250_cluster_execution_race_kernel(payload, out):
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1]])
+    offsets = gl.arange(0, 256, layout)
+    gl.store(payload + offsets * 0, 7, mask=offsets == 0)
+    gl.amd.cdna5.cluster.arrive()
+    gl.amd.cdna5.cluster.wait()
+    value = gl.load(payload + offsets * 0, mask=offsets == 128, other=0)
+    gl.store(out + offsets * 0, value, mask=offsets == 128)
+
+
+@run_with_gsan
+def _run_gsan_gfx1250_cluster_execution_race():
+    payload = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.zeros_like(payload)
+    _gsan_gfx1250_cluster_execution_race_kernel[(1, )](payload, out, num_ctas=2)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Clusters require AMD gfx1250")
+@pytest.mark.gsan_fine_granularity("The payload uses 4-byte cells")
+def test_gsan_gfx1250_cluster_execution_barrier_does_not_acquire(shadow_granularity, monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
+    _run_failure_case("gfx1250_execution_cluster", shadow_granularity, runner=_run_gsan_gfx1250_cluster_execution_race,
+                      source_function=_gsan_gfx1250_cluster_execution_race_kernel.fn, marker="value = gl.load(payload",
+                      error="Read after write race detected")
+
+
+@gluon.jit
+def _gsan_gfx1250_cluster_replicated_load_race_kernel(payload, out):
+    # Both CTAs hold the whole tensor: the store issues only from the
+    # representative CTA, while the load issues from both.
+    layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=[[0]])
+    offsets = gl.arange(0, 128, layout)
+    gl.store(payload + offsets * 0, 7, mask=offsets == 0)
+    # Execution-only rendezvous: it does not order the other CTA's load after
+    # the store.
+    gl.amd.cdna5.cluster.arrive()
+    gl.amd.cdna5.cluster.wait()
+    value = gl.load(payload + offsets * 0, mask=offsets == 0, other=0)
+    gl.store(out + offsets * 0, value, mask=offsets == 0)
+
+
+@run_with_gsan
+def _run_gsan_gfx1250_cluster_replicated_load_race():
+    payload = torch.zeros(1, dtype=torch.int32, device="cuda")
+    out = torch.zeros_like(payload)
+    _gsan_gfx1250_cluster_replicated_load_race_kernel[(1, )](payload, out, num_ctas=2)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Clusters require AMD gfx1250")
+def test_gsan_gfx1250_cluster_replicated_load_checked_in_each_cta(monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
+    _run_failure_case("gfx1250_replicated_cluster_load", 4, runner=_run_gsan_gfx1250_cluster_replicated_load_race,
+                      source_function=_gsan_gfx1250_cluster_replicated_load_race_kernel.fn,
+                      marker="value = gl.load(payload", error="Read after write race detected")
+
+
+@gluon.jit
+def _gsan_gfx1250_cluster_release_not_acquired_kernel(payload, flag, out):
+    split: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=((1, ), ))
+    # Replicated in both CTAs, so the atomic issues from CTA 0 only.
+    replicated: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=((0, ), ))
+    offsets = gl.arange(0, 256, split)
+    gl.store(payload + offsets * 0, 7, mask=offsets == 0)
+    first = gl.arange(0, 128, replicated) == 0
+    # A release orders CTA 1's writes before the atomic, but CTA 1 acquires
+    # nothing, so its read stays unordered with CTA 0's store.
+    gl.atomic_xchg(flag + gl.arange(0, 128, replicated) * 0, 1, mask=first, sem="release", scope="gpu")
+    value = gl.load(payload + offsets * 0, mask=offsets == 128, other=0)
+    gl.store(out + offsets * 0, value, mask=offsets == 128)
+
+
+@run_with_gsan
+def _run_gsan_gfx1250_cluster_release_not_acquired():
+    payload = torch.zeros(1, dtype=torch.int32, device="cuda")
+    flag = torch.zeros_like(payload)
+    out = torch.zeros_like(payload)
+    _gsan_gfx1250_cluster_release_not_acquired_kernel[(1, )](payload, flag, out, num_ctas=2)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster atomics require AMD gfx1250")
+def test_gsan_gfx1250_cluster_release_does_not_acquire_in_other_ctas():
+    _run_failure_case("gfx1250_cluster_release_not_acquired", 4, runner=_run_gsan_gfx1250_cluster_release_not_acquired,
+                      source_function=_gsan_gfx1250_cluster_release_not_acquired_kernel.fn,
+                      marker="value = gl.load(payload", error="Read after write race detected")
+
+
+@gluon.jit
+def _gsan_gfx1250_cluster_duplicate_tdm_store_kernel(dst):
+    shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0], ((0, 0), ))
+    layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=((0, 0), ))
+    desc = gl.amd.cdna5.tdm.make_tensor_descriptor(dst, [16, 64], [64, 1], [16, 64], shared)
+    smem = gl.allocate_shared_memory(gl.int32, [16, 64], shared)
+    smem.store(gl.full((16, 64), 7, gl.int32, layout))
+    gl.amd.cdna5.cluster.arrive()
+    gl.amd.cdna5.cluster.wait()
+    # TDM stores issue from both CTAs, so both writes are checked.
+    gl.amd.cdna5.tdm.async_store(desc, src=smem)
+    gl.amd.cdna5.tdm.async_wait(0)
+
+
+@run_with_gsan
+def _run_gsan_gfx1250_cluster_duplicate_tdm_store():
+    dst = torch.zeros((16, 64), dtype=torch.int32, device="cuda")
+    _gsan_gfx1250_cluster_duplicate_tdm_store_kernel[(1, )](dst, num_ctas=2)
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster TDM requires AMD gfx1250")
+def test_gsan_gfx1250_cluster_duplicate_tdm_writers_detected(monkeypatch):
+    monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
+    _run_failure_case("gfx1250_duplicate_cluster_tdm_store", 4, runner=_run_gsan_gfx1250_cluster_duplicate_tdm_store,
+                      source_function=_gsan_gfx1250_cluster_duplicate_tdm_store_kernel.fn,
+                      marker="gl.amd.cdna5.tdm.async_store(desc", error="Write after write race detected")

@@ -420,7 +420,7 @@ class HIPOptions:
     fpsan_homomorphic_casts: bool = False
     # WGP/CU execution mode for gfx11 and gfx120x; ignored on other targets.
     wgp_cu_mode: str = "wgp"
-    # GSan's per-block LDS reservation; 0 without GSan.
+    # GSan's LDS budget is per cluster; each CTA gets an equal share.
     min_shared_mem: int = 0
 
     # Experimental hint for how the AMD backend schedules a kernel's instructions. The only
@@ -470,10 +470,10 @@ class HIPOptions:
                 raise ValueError(f"GSan is not supported on {self.arch}; only gfx1250 is supported")
             if knobs.compilation.enable_asan:
                 raise ValueError("GSan cannot be combined with AddressSanitizer (TRITON_ENABLE_ASAN)")
-            if self.num_ctas != 1:
-                raise ValueError("GSan on AMD does not support multi-CTA launches yet")
-            # Reserve all gfx1250 LDS to limit how many blocks are resident at once.
-            object.__setattr__(self, 'min_shared_mem', 320 * 1024)
+            if self.num_ctas not in (1, 2, 4, 8, 16):
+                raise ValueError("GSan requires num_ctas in {1, 2, 4, 8, 16}")
+            # Reserve all gfx1250 LDS per cluster to limit how many blocks are resident at once.
+            object.__setattr__(self, 'min_shared_mem', 320 * 1024 // self.num_ctas)
             # Built by Triton itself, so it is not affected by the bitcode path knob.
             gsan_lib = Path(__file__).parent / "lib" / "gsan-gfx1250.bc"
             if not gsan_lib.exists():
@@ -711,12 +711,12 @@ class HIPBackend(BaseBackend):
 
         if is_enabled(options, "gsan"):
             # Reject global-memory ops GSan cannot check, then rewrite buffer
-            # ops and direct async copies into GSan ops. Runs before
-            # shared-memory allocation, since GSan adds layout conversions and
-            # LDS-scratch atomics. Kernels supplied as LLIR/AMDGCN, and
-            # accesses added by later hooks, are unchecked.
+            # ops, direct async copies, and TDM copies into GSan ops. Runs
+            # before shared-memory allocation, since GSan adds layout
+            # conversions and LDS-scratch atomics. Kernels supplied as
+            # LLIR/AMDGCN, and accesses added by later hooks, are unchecked.
             amd.passes.ttgpuir.add_gsan_instrument(pm)
-            passes.ttgpuir.add_global_sanitizer(pm)
+            passes.ttgpuir.add_global_sanitizer(pm, "amd")
 
         amd.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         amd.passes.ttgpuir.add_warp_pipeline_conversion(pm, options.arch)
@@ -927,6 +927,8 @@ class HIPBackend(BaseBackend):
         # Get some metadata
         metadata["num_warps"] = total_warps_num
         metadata["shared"] = src.get_int_attr("ttg.shared")
+        if is_enabled(options, "gsan"):
+            metadata["gsan_reserved_lds"] = options.min_shared_mem
         metadata["global_scratch_size"] = src.get_int_attr("ttg.global_scratch_memory_size")
         metadata["global_scratch_align"] = src.get_int_attr("ttg.global_scratch_memory_alignment")
         metadata["profile_scratch_size"] = src.get_int_attr("ttg.profile_scratch_memory_size") or 0

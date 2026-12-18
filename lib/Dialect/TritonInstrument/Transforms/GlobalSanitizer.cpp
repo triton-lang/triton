@@ -14,10 +14,12 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
+#include "triton/Dialect/TritonInstrument/Transforms/GSanInstrumentHooks.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <optional>
@@ -30,6 +32,24 @@ namespace ttng = mlir::triton::nvidia_gpu;
 
 #define GEN_PASS_DEF_TRITONINSTRUMENTGLOBALSANITIZER
 #include "triton/Dialect/TritonInstrument/Transforms/Passes.h.inc"
+
+static llvm::StringMap<GSanInstrumentHooksFactory> &getGSanHooksRegistry() {
+  static llvm::StringMap<GSanInstrumentHooksFactory> registry;
+  return registry;
+}
+
+void registerGSanInstrumentHooks(llvm::StringRef key,
+                                 GSanInstrumentHooksFactory factory) {
+  getGSanHooksRegistry()[key] = std::move(factory);
+}
+
+std::unique_ptr<GSanInstrumentHooks>
+createGSanInstrumentHooks(llvm::StringRef key) {
+  auto it = getGSanHooksRegistry().find(key);
+  if (it != getGSanHooksRegistry().end())
+    return it->second();
+  return nullptr;
+}
 
 namespace {
 
@@ -44,13 +64,19 @@ static constexpr int64_t kGSanClusterBarrierScratchBytes = 128;
 static constexpr int64_t kGSanMBarrierTableHeaderBytes = 16;
 static constexpr int64_t kGSanMBarrierRecordBytes = 176;
 
-static Value predicateMulticastLeader(ImplicitLocOpBuilder &b, Value pred,
-                                      Value ctaId, uint32_t broadcastMask) {
+// Whether this CTA is the one with the `broadcastMask` rank bits clear.
+static Value isMulticastLeader(ImplicitLocOpBuilder &b, Value ctaId,
+                               uint32_t broadcastMask) {
   Value replica = arith::AndIOp::create(
       b, ctaId, arith::ConstantIntOp::create(b, broadcastMask, 32));
-  Value leader = arith::CmpIOp::create(b, arith::CmpIPredicate::eq, replica,
-                                       arith::ConstantIntOp::create(b, 0, 32));
-  return arith::AndIOp::create(b, pred, leader);
+  return arith::CmpIOp::create(b, arith::CmpIPredicate::eq, replica,
+                               arith::ConstantIntOp::create(b, 0, 32));
+}
+
+static Value predicateMulticastLeader(ImplicitLocOpBuilder &b, Value pred,
+                                      Value ctaId, uint32_t broadcastMask) {
+  return arith::AndIOp::create(b, pred,
+                               isMulticastLeader(b, ctaId, broadcastMask));
 }
 
 static void instrumentAsyncTMALoad(ttng::AsyncTMACopyGlobalToLocalOp op) {
@@ -129,10 +155,9 @@ static void instrumentAtomicPoll(tt::AtomicPollOp op) {
   ExperimentalGSanAtomicPollOp::create(builder, op.getLoc(), op.getPtr(),
                                        op.getResult(), op.getSem(),
                                        op.getScope());
+  // instrumentClusterBarrierEquivalents synchronizes multi-CTA polls.
   if (ttg::lookupNumCTAs(op) == 1)
     ttg::BarrierOp::create(builder, op.getLoc(), ttg::AddrSpace::Local);
-  else
-    ttng::ClusterBarrierOp::create(builder, op.getLoc());
 }
 
 static void instrumentAsyncTMAGather(ttng::AsyncTMAGatherOp op) {
@@ -379,17 +404,37 @@ struct ClusterSyncPoint {
   Operation *op;
   bool before;
   bool materializeBarrier;
+  // CTA-rank bits over which only the CTA with these bits clear acquires the
+  // other CTAs' clocks, on targets whose cluster barriers do not acquire.
+  // Zero when every CTA acquires.
+  uint32_t issuerBroadcastMask = 0;
 };
 
-static void instrumentClusterBarrierEquivalents(ModuleOp module) {
+// CTA-rank bits over which a multi-CTA atomic is replicated. Only the CTA
+// with these bits clear issues the atomic, so only it needs the other CTAs'
+// clocks for its release.
+static uint32_t getAtomicIssuerBroadcastMask(tt::AtomicOpInterface atomic) {
+  auto tensorTy = dyn_cast<RankedTensorType>(atomic.getPtr().getType());
+  // Scalar and descriptor atomics in multi-CTA kernels only occur on NVIDIA,
+  // whose cluster barriers acquire in every CTA.
+  if (!tensorTy)
+    return 0;
+  auto masks = ttg::toLinearLayout(tensorTy).getFreeVariableMasks();
+  return masks.lookup(StringAttr::get(atomic->getContext(), "block"));
+}
+
+static void
+instrumentClusterBarrierEquivalents(ModuleOp module,
+                                    const GSanInstrumentHooks &hooks) {
   DenseMap<Region *, SmallVector<ClusterSyncPoint>> pointsByGroup;
   SmallVector<Region *> groups;
-  auto addPoint = [&](Operation *op, bool before, bool materializeBarrier) {
+  auto addPoint = [&](Operation *op, bool before, bool materializeBarrier,
+                      uint32_t issuerBroadcastMask = 0) {
     Region *group = getClusterBarrierGroupRegion(op);
     auto [it, inserted] = pointsByGroup.try_emplace(group);
     if (inserted)
       groups.push_back(group);
-    it->second.push_back({op, before, materializeBarrier});
+    it->second.push_back({op, before, materializeBarrier, issuerBroadcastMask});
   };
 
   SmallVector<Operation *> ops;
@@ -401,9 +446,12 @@ static void instrumentClusterBarrierEquivalents(ModuleOp module) {
       continue;
     }
 
-    if (isa<tt::AtomicPollOp>(op)) {
-      // instrumentAtomicPoll materializes the poll's post-operation cluster
-      // barrier before this scan. Instrument that barrier instead.
+    if (isa<tt::AtomicPollOp>(op))
+      continue;
+    if (isa<ExperimentalGSanAtomicPollOp>(op)) {
+      // Every CTA joins the poll's clock after the runtime records it.
+      if (ttg::lookupNumCTAs(op) > 1)
+        addPoint(op, /*before=*/false, /*materializeBarrier=*/true);
       continue;
     }
 
@@ -413,7 +461,8 @@ static void instrumentClusterBarrierEquivalents(ModuleOp module) {
       auto stages = tt::getAtomicBarrierStages(
           atomic.getMemSemantic(), tt::atomicResultHasCTABroadcast(op));
       if (stages.beforeMemoryEffects)
-        addPoint(op, /*before=*/true, /*materializeBarrier=*/true);
+        addPoint(op, /*before=*/true, /*materializeBarrier=*/true,
+                 getAtomicIssuerBroadcastMask(atomic));
       if (stages.afterMemoryEffects || stages.betweenMemoryEffects) {
         addPoint(op, /*before=*/false, /*materializeBarrier=*/true);
       }
@@ -434,17 +483,25 @@ static void instrumentClusterBarrierEquivalents(ModuleOp module) {
         initBuilder, loc, ptrTy, kGSanClusterBarrierScratchBytes,
         /*alignment=*/16, /*sharedClusterState=*/true);
     ExperimentalGSanClusterBarrierInitOp::create(initBuilder, loc, scratch);
-    ttng::ClusterBarrierOp::create(initBuilder, loc, /*relaxed=*/true);
+    hooks.createClusterBarrier(initBuilder, loc, /*relaxed=*/true);
 
     for (const ClusterSyncPoint &point : points) {
       OpBuilder syncBuilder(point.op);
       if (!point.before)
         syncBuilder.setInsertionPointAfter(point.op);
+      Value acquire;
+      if (point.issuerBroadcastMask && !hooks.clusterBarriersAcquire()) {
+        ImplicitLocOpBuilder b(point.op->getLoc(), syncBuilder);
+        Value ctaId = ExperimentalClusterCTAIdOp::create(b, b.getLoc());
+        acquire = isMulticastLeader(b, ctaId, point.issuerBroadcastMask);
+      }
       if (point.materializeBarrier)
-        ttng::ClusterBarrierOp::create(syncBuilder, point.op->getLoc());
-      ExperimentalGSanClusterBarrierSyncOp::create(syncBuilder,
-                                                   point.op->getLoc(), scratch);
-      ttng::ClusterBarrierOp::create(syncBuilder, point.op->getLoc());
+        hooks.createClusterBarrier(syncBuilder, point.op->getLoc(),
+                                   /*relaxed=*/false);
+      ExperimentalGSanClusterBarrierSyncOp::create(
+          syncBuilder, point.op->getLoc(), scratch, acquire);
+      hooks.createClusterBarrier(syncBuilder, point.op->getLoc(),
+                                 /*relaxed=*/false);
     }
   }
 }
@@ -452,8 +509,22 @@ static void instrumentClusterBarrierEquivalents(ModuleOp module) {
 class GlobalSanitizerPass
     : public impl::TritonInstrumentGlobalSanitizerBase<GlobalSanitizerPass> {
 public:
+  using Base::Base;
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    Base::getDependentDialects(registry);
+    if (auto hooks = createGSanInstrumentHooks(target))
+      hooks->getDependentDialects(registry);
+  }
+
   void runOnOperation() override {
     ModuleOp module = getOperation();
+    auto hooks = createGSanInstrumentHooks(target);
+    if (!hooks) {
+      module.emitError("no GSan hooks registered for target '")
+          << target << "'";
+      return signalPassFailure();
+    }
     OpBuilder builder(module);
     Type gsanStatePtrTy = tt::PointerType::get(builder.getI8Type());
     Type launchTablePtrTy = tt::PointerType::get(builder.getI8Type());
@@ -524,7 +595,7 @@ public:
               /*alignment=*/16, /*sharedClusterState=*/true);
           ExperimentalGSanMBarrierTableInitOp::create(b, func.getLoc(), scratch,
                                                       mBarrierCapacity);
-          ttng::ClusterBarrierOp::create(b, func.getLoc(), /*relaxed=*/true);
+          hooks->createClusterBarrier(b, func.getLoc(), /*relaxed=*/true);
           mbarrierScratch.try_emplace(func, scratch);
         }
         func.walk([&](tt::ReturnOp returnOp) {
@@ -652,7 +723,7 @@ public:
 
     if (instrumentMBarriers)
       instrumentMBarrierOps(module, mbarrierScratch);
-    instrumentClusterBarrierEquivalents(module);
+    instrumentClusterBarrierEquivalents(module, *hooks);
   }
 };
 

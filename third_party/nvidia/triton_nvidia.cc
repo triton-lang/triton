@@ -226,6 +226,7 @@ void init_triton_nvidia_passes_ttnvgpuir(py::module_ &m) {
   ADD_PASS_WRAPPER_0("add_interleave_tmem",
                      ttng::createTritonNvidiaGPUInterleaveTMemPass);
   ttng::registerConSanNVIDIAHooks();
+  ttng::registerGSanNVIDIAHooks();
 }
 
 void init_triton_nvidia_passes_nvws(py::module_ &m) {
