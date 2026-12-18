@@ -28,6 +28,7 @@ GLUON_MODULE = "triton.experimental.gluon.language"
 INDENT_PATTERN = re.compile(r"^(?P<indent>[ \t]*)def\s+\w+\s*\(", re.MULTILINE)
 
 T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
 P = ParamSpec("P")
 R = TypeVar("R")
 U = TypeVar("U")
@@ -359,8 +360,8 @@ def mangle_type(arg, specialize=False):
     return native_specialize_impl(BaseBackend, arg, is_const, specialize, align)[0]
 
 
-class KernelInterface(Generic[T]):
-    run: T
+class KernelInterface(Generic[T_co]):
+    run: T_co
 
     def warmup(self, *args, grid, **kwargs):
         return self.run(grid=grid, warmup=True, *map(MockTensor.wrap_dtype, args), **kwargs)
@@ -368,7 +369,7 @@ class KernelInterface(Generic[T]):
     def run(self, *args, grid, warmup, **kwargs):
         raise NotImplementedError("run not implemented")
 
-    def __getitem__(self, grid) -> T:
+    def __getitem__(self, grid) -> T_co:
         """
         A JIT function is launched with: fn[grid](*args, **kwargs).
         Hence JITFunction.__getitem__ returns a callable proxy that
@@ -643,7 +644,7 @@ def convert_to_tuple_if_list(item):
     return tuple(item)
 
 
-class JITFunction(JITCallable, KernelInterface[T]):
+class JITFunction(JITCallable, KernelInterface[T_co]):
 
     def is_gluon(self):
         return False
@@ -949,7 +950,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
     if TYPE_CHECKING:
 
         @overload
-        def __get__(self, instance: None, owner: Optional[type] = None) -> "JITFunction[T]":
+        def __get__(self, instance: None, owner: Optional[type] = None) -> "JITFunction[T_co]":
             ...
 
         @overload
@@ -1180,7 +1181,7 @@ class BoundConstexprFunction(JITCallable):
         return self.__func__(self.__self__, *args, **kwargs)
 
 
-class ConstexprFunction(JITCallable, Generic[T]):
+class ConstexprFunction(JITCallable, Generic[T_co]):
 
     def __init__(self, fn):
         super().__init__(fn)
