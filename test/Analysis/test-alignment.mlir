@@ -1030,6 +1030,24 @@ tt.func @for_dynamic(%lb: i32 {tt.divisibility = 16 : i32}, %step: i32 {tt.divis
 
 // -----
 
+// The lower bound only loses its alignment after the inner loop was visited.
+tt.func @for_carried_lower_bound(%n: i32, %hop: i32) {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c16 = arith.constant 16 : i32
+  scf.for %i = %c0 to %n step %c1 iter_args(%start = %c0, %next = %c16) -> (i32, i32) : i32 {
+    scf.for %k = %start to %n step %c16 : i32 {
+      // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+      %t = arith.addi %k, %c0 : i32
+    }
+    %sum = arith.addi %next, %hop : i32
+    scf.yield %next, %sum : i32, i32
+  }
+  tt.return
+}
+
+// -----
+
 tt.func @for_if(%i1: i1, %arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) {
   // expected-remark @below {{contiguity = [1], divisibility = [4611686018427387904], constancy = [1], constant_value = 0}}
   %c0_i32 = arith.constant 0 : i32
