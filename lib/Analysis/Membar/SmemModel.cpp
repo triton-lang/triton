@@ -376,15 +376,15 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   if (isa<ttng::FenceAsyncSharedOp>(op))
     return threads;
   if (auto fence = dyn_cast<ttng::FenceSyncRestrictOp>(op)) {
-    // A single thread may issue the matching relaxed signal or observe it.
     // The fence itself orders only the issuing thread.
     using Kind = ttng::FenceSyncRestrictKind;
     switch (fence.getKind()) {
     case Kind::RELEASE:
     case Kind::ASYNC_RELEASE:
-      threads.joins =
-          ThreadEffects::SharedAccess | ThreadEffects::SharedCompletion;
-      break;
+      // Gather the payload before the signaling lanes execute the release.
+      // The release itself leaves no work for those lanes to collect.
+      return {.joins = ThreadEffects::SharedAccess |
+                       ThreadEffects::SharedCompletion};
     case Kind::ACQUIRE:
     case Kind::ASYNC_ACQUIRE:
       threads.pending |= ThreadEffects::SharedCompletion;

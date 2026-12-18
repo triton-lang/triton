@@ -129,6 +129,41 @@ def test_fence_sync_restrict_ptx(kind, instruction, ptx_version):
     assert compiled.asm["cubin"]
 
 
+@pytest.mark.parametrize("kind", ["release", "async_release"])
+def test_fence_sync_restrict_warp_arrival(kind):
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as ttgl
+    from triton.experimental.gluon.language.nvidia import hopper
+
+    @gluon.jit
+    def kernel(out, KIND: ttgl.constexpr):
+        bar = hopper.mbarrier.allocate_mbarrier(two_ctas=True)
+        hopper.mbarrier.init(bar, count=1)
+        ttgl.barrier(cluster=True)
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=((1, ), ))
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=((1, ), ))
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [256], shared)
+        offsets = ttgl.arange(0, 256, layout=layout)
+        tile.store(offsets)
+        hopper.fence_sync_restrict(KIND)
+        hopper.mbarrier.arrive(bar, sem="relaxed", scope="cluster")
+        hopper.mbarrier.wait(bar, 0, deps=[tile], sem="relaxed", scope="cluster")
+        ttgl.barrier(cluster=True)
+        ttgl.store(out + offsets, tile.load(layout))
+        hopper.mbarrier.invalidate(bar)
+
+    src = gluon.GluonASTSource(kernel, {"out": "*i32", "KIND": "constexpr"}, {"KIND": kind})
+    ptx = triton.compile(src, target=GPUTarget("cuda", 100, 32), options={"num_ctas": 2, "num_warps": 4}).asm["ptx"]
+    # Both CTAs contribute four warp leaders to the same physical counter.
+    assert re.search(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*8;", ptx)
+    arrive = ptx.index("mbarrier.arrive.relaxed.cluster.shared::cluster")
+    publish = ptx[ptx.index("barrier.cluster.wait"):arrive]
+    assert "st.shared" in publish or "stmatrix" in publish
+    assert not re.search(r"\bbar(?:rier)?\.sync\b", publish), publish
+    assert publish.count("bar.warp.sync") == 1
+    assert publish.index("bar.warp.sync") < publish.index("release.sync_restrict::shared::cta.cluster")
+
+
 @pytest.mark.parametrize("kind, arch, ptx_version, diagnostic", [
     ("release", 80, 86, "requires SM90"),
     ("async_acquire", 90, 85, "requires PTX 8.6"),
