@@ -30,13 +30,13 @@
 //     │               ├── offsets    ArrayRef<int32_t>  First element per axis
 //     │               └── shape      ArrayRef<int64_t>  Element count per axis
 //     └── threads                    ThreadEffects
-//         ├── pending                uint8_t       Effects left pending at exit
-//         └── joins                  uint8_t       Earlier effects to order
+//         ├── pending                uint16_t      Effects left pending at exit
+//         └── joins                  uint16_t      Earlier effects to order
 //
 // Relative coordinates can prove disjointness within one SSA binding.
 // A null index or subslice disables only that proof.
 // ThreadEffects combines issuer masks (Thread0, WarpLeaders, Warp0Leader)
-// with SharedCompletion, GlobalCompletion and PeerWait.
+// with completion, notification and shared-memory ordering requirements.
 
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/BufferIndexAnalysis.h"
@@ -56,7 +56,7 @@ namespace triton::membar {
 // A source can require a rendezvous independently of storage overlap.
 // Summaries union the effects on each side of an operation.
 struct ThreadEffects {
-  enum : uint8_t {
+  enum : uint16_t {
     // Each participant in a release publishes its own earlier work.
     // Thread and warp numbers are relative to the executing partition.
     // The elected lane of warp zero can differ from thread zero.
@@ -68,17 +68,18 @@ struct ThreadEffects {
     SharedCompletion = 1 << 3, // Join before shared accesses and global writes.
     GlobalCompletion = 1 << 4, // Join before global accesses and kernel exit.
     Completions = SharedCompletion | GlobalCompletion,
-    PeerWait = 1 << 5,   // A peer notification can advance the counter phase.
-    PeerInit = 1 << 6,   // Publish the hardware counter before a peer signal.
+    BeforeNotify = 1 << 5, // Finish before a peer advances or reuses storage.
+    PeerInit = 1 << 6,     // Publish the hardware counter before a peer signal.
     ShadowInit = 1 << 7, // Publish GSan's global shadow before a peer arrival.
+    SharedAccess = 1 << 8, // Gather shared accesses for a restricted release.
   };
 
   // Effects left pending when the operation exits.
-  uint8_t pending = 0;
+  uint16_t pending = 0;
   // Earlier effects that require a rendezvous before this operation.
   // Only a publication adds issuer bits to this mask.
   // FixedSync records the barriers the operation itself provides.
-  uint8_t joins = 0;
+  uint16_t joins = 0;
 
   void merge(ThreadEffects other) {
     pending |= other.pending;

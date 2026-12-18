@@ -104,6 +104,78 @@ def test_nvptx_codegen_reports_invalid_register_constraint():
     assert "mov.u32" in compile_ptx(("=r", "=r"))
 
 
+def _fence_sync_restrict_source(kind):
+    from triton.experimental import gluon
+    from triton.experimental.gluon.language.nvidia import hopper
+
+    @gluon.jit
+    def kernel(KIND: tl.constexpr):
+        hopper.fence_sync_restrict(KIND)
+
+    return gluon.GluonASTSource(kernel, {"KIND": "constexpr"}, {"KIND": kind})
+
+
+@pytest.mark.parametrize("kind, instruction, ptx_version", [
+    ("release", "fence.release.sync_restrict::shared::cta.cluster", 86),
+    ("acquire", "fence.acquire.sync_restrict::shared::cluster.cluster", 86),
+    ("async_release", "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster", 86),
+    ("async_acquire", "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster", 86),
+    ("async_release_read", "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster", 94),
+])
+def test_fence_sync_restrict_ptx(kind, instruction, ptx_version):
+    compiled = triton.compile(_fence_sync_restrict_source(kind), target=GPUTarget("cuda", 90, 32),
+                              options={"num_ctas": 2, "ptx_version": ptx_version})
+    assert re.findall(r"\bfence\.[^;\s]*sync_restrict[^;\s]*", compiled.asm["ptx"]) == [instruction]
+    assert compiled.asm["cubin"]
+
+
+@pytest.mark.parametrize("kind", ["release", "async_release"])
+def test_fence_sync_restrict_warp_arrival(kind):
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as ttgl
+    from triton.experimental.gluon.language.nvidia import hopper
+
+    @gluon.jit
+    def kernel(out, KIND: ttgl.constexpr):
+        bar = hopper.mbarrier.allocate_mbarrier(two_ctas=True)
+        hopper.mbarrier.init(bar, count=1)
+        ttgl.barrier(cluster=True)
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0], cga_layout=((1, ), ))
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0], cga_layout=((1, ), ))
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [256], shared)
+        offsets = ttgl.arange(0, 256, layout=layout)
+        tile.store(offsets)
+        hopper.fence_sync_restrict(KIND)
+        hopper.mbarrier.arrive(bar, sem="relaxed", scope="cluster")
+        hopper.mbarrier.wait(bar, 0, deps=[tile], sem="relaxed", scope="cluster")
+        ttgl.barrier(cluster=True)
+        ttgl.store(out + offsets, tile.load(layout))
+        hopper.mbarrier.invalidate(bar)
+
+    src = gluon.GluonASTSource(kernel, {"out": "*i32", "KIND": "constexpr"}, {"KIND": kind})
+    ptx = triton.compile(src, target=GPUTarget("cuda", 100, 32), options={"num_ctas": 2, "num_warps": 4}).asm["ptx"]
+    # Both CTAs contribute four warp leaders to the same physical counter.
+    assert re.search(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*8;", ptx)
+    arrive = ptx.index("mbarrier.arrive.relaxed.cluster.shared::cluster")
+    publish = ptx[ptx.index("barrier.cluster.wait"):arrive]
+    assert "st.shared" in publish or "stmatrix" in publish
+    assert not re.search(r"\bbar(?:rier)?\.sync\b", publish), publish
+    assert publish.count("bar.warp.sync") == 1
+    assert publish.index("bar.warp.sync") < publish.index("release.sync_restrict::shared::cta.cluster")
+
+
+@pytest.mark.parametrize("kind, arch, ptx_version, diagnostic", [
+    ("release", 80, 86, "requires SM90"),
+    ("async_acquire", 90, 85, "requires PTX 8.6"),
+    ("async_release_read", 90, 93, "requires PTX 9.4"),
+])
+def test_fence_sync_restrict_unsupported_target(kind, arch, ptx_version, diagnostic, capfd):
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        triton.compile(_fence_sync_restrict_source(kind), target=GPUTarget("cuda", arch, 32),
+                       options={"ptx_version": ptx_version})
+    assert diagnostic in capfd.readouterr().err
+
+
 def test_compile_only_sm100() -> None:
 
     @triton.jit

@@ -357,7 +357,7 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
     // Finish waiting before a notification lets a peer advance the phase.
     // Storage hazards already order updates to private counters.
     if (!isRegionLocal(wait.getAlloc()))
-      threads.pending |= ThreadEffects::PeerWait;
+      threads.pending |= ThreadEffects::BeforeNotify;
     return threads;
   }
   if (auto wait = dyn_cast<gpu::MemWaitOpInterface>(op)) {
@@ -375,6 +375,27 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
   }
   if (isa<ttng::FenceAsyncSharedOp>(op))
     return threads;
+  if (auto fence = dyn_cast<ttng::FenceSyncRestrictOp>(op)) {
+    // The fence itself orders only the issuing thread.
+    using Kind = ttng::FenceSyncRestrictKind;
+    switch (fence.getKind()) {
+    case Kind::RELEASE:
+    case Kind::ASYNC_RELEASE:
+      // Gather the payload before the signaling lanes execute the release.
+      // The release itself leaves no work for those lanes to collect.
+      return {.joins = ThreadEffects::SharedAccess |
+                       ThreadEffects::SharedCompletion};
+    case Kind::ACQUIRE:
+    case Kind::ASYNC_ACQUIRE:
+      threads.pending |= ThreadEffects::SharedCompletion;
+      break;
+    case Kind::ASYNC_RELEASE_READ:
+      // Non-cumulative. Every reader must fence its own reads before signaling.
+      threads.pending |= ThreadEffects::BeforeNotify;
+      break;
+    }
+    return threads;
+  }
   if (auto fence = dyn_cast<ttng::TCGen5FenceOp>(op)) {
     // Every lane executes the release fence. Join them after the fence
     // before a warp leader signals on their behalf.
@@ -403,7 +424,8 @@ ThreadEffects SMemModel::getThreadEffects(Operation *op, bool hasScratch,
     return threads;
   threads.pending = payloadIssuer(op);
   if (mayNotifyPeer(op, accesses))
-    threads.joins |= ThreadEffects::PeerWait | ThreadEffects::GlobalCompletion;
+    threads.joins |=
+        ThreadEffects::BeforeNotify | ThreadEffects::GlobalCompletion;
   return threads;
 }
 
@@ -512,6 +534,11 @@ SMemData SMemModel::describe(Operation *op, FixedSync &fixed,
          .exit = fixed.inside ? SMemAccess::Read : SMemAccess::Write,
          .exitCrossCTA = bool(fixed.inside & bit(SyncKind::ClusterBarrier)),
          .footprint = regions.getScratchFootprint(op)});
+  // Include implicit scratch reads that follow an internal rendezvous.
+  if (!cluster && llvm::any_of(data.accesses, [](const SMemAccess &access) {
+        return access.exit != SMemAccess::None;
+      }))
+    data.threads.pending |= ThreadEffects::SharedAccess;
   return data;
 }
 

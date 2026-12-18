@@ -102,6 +102,19 @@ def TTNG_FenceAsyncSharedOp : TTNG_Op<"fence_async_shared"> {
   }];
 }
 
+def TTNG_FenceSyncRestrictOp : TTNG_Op<"fence_sync_restrict"> {
+  let summary = "Cluster-scope acquire or release restricted to shared memory";
+  let description = [{
+    Each thread releases CTA shared memory or acquires cluster shared memory.
+    The async variants order the generic proxy before the async proxy.
+    The read-only release covers only this thread's cluster shared reads.
+    These fences require a matching synchronization pattern and do not
+    rendezvous threads or wait for asynchronous operations.
+  }];
+  let arguments = (ins TTNG_FenceSyncRestrictKindAttr:$kind);
+  let assemblyFormat = "$kind attr-dict";
+}
+
 def TTNG_FenceMBarrierInitReleaseClusterOp : TTNG_Op<
     "fence_mbarrier_init_release_cluster"> {
   let summary = "fence mbarrier init release.cluster";

@@ -1298,6 +1298,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // The store stays pending across independent shared-memory synchronization.
   // WAIT-LABEL: @tmem_wait_after_shared_synchronization
   // WAIT: ttng.tmem_alloc
+  // WAIT-NEXT: ttng.fence_sync_restrict release
   // WAIT-NEXT: ttng.fence_async_shared
   // WAIT-NEXT: ttg.async_commit_group
   // WAIT-NEXT: ttg.async_wait
@@ -1308,6 +1309,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // WAIT-NEXT: tt.return
   tt.func @tmem_wait_after_shared_synchronization(%data: tensor<128x128xf32, #blocked>) {
     %mem = ttng.tmem_alloc %data {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked>) -> !ttg.memdesc<128x128xf32, #tmem128, #ttng.tensor_memory, mutable>
+    ttng.fence_sync_restrict release
     ttng.fence_async_shared {bCluster = false}
     ttg.async_commit_group
     ttg.async_wait {num = 0 : i32}

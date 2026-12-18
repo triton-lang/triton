@@ -35,6 +35,18 @@ def TTNG_CacheEvictionPriorityAttr : I32EnumAttr<
   let genSpecializedAttr = 0;
 }
 
+def TTNG_FenceSyncRestrictKindAttr : I32EnumAttr<
+    "FenceSyncRestrictKind", "restricted shared-memory fence",
+    [
+        I32EnumAttrCase<"ACQUIRE", 0, "acquire">,
+        I32EnumAttrCase<"RELEASE", 1, "release">,
+        I32EnumAttrCase<"ASYNC_ACQUIRE", 2, "async_acquire">,
+        I32EnumAttrCase<"ASYNC_RELEASE", 3, "async_release">,
+        I32EnumAttrCase<"ASYNC_RELEASE_READ", 4, "async_release_read">,
+    ]> {
+  let cppNamespace = "::mlir::triton::nvidia_gpu";
+}
+
 def TTNG_TMEMWaitKindAttr : I32EnumAttr<
     "TMEMWaitKind", "tensor memory wait kind",
     [
