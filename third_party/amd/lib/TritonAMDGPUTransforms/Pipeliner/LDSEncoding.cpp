@@ -103,7 +103,8 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
 static unsigned getVecIfTransposedOperand(RankedTensorType regTy,
                                           ttg::AMDMfmaEncodingAttr mfmaEnc,
                                           unsigned opIdx) {
-  if (regTy.getRank() != 2 || opIdx >= 2)
+  if (regTy.getRank() != 2 || opIdx >= 2 ||
+      mfmaEnc.getRank() != regTy.getRank())
     return 0;
   auto regLL = ttg::toLinearLayout(regTy);
 
