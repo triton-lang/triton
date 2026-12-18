@@ -292,6 +292,20 @@ tt.func @canonicalize_int_to_ptr_of_ptr_to_int_with_different_ptr_type(%ptr: !tt
 
 // -----
 
+// tt.bitcast cannot change the address space, so the round trip is kept.
+// CHECK-LABEL: @canonicalize_int_to_ptr_of_ptr_to_int_with_different_addrspace
+tt.func @canonicalize_int_to_ptr_of_ptr_to_int_with_different_addrspace(%ptr: !tt.ptr<f32, "constant">) -> !tt.ptr<f32> {
+  // CHECK: %[[INT:.*]] = tt.ptr_to_int %{{.*}} : !tt.ptr<f32, "constant"> -> i64
+  // CHECK-NEXT: %[[RESULT:.*]] = tt.int_to_ptr %[[INT]] : i64 -> !tt.ptr<f32>
+  // CHECK-NOT: tt.bitcast
+  %int = tt.ptr_to_int %ptr : !tt.ptr<f32, "constant"> -> i64
+  %result = tt.int_to_ptr %int : i64 -> !tt.ptr<f32>
+  // CHECK: tt.return %[[RESULT]] : !tt.ptr<f32>
+  tt.return %result : !tt.ptr<f32>
+}
+
+// -----
+
 // CHECK-LABEL: @canonicalize_int_to_ptr_with_constant_offset_f32
 // Test: int_to_ptr(addi(ptr_to_int(ptr), constant)) -> addptr(ptr, element_offset)
 // For f32 (4 bytes): 16 bytes = 4 elements
