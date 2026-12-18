@@ -62,3 +62,30 @@ tt.func public @kernel_constancy_limiting_offset(%arg0: tensor<256x64xf16, #mma>
   %0 = amdg.extract_slice %arg0 [64, 16] : tensor<256x64xf16, #mma> to tensor<128x32xf16, #mma>
   tt.return
 }
+
+// -----
+
+// Test: As for tt.load, the result of amdg.buffer_load repeats wherever all of
+// its tensor operands repeat: constancy is the gcd of the constancy of the
+// offsets, mask, other and a tensor soffset. Contiguity and divisibility are 1.
+#blocked = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+
+tt.func public @buffer_load_constancy(%ptr: !tt.ptr<i32>, %s: i32,
+    %offsets: tensor<512xi32, #blocked> {tt.contiguity = dense<1> : tensor<1xi32>, tt.divisibility = dense<1> : tensor<1xi32>, tt.constancy = dense<8> : tensor<1xi32>},
+    %mask8: tensor<512xi1, #blocked> {tt.contiguity = dense<1> : tensor<1xi32>, tt.divisibility = dense<1> : tensor<1xi32>, tt.constancy = dense<8> : tensor<1xi32>},
+    %mask4: tensor<512xi1, #blocked> {tt.contiguity = dense<1> : tensor<1xi32>, tt.divisibility = dense<1> : tensor<1xi32>, tt.constancy = dense<4> : tensor<1xi32>},
+    %other2: tensor<512xi32, #blocked> {tt.contiguity = dense<1> : tensor<1xi32>, tt.divisibility = dense<1> : tensor<1xi32>, tt.constancy = dense<2> : tensor<1xi32>},
+    %other16: tensor<512xi32, #blocked> {tt.contiguity = dense<1> : tensor<1xi32>, tt.divisibility = dense<1> : tensor<1xi32>, tt.constancy = dense<16> : tensor<1xi32>},
+    %soffset1: tensor<512xi32, #blocked> {tt.contiguity = dense<8> : tensor<1xi32>, tt.divisibility = dense<1> : tensor<1xi32>, tt.constancy = dense<1> : tensor<1xi32>}) {
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [8], constant_value = <none>}}
+  %0 = amdg.buffer_load %ptr[%offsets] : !tt.ptr<i32> -> tensor<512xi32, #blocked>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [4], constant_value = <none>}}
+  %1 = amdg.buffer_load %ptr[%offsets], %mask4, %other16 : !tt.ptr<i32> -> tensor<512xi32, #blocked>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [2], constant_value = <none>}}
+  %2 = amdg.buffer_load %ptr[%offsets], %mask8, %other2 : !tt.ptr<i32> -> tensor<512xi32, #blocked>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [8], constant_value = <none>}}
+  %3 = amdg.buffer_load %ptr[%offsets] soffset = %s : i32 : !tt.ptr<i32> -> tensor<512xi32, #blocked>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %4 = amdg.buffer_load %ptr[%offsets] soffset = %soffset1 : tensor<512xi32, #blocked> : !tt.ptr<i32> -> tensor<512xi32, #blocked>
+  tt.return
+}
