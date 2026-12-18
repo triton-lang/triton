@@ -243,6 +243,35 @@ def test_fma_broadcast_and_strides(dtype):
     np.testing.assert_array_equal(result.data, x * y + z)
 
 
+@pytest.mark.parametrize("rhs_scale", [False, True])
+def test_dot_scaled_bf16_range(rhs_scale):
+    # The BF16 operand and its dot products are outside the FP16 range.
+    x = np.repeat(np.array([2.0**32, -2.0**-32], dtype=np.float32), 16)[:, None]
+    bits = (np.broadcast_to(x, (32, 32)).view(np.uint32) >> 16).astype(np.uint16)
+    normal = interpreter.TensorHandle(bits if rhs_scale else bits.T, tl.bfloat16)
+    # E4M3 ones with unit E8M0 scales.
+    values = interpreter.TensorHandle(np.full((32, 32), 0x38, dtype=np.uint8), tl.float8e4nv)
+    scales = interpreter.TensorHandle(np.full((32, 1), 127, dtype=np.uint8), tl.uint8)
+    scaled_operand = (values, scales, ir.ScaleDotElemTypeTY.E4M3)
+    normal_operand = (normal, None, ir.ScaleDotElemTypeTY.BF16)
+    lhs, rhs = (normal_operand, scaled_operand) if rhs_scale else (scaled_operand, normal_operand)
+    acc = interpreter.TensorHandle(np.zeros((32, 32), dtype=np.float32), tl.float32)
+    result = interpreter.InterpreterBuilder().create_dot_scaled(*lhs, *rhs, False, True, True, acc)
+
+    expected = np.broadcast_to(x * 32, (32, 32))
+    np.testing.assert_array_equal(result.data, expected if rhs_scale else expected.T)
+
+
+@pytest.mark.parametrize("compute_type, exponent", [(tl.float16, -24), (tl.bfloat16, -133)])
+def test_dot_scaled_rounds_before_accumulation(compute_type, exponent):
+    # 2^-9 is the smallest E4M3 subnormal. Scale it to half the smallest compute-type subnormal.
+    values = interpreter.TensorHandle(np.ones((32, 32), dtype=np.uint8), tl.float8e4nv)
+    scales = interpreter.TensorHandle(np.full((32, 1), 127 + exponent + 8, dtype=np.uint8), tl.uint8)
+    result = interpreter._prepare_dot_scaled_operand(values, scales, ir.ScaleDotElemTypeTY.E4M3, True, compute_type,
+                                                     is_rhs=False)
+    np.testing.assert_array_equal(result, 0)
+
+
 @pytest.mark.parametrize("compute_type", [tl.bfloat16, tl.float16])
 @pytest.mark.parametrize("signed_scale", [False, True])
 @pytest.mark.parametrize("rhs_scale", [False, True])
