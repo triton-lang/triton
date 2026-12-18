@@ -181,3 +181,36 @@ tt.func @do_not_hoist_from_for_with_licm_disabled(%lb: i32, %ub: i32, %step: i32
   } {llvm.loop_annotation = #llvm.loop_annotation<licm = <disable = true>>}
   tt.return %result : i32
 }
+
+// -----
+
+// A loop-invariant reduce whose combiner prints stays in the loop; a pure one
+// is still hoisted.
+// CHECK-LABEL: @licm_reduce_with_print
+tt.func @licm_reduce_with_print(%x: tensor<16xf32>, %n: i32) -> f32 {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %init = arith.constant 0.0 : f32
+  // CHECK: "tt.reduce"
+  // CHECK-NOT: tt.print
+  // CHECK: scf.for
+  // CHECK: "tt.reduce"
+  // CHECK: tt.print "in loop"
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %init) -> (f32) : i32 {
+    %pure = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      %s = arith.addf %a, %b : f32
+      tt.reduce.return %s : f32
+    }) : (tensor<16xf32>) -> f32
+    %printed = "tt.reduce"(%x) <{axis = 0 : i32}> ({
+    ^bb0(%a: f32, %b: f32):
+      tt.print "in loop" {hex = false, isSigned = array<i32: 0>} : %a : f32
+      %s = arith.addf %a, %b : f32
+      tt.reduce.return %s : f32
+    }) : (tensor<16xf32>) -> f32
+    %t = arith.addf %pure, %printed : f32
+    %next = arith.addf %acc, %t : f32
+    scf.yield %next : f32
+  }
+  tt.return %r : f32
+}
