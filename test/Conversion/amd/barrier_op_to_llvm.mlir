@@ -31,6 +31,58 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     ttg.barrier warp local
     tt.return
   }
+
+  // A one-warp region, here an outlined one-warp helper, makes a warp barrier
+  // as strong as a region barrier, so it can order LDS accesses against an LDS
+  // DMA engine such as TDM. LLVM does that only at workgroup scope, so the
+  // fences keep workgroup scope around the wave barrier.
+  // COMMON-LABEL: llvm.func internal @lower_one_warp_barrier
+  // COMMON-SAME: ws_num_warps = 1 : i32
+  tt.func private @lower_one_warp_barrier() attributes {noinline = true, "ttg.num-warps" = 1 : i32} {
+    // COMMON-NOT: rocdl.s.barrier
+    // COMMON-NOT: syncscope("wavefront")
+    // COMMON: llvm.fence syncscope("workgroup") release {llvm.mmra = [[$LOCAL_MMRA_TAG]]}
+    // COMMON-NEXT: rocdl.wave.barrier
+    // COMMON-NEXT: llvm.fence syncscope("workgroup") acquire {llvm.mmra = [[$LOCAL_MMRA_TAG]]}
+    // COMMON-NOT: rocdl.s.barrier
+    // COMMON-NOT: syncscope("wavefront")
+    // COMMON: llvm.return
+    ttg.barrier warp local
+    tt.return
+  }
+
+  // A one-warp partition takes the warp count from the partition rather than
+  // from the kernel, so its warp barrier keeps workgroup scope. A multi-warp
+  // partition keeps wavefront scope for the same barrier.
+  // COMMON-LABEL: llvm.func @lower_partition_warp_barriers
+  tt.func @lower_partition_warp_barriers() {
+    // COMMON: partition0() num_warps(1)
+    // COMMON-NOT: syncscope("wavefront")
+    // COMMON: llvm.fence syncscope("workgroup") release {llvm.mmra = [[$LOCAL_MMRA_TAG]]}
+    // COMMON-NEXT: rocdl.wave.barrier
+    // COMMON-NEXT: llvm.fence syncscope("workgroup") acquire {llvm.mmra = [[$LOCAL_MMRA_TAG]]}
+    // COMMON-NOT: syncscope("wavefront")
+    // COMMON: partition1() num_warps(2)
+    // COMMON-NOT: syncscope("workgroup")
+    // COMMON: llvm.fence syncscope("wavefront") release {llvm.mmra = [[$LOCAL_MMRA_TAG]]}
+    // COMMON-NEXT: rocdl.wave.barrier
+    // COMMON-NEXT: llvm.fence syncscope("wavefront") acquire {llvm.mmra = [[$LOCAL_MMRA_TAG]]}
+    // COMMON-NOT: syncscope("workgroup")
+    // COMMON: llvm.return
+    ttg.warp_specialize()
+    default {
+      ttg.warp_yield
+    }
+    partition0() num_warps(1) {
+      ttg.barrier warp local
+      ttg.warp_return
+    }
+    partition1() num_warps(2) {
+      ttg.barrier warp local
+      ttg.warp_return
+    } : () -> ()
+    tt.return
+  }
 }
 
 // -----

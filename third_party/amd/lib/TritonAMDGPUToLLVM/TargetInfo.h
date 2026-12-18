@@ -85,7 +85,12 @@ public:
   void clusterBarrier(Location loc, RewriterBase &rewriter,
                       Operation *sourceOp) const override;
 
+  // Both overloads synchronize one wave and order LDS accesses with release
+  // and acquire fences. The default scope is "wavefront". Pass "workgroup"
+  // to also order LDS accesses against DMA (e.g. TDM) in a single-warp region.
   void warpSync(Location loc, RewriterBase &rewriter) const override;
+  void warpSync(Location loc, RewriterBase &rewriter,
+                StringRef syncScope) const;
 
   void storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
                     Value ctaId, Value val, Value pred,
