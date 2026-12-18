@@ -703,7 +703,11 @@ LogicalResult verifyCallbackBody(Operation *owner, Region &body,
       auto fn = dyn_cast_or_null<FuncOp>(call.resolveCallable());
       if (!fn)
         return WalkResult::advance(); // tt.call verifies its callee.
-      return verifyCallbackBody(owner, fn.getBody(), visited);
+      if (!fn.isDeclaration())
+        return verifyCallbackBody(owner, fn.getBody(), visited);
+      // A declaration has no body whose effects could be inspected, so the
+      // call's effects are unknown: fall through to the check below, which
+      // rejects operations with unknown effects.
     }
     if (!isa<LLVM::AssumeOp, AssertOp, PrintOp>(op)) {
       auto effects = dyn_cast<MemoryEffectOpInterface>(op);
