@@ -1483,7 +1483,8 @@ LinearLayout chooseScaledWmmaScaleLayout(
   auto nonOpSelLayout =
       combineCtaCgaWithShape(ctaLayout, cgaLayout, dotOperandShape);
 
-  if (wmmaMDim > 16)
+  // If the non-K dim equals the warp size, scales already fill all lanes.
+  if (depth == 1)
     return nonOpSelLayout;
 
   // This is the tricky part. For a single tile, only 16 threads

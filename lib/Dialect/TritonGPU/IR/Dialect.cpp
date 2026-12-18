@@ -2862,12 +2862,11 @@ SwizzledSharedEncodingAttr AMDWmmaEncodingAttr::composeSharedLayoutForOperand(
   int elemsPerOneBanksRow = (numBanks * bankBitWidth) / elemBitWidth;
 
   int perPhase = std::max(1, elemsPerOneBanksRow / innerDimLength);
-  // for both RDNA3 and RDNA4, the M/N dimension of wmma is 16
-  // This represents the max number of rows that can be accessed
-  // at the same time
-  int mDim = getInstrShape()[0];
+  // The operand's non-K instruction dim is the max number of rows that can be
+  // accessed at the same time.
+  int nonKDim = getOperandNonKDim(operandIdx);
   int maxPhase =
-      std::max(std::min(mDim / perPhase, innerDimLength / vectorSize), 1);
+      std::max(std::min(nonKDim / perPhase, innerDimLength / vectorSize), 1);
 
   return SwizzledSharedEncodingAttr::get(getContext(), vectorSize, perPhase,
                                          maxPhase, sharedOrder, cgaLayout);
