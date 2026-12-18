@@ -1561,8 +1561,9 @@ public:
     int k = aOpType.getShape()[rank - 1];
     // Try Fp16 x Fp16 -> Fp32 v_dot
     // if k % 2 != 0: can not use fp V_DOT instruction
-    if (dotTypes.a.isF16() && dotTypes.b.isF16() && dotTypes.c.isF32() &&
-        dotTypes.d.isF32() && k % 2 == 0) {
+    if (targetFeatures.hasVDotInsts() && dotTypes.a.isF16() &&
+        dotTypes.b.isF16() && dotTypes.c.isF32() && dotTypes.d.isF32() &&
+        k % 2 == 0) {
       return true;
     }
 
@@ -1570,6 +1571,14 @@ public:
     if (targetFeatures.isCDNA4() && dotTypes.a.isBF16() &&
         dotTypes.b.isBF16() && dotTypes.c.isF32() && dotTypes.d.isF32() &&
         k % 2 == 0) {
+      return true;
+    }
+
+    // No v_dot2 (gfx1010): keep fp16 operands and let the FMA lowering widen
+    // each element right before its FMA (v_fma_mix_f32). Widening the whole
+    // operand tensors here keeps both copies live and spills registers.
+    if (!targetFeatures.hasVDotInsts() && dotTypes.a.isF16() &&
+        dotTypes.b.isF16() && dotTypes.c.isF32() && dotTypes.d.isF32()) {
       return true;
     }
 

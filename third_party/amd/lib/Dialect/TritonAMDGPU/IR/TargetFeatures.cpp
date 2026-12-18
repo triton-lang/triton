@@ -72,6 +72,12 @@ ISAFamily computeISAFamily(const ::mlir::ROCDL::TargetInfo &info) {
       return ISAFamily::CDNA2;
     return ISAFamily::Unknown;
   }
+  if (info.isGeneration(10)) {
+    // RDNA1/RDNA2 have no WMMA, so tt.dot lowers to FMA.
+    if (info.has(FEAT_GFX10_3_INSTS))
+      return ISAFamily::RDNA2;
+    return ISAFamily::RDNA1;
+  }
   if (info.isGeneration(11)) {
     // gfx11.7 carries the gfx12-style 128-bit-operand WMMA instructions.
     if (info.has(FEAT_WMMA_128B_INSTS))
@@ -105,6 +111,13 @@ bool TargetFeatures::isCDNA4() const {
 
 bool TargetFeatures::isCDNA5() const {
   return getISAFamily() == ISAFamily::CDNA5;
+}
+
+// Some RDNA1 processors (gfx1010) lack v_dot2_f32_f16 / v_dot4_i32_i8; the
+// other supported targets have them.
+bool TargetFeatures::hasVDotInsts() const {
+  return getISAFamily() != ISAFamily::RDNA1 ||
+         has(llvm::AMDGPU::FEAT_DOT10_INSTS);
 }
 
 bool TargetFeatures::isGFX1250Strict() const {
@@ -382,6 +395,8 @@ bool isCDNA(ISAFamily isaFamily) {
 
 bool isRDNA(ISAFamily isaFamily) {
   switch (isaFamily) {
+  case ISAFamily::RDNA1:
+  case ISAFamily::RDNA2:
   case ISAFamily::RDNA3:
   case ISAFamily::RDNA4m:
   case ISAFamily::RDNA4:

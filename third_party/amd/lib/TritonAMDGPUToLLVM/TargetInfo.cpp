@@ -246,14 +246,16 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
     // the atomic's release write back L2 (global_wb) once for all waves.
     ROCDL::WaitStorecntOp::create(rewriter, loc, /*count=*/0);
     return;
+  case ISAFamily::RDNA1:
+  case ISAFamily::RDNA2:
   case ISAFamily::RDNA3:
   case ISAFamily::RDNA4m: {
-    // gfx11 has no store-counter wait intrinsic. Its releases never write
-    // back L2, so an agent-scope release lowers to just the vmcnt/vscnt waits
-    // at every scope. Agent scope also keeps this fence distinct from the
-    // workgroup fences around the barrier: InstCombine merges adjacent fences
-    // of equal scope and ordering regardless of their MMRA tags, which would
-    // drop this one.
+    // gfx10/gfx11 have no store-counter wait intrinsic. Their releases
+    // never write back L2, so an agent-scope release lowers to just the
+    // vmcnt/vscnt waits at every scope. Agent scope also keeps this fence
+    // distinct from the workgroup fences around the barrier: InstCombine merges
+    // adjacent fences of equal scope and ordering regardless of their MMRA
+    // tags, which would drop this one.
     auto fence = LLVM::FenceOp::create(
         rewriter, loc, LLVM::AtomicOrdering::release, /*syncscope=*/"agent");
     Attribute globalMMRA =
