@@ -80,6 +80,23 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
+  // A restricted fence does not synchronize the distributed scratch reads
+  // from the layout conversion with reuse by a different CTA.
+  // CHECK-LABEL: @sync_restrict_keeps_cluster_hazard
+  // CHECK: ttg.convert_layout
+  // CHECK: ttng.fence_sync_restrict async_release
+  // CHECK-NEXT: ttng.fence_sync_restrict async_acquire
+  // CHECK-NEXT: ttng.cluster_barrier{{$}}
+  // CHECK-NEXT: ttg.local_alloc
+  tt.func @sync_restrict_keeps_cluster_hazard(%data: tensor<256x128xf16, #blockedSplitM>) -> tensor<256x128xf16, #blockedSplitM> {
+    %cvt = ttg.convert_layout %data : tensor<256x128xf16, #blockedSplitM> -> tensor<256x128xf16, #blockedSplitN>
+    ttng.fence_sync_restrict async_release
+    ttng.fence_sync_restrict async_acquire
+    %buf = ttg.local_alloc %cvt : (tensor<256x128xf16, #blockedSplitN>) -> !ttg.memdesc<256x128xf16, #shared, #smem, mutable>
+    %ld = ttg.local_load %buf : !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> tensor<256x128xf16, #blockedSplitM>
+    tt.return %ld : tensor<256x128xf16, #blockedSplitM>
+  }
+
   // A relaxed cluster barrier does not synchronize memory. A strong barrier
   // is still required before reusing shared memory touched by convert_layout.
   // CHECK-LABEL: @relaxed_cluster_barrier_does_not_sync_memory

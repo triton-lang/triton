@@ -1319,6 +1319,14 @@ void init_gluon_ir(py::module_ &m) {
            [](GluonOpBuilder &self, bool bCluster) -> OpState {
              return self.create<ttng::FenceAsyncSharedOp>(bCluster);
            })
+      .def("create_fence_sync_restrict",
+           [](GluonOpBuilder &self, const std::string &kind) {
+             auto parsed = ttng::symbolizeFenceSyncRestrictKind(kind);
+             if (!parsed)
+               throw std::invalid_argument(
+                   "invalid sync_restrict fence kind '" + kind + "'");
+             self.create<ttng::FenceSyncRestrictOp>(*parsed);
+           })
 
       .def("create_broadcast",
            [](TritonOpBuilder &self, Value &arg, Type retTy) -> Value {

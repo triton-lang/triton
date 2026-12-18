@@ -3143,6 +3143,31 @@ def test_fence_async_shared():
 
 @filecheck_test
 @gluon.jit
+def test_fence_sync_restrict_kinds():
+    # CHECK: ttng.fence_sync_restrict release
+    hopper.fence_sync_restrict("release")
+    # CHECK-NEXT: ttng.fence_sync_restrict acquire
+    hopper.fence_sync_restrict("acquire")
+    # CHECK-NEXT: ttng.fence_sync_restrict async_release
+    blackwell.fence_sync_restrict("async_release")
+    # CHECK-NEXT: ttng.fence_sync_restrict async_acquire
+    blackwell.fence_sync_restrict("async_acquire")
+    # CHECK-NEXT: ttng.fence_sync_restrict async_release_read
+    rubin.fence_sync_restrict("async_release_read")
+
+
+def test_fence_sync_restrict_invalid_kind():
+
+    @gluon.jit
+    def kernel():
+        hopper.fence_sync_restrict("async_acquire_read")
+
+    with pytest.raises(CompilationError, match="invalid sync_restrict fence kind"):
+        run_parser(kernel)
+
+
+@filecheck_test
+@gluon.jit
 def test_barrier_cluster_single_cta():
     # CHECK: ttg.barrier
     ttgl.barrier(cluster=True)

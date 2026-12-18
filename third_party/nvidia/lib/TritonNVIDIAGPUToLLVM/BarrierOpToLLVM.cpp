@@ -186,6 +186,52 @@ struct FenceAsyncSharedOpConversion
   }
 };
 
+struct FenceSyncRestrictOpConversion
+    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceSyncRestrictOp> {
+  const NVIDIA::TargetInfo &targetInfo;
+  FenceSyncRestrictOpConversion(LLVMTypeConverter &typeConverter,
+                                PatternBenefit benefit,
+                                const NVIDIA::TargetInfo &targetInfo)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
+  }
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::FenceSyncRestrictOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    using Kind = triton::nvidia_gpu::FenceSyncRestrictKind;
+    Kind kind = op.getKind();
+    if (targetInfo.getComputeCapability() < 90)
+      return op.emitOpError("requires SM90 or newer");
+    if (targetInfo.getPtxVersion() < 86)
+      return op.emitOpError("requires PTX 8.6 or newer");
+    if (kind == Kind::ASYNC_RELEASE_READ && targetInfo.getPtxVersion() < 94)
+      return op.emitOpError("async_release_read requires PTX 9.4 or newer");
+
+    PTXBuilder ptxBuilder;
+    auto &fence = *ptxBuilder.create("fence");
+    fence.o("proxy.async::generic", kind == Kind::ASYNC_ACQUIRE ||
+                                        kind == Kind::ASYNC_RELEASE ||
+                                        kind == Kind::ASYNC_RELEASE_READ);
+    switch (kind) {
+    case Kind::ACQUIRE:
+    case Kind::ASYNC_ACQUIRE:
+      fence.o("acquire.sync_restrict::shared::cluster");
+      break;
+    case Kind::RELEASE:
+    case Kind::ASYNC_RELEASE:
+      fence.o("release.sync_restrict::shared::cta");
+      break;
+    case Kind::ASYNC_RELEASE_READ:
+      fence.o("release.sync_restrict::shared::cluster::read");
+      break;
+    }
+    fence.o("cluster")();
+    ptxBuilder.launch(rewriter, op.getLoc(), void_ty(rewriter.getContext()));
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct FenceMBarrierInitReleaseClusterOpConversion
     : public ConvertOpToLLVMPattern<
           triton::nvidia_gpu::FenceMBarrierInitReleaseClusterOp> {
@@ -828,8 +874,8 @@ void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
       typeConverter, benefit);
   patterns.add<FenceMBarrierInitReleaseClusterOpConversion>(typeConverter,
                                                             benefit);
-  patterns.add<InitBarrierOpConversion, InvalBarrierOpConversion>(
-      typeConverter, benefit, targetInfo);
+  patterns.add<FenceSyncRestrictOpConversion, InitBarrierOpConversion,
+               InvalBarrierOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<WaitBarrierOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<BarrierTestWaitReportOpConversion>(typeConverter, benefit,
                                                   targetInfo);

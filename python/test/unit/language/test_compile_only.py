@@ -104,6 +104,43 @@ def test_nvptx_codegen_reports_invalid_register_constraint():
     assert "mov.u32" in compile_ptx(("=r", "=r"))
 
 
+def _fence_sync_restrict_source(kind):
+    from triton.experimental import gluon
+    from triton.experimental.gluon.language.nvidia import hopper
+
+    @gluon.jit
+    def kernel(KIND: tl.constexpr):
+        hopper.fence_sync_restrict(KIND)
+
+    return gluon.GluonASTSource(kernel, {"KIND": "constexpr"}, {"KIND": kind})
+
+
+@pytest.mark.parametrize("kind, instruction, ptx_version", [
+    ("release", "fence.release.sync_restrict::shared::cta.cluster", 86),
+    ("acquire", "fence.acquire.sync_restrict::shared::cluster.cluster", 86),
+    ("async_release", "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster", 86),
+    ("async_acquire", "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster", 86),
+    ("async_release_read", "fence.proxy.async::generic.release.sync_restrict::shared::cluster::read.cluster", 94),
+])
+def test_fence_sync_restrict_ptx(kind, instruction, ptx_version):
+    compiled = triton.compile(_fence_sync_restrict_source(kind), target=GPUTarget("cuda", 90, 32),
+                              options={"num_ctas": 2, "ptx_version": ptx_version})
+    assert re.findall(r"\bfence\.[^;\s]*sync_restrict[^;\s]*", compiled.asm["ptx"]) == [instruction]
+    assert compiled.asm["cubin"]
+
+
+@pytest.mark.parametrize("kind, arch, ptx_version, diagnostic", [
+    ("release", 80, 86, "requires SM90"),
+    ("async_acquire", 90, 85, "requires PTX 8.6"),
+    ("async_release_read", 90, 93, "requires PTX 9.4"),
+])
+def test_fence_sync_restrict_unsupported_target(kind, arch, ptx_version, diagnostic, capfd):
+    with pytest.raises(RuntimeError, match="PassManager::run failed"):
+        triton.compile(_fence_sync_restrict_source(kind), target=GPUTarget("cuda", arch, 32),
+                       options={"ptx_version": ptx_version})
+    assert diagnostic in capfd.readouterr().err
+
+
 def test_compile_only_sm100() -> None:
 
     @triton.jit

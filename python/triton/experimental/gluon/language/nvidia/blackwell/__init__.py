@@ -10,7 +10,7 @@ from triton.experimental.gluon.language._semantic import _check, _compute_tmem_r
 
 from . import tma
 from . import clc
-from ..hopper import async_store, bulk, cluster, fence_async_global, fence_async_shared, gdc, mbarrier
+from ..hopper import async_store, bulk, cluster, fence_async_global, fence_async_shared, fence_sync_restrict, gdc, mbarrier
 from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
 
 from triton._C.libtriton import ir
@@ -31,6 +31,7 @@ __all__ = [
     "cluster",
     "fence_async_global",
     "fence_async_shared",
+    "fence_sync_restrict",
     "fma2",
     "gdc",
     "mbarrier",

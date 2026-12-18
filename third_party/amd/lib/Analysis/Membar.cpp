@@ -58,10 +58,10 @@ void MembarAnalysis::update(Operation *op, MembarInfo *membarInfo,
   auto syncIfNeeded = [&](const auto &effects) {
     auto joins = effects.threads.joins;
     // The flow visits guarded operations separately. Join pending completions
-    // and peer-visible waits before the lanes split.
+    // and effects that precede peer notifications before the lanes split.
     if (isa<cf::CondBranchOp, scf::IfOp>(op) &&
         op->getOperand(0).getDefiningOp<triton::gpu::ThreadPredicateOp>())
-      joins |= ThreadEffects::Completions | ThreadEffects::PeerWait;
+      joins |= ThreadEffects::Completions | ThreadEffects::BeforeNotify;
     if ((pending.threads.pending & joins) ||
         pending.isIntersected(effects, filter, allocation))
       insertBarrier(op, *builder, *membarInfo);
