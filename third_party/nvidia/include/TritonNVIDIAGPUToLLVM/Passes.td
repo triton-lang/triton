@@ -16,6 +16,8 @@ def TritonNvidiaGPUMembar : Pass<"triton-nvidia-gpu-membar", "mlir::ModuleOp"> {
         Option<"ptxVersion", "ptx-version",
                "int32_t", /*default*/"80",
                "PTX version">,
+        Option<"inferSyncRestrict", "infer-sync-restrict", "bool", "false",
+               "Infer restricted shared-memory ordering for Gluon mbarriers">,
     ];
 }
 

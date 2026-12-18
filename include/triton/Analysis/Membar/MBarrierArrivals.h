@@ -6,10 +6,13 @@
 namespace mlir::triton::membar {
 
 /// Choose notification modes while placing barriers, then scale each counter.
+/// A nonzero syncRestrictPtxVersion enables inference for Gluon on targets
+/// supporting both relaxed mbarriers and restricted fences.
 LogicalResult placeBarriersAndArrivals(ModuleAllocation &allocation,
                                        BufferRegionAnalysis &regions,
                                        MembarFilterFn filter,
-                                       int computeCapability);
+                                       int computeCapability,
+                                       int syncRestrictPtxVersion = 0);
 
 } // namespace mlir::triton::membar
 
