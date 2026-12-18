@@ -28,6 +28,7 @@
 #include "Dialect/TritonAMDGPU/IR/TargetFeatures.h"
 #include "TritonAMDGPUTransforms/WmmaGroup.h"
 #include "Utility.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
@@ -254,10 +255,12 @@ static inline int32_t getWmmaF8F6F4MatrixFormat(Type t) {
 Value generateWMMAIntrinsic(ConversionPatternRewriter &rewriter, Location loc,
                             int wmmaVer, Value valA, Value valB, Value valC,
                             Type aElType, Type bElType, Type dElType,
-                            StringRef name, std::optional<bool> tiedLower) {
+                            StringRef name, std::optional<bool> tiedLower,
+                            bool negC = false) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   SmallVector<Value> operands;
+  assert((!negC || wmmaVer == 3) && "only wmma v3 can negate C");
 
   if (wmmaVer == 1 || wmmaVer == 2) {
     // arguments for v1 and v2:
@@ -284,6 +287,7 @@ Value generateWMMAIntrinsic(ConversionPatternRewriter &rewriter, Location loc,
     // - AMDGPUWmmaIntrinsicModsABClamp (e.g. i32_16x16x64_iu8):
     //   %A_mod, %A, %B_mod, %B, %C, reuse, reuse, clamp
     const bool isIntDot = aElType.isInteger() && bElType.isInteger();
+    assert((!negC || !isIntDot) && "integer wmma has no C modifier");
     if (isIntDot) {
       operands.push_back(b.int_val(1, !aElType.isUnsignedInteger()));
       operands.push_back(valA);
@@ -296,7 +300,8 @@ Value generateWMMAIntrinsic(ConversionPatternRewriter &rewriter, Location loc,
     } else {
       operands.push_back(valA);
       operands.push_back(valB);
-      operands.push_back(b.int_val(16, 0));
+      // C_mod: 1 negates C.
+      operands.push_back(b.int_val(16, negC ? 1 : 0));
       operands.push_back(valC);
       operands.push_back(b.i1_val(0));
       operands.push_back(b.i1_val(0));
@@ -306,6 +311,19 @@ Value generateWMMAIntrinsic(ConversionPatternRewriter &rewriter, Location loc,
   auto wmmaIntrinsic = LLVM::createLLVMIntrinsicCallOp(
       rewriter, loc, name, valC.getType(), operands);
   return wmmaIntrinsic.getResult(0);
+}
+
+// wmma v3 can negate its accumulator input for free with the C modifier, but
+// LLVM does not fold an fneg of the accumulator into the intrinsic. If the
+// dot's accumulator is a single-use arith.negf, returns the converted operand
+// of the negf, to be passed with the negate modifier instead; otherwise returns
+// a null value.
+static Value getNegatedAccSource(Value acc,
+                                 ConversionPatternRewriter &rewriter) {
+  auto negOp = acc.getDefiningOp<arith::NegFOp>();
+  if (!negOp || !negOp->hasOneUse())
+    return {};
+  return rewriter.getRemappedValue(negOp.getOperand());
 }
 
 static inline int32_t getWmmaScaleDataType(Type scaleElemType) {
@@ -325,7 +343,7 @@ Value generateScaledWMMAIntrinsic(ConversionPatternRewriter &rewriter,
                                   Type aElType, Type aScaleElType, Type bElType,
                                   Type bScaleElType, Type dElType,
                                   int opSelScaleA, int opSelScaleB,
-                                  StringRef name) {
+                                  StringRef name, bool negC = false) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   SmallVector<Value> operands;
 
@@ -339,8 +357,8 @@ Value generateScaledWMMAIntrinsic(ConversionPatternRewriter &rewriter,
     operands.push_back(b.i32_val(getWmmaF8F6F4MatrixFormat(bElType)));
   }
   operands.push_back(valB);
-  // C_mod is unused. Should be set to 0
-  Value modC = b.i16_val(0);
+  // C_mod: 1 negates C.
+  Value modC = b.i16_val(negC ? 1 : 0);
   operands.push_back(modC);
   operands.push_back(valC);
   // Set scale_opsel bit. 0: Use scales in 0..15 lanes; 1: Use scales in 16..31
@@ -367,12 +385,13 @@ Value generateScaledWMMAIntrinsic(ConversionPatternRewriter &rewriter,
 Value generateWMMAOp(ConversionPatternRewriter &rewriter, Location loc,
                      int version, Value valA, Value valB, Value valC,
                      Type aElType, Type bElType, Type dElType,
-                     StringRef intrinsicName, std::optional<bool> tiedLower) {
+                     StringRef intrinsicName, std::optional<bool> tiedLower,
+                     bool negC = false) {
   // Independent of wmma version because builtin functions are backward
   // compatible
   return generateWMMAIntrinsic(rewriter, loc, version, valA, valB, valC,
                                aElType, bElType, dElType, intrinsicName,
-                               tiedLower);
+                               tiedLower, negC);
 }
 
 static uint64_t packMN(uint32_t m, uint32_t n) {
@@ -470,6 +489,16 @@ LogicalResult convertDot(DotOp op, DotOpAdaptor adaptor,
   Value loadedA = adaptor.getA();
   Value loadedB = adaptor.getB();
   Value loadedC = adaptor.getC();
+  // tt.dot(a, b, -c): compute a * b - c with the C modifier instead of
+  // negating every element of c. Only the first instruction of each K chain
+  // reads the dot's accumulator, so only that one gets the modifier.
+  bool negC = false;
+  if (wmmaVer == 3 && !(aElemTy.isInteger() && bElemTy.isInteger())) {
+    if (Value src = getNegatedAccSource(op.getC(), rewriter)) {
+      loadedC = src;
+      negC = true;
+    }
+  }
   auto aLayout = triton::gpu::toLinearLayout(aTensorTy);
   auto bLayout = triton::gpu::toLinearLayout(bTensorTy);
 
@@ -579,11 +608,11 @@ LogicalResult convertDot(DotOp op, DotOpAdaptor adaptor,
                   ? generateWMMAOp(rewriter, loc, wmmaVer, hb, aValue, acc,
                                    bTensorTy.getElementType(),
                                    aTensorTy.getElementType(), dstElemTy,
-                                   intrinsicName, optTied)
+                                   intrinsicName, optTied, negC && k == 0)
                   : generateWMMAOp(rewriter, loc, wmmaVer, aValue, hb, acc,
                                    aTensorTy.getElementType(),
                                    bTensorTy.getElementType(), dstElemTy,
-                                   intrinsicName, optTied);
+                                   intrinsicName, optTied, negC && k == 0);
       }
     }
     for (unsigned v = 0; v < dElemsToStorePerThread; ++v) {
@@ -704,6 +733,13 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   Value loadedB = adaptor.getB();
   Value loadedBScale = adaptor.getBScale();
   Value loadedC = adaptor.getC();
+  // tt.dot_scaled(..., -c): negate c with the C modifier of the first
+  // instruction of each K chain (see convertDot).
+  bool negC = false;
+  if (Value src = getNegatedAccSource(op.getC(), rewriter)) {
+    loadedC = src;
+    negC = true;
+  }
   const unsigned numRepK = std::max(static_cast<unsigned>(K / kDimA), 1u);
 
   auto aLayout = triton::gpu::toLinearLayout(aTensorTy);
@@ -790,12 +826,12 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
                       rewriter, loc, hb, sb, ha, sa, acc, scaledBElemType,
                       bScaleTensorTy.getElementType(), scaledAElemType,
                       aScaleTensorTy.getElementType(), dstElemTy, scaleOpSelB,
-                      scaleOpSelA, intrinsicName)
+                      scaleOpSelA, intrinsicName, negC && k == 0)
                 : generateScaledWMMAIntrinsic(
                       rewriter, loc, ha, sa, hb, sb, acc, scaledAElemType,
                       aScaleTensorTy.getElementType(), scaledBElemType,
                       bScaleTensorTy.getElementType(), dstElemTy, scaleOpSelA,
-                      scaleOpSelB, intrinsicName);
+                      scaleOpSelB, intrinsicName, negC && k == 0);
     }
     for (unsigned v = 0; v < dElemsToStorePerThread; ++v) {
       fc[reg + v] = tb.extract_element(dstElemTy, acc, tb.i32_val(v));
