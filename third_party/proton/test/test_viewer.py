@@ -161,6 +161,22 @@ def test_util():
     }, sample_file=cuda_example_file)
 
 
+def test_util_without_bytes():
+    gf, inclusive, exclusive, device_info = read(cuda_example_file)
+    gf.dataframe = gf.dataframe.drop(columns=["bytes", "bytes (inc)"])
+    inclusive.remove("bytes")
+    derive_metrics(gf, ["util"], inclusive, exclusive, device_info)
+    # All three kernels in this fixture are compute bound.
+    np.testing.assert_allclose(gf.dataframe["util"], [np.nan, 0.247044, 0.147830, 0.118451], atol=1e-6)
+
+
+def test_util_without_work_metrics():
+    gf, _, exclusive, device_info = read(cuda_example_file)
+    gf.dataframe = gf.dataframe.drop(columns=["bytes", "bytes (inc)", "flops8", "flops8 (inc)"])
+    with pytest.raises(RuntimeError, match="Computing util requires"):
+        derive_metrics(gf, ["util"], ["count", "time (ns)"], exclusive, device_info)
+
+
 def test_print_sorted_exclusive_metric(capsys):
     # util is NaN on ROOT, so ROOT sorts last and foo0 sorts first
     gf, metrics = parse(["util"], cuda_example_file)
