@@ -269,6 +269,86 @@ def test_dot_scaled_e8m0_boundaries(compute_type, signed_scale, rhs_scale):
     np.testing.assert_array_equal(result.data, expected.T if rhs_scale else expected)
 
 
+@pytest.mark.parametrize("compute_type", [tl.bfloat16, tl.float16])
+def test_dot_scaled_e4m3_scale_decoding(compute_type):
+    # Cover +0.0, -0.0, positive/negative subnormals, normal values, max finite, and NaN.
+    raw = np.array([0x00, 0x80, 0x01, 0x07, 0x81, 0x38, 0x3C, 0x40, 0xB8, 0x7E, 0xFE, 0x7F, 0xFF], dtype=np.uint8)
+    expected = np.array(
+        [0.0, -0.0, 2.0**-9, 7.0 * 2.0**-9, -(2.0**-9), 1.0, 1.5, 2.0, -1.0, 448.0, -448.0, np.nan, np.nan],
+        dtype=np.float32,
+    )
+    got = interpreter._dot_scaled_scale_to_f32(interpreter.TensorHandle(raw, tl.float8e4nv), compute_type)
+    assert got.dtype == np.float32
+    np.testing.assert_array_equal(got, expected)
+    np.testing.assert_array_equal(np.signbit(got[:2]), np.array([False, True]))
+
+    # Explicit E8M0 float8 dtype must still decode as unsigned E8M0 exponent bytes.
+    e8m0_raw = np.array([0, 127, 128, 255], dtype=np.uint8)
+    e8m0_got = interpreter._dot_scaled_scale_to_f32(interpreter.TensorHandle(e8m0_raw, tl.float8e8m0fnu), compute_type)
+    e8m0_min = 2.0**-127 if compute_type == tl.bfloat16 else 0.0
+    np.testing.assert_array_equal(e8m0_got, np.array([e8m0_min, 1.0, 2.0, np.nan], dtype=np.float32))
+
+
+@pytest.mark.parametrize("vec_size", [16, 32])
+@pytest.mark.parametrize("with_a_scale, with_b_scale", [(True, True), (True, False), (False, True)])
+def test_dot_scaled_nvfp4_e4m3_scales(vec_size, with_a_scale, with_b_scale):
+    import torch
+    from triton.tools.mxfp import MXFP4Tensor
+
+    def kernel(a_ptr, b_ptr, a_scale_ptr, b_scale_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+               VEC_SIZE: tl.constexpr):
+        offs_m = tl.arange(0, M)
+        offs_n = tl.arange(0, N)
+        offs_k_packed = tl.arange(0, K // 2)
+        offs_scale_k = tl.arange(0, K // VEC_SIZE)
+        a = tl.load(a_ptr + offs_m[:, None] * (K // 2) + offs_k_packed[None, :])
+        b = tl.load(b_ptr + offs_k_packed[:, None] * N + offs_n[None, :])
+        if a_scale_ptr is not None:
+            a_scale = tl.load(a_scale_ptr + offs_m[:, None] * (K // VEC_SIZE) + offs_scale_k[None, :])
+        else:
+            a_scale = None
+        if b_scale_ptr is not None:
+            b_scale = tl.load(b_scale_ptr + offs_n[:, None] * (K // VEC_SIZE) + offs_scale_k[None, :])
+        else:
+            b_scale = None
+        out = tl.dot_scaled(a, a_scale, "e2m1", b, b_scale, "e2m1")
+        tl.store(out_ptr + offs_m[:, None] * N + offs_n[None, :], out)
+
+    torch.manual_seed(0)
+    M, N, K = 16, 16, 32
+    a_fp4 = MXFP4Tensor(size=(M, K), device="cpu").random()
+    b_fp4 = MXFP4Tensor(size=(N, K), device="cpu").random()
+    a = a_fp4.to_packed_tensor(dim=1)
+    b = b_fp4.to_packed_tensor(dim=1).T.contiguous()
+
+    # Include normal, subnormal, zero, negative, and NaN E4M3 scale values.
+    a_scale = torch.linspace(-2.0, 2.0, M * (K // vec_size),
+                             dtype=torch.float32).reshape(M, K // vec_size).to(torch.float8_e4m3fn)
+    b_scale = torch.linspace(0.0, 3.0, N * (K // vec_size),
+                             dtype=torch.float32).reshape(N, K // vec_size).to(torch.float8_e4m3fn)
+    a_scale[0, 0] = torch.tensor(2.0**-9, dtype=torch.float8_e4m3fn)
+    a_scale[-1, 0] = torch.tensor(float("nan"), dtype=torch.float8_e4m3fn)
+    b_scale[-1, 0] = torch.tensor(float("nan"), dtype=torch.float8_e4m3fn)
+
+    a_scale_ref = a_scale.to(torch.float32).repeat_interleave(vec_size, dim=1) if with_a_scale else 1.0
+    b_scale_ref = b_scale.to(torch.float32).repeat_interleave(vec_size, dim=1).T if with_b_scale else 1.0
+    expected = torch.matmul(a_fp4.to(torch.float32) * a_scale_ref, b_fp4.to(torch.float32).T * b_scale_ref)
+
+    out = torch.empty((M, N), dtype=torch.float32)
+    interpreter.InterpretedFunction(kernel)[(1, )](
+        a,
+        b,
+        a_scale if with_a_scale else None,
+        b_scale if with_b_scale else None,
+        out,
+        M,
+        N,
+        K,
+        vec_size,
+    )
+    torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4, equal_nan=True)
+
+
 @pytest.mark.parametrize("shape", [(), (4, )])
 def test_fpsan_namespace_normal_execution(shape):
 
