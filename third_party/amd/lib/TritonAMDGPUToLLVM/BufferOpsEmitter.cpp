@@ -95,7 +95,7 @@ Value BufferEmitter::getScalarOffsetBytes(Type elemTy, Value soffset) {
   if (!soffset)
     return {};
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  const int elemBytes = std::max(8u, elemTy.getIntOrFloatBitWidth()) / 8;
+  const int elemBytes = triton::amdgpu::getBufferOpElemBytes(elemTy);
   return b.mul(b.i32_val(elemBytes), soffset);
 }
 
@@ -302,8 +302,8 @@ void BufferEmitter::fillCommonArgs(Type type, Value rsrcDesc,
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   // 1. Create the (masked) offset
   Type elementType = getElementTypeOrSelf(type);
-  const int valueElemNBits = std::max(8u, elementType.getIntOrFloatBitWidth());
-  const int elementByteWidth = valueElemNBits / 8;
+  const int elementByteWidth =
+      triton::amdgpu::getBufferOpElemBytes(elementType);
   // The range check adds `soffset + voffset + size` without wrapping, so an
   // access at voffset 0xFFFFFFFF ends past 2^32 and is out of bounds for any
   // 32-bit num_records. Read-modify-write atomics fault on a misaligned
