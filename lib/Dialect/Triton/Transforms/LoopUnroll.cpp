@@ -54,6 +54,7 @@ public:
         (*resultLoops->epilogueLoopOp)
             ->setAttr(pipelineStagesAttrName,
                       mlir::IntegerAttr::get(IntegerType::get(ctx, 32), 1));
+        (*resultLoops->epilogueLoopOp)->removeAttr("tt.warp_specialize");
       }
     }
   }
