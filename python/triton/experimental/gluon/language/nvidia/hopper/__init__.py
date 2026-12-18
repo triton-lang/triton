@@ -3,6 +3,7 @@ from triton.compiler.code_generator import unflatten_ir_values
 from ..ampere import CachePolicy, FractionalEvictionPolicy, async_copy, mma_v2
 from . import bulk, cluster, gdc, mbarrier, tma
 from ... import _core
+from ..._layouts import DotOperandLayout, NVMMADistributedLayout
 
 from typing import List, Tuple, TYPE_CHECKING
 if TYPE_CHECKING:
@@ -174,18 +175,59 @@ def warpgroup_mma(a, b, acc, *, use_acc=True, precision=None, max_num_imprecise_
         return _core.tensor(handle, tensor_ty)
 
 
+def _guard_wait_fragment(fragment, semantic):
+    _check(
+        isinstance(fragment, _core.tensor) and isinstance(fragment.type, _core.distributed_type),
+        lambda: "schedule_after must select a ready, distributed BF16 tensor")
+    layout = fragment.type.layout
+    _check(
+        fragment.dtype == _core.bfloat16 and isinstance(layout, DotOperandLayout) and layout.operand_index == 0
+        and layout.k_width == 2 and isinstance(layout.parent, NVMMADistributedLayout) and layout.parent.version[0] == 3,
+        lambda: "schedule_after must select a BF16 register A operand for Hopper WGMMA")
+    linear = _core._unwrap_if_constexpr(semantic.to_linear_layout(layout, fragment.type.shape))
+    # The elementwise lowering skips replicated register bases and packs BF16 pairs into words.
+    elements = 1 << sum(any(basis) for basis in linear.reg_bases)
+    _check(elements >= 2, lambda: "schedule_after needs at least two BF16 elements per thread")
+    words = elements // 2
+
+    # The predicate is true for every u32, so the branch is uniform even when the
+    # fragment is not. Tied inputs and outputs preserve the fragment bit for bit
+    # on the taken path. The fallthrough definitions make the remaining words
+    # live on that path through the join when PTXAS retains the branch.
+    asm = ["{", ".reg .pred ready;", f"setp.le.u32 ready, ${words}, 0xffffffff;", "@ready bra.uni WAIT_FRAGMENT_READY;"]
+    asm += [f"mov.b32 ${word}, 0;" for word in range(1, words)]
+    asm += ["WAIT_FRAGMENT_READY:", "}"]
+    constraints = ",".join(["=r"] * words + [str(word) for word in range(words)])
+    return _core.inline_asm_elementwise("\n".join(asm), constraints, [fragment], _core.bfloat16, is_pure=False,
+                                        pack=elements, _semantic=semantic)
+
+
 @_core.builtin
-def warpgroup_mma_wait(num_outstanding=0, deps=None, _semantic=None):
+def warpgroup_mma_wait(num_outstanding=0, deps=None, *, schedule_after=None, _semantic=None):
     """
     Wait until `num_outstanding` or less warpgroup MMA operations are in-flight.
 
     Args:
         num_outstanding (int): Number of outstanding warpgroup MMA operations to wait for. Defaults to 0.
-        deps (Sequence[tensor]): List of dependencies that need to be kept alive while the mma is unfinished.
+        deps (Sequence[tensor]): Values to keep live across the wait. Use the returned values
+            for operations that depend on completion of the outstanding MMAs.
+        schedule_after (int, optional): Index of a ready BF16 register A operand in `deps`.
+            Apply an experimental PTXAS scheduling hint to keep its producer ahead of the wait.
+            The fragment must be safe to read before the wait. Defaults to None.
+
+    PTXAS controls the final instruction order. The scheduling hint depends on
+    PTXAS retaining the register dependency through the guard's control flow.
     """
     if deps is None:
         raise ValueError("warpgroup_mma_wait deps must be given")
-    deps_handles = [x.handle for x in deps] if deps is not None else []
+    schedule_after = _core._unwrap_if_constexpr(schedule_after)
+    if schedule_after is not None:
+        _check(
+            type(schedule_after) is int and 0 <= schedule_after < len(deps),
+            lambda: "schedule_after must be an index into deps")
+        deps = list(deps)
+        deps[schedule_after] = _guard_wait_fragment(deps[schedule_after], _semantic)
+    deps_handles = [x.handle for x in deps]
     num_outstanding = _core._unwrap_if_constexpr(num_outstanding)
     results = _semantic.builder.create_warpgroup_mma_wait(deps_handles, num_outstanding)
     result_types = [dep.type.tensor_type if isinstance(dep, warpgroup_mma_accumulator) else dep.type for dep in deps]
