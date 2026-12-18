@@ -14,7 +14,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     // SW: %[[BITS:.+]] = llvm.intr.umax(%{{.+}}, %[[MIN]]) : (i32, i32) -> i32
     // SW: %[[VALUE:.+]] = llvm.bitcast %[[BITS]] : i32 to f32
     // SW: %[[SCALE:.+]] = llvm.intr.fma(%[[VALUE]], %[[ZERO]], %[[VALUE]]) : (f32, f32, f32) -> f32
-    // SW: llvm.fmul %{{.+}}, %[[SCALE]] : f32
+    // The fp8 cvt's f32 results are scaled directly, then truncated to bf16 once.
+    // SW: rocdl.cvt.pk.f32.fp8
+    // SW-NOT: llvm.shl
+    // SW-COUNT-8: llvm.fmul %{{.+}}, %[[SCALE]] : f32
+    // SW-NEXT: llvm.bitcast %{{.+}} : f32 to i32
+    // SW: llvm.call @llvm.amdgcn.perm
     // A raw E8M0 payload is shifted into the f32 exponent by 23.
     // CHECK-DAG: %[[C23:.+]] = llvm.mlir.constant(23 : i32) : i32
     // The 8 pk groups a thread holds span 2 scale blocks: groups 0-3 (16

@@ -9,6 +9,7 @@
 using namespace mlir;
 using namespace mlir::triton;
 using mlir::LLVM::AMD::convertF8ToF32_SW;
+using mlir::LLVM::AMD::scaledUpcast8xMxfp4ToBf16_Fnuz;
 using mlir::LLVM::AMD::upcast8xMxfp4_SW;
 
 // TODO: using if-then-else to replace ternary operator on template
@@ -335,11 +336,20 @@ struct ScaledUpcastFp4OpPattern
           packedVec =
               b.insert_element(packedVec, inputVals[i + j], b.i32_val(j));
 
-        SmallVector<Value> v8vals =
-            upcast8xMxfp4_SW(rewriter, upcastOp, toFp16, packedVec, targetInfo);
-
         Value scaleF32 = scaleToF32(
             rewriter, loc, scaleVals[groupScaleReg[i / 4]], preShifted);
+
+        // The FNUZ fp8 cvt already yields f32: scale there and truncate once
+        // instead of round-tripping each value through bf16.
+        if (!toFp16 && targetInfo.supportsCvtFp8Fnuz()) {
+          SmallVector<Value> scaled = scaledUpcast8xMxfp4ToBf16_Fnuz(
+              rewriter, upcastOp, packedVec, scaleF32, targetInfo);
+          results.append(scaled.begin(), scaled.end());
+          continue;
+        }
+
+        SmallVector<Value> v8vals =
+            upcast8xMxfp4_SW(rewriter, upcastOp, toFp16, packedVec, targetInfo);
 
         for (int j : llvm::seq(8)) {
           Value vF32;
