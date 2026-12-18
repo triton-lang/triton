@@ -201,6 +201,49 @@ def test_unpadded_batch_size_rowidxs_subtile():
     assert torch.equal(y_tri[unpadded:], torch.full_like(y_tri[unpadded:], sentinel))
 
 
+@pytest.mark.parametrize("dim", [0, 1, 2])
+@pytest.mark.parametrize("shape_mode", [
+    "singleton_b",
+    "singleton_m",
+    "singleton_n",
+    "singleton_bm",
+    "singleton_mn",
+    "lower_rank_1d",
+])
+@pytest.mark.parametrize("operand", ["mask", "scale", "both"])
+def test_reduce_contiguous_broadcast_operands(dim, shape_mode, operand):
+    torch.manual_seed(0)
+    device = "cuda"
+    B, M, N = 8, 16, 64
+    x = torch.randn((B, M, N), device=device, dtype=torch.float32)
+
+    shapes = {
+        "singleton_b": (1, M, N),
+        "singleton_m": (B, 1, N),
+        "singleton_n": (B, M, 1),
+        "singleton_bm": (1, 1, N),
+        "singleton_mn": (B, 1, 1),
+        "lower_rank_1d": (N, ),
+    }
+    op_shape = shapes[shape_mode]
+
+    # Contiguous broadcastable tensors (not .expand()-ed, so singleton dims have non-zero stride).
+    mask = torch.randint(0, 2, op_shape, device=device, dtype=torch.bool) if operand in ("mask", "both") else None
+    scale = torch.randn(op_shape, device=device, dtype=torch.float32) if operand in ("scale", "both") else None
+
+    x_tri = x.clone().detach().requires_grad_(True)
+    x_ref = x.clone().detach().requires_grad_(True)
+
+    y_tri, _ = reduce(x_tri, dim=dim, mask=mask, scale=scale)
+    y_ref, _ = reduce_torch(x_ref, dim=dim, mask=mask, scale=scale, x_flex=None, y_flex=None)
+    assert torch.allclose(y_tri, y_ref, atol=1e-4, rtol=1e-4)
+
+    dy = torch.randn_like(y_tri)
+    y_tri.backward(dy)
+    y_ref.backward(dy)
+    assert torch.allclose(x_tri.grad, x_ref.grad, atol=1e-4, rtol=1e-4)
+
+
 def bench_reduce(B: int = 4, M: int = 4096, N: int = 4096, *, dim: int = 0, dtype: torch.dtype = torch.float16,
                  iters: int = 200, mask_mode: str = "none"):
     torch.manual_seed(0)
