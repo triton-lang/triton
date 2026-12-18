@@ -5,6 +5,7 @@ import time
 import inspect
 import hashlib
 import json
+import math
 from functools import cached_property
 from typing import Any, Dict, Tuple, List, Optional
 
@@ -14,6 +15,37 @@ from .errors import OutOfResources, PTXASError, AutotunerError
 from .driver import driver
 from .cache import get_cache_manager, triton_key
 from triton._C.libtriton import get_cache_invalidating_env_vars
+
+
+class _AutotuneTrial:
+    """Let do_bench reuse a timing after its initial, untimed launch."""
+
+    def __init__(self, launch, timings):
+        self.launch = launch
+        self.timings = timings
+
+    def __call__(self):
+        # Other benchmarkers can still call the kernel as usual.
+        self.launch()
+
+    def measure(self, kernel, bench):
+        if kernel is None or kernel.metadata.target.backend != "cuda":
+            return bench()
+        # The launch arguments are fixed for these stage variants. Compare the
+        # entire image and all metadata except the compilation key and stage count.
+        metadata = (kernel.metadata._replace(hash=None, num_stages=None), kernel.packed_metadata)
+        device = driver.active.get_current_device()
+        key = (device, driver.active.get_current_stream(device), kernel.kernel)
+        # Metadata includes unhashable lists. Only scan the stage variants
+        # that produced this exact binary.
+        matches = self.timings.setdefault(key, [])
+        for other, times in matches:
+            if other == metadata:
+                return times.copy()
+        result = bench()
+        if all(math.isfinite(t) for t in result):
+            matches.append((metadata, result.copy()))
+        return result
 
 
 class Autotuner(KernelInterface):
@@ -145,7 +177,40 @@ class Autotuner(KernelInterface):
             return driver.active.get_benchmarker()
         return self._do_bench
 
+    def _stage_timings(self, configs, grid):
+        # num_stages can also be a kernel argument. Only compare variants
+        # where it is purely a compiler option and nothing else changes.
+        if (type(self) is not Autotuner or type(self.fn) is not JITFunction or "num_stages" in self.fn.arg_names
+                or type(grid) is not tuple or any(type(dim) is not int for dim in grid)):
+            return {}
+        if (self.reset_to_zero or self.restore_value or self.user_defined_pre_hook or self.user_defined_post_hook
+                or self.fn.pre_run_hooks or self.fn.launch_metadata is not None or knobs.runtime.launch_enter_hook.calls
+                or knobs.runtime.launch_exit_hook.calls or knobs.compilation.instrumentation_mode
+                or knobs.runtime.jit_cache_hook is not None or knobs.runtime.jit_post_compile_hook is not None):
+            return {}
+        if any(type(c) is not Config or c.pre_hook is not None or c.ir_override is not None for c in configs):
+            return {}
+        if len({c.num_stages for c in configs}) < 2:
+            return {}
+        groups = {}
+        for c in configs:
+            # Options can supply runtime arguments. Python equality alone
+            # would conflate e.g. +0.0 and -0.0, even with identical code.
+            key = tuple((k, id(v)) for k, v in c.all_kwargs().items() if k != "num_stages")
+            groups.setdefault(key, []).append(c)
+        # Preserve the original measurement order even for interleaved groups.
+        timings = {}
+        for group in groups.values():
+            if len(group) > 1 and len({c.num_stages for c in group}) == len(group):
+                cache = {}
+                for c in group:
+                    timings[id(c)] = cache
+        return timings
+
     def _bench(self, *args, config, **meta):
+        return self._bench_config(args, config, meta, None)
+
+    def _bench_config(self, args, config, meta, stage_timings):
         from ..compiler.errors import CompileTimeAssertionFailure
 
         verbose = knobs.autotuning.print
@@ -167,7 +232,7 @@ class Autotuner(KernelInterface):
                 config.pre_hook(full_nargs)
             self.pre_hook(full_nargs)
             try:
-                self.fn.run(
+                kernel = self.fn.run(
                     *args,
                     **current,
                 )
@@ -179,9 +244,12 @@ class Autotuner(KernelInterface):
                     raise
 
             self.post_hook(full_nargs, exception=None)
+            if stage_timings is not None:
+                return kernel
 
         try:
-            return self.do_bench(kernel_call, quantiles=(0.5, 0.2, 0.8))
+            trial = _AutotuneTrial(kernel_call, stage_timings) if stage_timings is not None else kernel_call
+            return self.do_bench(trial, quantiles=(0.5, 0.2, 0.8))
         except (OutOfResources, CompileTimeAssertionFailure, PTXASError) as e:
             if verbose:
                 print(f"Autotuning failed with {e}")
@@ -252,7 +320,14 @@ class Autotuner(KernelInterface):
 
                     def benchmark():
                         bench_start = time.time()
-                        timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+                        stage_timings = self._stage_timings(pruned_configs, kwargs.get("grid"))
+                        timings = {}
+                        for config in pruned_configs:
+                            cache = stage_timings.get(id(config))
+                            if cache is None:
+                                timings[config] = self._bench(*args, config=config, **kwargs)
+                            else:
+                                timings[config] = self._bench_config(args, config, kwargs, cache)
                         bench_end = time.time()
                         self.bench_time = bench_end - bench_start
                         self.cache[key] = builtins.min(timings, key=timings.get)
