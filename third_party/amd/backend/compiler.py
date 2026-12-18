@@ -716,7 +716,7 @@ class HIPBackend(BaseBackend):
             # LDS-scratch atomics. Kernels supplied as LLIR/AMDGCN, and
             # accesses added by later hooks, are unchecked.
             amd.passes.ttgpuir.add_gsan_instrument(pm)
-            passes.ttgpuir.add_global_sanitizer(pm)
+            passes.ttgpuir.add_global_sanitizer(pm, "amd")
 
         amd.passes.ttgpuir.add_update_async_wait_count(pm, options.arch)
         amd.passes.ttgpuir.add_warp_pipeline_conversion(pm, options.arch)

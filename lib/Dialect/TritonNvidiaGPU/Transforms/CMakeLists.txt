@@ -4,6 +4,7 @@ add_triton_library(TritonNvidiaGPUTransforms
   ClusterBarrierMbarAllocator.cpp
   CheckMatmulTwoCTAs.cpp
   ConSanNVIDIA.cpp
+  GSanNVIDIA.cpp
   FuseTMemLoadReduce.cpp
   HoistMBarrierLifecycle.cpp
   InsertRemoteSharedStoreBarriers.cpp

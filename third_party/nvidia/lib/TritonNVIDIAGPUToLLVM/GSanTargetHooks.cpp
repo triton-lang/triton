@@ -69,6 +69,47 @@ public:
                          pred, targetInfo);
   }
 
+  // TMA descriptors live in memory; pass their address through.
+  Value materializeDescriptorArg(ConversionPatternRewriter &rewriter,
+                                 Location loc, Value desc) const override {
+    Type genericPtrTy = ptr_ty(rewriter.getContext());
+    if (desc.getType() == genericPtrTy)
+      return desc;
+    TritonLLVMOpBuilder b(loc, rewriter);
+    return b.addrspacecast(genericPtrTy, desc);
+  }
+
+  // TMA gathers and scatters use 1xN descriptor blocks.
+  bool isSupportedIndexedDescriptorBlock(
+      ArrayRef<int64_t> blockShape) const override {
+    return blockShape.size() == 2 && blockShape.front() == 1;
+  }
+
+  // A multi-CTA TMA access is checked once per cluster: every CTA passes the
+  // whole block, and the warps of all CTAs split its checks.
+  GSanDescriptorCTASlice
+  getDescriptorCTASlice(ConversionPatternRewriter &rewriter, Location loc,
+                        TensorDescType descTy, int numCTAs) const override {
+    return {{}, llvm::to_vector(descTy.getShape())};
+  }
+
+  std::pair<Value, int>
+  getDescriptorCheckWarp(ConversionPatternRewriter &rewriter, Location loc,
+                         int numWarps, int numCTAs) const override {
+    Value warpId = getLaneAndWarpId(rewriter, loc).second;
+    if (numCTAs == 1)
+      return {warpId, numWarps};
+    TritonLLVMOpBuilder b(loc, rewriter);
+    Value ctaRank = targetInfo.getClusterCTAId(rewriter, loc);
+    return {b.add(b.mul(warpId, b.i32_val(numCTAs)), ctaRank),
+            numWarps * numCTAs};
+  }
+
+  // Only the representative CTA checks a replicated load. GSan does not model
+  // the ordering carried by cross-CTA atomic result broadcasts, so checking
+  // the other CTAs' reads would report false races.
+  bool checksReplicatedLoadsPerCTA() const override { return false; }
+
   Value emitElectWarp0Predicate(ConversionPatternRewriter &rewriter,
                                 Location loc) const override {
     return LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);

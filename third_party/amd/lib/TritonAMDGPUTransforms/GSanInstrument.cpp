@@ -8,6 +8,7 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
+#include "triton/Dialect/TritonInstrument/Transforms/GSanInstrumentHooks.h"
 #include "llvm/ADT/TypeSwitch.h"
 
 #include <numeric>
@@ -595,6 +596,27 @@ struct TritonAMDGPUGSanInstrumentPass
   }
 };
 
+//===----------------------------------------------------------------------===//
+// Hooks for the shared GSan instrumentation pass
+//===----------------------------------------------------------------------===//
+
+// GSan on AMD rejects multi-CTA kernels, so the shared pass never creates
+// cluster barriers.
+class AMDGSanInstrumentHooks : public tti::GSanInstrumentHooks {
+public:
+  bool clusterBarriersAcquire() const override { return false; }
+
+  void createClusterBarrier(OpBuilder &builder, Location loc,
+                            bool relaxed) const override {
+    llvm::report_fatal_error("GSan on AMD does not support multi-CTA kernels");
+  }
+};
+
 } // namespace
+
+void registerGSanAMDHooks() {
+  tti::registerGSanInstrumentHooks(
+      "amd", [] { return std::make_unique<AMDGSanInstrumentHooks>(); });
+}
 
 } // namespace mlir
