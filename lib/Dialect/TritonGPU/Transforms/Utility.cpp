@@ -676,9 +676,19 @@ canUseResultEncoding(Operation *op, Attribute targetEncoding) {
     return SmallVector<OpOperand *>{};
   }
 
+  if (auto histogram = dyn_cast<triton::HistogramOp>(op)) {
+    if (histogram.getMask()) {
+      SmallVector<OpOperand *> fixed;
+      for (OpOperand &operand : histogram->getOpOperands())
+        fixed.push_back(&operand);
+      return fixed;
+    }
+    return SmallVector<OpOperand *>{};
+  }
+
   if (isa<arith::ConstantOp, triton::MakeRangeOp, triton::SplatOp,
-          triton::HistogramOp, triton::gpu::LocalAllocOp,
-          triton::gpu::LocalLoadOp, triton::gpu::LocalStoreOp>(op))
+          triton::gpu::LocalAllocOp, triton::gpu::LocalLoadOp,
+          triton::gpu::LocalStoreOp>(op))
     return SmallVector<OpOperand *>{};
   return std::nullopt;
 }
