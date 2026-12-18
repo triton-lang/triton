@@ -1,5 +1,6 @@
 #include "CodePartitionUtility.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
@@ -327,6 +328,8 @@ scf::ForOp createNewLoop(scf::ForOp forOp, scf::ForOp &parentForOp,
   auto newForOp = builder.createWithAsyncTaskIds<scf::ForOp>(
       loc, forOp.getLowerBound(), forOp.getUpperBound(), forOp.getStep(),
       newLoopArgs);
+  if (auto annotation = forOp->getAttr(LLVM::LoopAnnotationAttr::name))
+    newForOp->setAttr(LLVM::LoopAnnotationAttr::name, annotation);
   newForOp.getRegion().takeBody(forOp.getRegion());
 
   // Step 5: Replace forOp with newForOp.
