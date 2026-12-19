@@ -615,6 +615,18 @@ def test_mxfp_nearest_rejects_e8m0(convert, shape, device):
                 DEQUANT_SCALE_ROUNDING_MODE=DequantScaleRoundingMode.ROUND_NEAREST)
 
 
+@pytest.mark.parametrize("shape,axis", [((64, 8), -1), ((128, 24), -1), ((24, 64), 0)])
+def test_upcast_from_mxfp_nvfp4_unaligned_packed_dim(shape, axis, device):
+    torch.manual_seed(0)
+    tensor = torch.randint(0, 256, shape, dtype=torch.uint8, device=device)
+    scale_shape = list(shape)
+    scale_shape[axis] = (shape[axis] * 2) // NVFP_BLOCK_SIZE.value
+    scale = torch.randn(scale_shape, dtype=torch.float32, device=device).to(torch.float8_e4m3fn)
+    out = upcast_from_mxfp(tensor, scale, torch.bfloat16, axis=axis)
+    ref = upcast_from_mxfp_torch(tensor, scale, torch.bfloat16, axis=axis)
+    assert_equal(out, ref)
+
+
 def _benchmark_mxfp_quantization(shape, src_dtype: torch.dtype, target_quant_dtype: torch.dtype, n_iters=1000):
     x = torch.randn(*shape, dtype=src_dtype, device="cuda")
     elapsed = (triton.testing.do_bench(
