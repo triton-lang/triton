@@ -4851,8 +4851,8 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
                 pytest.skip(f"{input_precision} not supported on HIP")
             if kpack == 2 and in_dtype == 'int8' and K < 64:
                 pytest.skip("kpack too large for K")
-            if in_dtype == 'float64':
-                pytest.skip("float64 not supported on HIP yet")
+            if in_dtype == 'float64' and triton.runtime.driver.active.get_current_target().arch != "gfx1251":
+                pytest.skip("HIP FP64 dot tests are not enabled on current arch")
 
         if not is_hip() and kpack == 2:
             pytest.skip("Skip duplicated tests on nv path")
@@ -4996,7 +4996,12 @@ def test_dot(M, N, K, num_warps, col_a, col_b, epilogue, input_precision, in_dty
             w = to_numpy(convert_fp8_to_fp32(w, device, in_dtype))
         z_ref = np.matmul(z_ref, w)
     # compare
-    if in_dtype == 'float32':
+    if in_dtype == 'float64' and is_hip():
+        assert 'v_wmma_f64_16x16x4_f64' in pgm.asm['amdgcn']
+        # The softmax epilogue computes exp in FP32.
+        tol = 1e-6 if epilogue == 'softmax' else 1e-12
+        np.testing.assert_allclose(to_numpy(z_tri), z_ref, rtol=tol, atol=tol, equal_nan=False)
+    elif in_dtype == 'float32':
         # XXX: Somehow there's a larger difference when we use float32
         np.testing.assert_allclose(z_ref, to_numpy(z_tri), rtol=0.01, atol=1e-3)
     elif out_dtype == tl.float16 or in_dtype == 'bfloat16':
@@ -5504,8 +5509,8 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
                 pytest.skip(f"{in_dtype_str} is not supported in WMMA dot, FMA does not support dot3d")
             if out_dtype_str == "float16":
                 pytest.skip(f"{out_dtype_str} has low precision in WMMA dot")
-        if in_dtype_str == "float64":
-            pytest.skip("float64 not supported on HIP yet")
+        if in_dtype_str == "float64" and arch != "gfx1251":
+            pytest.skip("HIP FP64 dot tests are not enabled on current arch")
     else:
         input_precision = "tf32" if is_cuda() and in_dtype_str == 'float32' else "ieee"
 
@@ -5582,7 +5587,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
         triton.cdiv(M, BLOCK_M),
         triton.cdiv(N, BLOCK_N),
     )
-    kernel[grid](
+    pgm = kernel[grid](
         x_tri,
         y_tri,
         out_tri,
@@ -5610,7 +5615,11 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
         out_ref = np.matmul(x.astype(np.float32), y.astype(np.float32)).astype(np.int32)
     else:
         out_ref = np.matmul(x, y)
-    np.testing.assert_allclose(out_ref, to_numpy(out_tri), rtol=0.01, atol=1e-2)
+    if in_dtype_str == 'float64' and is_hip():
+        assert 'v_wmma_f64_16x16x4_f64' in pgm.asm['amdgcn']
+        np.testing.assert_allclose(to_numpy(out_tri), out_ref, rtol=1e-12, atol=1e-12, equal_nan=False)
+    else:
+        np.testing.assert_allclose(out_ref, to_numpy(out_tri), rtol=0.01, atol=1e-2)
 
 
 @pytest.mark.parametrize('in_dtype', ['float32'])

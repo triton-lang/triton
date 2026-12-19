@@ -511,6 +511,14 @@ def test_runtime_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_
     run_gemm(a_dtype, b_dtype, k_dim, c_dtype, k_width, BLOCK_M, BLOCK_N, BLOCK_K, M, N, K)
 
 
+@pytest.mark.parametrize("M,N,K", [(32, 32, 64), (50, 46, 70)])
+def test_runtime_gemm_f64(M, N, K):
+    target = get_current_target()
+    if target is None or target.backend != "hip" or target.arch != "gfx1251":
+        pytest.skip("FP64 WMMA tests are not enabled on current arch")
+    run_gemm("float64", "float64", 4, "float64", 2, BLOCK_M=32, BLOCK_N=32, BLOCK_K=32, M=M, N=N, K=K)
+
+
 # kWidth spanning several wmma instructions: 4 for f32 16x16x4 with kWidth 8,
 # and 2 for f16/bf16 16x16x32 with kWidth 32.
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
@@ -538,7 +546,7 @@ def run_gemm(a_dtype, b_dtype, k_dim, c_dtype, k_width, BLOCK_M, BLOCK_N, BLOCK_
             # within fp16's exact-integer range (|sum| <= 4 * K <= 2048).
             assert K <= 512
             return torch.randint(-2, 3, shape).to(dtype)
-        if dtype in (torch.float16, torch.bfloat16, torch.float32):
+        if dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
             return torch.randn(shape, dtype=dtype)
         else:
             assert dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -565,6 +573,9 @@ def run_gemm(a_dtype, b_dtype, k_dim, c_dtype, k_width, BLOCK_M, BLOCK_N, BLOCK_
         INSTR_SHAPE_K=k_dim, K_WIDTH=k_width)
 
     c_triton = c_device.cpu()
+    if c_dtype == torch.float64:
+        torch.testing.assert_close(c_triton, a @ b, rtol=1e-12, atol=1e-12)
+        return
     c_torch = a.to(torch.float32) @ b.to(torch.float32)
     if c_dtype == torch.float16:
         torch.testing.assert_close(c_triton.to(torch.float32), c_torch, rtol=0, atol=0)
