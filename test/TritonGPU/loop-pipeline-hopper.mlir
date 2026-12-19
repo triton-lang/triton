@@ -449,6 +449,152 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 }
 
 // -----
+
+// Dots that use the result of another dot as their accumulator.
+#blocked = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
+#mma1 = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 16, 16]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#shared1 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+// Two dots chained through the accumulator need no wait between them.
+// CHECK-LABEL: dot_chained_accumulator
+  tt.func @dot_chained_accumulator(%a: !ttg.memdesc<128x64xf16, #shared, #smem>, %arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<128x16xf32, #mma1> {
+    %cst = arith.constant dense<64> : tensor<64x16xi32, #blocked>
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %cst_0 = arith.constant dense<0> : tensor<1x16xi32, #blocked>
+    %zero = arith.constant dense<0.000000e+00> : tensor<128x16xf32, #mma1>
+    %1 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x16x!tt.ptr<f16>, #blocked>
+    %2 = tt.addptr %1, %cst_0 : tensor<1x16x!tt.ptr<f16>, #blocked>, tensor<1x16xi32, #blocked>
+    %3 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %4 = tt.expand_dims %3 {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<64x1xi32, #blocked>
+    %5 = tt.broadcast %2 : tensor<1x16x!tt.ptr<f16>, #blocked> -> tensor<64x16x!tt.ptr<f16>, #blocked>
+    %6 = tt.broadcast %4 : tensor<64x1xi32, #blocked> -> tensor<64x16xi32, #blocked>
+    %ptrs = tt.addptr %5, %6 : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+    // CHECK: scf.for
+    // CHECK:   %[[DOT1:.+]] = ttng.warp_group_dot
+    // CHECK-NOT: ttng.warp_group_dot_wait
+    // CHECK:   ttng.warp_group_dot {{.*}}%[[DOT1]]{{.*}}isAsync = true
+    // CHECK:   ttng.warp_group_dot_wait {{.*}}{pendings = 2 : i32}
+    // CHECK:   scf.yield
+    // CHECK: ttng.warp_group_dot_wait {{.*}}{pendings = 0 : i32}
+    %loop:2 = scf.for %i = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %zero, %arg5 = %ptrs) -> (tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>) : i32 {
+      %l = tt.load %arg5 : tensor<64x16x!tt.ptr<f16>, #blocked>
+      %c = ttg.local_alloc %l : (tensor<64x16xf16, #blocked>) -> !ttg.memdesc<64x16xf16, #shared1, #smem>
+      %dot1 = ttng.warp_group_dot %a, %c, %acc : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %dot2 = ttng.warp_group_dot %a, %c, %dot1 : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %next = tt.addptr %arg5, %cst : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+      scf.yield %dot2, %next : tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>
+    }
+    tt.return %loop#0 : tensor<128x16xf32, #mma1>
+  }
+
+// The wait counts every dot in the chain.
+// CHECK-LABEL: dot_chained_acc_three
+  tt.func @dot_chained_acc_three(%a: !ttg.memdesc<128x64xf16, #shared, #smem>, %arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<128x16xf32, #mma1> {
+    %cst = arith.constant dense<64> : tensor<64x16xi32, #blocked>
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %cst_0 = arith.constant dense<0> : tensor<1x16xi32, #blocked>
+    %zero = arith.constant dense<0.000000e+00> : tensor<128x16xf32, #mma1>
+    %1 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x16x!tt.ptr<f16>, #blocked>
+    %2 = tt.addptr %1, %cst_0 : tensor<1x16x!tt.ptr<f16>, #blocked>, tensor<1x16xi32, #blocked>
+    %3 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %4 = tt.expand_dims %3 {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<64x1xi32, #blocked>
+    %5 = tt.broadcast %2 : tensor<1x16x!tt.ptr<f16>, #blocked> -> tensor<64x16x!tt.ptr<f16>, #blocked>
+    %6 = tt.broadcast %4 : tensor<64x1xi32, #blocked> -> tensor<64x16xi32, #blocked>
+    %ptrs = tt.addptr %5, %6 : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+    // CHECK: scf.for
+    // CHECK:   %[[D1:.+]] = ttng.warp_group_dot
+    // CHECK-NOT: ttng.warp_group_dot_wait
+    // CHECK:   %[[D2:.+]] = ttng.warp_group_dot {{.*}}%[[D1]]{{.*}}isAsync = true
+    // CHECK-NOT: ttng.warp_group_dot_wait
+    // CHECK:   ttng.warp_group_dot {{.*}}%[[D2]]{{.*}}isAsync = true
+    // CHECK:   ttng.warp_group_dot_wait {{.*}}{pendings = 3 : i32}
+    %loop:2 = scf.for %i = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %zero, %arg5 = %ptrs) -> (tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>) : i32 {
+      %l = tt.load %arg5 : tensor<64x16x!tt.ptr<f16>, #blocked>
+      %c = ttg.local_alloc %l : (tensor<64x16xf16, #blocked>) -> !ttg.memdesc<64x16xf16, #shared1, #smem>
+      %dot1 = ttng.warp_group_dot %a, %c, %acc : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %dot2 = ttng.warp_group_dot %a, %c, %dot1 : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %dot3 = ttng.warp_group_dot %a, %c, %dot2 : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %next = tt.addptr %arg5, %cst : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+      scf.yield %dot3, %next : tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>
+    }
+    tt.return %loop#0 : tensor<128x16xf32, #mma1>
+  }
+
+// The first dot is also yielded. It has two uses and keeps its own wait.
+// CHECK-LABEL: dot_chained_acc_side_use
+  tt.func @dot_chained_acc_side_use(%a: !ttg.memdesc<128x64xf16, #shared, #smem>, %arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> (tensor<128x16xf32, #mma1>, tensor<128x16xf32, #mma1>) {
+    %cst = arith.constant dense<64> : tensor<64x16xi32, #blocked>
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %cst_0 = arith.constant dense<0> : tensor<1x16xi32, #blocked>
+    %zero = arith.constant dense<0.000000e+00> : tensor<128x16xf32, #mma1>
+    %1 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x16x!tt.ptr<f16>, #blocked>
+    %2 = tt.addptr %1, %cst_0 : tensor<1x16x!tt.ptr<f16>, #blocked>, tensor<1x16xi32, #blocked>
+    %3 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %4 = tt.expand_dims %3 {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<64x1xi32, #blocked>
+    %5 = tt.broadcast %2 : tensor<1x16x!tt.ptr<f16>, #blocked> -> tensor<64x16x!tt.ptr<f16>, #blocked>
+    %6 = tt.broadcast %4 : tensor<64x1xi32, #blocked> -> tensor<64x16xi32, #blocked>
+    %ptrs = tt.addptr %5, %6 : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+    // CHECK: scf.for
+    // CHECK:   ttng.warp_group_dot
+    // CHECK-NEXT: ttng.warp_group_dot_wait {{.*}}{pendings = 0 : i32}
+    // CHECK:   ttng.warp_group_dot {{.*}}isAsync = true
+    // CHECK-NOT: ttng.warp_group_dot_wait
+    // CHECK:   scf.yield
+    %loop:3 = scf.for %i = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %zero, %side = %zero, %arg5 = %ptrs) -> (tensor<128x16xf32, #mma1>, tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>) : i32 {
+      %l = tt.load %arg5 : tensor<64x16x!tt.ptr<f16>, #blocked>
+      %c = ttg.local_alloc %l : (tensor<64x16xf16, #blocked>) -> !ttg.memdesc<64x16xf16, #shared1, #smem>
+      %dot1 = ttng.warp_group_dot %a, %c, %acc : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %dot2 = ttng.warp_group_dot %a, %c, %dot1 : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %next = tt.addptr %arg5, %cst : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+      scf.yield %dot2, %dot1, %next : tensor<128x16xf32, #mma1>, tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>
+    }
+    tt.return %loop#0, %loop#1 : tensor<128x16xf32, #mma1>, tensor<128x16xf32, #mma1>
+  }
+
+// The second dot reads a buffer that is not multi-buffered. Both dots keep their wait.
+// CHECK-LABEL: dot_chained_acc_no_multibuffer
+  tt.func @dot_chained_acc_no_multibuffer(%a: !ttg.memdesc<128x64xf16, #shared, #smem>, %arg0: !tt.ptr<f16> {tt.divisibility = 16 : i32}) -> tensor<128x16xf32, #mma1> {
+    %cst = arith.constant dense<64> : tensor<64x16xi32, #blocked>
+    %c0_i32 = arith.constant 0 : i32
+    %c1_i32 = arith.constant 1 : i32
+    %c8_i32 = arith.constant 8 : i32
+    %cst_0 = arith.constant dense<0> : tensor<1x16xi32, #blocked>
+    %zero = arith.constant dense<0.000000e+00> : tensor<128x16xf32, #mma1>
+    %1 = tt.splat %arg0 : !tt.ptr<f16> -> tensor<1x16x!tt.ptr<f16>, #blocked>
+    %2 = tt.addptr %1, %cst_0 : tensor<1x16x!tt.ptr<f16>, #blocked>, tensor<1x16xi32, #blocked>
+    %3 = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    %4 = tt.expand_dims %3 {axis = 1 : i32} : tensor<64xi32, #ttg.slice<{dim = 1, parent = #blocked}>> -> tensor<64x1xi32, #blocked>
+    %5 = tt.broadcast %2 : tensor<1x16x!tt.ptr<f16>, #blocked> -> tensor<64x16x!tt.ptr<f16>, #blocked>
+    %6 = tt.broadcast %4 : tensor<64x1xi32, #blocked> -> tensor<64x16xi32, #blocked>
+    %ptrs = tt.addptr %5, %6 : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+    // CHECK: scf.for
+    // CHECK:   ttng.warp_group_dot
+    // CHECK-NEXT: ttng.warp_group_dot_wait {{.*}}{pendings = 0 : i32}
+    // CHECK:   ttng.warp_group_dot
+    // CHECK-NEXT: ttng.warp_group_dot_wait {{.*}}{pendings = 0 : i32}
+    %loop:2 = scf.for %i = %c0_i32 to %c8_i32 step %c1_i32 iter_args(%acc = %zero, %arg5 = %ptrs) -> (tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>) : i32 {
+      %l = tt.load %arg5 : tensor<64x16x!tt.ptr<f16>, #blocked>
+      %c = ttg.local_alloc %l : (tensor<64x16xf16, #blocked>) -> !ttg.memdesc<64x16xf16, #shared1, #smem>
+      %t = arith.addf %l, %l : tensor<64x16xf16, #blocked>
+      %c2 = ttg.local_alloc %t : (tensor<64x16xf16, #blocked>) -> !ttg.memdesc<64x16xf16, #shared1, #smem>
+      %dot1 = ttng.warp_group_dot %a, %c, %acc : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %dot2 = ttng.warp_group_dot %a, %c2, %dot1 : !ttg.memdesc<128x64xf16, #shared, #smem> * !ttg.memdesc<64x16xf16, #shared1, #smem> -> tensor<128x16xf32, #mma1>
+      %next = tt.addptr %arg5, %cst : tensor<64x16x!tt.ptr<f16>, #blocked>, tensor<64x16xi32, #blocked>
+      scf.yield %dot2, %next : tensor<128x16xf32, #mma1>, tensor<64x16x!tt.ptr<f16>, #blocked>
+    }
+    tt.return %loop#0 : tensor<128x16xf32, #mma1>
+  }
+}
+
+// -----
 // Test pipelining of descriptor_store
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 8}>

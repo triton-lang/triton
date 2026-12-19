@@ -419,6 +419,10 @@ splitRSDots(const llvm::MapVector<Operation *, int> &dots) {
 //
 //  2. If the dot is used by any op in the loop, it must be used under an `if`,
 //     and will be synced with a `wait 0` at the beginning of the `if` block.
+//     **Exception** if the dot is used only as the `c` operand of another dot,
+//     the two dots form a chain. The chain must lead to the yield. The
+//     downstream dot must meet rule 1 and have an fp32 accumulator. All dots
+//     in a chain have the same iter_arg index.
 //
 //  3. During iteration i, between the start of the loop up until the first
 //     `ttng.warp_group_dot_wait {pendings=0}` op, the result of the dot from
@@ -508,6 +512,20 @@ static std::optional<int> dotCanBeProperlyAsync(ttng::WarpGroupDotOp dotOp,
           queue.push_back({use.getOwner(), use.getOperandNumber()});
         }
         continue;
+      }
+      // The result can be the accumulator (`c`) of another dot in the loop
+      // body. Follow this chain to the yield. The hardware orders wgmma ops
+      // that share accumulator registers (see rule 3). The downstream dot must
+      // meet rules 1 and 2.1 itself. Then its wait also covers this dot.
+      if (auto nextDot = dyn_cast<ttng::WarpGroupDotOp>(user)) {
+        if (argIdx == 2 && checkOperand(nextDot.getA()) &&
+            checkOperand(nextDot.getB()) &&
+            nextDot.getC().getType().getElementType().isF32()) {
+          for (auto &use : nextDot.getResult().getUses()) {
+            queue.push_back({use.getOwner(), use.getOperandNumber()});
+          }
+          continue;
+        }
       }
       if (isa<scf::YieldOp>(user)) {
         if (iterArg) {
