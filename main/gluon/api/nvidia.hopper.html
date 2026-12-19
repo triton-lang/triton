@@ -83,6 +83,7 @@
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.tma.html">triton.experimental.gluon.language.nvidia.hopper.tma</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.fence_async_global.html">triton.experimental.gluon.language.nvidia.hopper.fence_async_global</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.fence_async_shared.html">triton.experimental.gluon.language.nvidia.hopper.fence_async_shared</a></li>
+<li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.fence_sync_restrict.html">triton.experimental.gluon.language.nvidia.hopper.fence_sync_restrict</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.mma_v2.html">triton.experimental.gluon.language.nvidia.hopper.mma_v2</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma.html">triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma</a></li>
 <li class="toctree-l4"><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait.html">triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait</a></li>
@@ -166,13 +167,16 @@
 <tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.fence_async_shared.html#triton.experimental.gluon.language.nvidia.hopper.fence_async_shared" title="triton.experimental.gluon.language.nvidia.hopper.fence_async_shared"><code class="xref py py-obj docutils literal notranslate"><span class="pre">fence_async_shared</span></code></a></p></td>
 <td><p>Order generic-proxy and asynchronous-proxy shared memory accesses.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.mma_v2.html#triton.experimental.gluon.language.nvidia.hopper.mma_v2" title="triton.experimental.gluon.language.nvidia.hopper.mma_v2"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mma_v2</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.fence_sync_restrict.html#triton.experimental.gluon.language.nvidia.hopper.fence_sync_restrict" title="triton.experimental.gluon.language.nvidia.hopper.fence_sync_restrict"><code class="xref py py-obj docutils literal notranslate"><span class="pre">fence_sync_restrict</span></code></a></p></td>
+<td><p>Issue a cluster-scope fence restricted to shared memory on SM90 or newer.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.mma_v2.html#triton.experimental.gluon.language.nvidia.hopper.mma_v2" title="triton.experimental.gluon.language.nvidia.hopper.mma_v2"><code class="xref py py-obj docutils literal notranslate"><span class="pre">mma_v2</span></code></a></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma.html#triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma" title="triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma"><code class="xref py py-obj docutils literal notranslate"><span class="pre">warpgroup_mma</span></code></a></p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma.html#triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma" title="triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma"><code class="xref py py-obj docutils literal notranslate"><span class="pre">warpgroup_mma</span></code></a></p></td>
 <td><p>Perform warpgroup MMA (Tensor Core) operations.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait.html#triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait" title="triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait"><code class="xref py py-obj docutils literal notranslate"><span class="pre">warpgroup_mma_wait</span></code></a></p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="generated/triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait.html#triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait" title="triton.experimental.gluon.language.nvidia.hopper.warpgroup_mma_wait"><code class="xref py py-obj docutils literal notranslate"><span class="pre">warpgroup_mma_wait</span></code></a></p></td>
 <td><p>Wait until <cite>num_outstanding</cite> or less warpgroup MMA operations are in-flight.</p></td>
 </tr>
 </tbody>

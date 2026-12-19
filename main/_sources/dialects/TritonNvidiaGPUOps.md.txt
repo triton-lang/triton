@@ -833,6 +833,33 @@ Traits: `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
 
 
 
+### `ttng.fence_sync_restrict` (triton::nvidia_gpu::FenceSyncRestrictOp)
+
+_Cluster-scope acquire or release restricted to shared memory_
+
+Syntax:
+
+```
+operation ::= `ttng.fence_sync_restrict` $kind attr-dict
+```
+
+Each thread releases CTA shared memory or acquires cluster shared memory.
+The async variants order the generic proxy before the async proxy.
+The read-only release covers only this thread's cluster shared reads.
+These fences require a matching synchronization pattern and do not
+rendezvous threads or wait for asynchronous operations.
+
+Traits: `VerifyMemDescLayoutsTrait`, `VerifyTensorLayoutsTrait`
+
+#### Attributes:
+
+<table>
+<tr><th>Attribute</th><th>MLIR Type</th><th>Description</th></tr>
+<tr><td><code>kind</code></td><td>::mlir::triton::nvidia_gpu::FenceSyncRestrictKindAttr</td><td>restricted shared-memory fence</td></tr>
+</table>
+
+
+
 ### `ttng.init_barrier` (triton::nvidia_gpu::InitBarrierOp)
 
 _Initialize a barrier in the given shared memory allocation._

@@ -185,13 +185,13 @@ Benchmarking naive: ...
 Benchmarking naive: done
 Benchmarking persistent: ...
 Benchmarking persistent: done
-nan 15621.651 ROOT
-├─ 177.009 3882.268 cuBLAS [M=8192, N=8192, K=512]
-│  └─ nan 3882.268 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
-├─ 178.696 3845.603 matmul_kernel [M=8192, N=8192, K=512]
-├─ 171.605 4004.507 matmul_kernel_persistent [M=8192, N=8192, K=512]
-└─ 176.690 3889.273 torch [M=8192, N=8192, K=512]
-   └─ nan 3889.273 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
+nan 15755.148 ROOT
+├─ 175.651 3912.282 cuBLAS [M=8192, N=8192, K=512]
+│  └─ nan 3912.282 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
+├─ 177.152 3879.125 matmul_kernel [M=8192, N=8192, K=512]
+├─ 169.975 4042.918 matmul_kernel_persistent [M=8192, N=8192, K=512]
+└─ 175.268 3920.824 torch [M=8192, N=8192, K=512]
+   └─ nan 3920.824 ampere_fp16_s16816gemm_fp16_128x128_ldg8_f2f_stages_32x5_tn
 </pre></div>
 </div>
 <div class="line-block">
@@ -1043,7 +1043,7 @@ nan 15621.651 ROOT
 </span>        <span class="n">proton</span><span class="o">.</span><span class="n">finalize</span><span class="p">(</span><span class="p">)</span><span class="w">
 </span>        <span class="n">show_profile</span><span class="p">(</span><span class="n">args</span><span class="o">.</span><span class="n">prec</span><span class="p">,</span> <span class="s2">&quot;</span><span class="s2">matmul</span><span class="s2">&quot;</span><span class="p">)</span><span class="w">
 </span></pre></div></div>
-<p class="sphx-glr-timing"><strong>Total running time of the script:</strong> (1 minutes 19.213 seconds)</p>
+<p class="sphx-glr-timing"><strong>Total running time of the script:</strong> (1 minutes 20.464 seconds)</p>
 <div class="sphx-glr-footer sphx-glr-footer-example docutils container" id="sphx-glr-download-getting-started-tutorials-09-persistent-matmul-py">
 <div class="sphx-glr-download sphx-glr-download-jupyter docutils container">
 <p><a class="reference download internal" download="" href="../../_downloads/b5537c431cd73b8ee3c32cdf90c58104/09-persistent-matmul.ipynb"><code class="xref download docutils literal notranslate"><span class="pre">Download</span> <span class="pre">Jupyter</span> <span class="pre">notebook:</span> <span class="pre">09-persistent-matmul.ipynb</span></code></a></p>

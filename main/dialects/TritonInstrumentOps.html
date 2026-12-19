@@ -633,10 +633,13 @@ CTA k, before applying the descriptor’s affine CTA offset.</p>
 <h2><code class="docutils literal notranslate"><span class="pre">tti.experimental_gsan_atomic_cas</span></code> (triton::instrument::ExperimentalGSanAtomicCASOp)<a class="headerlink" href="#tti-experimental-gsan-atomic-cas-triton-instrument-experimentalgsanatomiccasop" title="Link to this heading"></a></h2>
 <p><em>Lower a GSan-instrumented atomic cas</em></p>
 <p>Syntax:</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `tti.experimental_gsan_atomic_cas` $sem `,` $scope `,` $ptr `,` $cmp `,` $val attr-dict `:`
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>operation ::= `tti.experimental_gsan_atomic_cas` $sem `,` $scope `,` $ptr `,` $cmp `,` $val (`,` $mask^)? attr-dict `:`
               functional-type(operands, $result)
 </pre></div>
 </div>
+<p>Lanes whose <code class="docutils literal notranslate"><span class="pre">mask</span></code> is false run neither the check nor the compare-exchange
+(e.g. out-of-bounds lanes of an AMD buffer CAS, which the hardware
+suppresses); their results are undefined.</p>
 <p>Traits: <code class="docutils literal notranslate"><span class="pre">SameOperandsAndResultEncoding</span></code>, <code class="docutils literal notranslate"><span class="pre">SameOperandsAndResultShape</span></code></p>
 <p>Interfaces: <code class="docutils literal notranslate"><span class="pre">AtomicOpInterface</span></code></p>
 <section id="id15">
@@ -664,6 +667,9 @@ CTA k, before applying the descriptor’s affine CTA offset.</p>
 </tr>
 <tr class="row-even"><td class="text-center"><p><code class="docutils literal notranslate"><span class="pre">val</span></code></p></td>
 <td><p>floating-point or integer or ptr or Two E2M1 floating-point values packed in one byte or ranked tensor of floating-point or integer or ptr or Two E2M1 floating-point values packed in one byte values</p></td>
+</tr>
+<tr class="row-odd"><td class="text-center"><p><code class="docutils literal notranslate"><span class="pre">mask</span></code></p></td>
+<td><p>1-bit signless integer or ranked tensor of 1-bit signless integer values</p></td>
 </tr>
 </tbody>
 </table>

@@ -27,6 +27,7 @@ NVIDIA Rubin
     async_store
     fence_async_global
     fence_async_shared
+    fence_sync_restrict
     fma2
     fma4
     max2
