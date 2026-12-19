@@ -656,13 +656,22 @@ void LayoutPropagation::rewriteOp(Operation *op) {
     rewriteIfOp(ifOp);
   else {
     Attribute encoding = *layouts[op->getResult(0)].encodings.begin();
-    if (canUseResultEncoding(op, encoding)) {
+    if (auto convertOp = dyn_cast<ConvertLayoutOp>(op)) {
+      // ConvertLayoutOp can convert from any source encoding, even when
+      // canUseResultEncoding rejects MMA targets for backward
+      // rematerialization. Rewriting the result layout may cross warps/CTAs, so
+      // clear force_warp_shuffle rather than violating
+      // ConvertLayoutOp::verify().
+      if (convertOp.getForceWarpShuffle())
+        op->removeAttr("force_warp_shuffle");
+      setEncodingInPlace(op->getResult(0), encoding);
+    } else if (canUseResultEncoding(op, encoding)) {
       setEncodingInPlace(op->getResult(0), encoding);
     } else if (op->hasTrait<OpTrait::SameOperandsAndResultEncoding>() ||
                op->hasTrait<OpTrait::Elementwise>() ||
                isa<BroadcastOp, ReduceOp, ExpandDimsOp, ReshapeOp, TransOp,
-                   JoinOp, SplitOp, GatherOp, ConvertLayoutOp,
-                   nvidia_gpu::WarpGroupDotWaitOp>(op)) {
+                   JoinOp, SplitOp, GatherOp, nvidia_gpu::WarpGroupDotWaitOp>(
+                   op)) {
       rewriteGenericOpInPlace(op, encoding);
     } else {
       llvm::report_fatal_error("unexpected op in rewrite");
