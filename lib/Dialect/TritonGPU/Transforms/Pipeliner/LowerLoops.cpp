@@ -14,6 +14,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/TMAUtilities.h"
 #include "triton/Tools/StrUtil.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 
@@ -867,21 +868,53 @@ void multibufferTensorMemory(scf::ForOp forOp, CoarseSchedule &schedule,
         return _val;
       }
     }
-    return Value();
+    return bufIdx;
   };
   bufIdxDefs.push_back({&forOp.getBody()->front(), bufIdx});
 
+  llvm::SmallSetVector<Operation *, 8> userSet(
+      alloc.getResult().getUsers().begin(), alloc.getResult().getUsers().end());
+  SmallVector<Operation *> preLoopUsers;
+  SmallVector<Operation *> inLoopUsers;
+  SmallVector<Operation *> postLoopUsers;
+  for (Operation *user : userSet) {
+    if (forOp->isAncestor(user))
+      continue;
+    if (user->isBeforeInBlock(forOp))
+      preLoopUsers.push_back(user);
+    else
+      postLoopUsers.push_back(user);
+  }
+  forOp.getBody()->walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (userSet.contains(op))
+      inLoopUsers.push_back(op);
+  });
+
+  int numBufferSwitches = 0;
+  for (Operation *user : inLoopUsers) {
+    if (auto store = dyn_cast<ttng::TMEMStoreOp>(user)) {
+      if (!matchPattern(store.getPred(), m_Zero()))
+        ++numBufferSwitches;
+    } else if (auto mma = dyn_cast<ttng::MMAv5OpInterface>(user)) {
+      if (!matchPattern(mma.useAccumulator(), m_One()) &&
+          !matchPattern(mma.getPredicate(), m_Zero()))
+        ++numBufferSwitches;
+    }
+  }
+  int numBuffers = tmemUseNumStages * std::max(1, numBufferSwitches);
+
+  SmallVector<Operation *> allocUsers;
+  allocUsers.append(preLoopUsers);
+  allocUsers.append(inLoopUsers);
+  allocUsers.append(postLoopUsers);
+
   OpBuilderForStage builder(alloc.getLoc(), alloc, schedule);
-  auto newAlloc = createTMemAlloc(builder, alloc, true, tmemUseNumStages);
-  Value numStagesVal =
-      arith::ConstantIntOp::create(builder, tmemUseNumStages, 32);
+  auto newAlloc = createTMemAlloc(builder, alloc, true, numBuffers);
+  Value numStagesVal = arith::ConstantIntOp::create(builder, numBuffers, 32);
   Value zero = arith::ConstantIntOp::create(builder, 0, 32);
   Value one = arith::ConstantIntOp::create(builder, 1, 32);
 
   bool multibufferingIsValid = false;
-
-  SmallVector<Operation *> allocUsers =
-      llvm::to_vector(alloc.getResult().getUsers());
   auto auxBuilder = OpBuilder(forOp);
   Value replTok = ub::PoisonOp::create(auxBuilder, forOp.getLoc(),
                                        builder.getType<AsyncTokenType>());
@@ -944,21 +977,19 @@ void multibufferTensorMemory(scf::ForOp forOp, CoarseSchedule &schedule,
       builder.setInsertionPoint(mma);
       // We can legally switch to next buffer index if the mma does not use the
       // accumulator
-      auto isConstTrue = [](Value v) {
-        if (auto constOp = v.getDefiningOp<arith::ConstantOp>()) {
-          if (auto attr = dyn_cast<BoolAttr>(constOp.getValueAttr())) {
-            return attr.getValue();
-          }
-        }
-        return false;
-      };
-      multibufferingIsValid = !isConstTrue(mma.useAccumulator());
+      multibufferingIsValid |= !matchPattern(mma.useAccumulator(), m_One()) &&
+                               matchPattern(mma.getPredicate(), m_One());
       Value curBufIdx = getCurrBufIdx(mma.getOperation());
       Value newBufIdx = createIncrementModulo(
           builder, forOp.getLoc(), curBufIdx, numStagesVal, zero, one);
       newBufIdx =
           arith::SelectOp::create(builder, newBufIdx.getType(),
                                   mma.useAccumulator(), curBufIdx, newBufIdx);
+      if (Value pred = mma.getPredicate();
+          pred && !matchPattern(pred, m_One())) {
+        newBufIdx = arith::SelectOp::create(builder, newBufIdx.getType(), pred,
+                                            newBufIdx, curBufIdx);
+      }
       replaceAllUsesDominatedBy(mma.getOperation(), newBufIdx, curBufIdx,
                                 domInfo);
       bufIdxDefs.push_back({mma.getOperation(), newBufIdx});

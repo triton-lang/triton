@@ -1156,3 +1156,38 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#blocked_pred = #ttg.blocked<{sizePerThread = [1, 128], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
+#blocked_pred1 = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared_pred = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem_pred = #ttg.shared_memory
+#tmem_pred = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @matmul_tma_acc_predicated_mma
+  tt.func @matmul_tma_acc_predicated_mma(%arg0: !tt.tensordesc<128x64xf16, #shared_pred>, %arg1: !tt.tensordesc<64x128xf16, #shared_pred>, %pred: i1) {
+    %c32_i32 = arith.constant 32 : i32
+    %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked_pred>
+    %true = arith.constant true
+    %false = arith.constant false
+    %c1_i32 = arith.constant 1 : i32
+    %c0_i32 = arith.constant 0 : i32
+    // CHECK: [[ABUF:%.*]] = ttng.tmem_alloc : () -> !ttg.memdesc<1x128x128xf32,
+    // CHECK-NOT: !ttg.memdesc<2x128x128xf32
+    %result, %token = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32, #tmem_pred, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %0 = ttng.tmem_store %cst_0, %result[%token], %true : tensor<128x128xf32, #blocked_pred> -> !ttg.memdesc<128x128xf32, #tmem_pred, #ttng.tensor_memory, mutable>
+    %1:2 = scf.for %arg2 = %c0_i32 to %c32_i32 step %c1_i32 iter_args(%arg3 = %0, %use_acc = %false) -> (!ttg.async.token, i1) : i32 {
+      %2:3 = "get_offsets"(%arg2) {ttg.partition = array<i32: 2>} : (i32) -> (i32, i32, i32)
+      %3 = tt.descriptor_load %arg0[%2#0, %2#2] {ttg.partition = array<i32: 2>} : !tt.tensordesc<128x64xf16, #shared_pred> -> tensor<128x64xf16, #blocked_pred1>
+      %4 = tt.descriptor_load %arg1[%2#1, %2#2] {ttg.partition = array<i32: 2>} : !tt.tensordesc<64x128xf16, #shared_pred> -> tensor<64x128xf16, #blocked_pred1>
+      %5 = ttg.local_alloc %3 {ttg.partition = array<i32: 2>} : (tensor<128x64xf16, #blocked_pred1>) -> !ttg.memdesc<128x64xf16, #shared_pred, #smem_pred>
+      %6 = ttg.local_alloc %4 {ttg.partition = array<i32: 2>} : (tensor<64x128xf16, #blocked_pred1>) -> !ttg.memdesc<64x128xf16, #shared_pred, #smem_pred>
+      %7 = ttng.tc_gen5_mma %5, %6, %result[%arg3], %use_acc, %pred {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x64xf16, #shared_pred, #smem_pred>, !ttg.memdesc<64x128xf16, #shared_pred, #smem_pred>, !ttg.memdesc<128x128xf32, #tmem_pred, #ttng.tensor_memory, mutable>
+      %result_1, %token_2 = ttng.tmem_load %result[%7] {ttg.partition = array<i32: 0>} : !ttg.memdesc<128x128xf32, #tmem_pred, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked_pred>
+      "acc_user"(%result_1) {ttg.partition = array<i32: 0>} : (tensor<128x128xf32, #blocked_pred>) -> ()
+      scf.yield {ttg.partition = array<i32: 0, 1, 2>} %token_2, %false : !ttg.async.token, i1
+    } {tt.num_stages = 2 : i32, tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 4 : i32, ttg.partition = array<i32: 0, 1, 2>, ttg.partition.outputs = [array<i32: 1>, array<i32: 1>]}
+    tt.return
+  }
+}
