@@ -7,6 +7,7 @@
 #include <tuple>
 
 namespace mlir {
+using triton::amdgpu::kWmmaF64InstsFeature;
 using triton::amdgpu::kWmmaRestrictedInstsFeature;
 
 namespace {
@@ -90,6 +91,7 @@ WmmaDatabase::WmmaDatabase(MLIRContext *context) {
                       symbol2, k2, kBase2)
 
   Builder b(context);
+  auto f64T = b.getF64Type();
   auto f32T = b.getF32Type();
   auto f16T = b.getF16Type();
   auto bf16T = b.getBF16Type();
@@ -101,6 +103,12 @@ WmmaDatabase::WmmaDatabase(MLIRContext *context) {
   auto ocpBf8T = b.getType<Float8E5M2Type>();
 
   wmmaMap = {
+      // f64 inputs
+      // wmma_f64_16x16x4_f64 (gfx1251 only)
+      TRITON_WMMA_v_feature(3, 16, 16, f64T, f64T, 64, f64T,
+                            "llvm.amdgcn.wmma.f64.16x16x4.f64", 4, 2,
+                            kWmmaF64InstsFeature),
+
       // f32 inputs
       // wmma_f32_16x16x4_f32
       TRITON_WMMA_v(3, 16, 16, f32T, f32T, 32, f32T,

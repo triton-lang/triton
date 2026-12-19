@@ -98,6 +98,16 @@ def get_test_gemm_shapes():
 @pytest.mark.parametrize("a_dtype,b_dtype,k_dim,c_dtype", get_test_gemm_variants())
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N,BLOCK_K", get_test_gemm_block_mnk())
 def test_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd):
+    _check_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd)
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx1250-strict", "gfx1251"])
+@pytest.mark.parametrize("BLOCK_M,BLOCK_N,BLOCK_K", get_test_gemm_block_mnk())
+def test_compile_gemm_f64(BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd):
+    _check_compile_gemm("float64", "float64", 4, "float64", BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd)
+
+
+def _check_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd):
     if BLOCK_K < k_dim:
         pytest.skip("Skip tests where BLOCK_K < k_dim")
 
@@ -116,11 +126,18 @@ def test_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_
     }
     constexprs = {
         "BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N, "BLOCK_K": BLOCK_K,  #
-        "INSTR_SHAPE_K": k_dim, "K_WIDTH": 2 if a_dtype == "fp32" else 8
+        "INSTR_SHAPE_K": k_dim, "K_WIDTH": 2 if a_dtype in ("fp32", "fp64") else 8
     }
     fn = gemm_kernel
     src = gluon._runtime.GluonASTSource(fn, signature, constexprs)
     target = GPUTarget("hip", arch, 32)
+
+    if a_dtype == "fp64" and arch in ("gfx1250", "gfx1250-strict"):
+        with pytest.raises(RuntimeError):
+            triton.compile(src=src, target=target)
+        err = "".join(capfd.readouterr())
+        assert "llvm.amdgcn.wmma.f64.16x16x4.f64" in err and "not supported" in err
+        return
 
     if arch == "gfx1250-strict" and k_dim == 128:
         # x128 fp8 wmma does not exist on strict so the layout is rejected
@@ -136,6 +153,10 @@ def test_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_
 
     k = triton.compile(src=src, target=target)
     amdgcn = k.asm["amdgcn"]
+
+    if a_dtype == "fp64":
+        assert "v_wmma_f64_16x16x4_f64" in amdgcn
+        return
 
     wmma_pattern = "v_wmma_"
     wmma_pattern += "f16_" if c_dtype == "fp16" else "f32_"
@@ -490,6 +511,14 @@ def test_runtime_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_
     run_gemm(a_dtype, b_dtype, k_dim, c_dtype, k_width, BLOCK_M, BLOCK_N, BLOCK_K, M, N, K)
 
 
+@pytest.mark.parametrize("M,N,K", [(32, 32, 64), (50, 46, 70)])
+def test_runtime_gemm_f64(M, N, K):
+    target = get_current_target()
+    if target is None or target.backend != "hip" or target.arch != "gfx1251":
+        pytest.skip("FP64 WMMA tests are not enabled on current arch")
+    run_gemm("float64", "float64", 4, "float64", 2, BLOCK_M=32, BLOCK_N=32, BLOCK_K=32, M=M, N=N, K=K)
+
+
 # kWidth spanning several wmma instructions: 4 for f32 16x16x4 with kWidth 8,
 # and 2 for f16/bf16 16x16x32 with kWidth 32.
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
@@ -517,7 +546,7 @@ def run_gemm(a_dtype, b_dtype, k_dim, c_dtype, k_width, BLOCK_M, BLOCK_N, BLOCK_
             # within fp16's exact-integer range (|sum| <= 4 * K <= 2048).
             assert K <= 512
             return torch.randint(-2, 3, shape).to(dtype)
-        if dtype in (torch.float16, torch.bfloat16, torch.float32):
+        if dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
             return torch.randn(shape, dtype=dtype)
         else:
             assert dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -544,6 +573,9 @@ def run_gemm(a_dtype, b_dtype, k_dim, c_dtype, k_width, BLOCK_M, BLOCK_N, BLOCK_
         INSTR_SHAPE_K=k_dim, K_WIDTH=k_width)
 
     c_triton = c_device.cpu()
+    if c_dtype == torch.float64:
+        torch.testing.assert_close(c_triton, a @ b, rtol=1e-12, atol=1e-12)
+        return
     c_torch = a.to(torch.float32) @ b.to(torch.float32)
     if c_dtype == torch.float16:
         torch.testing.assert_close(c_triton.to(torch.float32), c_torch, rtol=0, atol=0)

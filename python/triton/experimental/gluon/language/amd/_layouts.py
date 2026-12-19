@@ -123,7 +123,10 @@ class AMDWMMALayout(DistributedLayout):
 
     - 1: RDNA3: e.g., gfx1100, gfx1101
     - 2: RDNA4: e.g., gfx1200, gfx1201
-    - 3: CDNA5: gfx1250
+    - 3: CDNA5: gfx1250, gfx1251
+
+    Specify ``instr_shape`` explicitly for version 3.
+    FP64 WMMA on gfx1251 requires ``instr_shape=[16, 16, 4]``.
     """
     version: int
     transposed: bool

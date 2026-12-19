@@ -283,6 +283,19 @@ chooseWmmaInstruction(tt::DotOp dot, int wmmaVersion,
         {fp8e5, fp8e4nv, f16},
         {fp8e5, fp8e5, f16},
     });
+    // f64 WMMA (gfx1251 only; other targets filter it out via
+    // kWmmaF64InstsFeature) is offered only for all-f64 dots. The frontend
+    // never mixes f64 with other types in a dot, so this only guards
+    // handwritten TTGIR, where widening to f64 would need casts the AMD
+    // backend cannot lower (e.g. tt.fp_to_fp from f32 to f64).
+    auto isF64 = [](Value v) {
+      return cast<RankedTensorType>(v.getType()).getElementType().isF64();
+    };
+    if (isF64(dot.getA()) && isF64(dot.getB()) && isF64(dot.getC()) &&
+        isF64(dot.getD())) {
+      Type f64 = b.getF64Type();
+      candidates.push_back({f64, f64, f64});
+    }
   }
 
   // Use simple costmodel to define optimal set of the dot operands.
@@ -1490,8 +1503,10 @@ public:
     // kWidth is always equals to kBase for WMMA v1/2
     auto kWidth = kBase;
     if (wmmaVersion == 3) {
-      // kBase always consists of several groups of 8 elements except F32 case
-      kWidth = aElemType.isF32() ? 2 : 8;
+      // kBase always consists of several groups of 8 elements except for the
+      // 16x16x4 F32/F64 instructions, where each lane holds 2 consecutive K
+      // elements
+      kWidth = (aElemType.isF32() || aElemType.isF64()) ? 2 : 8;
     }
     assert(kWidth != 0);
 
