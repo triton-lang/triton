@@ -696,6 +696,25 @@ public:
     });
 
     for (LoopLikeOpInterface loop : loops) {
+      // Send the full TMA buffer across partitions. Computing a static view
+      // in its sole MMA consumer's partition keeps the asynchronous release
+      // on the underlying allocation, after the last MMA using either view.
+      loop->walk([&](MemDescSubsliceOp view) {
+        if (!view->hasOneUse() || !hasPartition(view))
+          return;
+        auto mma = dyn_cast<TCGen5MMAOp>(*view->getUsers().begin());
+        if (!mma || mma.getA() != view || !hasPartition(mma) ||
+            mma->getBlock() != view->getBlock() || !getStageCluster(mma))
+          return;
+        auto producer = isDescLoadAndAlloc<LocalAllocOp>(view.getSrc());
+        if (!producer || producer->first->getBlock() != view->getBlock() ||
+            producer->second->getBlock() != view->getBlock() ||
+            getPartitionIds(view) != getPartitionIds(producer->first))
+          return;
+        setPartition(view, getPartitionIds(mma));
+        OpBuilder builder(view);
+        setStageCluster(builder, view, getStageCluster(mma));
+      });
       loop->walk([&](LoopLikeOpInterface carriedLoop) {
         if (!isa<scf::ForOp, scf::WhileOp>(carriedLoop.getOperation()))
           return;
