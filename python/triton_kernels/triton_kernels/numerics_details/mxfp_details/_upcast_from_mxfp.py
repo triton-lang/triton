@@ -292,7 +292,7 @@ def _upcast_from_mxfp(
         max_fin = 65504
     # TODO: handle infinity same as upcast_from_mxfp_torch together with the
     # above FIXME
-    out_tensor = tl.clamp(out_tensor, min=-max_fin, max=max_fin)
+    out_tensor = tl.clamp(out_tensor, min=-max_fin, max=max_fin, propagate_nan=tl.PropagateNan.ALL)
     # Correct any NaNs encoded via OCP E8M0 scales.
     if scale_is_ocp:
         out_tensor = tl.where(scale == 0xFF, float("nan"), out_tensor)
