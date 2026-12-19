@@ -169,6 +169,28 @@ def test_launch_shared_memory_out_of_resources(device, fresh_triton_cache):
     assert exc_info.value.limit == max_shared
 
 
+def test_repeated_init_handles_raises_out_of_resources(monkeypatch):
+    import threading
+    from types import SimpleNamespace as NS
+    from triton.compiler import compiler as cc
+    from triton.runtime.errors import OutOfResources
+
+    kernel = object.__new__(cc.CompiledKernel)
+    kernel.module = kernel.function = kernel._run = kernel._launcher = kernel.src = None
+    kernel._init_lock = threading.RLock()
+    kernel.metadata = NS(shared=128)
+    monkeypatch.setattr(
+        cc,
+        "driver",
+        NS(active=NS(get_current_device=lambda: 0, launcher_cls=lambda *a: NS(shared=128))),
+    )
+    monkeypatch.setattr(cc, "max_shared_mem", lambda dev: 64)
+    for _ in range(2):
+        with pytest.raises(OutOfResources):
+            kernel._init_handles()
+        assert kernel.function is None
+
+
 def _check_memory_leak(device) -> None:
 
     @triton.jit
