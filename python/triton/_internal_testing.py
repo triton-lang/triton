@@ -453,12 +453,13 @@ class ReplenishingProcessPool:
                 exc = task_pipe.recv()
             except EOFError:
                 process.join()
+                # The worker is dead whether or not the caller expected the abort: the spare takes its place.
+                task_pipe.close()
+                self.worker = self.spare
+                self.spare = self._start_process()
                 with open(stderr_file, "r") as f:
                     stderr = f.read()
                 if allow_abort:
-                    task_pipe.close()
-                    self.worker = self.spare
-                    self.spare = self._start_process()
                     return ProcessResult(_ChildProcessAbort(process.exitcode), stderr)
                 print(stderr, file=sys.stderr)
                 raise RuntimeError(
