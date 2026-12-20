@@ -2349,7 +2349,8 @@ SmallVector<uint16_t> getCTABroadcastMasks(bool twoCTAs, ValueRange descs) {
 TMAMulticastMaskEncoding getTMAMulticastMaskEncoding(int numCTAs,
                                                      uint16_t broadcastBits) {
   uint32_t varyingBits = broadcastBits & (numCTAs - 1);
-  return {(numCTAs - 1u) ^ varyingBits, getGroupZeroMask(varyingBits)};
+  return {(numCTAs - 1u) ^ varyingBits,
+          static_cast<uint32_t>(getGroupZeroMask(varyingBits))};
 }
 
 } // namespace nvidia_gpu

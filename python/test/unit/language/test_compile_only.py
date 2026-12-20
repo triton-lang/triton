@@ -806,3 +806,35 @@ def test_ir_module_released_at_shutdown(tmp_path):
     script.write_text(code)
     result = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, check=True)
     assert "nanobind: leaked" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("dtype, ptr_sig", [(tl.int32, "*i32"), (tl.int64, "*i64")])
+@pytest.mark.parametrize("K", [32, 64])
+def test_compile_only_bool_cumsum_ballot(dtype, ptr_sig, K):
+
+    @triton.jit
+    def kernel(bitmask_ptr, yi_ptr, out_ptr, K: tl.constexpr, OUT_DTYPE: tl.constexpr):
+        offs = tl.arange(0, K)
+        yi = tl.load(yi_ptr + offs)
+        div = yi // 32
+        rem = yi % 32
+        active_bits = (tl.load(bitmask_ptr + div) >> rem) & 1
+        exc_cumsum = tl.cumsum(active_bits, 0, dtype=OUT_DTYPE) - active_bits.to(OUT_DTYPE)
+        tl.store(out_ptr + offs, exc_cumsum)
+
+    source = ASTSource(
+        fn=kernel,
+        signature={
+            "bitmask_ptr": "*i32",
+            "yi_ptr": "*i32",
+            "out_ptr": ptr_sig,
+            "K": "constexpr",
+            "OUT_DTYPE": "constexpr",
+        },
+        constexprs={"K": K, "OUT_DTYPE": dtype},
+    )
+    compiled = triton.compile(source, target=GPUTarget("cuda", 90, 32))
+    ptx = compiled.asm["ptx"]
+    assert "vote.sync.ballot.b32" in ptx
+    assert "popc.b32" in ptx
+    assert "shfl.sync" not in ptx
