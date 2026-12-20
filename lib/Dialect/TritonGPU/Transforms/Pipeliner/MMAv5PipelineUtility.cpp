@@ -2,6 +2,7 @@
 #include "mlir/IR/Dominance.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
+#include "triton/Dialect/TritonGPU/Transforms/Schedule.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 
@@ -75,6 +76,10 @@ bool ttng::isOperandPipelineableBase(
   }
   foundDef = localAllocSrc;
   if (!isLoadToBePipelined(localAllocSrc)) {
+    return false;
+  }
+  if (ttg::mustLoadToRegisters(localAllocSrc)) {
+    foundDef = localAlloc;
     return false;
   }
   if (canBeAsyncLoad(localAllocSrc)) {
