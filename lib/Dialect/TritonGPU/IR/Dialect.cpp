@@ -1190,6 +1190,37 @@ SmallVector<unsigned> BlockedEncodingAttr::getRepOrder() const {
   return SmallVector<unsigned>(getOrder());
 }
 
+// Each lane reads a contiguous run along K from its own row, and neighboring
+// lanes are sizePerThread[nonK] rows apart. Advancing the swizzle phase once
+// per that stride puts the rows of one wavefront in distinct banks.
+SwizzledSharedEncodingAttr BlockedEncodingAttr::composeSharedLayoutForOperand(
+    CGAEncodingAttr cgaLayout, int operandIdx, ArrayRef<int64_t> operandShape,
+    ArrayRef<unsigned> sharedOrder, unsigned elemBitWidth,
+    bool needTrans) const {
+  int rank = sharedOrder.size();
+  int kDim = operandIdx == 0 ? rank - 1 : rank - 2;
+  int nonKDim = operandIdx == 0 ? rank - 2 : rank - 1;
+  unsigned laneRowStride = getSizePerThread()[nonKDim];
+  if (needTrans)
+    std::swap(kDim, nonKDim);
+  if (sharedOrder[0] != kDim)
+    return SwizzledSharedEncodingAttr::get(getContext(), 1, 1, 1, sharedOrder,
+                                           cgaLayout);
+
+  const unsigned numBanks = 32;
+  const unsigned bankBitWidth = 32;
+  const unsigned maxVecBits = 128;
+  unsigned rowLength =
+      getShapePerCTA(cgaLayout.getCTASplitNum(), operandShape)[kDim];
+  unsigned elemsPerBankLine = numBanks * bankBitWidth / elemBitWidth;
+  unsigned vec = std::min(rowLength, maxVecBits / elemBitWidth);
+  unsigned rowsPerBankLine = std::max(1u, elemsPerBankLine / rowLength);
+  unsigned perPhase = std::max(laneRowStride, rowsPerBankLine);
+  unsigned maxPhase = std::min(rowLength, elemsPerBankLine) / vec;
+  return SwizzledSharedEncodingAttr::get(getContext(), vec, perPhase, maxPhase,
+                                         sharedOrder, cgaLayout);
+}
+
 //===----------------------------------------------------------------------===//
 // Linear Encoding
 //===----------------------------------------------------------------------===//
