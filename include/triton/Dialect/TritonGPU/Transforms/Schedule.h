@@ -18,8 +18,6 @@ namespace gpu {
 /// Lower the loops to prepare them for pipeline expansion.
 void lowerLoops(ModuleOp moduleOp);
 
-bool mustLoadToRegisters(Operation *op);
-
 bool hasGpuBarriers(scf::ForOp forOp);
 bool isSafeToPipeline(scf::ForOp forOp);
 llvm::MapVector<Operation *, std::pair<int, Operation *>>

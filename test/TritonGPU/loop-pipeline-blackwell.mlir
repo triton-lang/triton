@@ -413,8 +413,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 #shared_T = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
-#shared_f32 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
-#shared_f32_T = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 32}>
 #barrier_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 
 #smem = #ttg.shared_memory
@@ -463,21 +461,15 @@ tt.func public @load_into_async_mma(
 }
 
 // CHECK-LABEL: @wait_before_operand_store
-tt.func @wait_before_operand_store(%a: !ttg.memdesc<128x32xf32, #shared_f32, #smem>, %b_desc: !tt.tensordesc<32x64xf32, #shared_f32>, %n: i32) {
-  %true = arith.constant true
-  %c0_i32 = arith.constant 0 : i32
-  %c32_i32 = arith.constant 32 : i32
-  %tmem, %tok = ttng.tmem_alloc : () -> (!ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
-  // CHECK: %[[B:.+]] = ttg.local_alloc : () -> !ttg.memdesc<32x64xf32
-  // CHECK: scf.for
+tt.func @wait_before_operand_store(%a: !ttg.memdesc<128x64xf16, #shared, #smem>, %desc: !tt.tensordesc<64x64xf16, #shared>, %lb: i32, %ub: i32, %step: i32, %true: i1) {
+  // CHECK: %[[B:.+]] = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16
   // CHECK: ttng.wait_barrier {{.*}} deps %{{.+}}, %[[B]]
   // CHECK: ttg.local_store %{{.+}}, %[[B]]
-  // CHECK: ttng.tc_gen5_mma %{{.+}}, %[[B]]
-  %res = scf.for %k = %c0_i32 to %n step %c32_i32 iter_args(%dep = %tok) -> (!ttg.async.token) : i32 {
-    %b = tt.descriptor_load %b_desc[%k, %c0_i32] : !tt.tensordesc<32x64xf32, #shared_f32> -> tensor<32x64xf32, #load_blocked>
-    %b_shared = ttg.local_alloc %b : (tensor<32x64xf32, #load_blocked>) -> !ttg.memdesc<32x64xf32, #shared_f32_T, #smem>
-    %mma = ttng.tc_gen5_mma %a, %b_shared, %tmem[%dep], %true, %true : !ttg.memdesc<128x32xf32, #shared_f32, #smem>, !ttg.memdesc<32x64xf32, #shared_f32_T, #smem>, !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
-    scf.yield %mma : !ttg.async.token
+  %tmem = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  scf.for %k = %lb to %ub step %step : i32 {
+    %b = tt.descriptor_load %desc[%k, %lb] : !tt.tensordesc<64x64xf16, #shared> -> tensor<64x64xf16, #load_blocked>
+    %b_shared = ttg.local_alloc %b : (tensor<64x64xf16, #load_blocked>) -> !ttg.memdesc<64x64xf16, #shared_T, #smem>
+    ttng.tc_gen5_mma %a, %b_shared, %tmem, %true, %true : !ttg.memdesc<128x64xf16, #shared, #smem>, !ttg.memdesc<64x64xf16, #shared_T, #smem>, !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
   }
   tt.return
 }

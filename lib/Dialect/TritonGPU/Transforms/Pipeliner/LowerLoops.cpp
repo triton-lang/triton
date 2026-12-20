@@ -46,8 +46,6 @@ int getSelfLatencyFromAttr(Operation *op) {
   return val;
 }
 
-} // namespace
-
 // Check if the load can be pipelined entirely in shared memory,
 // or if we need to load to registers.
 bool mustLoadToRegisters(Operation *op) {
@@ -74,8 +72,6 @@ bool mustLoadToRegisters(Operation *op) {
   }
   return loadEncoding && (loadEncoding != alloc.getType().getEncoding());
 }
-
-namespace {
 
 int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
                        CoarseSchedule &schedule) {

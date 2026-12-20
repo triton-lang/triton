@@ -12,6 +12,16 @@ namespace {
 
 namespace ttg = mlir::triton::gpu;
 
+static bool isLocallyStored(Value buffer) {
+  Operation *def = buffer.getDefiningOp();
+  if (def && def->hasTrait<OpTrait::MemDescViewTrait>())
+    return isLocallyStored(def->getOperand(0));
+  auto alloc = dyn_cast_or_null<ttg::LocalAllocOp>(def);
+  return alloc &&
+         (alloc.getSrc() ||
+          llvm::any_of(alloc->getUsers(), llvm::IsaPred<ttg::LocalStoreOp>));
+}
+
 struct InsertRemoteSharedStoreBarriersPass
     : public impl::TritonNvidiaGPUInsertRemoteSharedStoreBarriersPassBase<
           InsertRemoteSharedStoreBarriersPass> {
@@ -35,6 +45,16 @@ struct InsertRemoteSharedStoreBarriersPass
       // Publish remote writes to generic and async consumers.
       FenceAsyncSharedOp::create(builder, loc, /*bCluster=*/true);
       ClusterBarrierOp::create(builder, loc);
+    });
+
+    mod.walk([](MMAv5OpInterface mma) {
+      auto dot = cast<DotOpInterface>(mma.getOperation());
+      if (!mma.getTwoCtas() ||
+          !(isLocallyStored(dot.getA()) || isLocallyStored(dot.getB())))
+        return;
+      OpBuilder builder(mma);
+      FenceAsyncSharedOp::create(builder, mma.getLoc(), /*bCluster=*/true);
+      ClusterBarrierOp::create(builder, mma.getLoc());
     });
   }
 };
