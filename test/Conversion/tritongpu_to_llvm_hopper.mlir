@@ -524,6 +524,32 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
 // -----
 
+// Lane bit 2 broadcasts. Branch on the lower lane of each pair.
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#linear = #ttg.linear<{register = [[0, 1], [4, 0], [2, 0]], lane = [[0, 2], [0, 4], [0, 0], [8, 0], [0, 8]], warp = [[1, 0], [16, 0]], block = []}>
+#smem = #ttg.shared_memory
+// CHECK-LABEL: linear_to_swizzled_st_matrix_x4_local_store_replicated
+module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @linear_to_swizzled_st_matrix_x4_local_store_replicated(%a: tensor<32x16xf16, #linear>) {
+    // CHECK-DAG: %[[FOUR:.*]] = llvm.mlir.constant(4 : i32)
+    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+    // CHECK: %[[BIT:.*]] = llvm.and %{{.*}}, %[[FOUR]] : i32
+    // CHECK: %[[PRED:.*]] = llvm.icmp "eq" %[[BIT]], %[[ZERO]]
+    // CHECK: llvm.cond_br %[[PRED]], ^[[STORE:bb[0-9]+]], ^[[JOIN:bb[0-9]+]]
+    // CHECK: ^[[STORE]]:
+    // CHECK-NOT: nvvm.stmatrix
+    // CHECK-COUNT-4: llvm.store
+    // CHECK: llvm.br ^[[JOIN]]
+    // CHECK: ^[[JOIN]]:
+    // CHECK: llvm.return
+    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x16xf16, #shared, #smem, mutable>
+    ttg.local_store %a, %b : tensor<32x16xf16, #linear> -> !ttg.memdesc<32x16xf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 // Lane bit 2 broadcasts. Select the lower lane of each pair with predicated stores.
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #linear = #ttg.linear<{register = [[0, 1], [4, 0], [0, 0], [0, 16], [2, 0]], lane = [[0, 2], [0, 4], [0, 0], [8, 0], [0, 8]], warp = [[1, 0], [16, 0]], block = []}>

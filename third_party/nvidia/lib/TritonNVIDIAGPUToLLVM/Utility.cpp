@@ -372,16 +372,31 @@ LogicalResult lowerLdStMatrix(
   }
 
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+  constexpr unsigned maxBitsPerThread = 128;
   Block *continuation = nullptr;
   if (isStore && !cvt.isInjective()) {
     auto masks = cvt.getFreeVariableMasks();
     auto pred = triton::gpu::emitRedundantThreadPredicate(masks, rewriter, loc,
                                                           targetInfo);
-    // stmatrix.sync.aligned requires a full warp. Predicate ordinary
-    // stores when lanes alias, or when one word per lane suffices and
-    // we can avoid a branch without giving up vectorization.
-    bool singleWord = !transpose && cvt.getInDimSize(kReg) * bitwidth == 32;
-    if (masks.lookup(kLane) || (pred && singleWord)) {
+    // stmatrix.sync.aligned requires a full warp. Use ordinary stores for
+    // aliased lanes and for a replicated single word that can be predicated.
+    auto bitsPerThread = cvt.getInDimSize(kReg) * bitwidth;
+    bool singleWord = !transpose && bitsPerThread == 32;
+    bool ordinary = masks.lookup(kLane) || (pred && singleWord);
+
+    // A branch keeps whole-warp matrix stores converged. For packed x2/x4
+    // stores it also lets LLVM skip packing on redundant lanes. Predicate
+    // wider transfers so one branch does not enclose multiple groups.
+    bool packedTile = !transpose && bitwidth < 32 && bitsPerThread > 32 &&
+                      bitsPerThread <= maxBitsPerThread;
+    if (pred && (!ordinary || packedTile)) {
+      Block *storeBlock;
+      std::tie(std::ignore, storeBlock, continuation) =
+          createIfBlock(rewriter, loc, pred);
+      rewriter.setInsertionPointToStart(storeBlock);
+      pred = b.true_val();
+    }
+    if (ordinary) {
       auto storeCvt = cvt * LinearLayout::identity1D(1, kBlock, kBlock);
       lowerLdSt(
           loc, ctx, storeCvt, vals, llvmElemTy, smemBase,
@@ -389,16 +404,9 @@ LogicalResult lowerLdStMatrix(
           /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
           warpId, rewriter, targetInfo, /*maybeMaxVecElems=*/{},
           makeSharedStoreEmitter(targetInfo, pred, /*mayBeRedundant=*/false));
+      if (continuation)
+        rewriter.setInsertionPointToStart(continuation);
       return success();
-    }
-
-    // For whole-warp replicas, keep one warp per tile. All warps rejoin
-    // before the caller's barrier and loads.
-    if (pred) {
-      Block *storeBlock;
-      std::tie(std::ignore, storeBlock, continuation) =
-          createIfBlock(rewriter, loc, pred);
-      rewriter.setInsertionPointToStart(storeBlock);
     }
   }
 
@@ -428,8 +436,9 @@ LogicalResult lowerLdStMatrix(
   // Choose the vectorisation factor
   // We want to send at most 128 bits of data per thread as that's the maximum
   // vectorisation for all the instructions (even the weird ldmatrix.b8)
-  auto vec = std::min<int32_t>(128 / bitwidth, reps.getInDimSize(kReg)) /
-             regsPerCoreTile;
+  auto vec =
+      std::min<int32_t>(maxBitsPerThread / bitwidth, reps.getInDimSize(kReg)) /
+      regsPerCoreTile;
   assert(vec == 1 || vec == 2 || vec == 4);
   auto fullTileVec = fullTile * LinearLayout::identity1D(vec, kReg, kAddr);
   // just add warps as compose belowe requires the dimensions of both layouts to
