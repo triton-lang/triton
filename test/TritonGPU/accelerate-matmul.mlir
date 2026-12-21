@@ -1065,6 +1065,21 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
         -> tensor<16x16xf32, #blocked2>
     tt.return %d : tensor<16x16xf32, #blocked2>
   }
+
+  // CHECK-LABEL: @sm120_dot_scaled_fp4_e5m2_scales
+  // CHECK-COUNT-2: tt.fp_to_fp {{.*}}xf8E5M2
+  // CHECK: tt.dot %
+  tt.func public @sm120_dot_scaled_fp4_e5m2_scales(
+    %a: tensor<128x64xi8, #blocked2_k>, %scale_a: tensor<128x8xf8E5M2, #blocked2>,
+    %b: tensor<64x128xi8, #blocked2>, %scale_b: tensor<128x8xf8E5M2, #blocked2>,
+    %c: tensor<128x128xf32, #blocked2>
+  ) -> tensor<128x128xf32, #blocked2> {
+    %d = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %c lhs = e2m1 rhs = e2m1 {fastMath = false}
+      : tensor<128x64xi8, #blocked2_k>, tensor<128x8xf8E5M2, #blocked2>
+        * tensor<64x128xi8, #blocked2>, tensor<128x8xf8E5M2, #blocked2>
+        -> tensor<128x128xf32, #blocked2>
+    tt.return %d : tensor<128x128xf32, #blocked2>
+  }
 }
 
 // -----
@@ -1146,6 +1161,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @sm100_dot_scaled_mma_v5(%a: tensor<128x64xi8, #blocked3_2>, %scale_a: tensor<128x2xi8, #blocked3_1>, %b: tensor<64x128xi8, #blocked3>, %scale_b: tensor<128x2xi8, #blocked3_1>) -> tensor<128x128xf32, #blocked3> {
     %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked3>
     %d = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %cst lhs = e4m3 rhs = e4m3 {fastMath = false} : tensor<128x64xi8, #blocked3_2>, tensor<128x2xi8, #blocked3_1> * tensor<64x128xi8, #blocked3>, tensor<128x2xi8, #blocked3_1> -> tensor<128x128xf32, #blocked3>
+    tt.return %d : tensor<128x128xf32, #blocked3>
+  }
+
+  // CHECK-LABEL: @sm100_dot_scaled_fp4_e5m2_scales
+  // CHECK-COUNT-2: tt.fp_to_fp {{.*}}xf8E5M2
+  // CHECK: ttng.tc_gen5_mma %
+  tt.func public @sm100_dot_scaled_fp4_e5m2_scales(
+    %a: tensor<128x64xi8, #blocked3_2>, %scale_a: tensor<128x4xf8E5M2, #blocked3_1>,
+    %b: tensor<64x128xi8, #blocked3>, %scale_b: tensor<128x4xf8E5M2, #blocked3_1>,
+    %c: tensor<128x128xf32, #blocked3>
+  ) -> tensor<128x128xf32, #blocked3> {
+    %d = tt.dot_scaled %a scale %scale_a, %b scale %scale_b, %c lhs = e2m1 rhs = e2m1 {fastMath = false}
+      : tensor<128x64xi8, #blocked3_2>, tensor<128x4xf8E5M2, #blocked3_1>
+        * tensor<64x128xi8, #blocked3>, tensor<128x4xf8E5M2, #blocked3_1>
+        -> tensor<128x128xf32, #blocked3>
     tt.return %d : tensor<128x128xf32, #blocked3>
   }
 }
