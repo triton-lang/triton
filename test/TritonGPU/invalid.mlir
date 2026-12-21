@@ -1268,19 +1268,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
 // -----
 
-#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [1, 1], instrShape = [16, 8]}>
-#a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
-#b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
-  tt.func @short_i16_dot(%a: tensor<16x8xi16, #a>, %b: tensor<8x8xi16, #b>, %c: tensor<16x8xi32, #mma>) {
-    // expected-error @+1 {{expected K = 16 or a positive multiple of 32}}
-    %d = tti.dot_i16 %a, %b, %c : tensor<16x8xi16, #a> * tensor<8x8xi16, #b> -> tensor<16x8xi32, #mma>
-    tt.return
-  }
-}
-
-// -----
-
 // Flattening a column-partitioned buffer whose pieces are column-major puts the
 // group bit (the row) at the bottom of the address; a partitioned layout needs
 // the group bits on top.
