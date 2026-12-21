@@ -42,6 +42,23 @@ def test_bessel(dtype_str, libdevice_fn, torch_special_fn, device):
     torch.testing.assert_close(y_ref, y_exp, equal_nan=True)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_cbrt(device, dtype):
+
+    @triton.jit
+    def kernel(in_ptr, out_ptr, size: tl.constexpr):
+        offsets = tl.arange(0, size)
+        tl.store(out_ptr + offsets, libdevice.cbrt(tl.load(in_ptr + offsets)))
+
+    x = torch.tensor([-27.0, -8.0, -1.0, -0.0, 0.0, 1.0, 8.0, 27.0], dtype=dtype, device=device)
+    expected = torch.tensor([-3.0, -2.0, -1.0, -0.0, 0.0, 1.0, 2.0, 3.0], dtype=dtype, device=device)
+    y = torch.empty_like(x)
+    kernel[(1, )](x, y, x.numel())
+
+    torch.testing.assert_close(y, expected)
+    assert torch.equal(torch.signbit(y), torch.signbit(expected))
+
+
 def test_libdevice_rename(device):
     # mark the import as used by this test
     _ = my_fast_dividef
