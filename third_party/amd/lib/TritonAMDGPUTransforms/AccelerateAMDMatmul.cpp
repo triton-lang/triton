@@ -886,13 +886,8 @@ public:
           rewriter, loc, resultType, v, reshapeScale);
     }
 
-    // No per-element NaN select is needed: every lowering of the scaled upcast
-    // already returns NaN for the E8M0 NaN byte 0xFF. The hardware conversions
-    // do so for every element value (v_cvt_scalef32_pk_* on gfx950, which reads
-    // the scale from the carrier's exponent byte, and v_cvt_scale_pk8_* on
-    // gfx1250, which reads the raw E8M0 byte). The software-emulation path
-    // (gfx942, and FP8 Block16 scales on gfx1250-strict) multiplies by
-    // scaleToF32(scale), which maps 0xFF to NaN.
+    // Every scaled-upcast lowering returns NaN for an E8M0 NaN scale
+    // (0xFF), so no per-element select is needed here.
     return result;
   }
 
