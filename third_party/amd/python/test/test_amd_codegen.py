@@ -284,13 +284,9 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim, arch):
         b_ty = "fp8" if b_dtype == "fp8e4nv" else "bf8"
         # NOTE: the wmma layout is transposed, which swaps A and B
         operands = b_ty + "_" + a_ty
-    # x128 fp8 wmma does not exist on gfx1250-strict, so it falls back to x64
     instr_k = 64 if arch == "gfx1250-strict" and k_dim == 128 else k_dim
     assert f"v_wmma_f16_16x16x{instr_k}_{operands}" in amdgcn
     assert "v_wmma_f32_" not in amdgcn
-
-
-_HIP_FEATURE_ENVS = ("TRITON_HIP_USE_ASYNC_COPY", "TRITON_HIP_USE_EXPERT_SCHEDULING", "TRITON_HIP_USE_COEXEC_SCHEDULER")
 
 
 @pytest.mark.parametrize(("arch", "warp_size", "async_copy", "cdna5"), [
@@ -299,11 +295,7 @@ _HIP_FEATURE_ENVS = ("TRITON_HIP_USE_ASYNC_COPY", "TRITON_HIP_USE_EXPERT_SCHEDUL
     ("gfx1250", 32, True, True),
     ("gfx1251", 32, True, True),
 ])
-def test_cdna5_features_in_compiled_kernel(arch, warp_size, async_copy, cdna5, monkeypatch):
-    # CI exports TRITON_HIP_USE_ASYNC_COPY=1; clear overrides so the arch defaults apply
-    for env in _HIP_FEATURE_ENVS:
-        monkeypatch.delenv(env, raising=False)
-
+def test_cdna5_features_in_compiled_kernel(arch, warp_size, async_copy, cdna5):
     @triton.jit
     def matmul(a_ptr, b_ptr, c_ptr, K_ITERS: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                BLOCK_K: tl.constexpr):
