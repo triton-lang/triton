@@ -102,7 +102,7 @@ bool canDirectDispatch(ArrayRef<gpu::WarpSpecializeOp> wsOps);
 /// operations.
 LogicalResult lowerWarpSpecializeCommon(
     LLVM::LLVMFuncOp func, ArrayRef<gpu::WarpSpecializeOp> wsOps, bool direct,
-    Block *switchLoop, Value wid, unsigned defaultNumWarps,
+    Block *switchLoop, Value tid, Value wid, unsigned defaultNumWarps,
     unsigned totalNumWarps, const TargetInfoBase &targetInfo,
     const WarpSpecializeCallbacks &callbacks, unsigned switchLoopBarrierIdx);
 

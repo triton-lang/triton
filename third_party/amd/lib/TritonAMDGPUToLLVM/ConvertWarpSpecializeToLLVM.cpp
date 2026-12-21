@@ -142,7 +142,8 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   Block *switchLoop = b.createBlock(entry);
   b.setInsertionPointToStart(header);
 
-  // This is the absolute warp ID.
+  // These are the absolute thread and warp IDs.
+  Value tid = ROCDL::ThreadIdXOp::create(b, b.getLoc(), b.getI32Type());
   Value wid = ROCDL::WaveId::create(b, b.getLoc(), b.getI32Type());
   Value isDefault = b.icmp_ult(wid, b.i32_val(defaultNumWarps));
   LLVM::CondBrOp::create(b, b.getLoc(), isDefault, entry, switchLoop);
@@ -156,7 +157,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   callbacks.reallocRegisters = [](TritonLLVMIRRewriter &, WarpSpecializeOp,
                                   RegisterReallocPhase, unsigned) {};
 
-  return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, wid,
+  return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, tid, wid,
                                    defaultNumWarps, totalNumWarpsAttr.getInt(),
                                    targetInfo, callbacks, 0);
 }

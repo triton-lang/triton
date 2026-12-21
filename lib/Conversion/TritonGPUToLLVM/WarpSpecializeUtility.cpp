@@ -434,22 +434,43 @@ static void rewritePartitionRegion(WarpSpecializeOp ws, Region &partition,
   }
 }
 
+// Dispatch state and captures are uniform across the default warp group. Have
+// one thread per CTA publish both, then rejoin before the all-thread barrier.
+static void storeWorkerDispatch(Operation *op, Value tid,
+                                const TargetInfoBase &targetInfo,
+                                ArrayRef<int32_t> states = {}) {
+  auto ws = dyn_cast<WarpSpecializeOp>(op);
+  if (states.empty() && (!ws || !ws.getPartitionOp().getNumOperands()))
+    return;
+
+  TritonLLVMIRRewriter b(op->getLoc(), op);
+  auto [before, writer, join] =
+      createIfBlock(b, b.getLoc(), b.icmp_eq(tid, b.i32_val(0)));
+  b.setInsertionPointToStart(writer);
+  if (!states.empty()) {
+    auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
+    Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
+    for (auto [i, state] : llvm::enumerate(states))
+      b.store(b.i8_val(state), b.gep(base.getType(), b.getIntegerType(8), base,
+                                     LLVM::GEPArg(i)));
+  }
+  if (ws)
+    forEachCapture(
+        b, ws, ws.getPartitionOp().getOperands(), targetInfo,
+        [&](Value value, Value ptr) { b.store(value, ptr, /*align=*/1); });
+}
+
 static void rewriteDefaultRegion(WarpSpecializeOp ws,
-                                 const TargetInfoBase &targetInfo,
                                  const WarpSpecializeCallbacks &callbacks,
                                  unsigned barrierId, bool direct) {
   Block *before = ws->getBlock();
   TritonLLVMIRRewriter b(ws.getLoc(), ws);
   Block *after = b.splitBlock(before, ws->getIterator());
   b.setInsertionPointToEnd(before);
-  auto partOp = ws.getPartitionOp();
-  forEachCapture(
-      b, ws, partOp.getOperands(), targetInfo,
-      [&](Value value, Value ptr) { b.store(value, ptr, /*align=*/1); });
   callbacks.createAllBarrier(b, barrierId);
   callbacks.reallocRegisters(b, ws, RegisterReallocPhase::DefaultPartitionStart,
                              0);
-  if (!direct || partOp.getNumOperands())
+  if (!direct || ws.getPartitionOp().getNumOperands())
     callbacks.createAllBarrier(b, barrierId);
   for (Type type : ws.getResultTypes())
     after->addArgument(type, ws.getLoc());
@@ -568,19 +589,20 @@ static void lowerDirectWarpSpecialize(WarpSpecializeOp ws, Block *workers,
     b.inlineRegionBefore(*region, exit);
   }
 
-  rewriteDefaultRegion(ws, targetInfo, callbacks, barrierId, /*direct=*/true);
+  rewriteDefaultRegion(ws, callbacks, barrierId, /*direct=*/true);
   b.setInsertionPointToStart(exit);
   LLVM::ReturnOp::create(b, b.getLoc(), ValueRange());
 }
 
 LogicalResult mlir::triton::lowerWarpSpecializeCommon(
     LLVM::LLVMFuncOp func, ArrayRef<WarpSpecializeOp> wsOps, bool direct,
-    Block *switchLoop, Value wid, unsigned defaultNumWarps,
+    Block *switchLoop, Value tid, Value wid, unsigned defaultNumWarps,
     unsigned totalNumWarps, const TargetInfoBase &targetInfo,
     const WarpSpecializeCallbacks &callbacks, unsigned switchLoopBarrierIdx) {
 
   int32_t numWorkers = totalNumWarps - defaultNumWarps;
   if (direct) {
+    storeWorkerDispatch(wsOps.front(), tid, targetInfo);
     lowerDirectWarpSpecialize(wsOps.front(), switchLoop, wid, defaultNumWarps,
                               numWorkers, targetInfo, callbacks,
                               switchLoopBarrierIdx);
@@ -656,33 +678,19 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
                          SmallVector<ValueRange>(partitionBlocks.size()));
 
   // Now add synchronization around the default regions.
-  for (size_t i = 0; i < wsOps.size(); ++i) {
-    WarpSpecializeOp ws = wsOps[i];
-    auto &stateMap = warpToState[i];
-    TritonLLVMIRRewriter b(ws.getLoc(), ws);
-    Type int8Type = b.getIntegerType(8);
-    Value statePtrWs =
-        LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
-    for (auto [j, state] : llvm::enumerate(stateMap)) {
-      Value stateVal = b.i8_val(state);
-      b.store(stateVal, b.gep(ptrTy, int8Type, statePtrWs, LLVM::GEPArg(j)));
-    }
-
-    rewriteDefaultRegion(ws, targetInfo, callbacks, switchLoopBarrierIdx,
+  for (auto [ws, stateMap] : llvm::zip_equal(wsOps, warpToState)) {
+    storeWorkerDispatch(ws, tid, targetInfo, stateMap);
+    rewriteDefaultRegion(ws, callbacks, switchLoopBarrierIdx,
                          /*direct=*/false);
   }
 
-  // Signal all warp groups to exit.
-  func.walk([&](LLVM::ReturnOp op) {
+  // Collect the returns before splitting their blocks to signal worker exit.
+  SmallVector<int32_t> exitStates(numWorkers, exitState);
+  for (auto op : llvm::to_vector(func.getBody().getOps<LLVM::ReturnOp>())) {
+    storeWorkerDispatch(op, tid, targetInfo, exitStates);
     TritonLLVMIRRewriter b(op.getLoc(), op);
-    Type int8Type = b.getIntegerType(8);
-    Value statePtrExit =
-        LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
-    Value cst = b.i8_val(exitState);
-    for (int32_t i : llvm::seq(numWorkers))
-      b.store(cst, b.gep(ptrTy, int8Type, statePtrExit, LLVM::GEPArg(i)));
     callbacks.createAllBarrier(b, switchLoopBarrierIdx);
-  });
+  }
   b.setInsertionPointToStart(switchExit);
   LLVM::ReturnOp::create(b, b.getLoc(), ValueRange());
 

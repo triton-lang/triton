@@ -209,7 +209,7 @@ llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 :
 // COMMON-LABEL: @generate_switch_loop
 llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 : i32} {
   // CHECK-DAG: [[CNEG1:%.*]] = llvm.mlir.constant(-1 : i32)
-  // CHECK-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)
+  // COMMON-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)
   // CHECK-DAG: [[C1:%.*]] = llvm.mlir.constant(1 : i32)
   // COMMON-DAG: [[C4:%.*]] = llvm.mlir.constant(4 : i32)
   // CHECK-DAG: [[C31:%.*]] = llvm.mlir.constant(31 : i32)
@@ -264,7 +264,10 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
 
   // CHECK: [[BODY]]:
   // CHECK-NEXT: "before"
-  // CHECK: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
+  // CHECK: [[WRITER:%.*]] = llvm.icmp "eq" [[TIDX]], [[C0]]
+  // CHECK-NEXT: llvm.cond_br [[WRITER]], [[STORE:\^bb[0-9]+]], [[READY:\^bb[0-9]+]]
+  // CHECK-NEXT: [[STORE]]:
+  // CHECK-NEXT: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
   // CHECK-NEXT: llvm.store [[C0_i8]], [[SMEM_BASE]]
   // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][1]
@@ -281,13 +284,15 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
 
   // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
   // CHECK-NEXT: llvm.store [[C2_i8]], [[PTR]]
-
-  // CHECK: nvvm.barrier id = [[C1]] aligned = false
+  // CHECK-NEXT: llvm.br [[READY]]
+  // CHECK-NEXT: [[READY]]:
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: "default"
   // CHECK-NEXT: llvm.br [[AFTER:\^.*]]
 
-  // AMD: [[WID:%.*]] = rocdl.wave.id : i32
+  // AMD: [[TIDX:%.*]] = rocdl.workitem.id.x
+  // AMD-NEXT: [[WID:%.*]] = rocdl.wave.id : i32
   // AMD-NEXT: [[IS_DEFAULT:%.*]] = llvm.icmp "ult" [[WID]], [[C4]]
   // AMD-NEXT: llvm.cond_br [[IS_DEFAULT]], [[BODY:\^bb[0-9]+]], [[SWITCH_LOOP:\^bb[0-9]+]]
 
@@ -327,7 +332,10 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
 
   // AMD: [[BODY]]:
   // AMD-NEXT: "before"
-  // AMD: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
+  // AMD: [[WRITER:%.*]] = llvm.icmp "eq" [[TIDX]], [[C0]]
+  // AMD-NEXT: llvm.cond_br [[WRITER]], [[STORE:\^bb[0-9]+]], [[READY:\^bb[0-9]+]]
+  // AMD-NEXT: [[STORE]]:
+  // AMD-NEXT: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
   // AMD-NEXT: llvm.store [[C0_i8]], [[SMEM_BASE]]
   // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][1]
@@ -344,8 +352,9 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
 
   // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
   // AMD-NEXT: llvm.store [[C2_i8]], [[PTR]]
-
-  // AMD: rocdl.barrier
+  // AMD-NEXT: llvm.br [[READY]]
+  // AMD-NEXT: [[READY]]:
+  // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: "default"
   // AMD-NEXT: llvm.br [[AFTER:\^bb[0-9]+]]
@@ -375,7 +384,10 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: "after"
 
-  // CHECK: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
+  // CHECK: [[WRITER:%.*]] = llvm.icmp "eq" [[TIDX]], [[C0]]
+  // CHECK-NEXT: llvm.cond_br [[WRITER]], [[STORE:\^bb[0-9]+]], [[READY:\^bb[0-9]+]]
+  // CHECK-NEXT: [[STORE]]:
+  // CHECK-NEXT: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
   // CHECK-NEXT: llvm.store [[C3_i8]], [[SMEM_BASE]]
   // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][1]
@@ -390,6 +402,8 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // CHECK-NEXT: llvm.store [[C3_i8]], [[PTR]]
   // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
   // CHECK-NEXT: llvm.store [[C3_i8]], [[PTR]]
+  // CHECK-NEXT: llvm.br [[READY]]
+  // CHECK-NEXT: [[READY]]:
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: llvm.return
 
@@ -397,7 +411,10 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: "after"
 
-  // AMD: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
+  // AMD: [[WRITER:%.*]] = llvm.icmp "eq" [[TIDX]], [[C0]]
+  // AMD-NEXT: llvm.cond_br [[WRITER]], [[STORE:\^bb[0-9]+]], [[READY:\^bb[0-9]+]]
+  // AMD-NEXT: [[STORE]]:
+  // AMD-NEXT: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
   // AMD-NEXT: llvm.store [[C3_i8]], [[SMEM_BASE]]
   // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][1]
@@ -412,6 +429,8 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // AMD-NEXT: llvm.store [[C3_i8]], [[PTR]]
   // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
   // AMD-NEXT: llvm.store [[C3_i8]], [[PTR]]
+  // AMD-NEXT: llvm.br [[READY]]
+  // AMD-NEXT: [[READY]]:
   // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: llvm.return
 
@@ -431,9 +450,11 @@ llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 :
 
 // COMMON-LABEL: @pass_captures
 llvm.func @pass_captures() attributes {allocation.offset = 32 : i32} {
-  // CHECK-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)
+  // COMMON-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)
   // CHECK-DAG: [[C1:%.*]] = llvm.mlir.constant(1 : i32)
   // COMMON-DAG: [[SMEM_ADDR:%.*]] = llvm.mlir.addressof @global_smem
+  // CHECK: [[TIDX:%.*]] = nvvm.read.ptx.sreg.tid.x
+  // AMD: [[TIDX:%.*]] = rocdl.workitem.id.x
   // COMMON: llvm.cond_br {{.*}}, [[DEFAULT:\^bb[0-9]+]], {{\^bb[0-9]+}}
   // COMMON: llvm.switch {{.*}} : i32, [[PAYLOAD:\^bb[0-9]+]] [
   // COMMON-NEXT: 6: [[PADDING:\^bb[0-9]+]]
@@ -454,15 +475,6 @@ llvm.func @pass_captures() attributes {allocation.offset = 32 : i32} {
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: llvm.br [[JOIN]]
 
-  // CHECK: [[DEFAULT]]:
-  // CHECK: [[INS:%.*]]:2 = "produce"()
-  // CHECK: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
-  // CHECK-NEXT: llvm.store [[INS]]#0, [[ARG0_PTR]] <alignment = 1>
-  // CHECK-NEXT: [[ARG1_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
-  // CHECK-NEXT: llvm.store [[INS]]#1, [[ARG1_PTR]] <alignment = 1>
-  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
-  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
-
   // AMD: [[PAYLOAD]]:
   // AMD-NEXT: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
   // AMD-NEXT: [[ARG0:%.*]] = llvm.load [[ARG0_PTR]] <alignment = 1>
@@ -475,12 +487,19 @@ llvm.func @pass_captures() attributes {allocation.offset = 32 : i32} {
   // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: llvm.br [[JOIN]]
 
-  // AMD: [[DEFAULT]]:
-  // AMD: [[INS:%.*]]:2 = "produce"()
-  // AMD: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
-  // AMD-NEXT: llvm.store [[INS]]#0, [[ARG0_PTR]] <alignment = 1>
-  // AMD-NEXT: [[ARG1_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
-  // AMD-NEXT: llvm.store [[INS]]#1, [[ARG1_PTR]] <alignment = 1>
+  // COMMON: [[DEFAULT]]:
+  // COMMON-NEXT: [[INS:%.*]]:2 = "produce"()
+  // COMMON-NEXT: [[WRITER:%.*]] = llvm.icmp "eq" [[TIDX]], [[C0]]
+  // COMMON-NEXT: llvm.cond_br [[WRITER]], [[STORE:\^bb[0-9]+]], [[READY:\^bb[0-9]+]]
+  // COMMON-NEXT: [[STORE]]:
+  // COMMON-NEXT: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+  // COMMON-NEXT: llvm.store [[INS]]#0, [[ARG0_PTR]] <alignment = 1>
+  // COMMON-NEXT: [[ARG1_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+  // COMMON-NEXT: llvm.store [[INS]]#1, [[ARG1_PTR]] <alignment = 1>
+  // COMMON-NEXT: llvm.br [[READY]]
+  // COMMON-NEXT: [[READY]]:
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+  // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: rocdl.barrier
 
@@ -961,6 +980,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32} {
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
 
 // COMMON-LABEL: @no_captures
+// COMMON-NOT: llvm.icmp "eq"
 // COMMON-NOT: llvm.load
 // COMMON-NOT: llvm.store
 llvm.func @no_captures() attributes {allocation.offset = 0 : i32} {

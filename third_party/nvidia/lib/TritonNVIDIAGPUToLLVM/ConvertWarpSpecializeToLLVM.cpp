@@ -248,7 +248,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     }
   };
 
-  return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, wid,
+  return lowerWarpSpecializeCommon(func, wsOps, direct, switchLoop, tid, wid,
                                    defaultNumWarps, totalNumWarpsAttr.getInt(),
                                    targetInfo, callbacks,
                                    LLVM::NVIDIA::kWarpSpecializeCTABarrierId);
