@@ -269,6 +269,36 @@ def test_dot_scaled_e8m0_boundaries(compute_type, signed_scale, rhs_scale):
     np.testing.assert_array_equal(result.data, expected.T if rhs_scale else expected)
 
 
+@pytest.mark.parametrize("rhs_scale", [False, True])
+def test_dot_scaled_nvfp4_e4m3_scales(rhs_scale):
+    # NVFP4 uses FP8 E4M3FN (float8e4nv) block scales with group size 16.
+    # Encodings: 0x38=1.0, 0x3C=1.5, 0x40=2.0, 0xB8=-1.0, 0x00=0.0, 0x7F=NaN.
+    scale_rows = np.array(
+        [
+            [0x38, 0x40],  # 16 * 1.0 + 16 * 2.0 = 48.0
+            [0x3C, 0xB8],  # 16 * 1.5 + 16 * -1.0 = 8.0
+            [0x00, 0x38],  # 16 * 0.0 + 16 * 1.0 = 16.0
+            [0x7F, 0x38],  # NaN
+        ],
+        dtype=np.uint8,
+    )
+    scales = np.repeat(scale_rows, 8, axis=0)
+    scales = interpreter.TensorHandle(scales, tl.float8e4nv)
+    # Each packed byte contains two FP4 values of 1.0.
+    values = np.full((32, 16), 0x22, dtype=np.uint8)
+    values = interpreter.TensorHandle(values.T if rhs_scale else values, tl.uint8)
+    normal = interpreter.TensorHandle(np.full((32, 32), 0x3F80, dtype=np.uint16), tl.bfloat16)
+    scaled_operand = (values, scales, ir.ScaleDotElemTypeTY.E2M1)
+    normal_operand = (normal, None, ir.ScaleDotElemTypeTY.BF16)
+    lhs, rhs = (normal_operand, scaled_operand) if rhs_scale else (scaled_operand, normal_operand)
+    acc = interpreter.TensorHandle(np.zeros((32, 32), dtype=np.float32), tl.float32)
+    result = interpreter.InterpreterBuilder().create_dot_scaled(*lhs, *rhs, False, True, True, acc)
+
+    expected = np.repeat(np.array([48.0, 8.0, 16.0, np.nan], dtype=np.float32), 8)[:, None]
+    expected = np.broadcast_to(expected, (32, 32))
+    np.testing.assert_array_equal(result.data, expected.T if rhs_scale else expected)
+
+
 @pytest.mark.parametrize("shape", [(), (4, )])
 def test_fpsan_namespace_normal_execution(shape):
 
