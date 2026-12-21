@@ -92,11 +92,14 @@ struct WarpSpecializeCallbacks {
   /// representative. An empty map or a -1 entry requires no adjustment.
   SmallVector<int32_t> workerRegisterPartitions;
 
-  /// Predicate packed exit stores instead of branching to a shared writer.
-  bool predicateExit = false;
+  /// Predicate short aligned commands.
+  bool predicateDispatch = false;
 
-  /// Optionally materialize a local comparison for terminal dispatch.
-  std::function<Value(TritonLLVMIRRewriter &, Value)> createWriterPredicate;
+  /// Materialize a local comparison for packed launches and optionally
+  /// for terminal dispatches.
+  bool rematerializeTerminal = false;
+  std::function<Value(TritonLLVMIRRewriter &, Value, bool)>
+      createWriterPredicate;
 };
 
 /// A single site can dispatch directly if every returning path executes it

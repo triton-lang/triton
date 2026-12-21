@@ -201,21 +201,39 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   if (emitDynamicRegRealloc && maxnreg)
     createRegRealloc(b, maxnreg.getInt(), defRegs);
 
+  // Only default warps reach the direct capture stores. Their local thread
+  // ID equals the absolute ID, so use the same mask as getThreadId to let
+  // the capture writer share an existing thread-zero comparison.
+  unsigned defaultThreads = defaultNumWarps * threadsPerWarp;
+  if (direct && wsOps.front().getPartitionOp().getNumOperands() &&
+      llvm::isPowerOf2_32(defaultThreads)) {
+    WarpSpecializeOp ws = wsOps.front();
+    TritonLLVMIRRewriter writer(ws.getLoc(), ws);
+    tid = writer.and_(tid, writer.i32_val(defaultThreads - 1));
+  }
+
   WarpSpecializeCallbacks callbacks;
   // Merging several exit branches into a shared writer can leave a divergent
   // region spanning the whole default partition. Keep the exit stores local.
-  callbacks.predicateExit =
+  callbacks.predicateDispatch =
       !llvm::hasSingleElement(func.getBody().getOps<LLVM::ReturnOp>());
 
-  // A single writer predicate can stay live across register reallocations
-  // and cause spills. Recompute it at the end of a cluster sequence.
-  if (wsOps.size() > 1 && TritonGPUDialect::getNumCTAs(module) > 1)
-    callbacks.createWriterPredicate = [](TritonLLVMIRRewriter &b, Value tid) {
+  // Reusing a single comparison across register-heavy regions can cause
+  // spills. Rematerialize it on predicated launches and terminal cluster
+  // handoffs, preserving the original comparison for other commands.
+  callbacks.rematerializeTerminal =
+      wsOps.size() > 1 && TritonGPUDialect::getNumCTAs(module) > 1;
+  if (callbacks.predicateDispatch || callbacks.rematerializeTerminal)
+    callbacks.createWriterPredicate = [](TritonLLVMIRRewriter &b, Value tid,
+                                         bool capture) {
       PTXBuilder ptx;
       auto *pred = ptx.newOperand("=b");
       auto *id = ptx.newOperand(tid, "r");
-      ptx.create("setp")->o("eq").o("u32")(pred, id,
-                                           ptx.newConstantOperand("0"));
+      // Both comparisons identify thread zero. Distinct predicate forms
+      // avoid merging adjacent state and capture stores into a branch.
+      ptx.create("setp")
+          ->o(capture ? "lt" : "eq")
+          .o("u32")(pred, id, ptx.newConstantOperand(capture ? "1" : "0"));
       // Keep LLVM from merging comparisons across handoffs.
       return ptx.launch(b, b.getLoc(), b.getI1Type(), /*hasSideEffect=*/true);
     };

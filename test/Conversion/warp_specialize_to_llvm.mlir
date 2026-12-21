@@ -452,6 +452,7 @@ llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 :
 llvm.func @pass_captures() attributes {allocation.offset = 32 : i32} {
   // COMMON-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)
   // CHECK-DAG: [[C1:%.*]] = llvm.mlir.constant(1 : i32)
+  // CHECK-DAG: [[MASK:%.*]] = llvm.mlir.constant(127 : i32)
   // COMMON-DAG: [[SMEM_ADDR:%.*]] = llvm.mlir.addressof @global_smem
   // CHECK: [[TIDX:%.*]] = nvvm.read.ptx.sreg.tid.x
   // AMD: [[TIDX:%.*]] = rocdl.workitem.id.x
@@ -489,7 +490,9 @@ llvm.func @pass_captures() attributes {allocation.offset = 32 : i32} {
 
   // COMMON: [[DEFAULT]]:
   // COMMON-NEXT: [[INS:%.*]]:2 = "produce"()
-  // COMMON-NEXT: [[WRITER:%.*]] = llvm.icmp "eq" [[TIDX]], [[C0]]
+  // CHECK-NEXT: [[LOCAL:%.*]] = llvm.and [[TIDX]], [[MASK]]
+  // CHECK-NEXT: [[WRITER:%.*]] = llvm.icmp "eq" [[LOCAL]], [[C0]]
+  // AMD-NEXT: [[WRITER:%.*]] = llvm.icmp "eq" [[TIDX]], [[C0]]
   // COMMON-NEXT: llvm.cond_br [[WRITER]], [[STORE:\^bb[0-9]+]], [[READY:\^bb[0-9]+]]
   // COMMON-NEXT: [[STORE]]:
   // COMMON-NEXT: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
@@ -1357,29 +1360,125 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32} {
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
 
 // CHECK-LABEL: @conditional_dispatch
-// CHECK: llvm.mlir.constant(16843009 : i32)
+// Worker states [0, 0, 1, 2] become one word in increasing address order.
+// CHECK-DAG: [[EXIT_WORD:%.*]] = llvm.mlir.constant(50529027 : i32)
+// CHECK-DAG: [[START_WORD:%.*]] = llvm.mlir.constant(33619968 : i32)
 // CHECK: [[TID:%.*]] = nvvm.read.ptx.sreg.tid.x
-// CHECK: "default"
+// CHECK: [[START:%.*]] = llvm.inline_asm has_side_effects {{.*}}setp.eq.u32 $0, $1, 0;{{.*}} [[TID]] : (i32) -> i1
+// CHECK: llvm.insertelement [[START_WORD]],
+// CHECK: llvm.inline_asm {{.*}}@$2 st.shared::cta.b32 {{.*}} [[START]] : (!llvm.ptr<3>, i32, i1)
+// CHECK-NEXT: nvvm.barrier
+// CHECK-NEXT: nvvm.barrier
+// CHECK-NEXT: "default"
 // CHECK: [[ACTIVE:%.*]] = llvm.icmp "eq" [[TID]],
+// CHECK: llvm.insertelement [[EXIT_WORD]],
 // CHECK: llvm.inline_asm {{.*}}@$2 st.shared::cta.b32 {{.*}} [[ACTIVE]] : (!llvm.ptr<3>, i32, i1)
 // CHECK-NEXT: nvvm.barrier
 // CHECK-NEXT: llvm.return
 // CHECK: [[BYPASS:%.*]] = llvm.icmp "eq" [[TID]],
+// CHECK: llvm.insertelement [[EXIT_WORD]],
 // CHECK: llvm.inline_asm {{.*}}@$2 st.shared::cta.b32 {{.*}} [[BYPASS]] : (!llvm.ptr<3>, i32, i1)
 // CHECK-NEXT: nvvm.barrier
 // CHECK-NEXT: llvm.return
 llvm.func @conditional_dispatch(%run: i1) attributes {allocation.offset = 32 : i32} {
   llvm.cond_br %run, ^active, ^skip
 ^active:
-  ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+  ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4, 6, 7>}
   default {
     "default"() : () -> ()
     ttg.warp_yield
   }
-  partition0() num_warps(4) {
-    "worker"() : () -> ()
+  partition0() num_warps(2) {
+    "worker0"() : () -> ()
+    ttg.warp_return
+  }
+  partition1() num_warps(1) {
+    "worker1"() : () -> ()
+    ttg.warp_return
+  }
+  partition2() num_warps(1) {
+    "worker2"() : () -> ()
     ttg.warp_return
   } : () -> ()
+  llvm.return
+^skip:
+  llvm.return
+}
+
+// CHECK-LABEL: @conditional_capture
+// CHECK: [[TID:%.*]] = nvvm.read.ptx.sreg.tid.x
+// CHECK: [[V:%.*]] = llvm.load {{.*}} : !llvm.ptr<1> -> i32
+// CHECK: [[OWNER:%.*]] = llvm.inline_asm {{.*}}setp.eq.u32 {{.*}} [[TID]] : (i32) -> i1
+// CHECK: llvm.inline_asm {{.*}}@$2 st.shared::cta.b32 {{.*}} [[OWNER]] : (!llvm.ptr<3>, i32, i1)
+// CHECK: [[CAPTURE:%.*]] = llvm.inline_asm {{.*}}setp.lt.u32 {{.*}}, 1;{{.*}} [[TID]] : (i32) -> i1
+// CHECK: llvm.insertelement [[V]],
+// CHECK: llvm.inline_asm {{.*}}@$2 st.shared::cta.b32 {{.*}} [[CAPTURE]] : (!llvm.ptr<3>, i32, i1)
+// CHECK-NEXT: nvvm.barrier
+// CHECK: "aligned"
+// CHECK: llvm.return
+// CHECK: [[WRITER:%.*]] = llvm.icmp "eq" [[TID]],
+// CHECK-NEXT: llvm.cond_br [[WRITER]]
+// CHECK-COUNT-4: llvm.store {{.*}} : i8, !llvm.ptr<3>
+// CHECK: llvm.store [[V]], {{.*}} <alignment = 1> : i32, !llvm.ptr<3>
+// CHECK: "unaligned"
+llvm.func @conditional_capture(%run: i1, %ptr: !llvm.ptr<1>) attributes {allocation.offset = 32 : i32} {
+  %value = llvm.load %ptr : !llvm.ptr<1> -> i32
+  llvm.cond_br %run, ^aligned, ^unaligned
+^aligned:
+  ttg.warp_specialize(%value) attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4>}
+  default {
+    "aligned"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0(%arg: i32) num_warps(4) {
+    "use"(%arg) : (i32) -> ()
+    ttg.warp_return
+  } : (i32) -> ()
+  llvm.return
+^unaligned:
+  ttg.warp_specialize(%value) attributes {allocation.offset = 1 : i32, warpGroupStartIds = array<i32: 4>}
+  default {
+    "unaligned"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0(%arg: i32) num_warps(4) {
+    "use"(%arg) : (i32) -> ()
+    ttg.warp_return
+  } : (i32) -> ()
+  llvm.return
+}
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32} {
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// CHECK-LABEL: @two_capture_words
+// CHECK: [[TID:%.*]] = nvvm.read.ptx.sreg.tid.x
+// CHECK: [[A:%.*]] = llvm.load {{.*}} : !llvm.ptr<1> -> i32
+// CHECK: [[B:%.*]] = llvm.load {{.*}} : !llvm.ptr<1> -> i32
+// CHECK: [[WRITER:%.*]] = llvm.icmp "eq" [[TID]],
+// CHECK-NEXT: llvm.cond_br [[WRITER]]
+// CHECK-COUNT-4: llvm.store {{.*}} : i8, !llvm.ptr<3>
+// CHECK: llvm.store [[A]], {{.*}} <alignment = 1> : i32, !llvm.ptr<3>
+// CHECK: llvm.store [[B]], {{.*}} <alignment = 1> : i32, !llvm.ptr<3>
+// CHECK: nvvm.barrier
+// CHECK: "default"
+llvm.func @two_capture_words(%run: i1, %a: !llvm.ptr<1>, %b: !llvm.ptr<1>) attributes {allocation.offset = 32 : i32} {
+  %x = llvm.load %a : !llvm.ptr<1> -> i32
+  %y = llvm.load %b : !llvm.ptr<1> -> i32
+  llvm.cond_br %run, ^active, ^skip
+^active:
+  ttg.warp_specialize(%x, %y) attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 4>}
+  default {
+    "default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0(%i: i32, %j: i32) num_warps(4) {
+    "use"(%i, %j) : (i32, i32) -> ()
+    ttg.warp_return
+  } : (i32, i32) -> ()
   llvm.return
 ^skip:
   llvm.return
