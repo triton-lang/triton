@@ -1955,3 +1955,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %v : tensor<8xi32, #blocked>
   }
 }
+
+// -----
+
+#source = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#target = #ttg.linear<{register = [], lane = [[1], [2], [4], [8], [0]], warp = [[16], [32]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // Two warps store all 64 words. All four warps read them after the join.
+  // CHECK-LABEL: @convert_matrix_pair
+  // CHECK-DAG: %[[MASK:.*]] = llvm.mlir.constant(2 : i32)
+  // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+  // CHECK: %[[WARP:.*]] = ttg.warp_id
+  // CHECK-NEXT: %[[BITS:.*]] = llvm.and %[[WARP]], %[[MASK]]
+  // CHECK-NEXT: %[[OWNER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
+  // CHECK-NOT: llvm.cond_br
+  // CHECK-NOT: nvvm.stmatrix
+  // CHECK: llvm.inline_asm has_side_effects convergent {{.*}}@$2 stmatrix.sync.aligned.m8n8.x1.shared.b16
+  // CHECK-SAME: "r,r,b,~{memory}" {{.*}}, %[[OWNER]] : (!llvm.ptr<3>, i32, i1)
+  // CHECK-NEXT: nvvm.barrier
+  // CHECK: nvvm.ldmatrix %{{.*}}, num = 1
+  tt.func private @convert_matrix_pair(%x: tensor<64xf32, #source>) -> tensor<64xf32, #target> {
+    %out = ttg.convert_layout %x {allocation.offset = 0 : i32} : tensor<64xf32, #source> -> tensor<64xf32, #target>
+    tt.return %out : tensor<64xf32, #target>
+  }
+}

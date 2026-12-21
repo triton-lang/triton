@@ -130,7 +130,8 @@ LLVM::LLVMFuncOp appendOrGetExternFuncOp(RewriterBase &rewriter, Operation *op,
   return ret;
 }
 
-Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x) {
+Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x,
+                       bool shiftBeforeMask) {
   assert(A.getNumInDims() == 1);
   assert(A.getNumOutDims() == 1);
   auto flatten = [](const std::vector<std::vector<int32_t>> &matrix) {
@@ -209,9 +210,15 @@ Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x) {
     mask &= ~explicitCols;
     if (mask == 0)
       continue;
-    auto masked = b.and_(x, b.i32_val(mask));
-    auto shifted = i >= 0 ? Value(b.lshr(masked, b.i32_val(i)))
-                          : Value(b.shl(masked, b.i32_val(-i)));
+    // Shift-first address generation lets different masks reuse one
+    // shifted thread index, avoiding a live masked index for each store.
+    Value index = shiftBeforeMask ? x : Value(b.and_(x, b.i32_val(mask)));
+    Value shifted = i >= 0 ? Value(b.lshr(index, b.i32_val(i)))
+                           : Value(b.shl(index, b.i32_val(-i)));
+    if (shiftBeforeMask) {
+      uint32_t shiftedMask = i >= 0 ? mask >> i : mask << -i;
+      shifted = b.and_(shifted, b.i32_val(shiftedMask));
+    }
     if (allRowsUnique) {
       ors.push_back(shifted);
     } else {
@@ -329,10 +336,9 @@ Value emitMemoryThreadPredicate(
 
 } // namespace triton::gpu
 
-SmallVector<std::pair<StringAttr, Value>>
-applyLinearLayout(Location loc, RewriterBase &rewriter,
-                  const LinearLayout &layout,
-                  ArrayRef<std::pair<StringAttr, Value>> indices) {
+SmallVector<std::pair<StringAttr, Value>> applyLinearLayout(
+    Location loc, RewriterBase &rewriter, const LinearLayout &layout,
+    ArrayRef<std::pair<StringAttr, Value>> indices, bool shiftBeforeMask) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   assert(layout.getNumInDims() == indices.size());
   assert(llvm::equal(layout.getInDimNames(), llvm::make_first_range(indices)));
@@ -389,7 +395,7 @@ applyLinearLayout(Location loc, RewriterBase &rewriter,
   for (auto &[outDimName, outIdx] : outIndices) {
     // Apply flattened sublayout for this output
     auto matrix = layout.sublayout(inDimNames, outDimName).flattenIns();
-    auto out = triton::gpu::matrixVectorProd(b, matrix, x);
+    auto out = triton::gpu::matrixVectorProd(b, matrix, x, shiftBeforeMask);
     outIdx = b.xor_(outIdx, out);
   }
 
@@ -844,7 +850,7 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
           Value affineBlockOffset, uint64_t maskSpanAffineBlock, Value laneId,
           Value warpId, RewriterBase &rewriter,
           const TargetInfoBase &targetInfo, std::optional<int> maybeMaxVecElems,
-          LowerLdStCallback lowerInst) {
+          LowerLdStCallback lowerInst, bool shiftBeforeMask) {
   assert(!smemBases.empty() && "smemBases cannot be empty");
   auto vals = to_vector(valsArray);
   bool isStore = !vals.empty();
@@ -929,7 +935,8 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
                                         {{kReg, b.i32_val(0)},
                                          {kLane, laneId},
                                          {kWarp, warpId},
-                                         {kBlock, blockId}});
+                                         {kBlock, blockId}},
+                                        shiftBeforeMask);
   auto regBaseI8 = baseI8AndCTA[0].second;
   Value targetCtaId;
   if (crossCTA) {
