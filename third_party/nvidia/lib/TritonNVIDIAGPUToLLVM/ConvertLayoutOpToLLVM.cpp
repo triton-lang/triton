@@ -194,7 +194,8 @@ struct ConvertLayoutOpSwizzlingConversion
         auto storeCvtNoBlock = dropBlock(storeCvt);
         auto result = lowerLdStMatrix(
             loc, storeCvtNoBlock, transpose, tileInVals, smemBase, affineOffset,
-            maskSpanAffineOffset, llvmElemTy, rewriter, targetInfo);
+            maskSpanAffineOffset, llvmElemTy, rewriter, targetInfo,
+            /*pairedMatrixLoad=*/idxDst != 0);
         assert(succeeded(result));
       }
       emitBarrier();

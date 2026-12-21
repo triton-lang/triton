@@ -115,7 +115,7 @@ LogicalResult lowerLdStMatrix(
   auto smemBase = smemObj.getBase();
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
-  // Distribute a uniform initializer in groups of four adjacent words. When
+  // Distribute a uniform initializer in aligned groups of words. When
   // each element has a unique owning warp, the barrier analysis may insert
   // only a warp sync. In that case we cannot move writes between warps.
   auto kOffset = str_attr("offset");
@@ -123,14 +123,36 @@ LogicalResult lowerLdStMatrix(
       cvt.isSurjective() && cvt.getOutDimSize(kOffset) >= 4 &&
       (cvt.getInDimSize(str_attr("warp")) == 1 || !getWarpOwners(regLayout))) {
     TritonLLVMOpBuilder b(loc, rewriter);
-    int vectors = cvt.getOutDimSize(kOffset) / 4;
+    int words = cvt.getOutDimSize(kOffset);
+    int lanes = cvt.getInDimSize(str_attr("lane"));
+    int threads = lanes * cvt.getInDimSize(str_attr("warp"));
+    // When possible, let a full warp write with a warp-uniform predicate.
+    // Smaller initializers can use 128-bit stores from a subset of lanes.
+    int width = words < lanes ? 4 : std::min(4, words / lanes);
+    int vectors = words / width;
     Value tid = getThreadId(rewriter, loc);
-    Value writer = b.icmp_ult(tid, b.i32_val(vectors));
+    Value writer;
+    if (vectors >= lanes) {
+      // For power-of-two sizes, threads - vectors masks off the index
+      // within the active group. Share this mask among initializers without
+      // keeping it live across unrelated branches on the warp ID.
+      PTXBuilder ptx;
+      auto *dst = ptx.newOperand("=r");
+      auto *id = ptx.newOperand(tid, "r");
+      auto *mask = ptx.newConstantOperand(threads - vectors);
+      ptx.create("and")->o("b32")(dst, id, mask);
+      Value high = ptx.launch(rewriter, loc, rewriter.getI32Type(),
+                              /*hasSideEffect=*/false);
+      writer = b.icmp_eq(high, b.i32_val(0));
+    } else {
+      writer = b.icmp_ult(tid, b.i32_val(vectors));
+    }
     Value idx = b.and_(tid, b.i32_val(vectors - 1));
-    Value offset = b.shl(idx, b.i32_val(2));
+    Value offset = b.mul(idx, b.i32_val(width));
     Value ptr = b.gep(smemBase.getType(), llvmElemTy, smemBase, offset,
                       LLVM::GEPNoWrapFlags::inbounds);
-    Value splat = packLLVector(loc, SmallVector<Value>(4, vals[0]), rewriter);
+    Value splat =
+        packLLVector(loc, SmallVector<Value>(width, vals[0]), rewriter);
     targetInfo.storeDShared(rewriter, loc, ptr, Value(), splat, writer,
                             /*mayBeRedundant=*/false);
     return success();
