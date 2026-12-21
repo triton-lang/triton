@@ -2071,8 +2071,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
   // CHECK-LABEL: linear_layout_with_multiple_iterations
   tt.func @linear_layout_with_multiple_iterations(%src: tensor<8x4xbf16, #linear>) {
     %cvt = ttg.convert_layout %src : tensor<8x4xbf16, #linear> -> tensor<8x4xbf16, #linear1>
-    // CHECK: %[[PACKED_HALVES:.*]] = llvm.shufflevector {{.*}} [0, 1, 2, 3] : vector<2xi16>
-    // CHECK: %[[WORD:.*]] = llvm.bitcast %[[PACKED_HALVES]] : vector<4xi16> to i64
+    // CHECK: %[[WORD:.*]] = llvm.bitcast {{.*}} : vector<2xi32> to i64
     // CHECK-COUNT-1: llvm.store %[[WORD]], {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
     // CHECK: nvvm.barrier
     // CHECK-COUNT: llvm.load{{.*}}->vector<2xi16>

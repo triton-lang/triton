@@ -403,11 +403,8 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
     return;
   }
 
-  // Keep contiguous halfwords and bytes packed, including in predicated
-  // stores. Preserve the element granularity of small relaxed stores.
-  // Vectors wider than v4 already require packing for PTX.
-  if (elemBitwidth < 32 &&
-      (vec > 4 || (vec * elemBitwidth >= 32 && !mayBeRedundant))) {
+  // Keep contiguous subwords packed, including in predicated stores.
+  if (elemBitwidth < 32 && vec * elemBitwidth >= 32) {
     assert(llvm::isPowerOf2_32(vec));
     int elemsPerPack = 32 / elemBitwidth;
     SmallVector<Value> oldVals = unpackLLVector(loc, val, rewriter);
