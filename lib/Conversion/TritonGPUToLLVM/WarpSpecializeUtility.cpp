@@ -436,19 +436,38 @@ static void rewritePartitionRegion(WarpSpecializeOp ws, Region &partition,
 
 // Dispatch state and captures are uniform across the default warp group. Have
 // one thread per CTA publish both, then rejoin before the all-thread barrier.
-static void storeWorkerDispatch(Operation *op, Value tid,
-                                const TargetInfoBase &targetInfo,
-                                ArrayRef<int32_t> states = {}) {
+static void
+storeWorkerDispatch(Operation *op, Value tid, const TargetInfoBase &targetInfo,
+                    ArrayRef<int32_t> states = {},
+                    const WarpSpecializeCallbacks *terminal = nullptr) {
   auto ws = dyn_cast<WarpSpecializeOp>(op);
   if (states.empty() && (!ws || !ws.getPartitionOp().getNumOperands()))
     return;
 
   TritonLLVMIRRewriter b(op->getLoc(), op);
-  auto [before, writer, join] =
-      createIfBlock(b, b.getLoc(), b.icmp_eq(tid, b.i32_val(0)));
+  Value pred = terminal && terminal->createWriterPredicate
+                   ? terminal->createWriterPredicate(b, tid)
+                   : b.icmp_eq(tid, b.i32_val(0));
+  auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
+  if (!ws && terminal && terminal->predicateExit && states.size() % 4 == 0) {
+    auto offset = func->getAttrOfType<IntegerAttr>("allocation.offset");
+    if (offset && offset.getInt() % 4 == 0) {
+      // The exit state is the same byte for each worker. Only pack complete,
+      // naturally aligned words within the state allocation.
+      Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
+      Value word = b.i32_val(uint32_t(states.front()) * 0x01010101u);
+      for (unsigned i = 0; i < states.size(); i += 4) {
+        Value ptr =
+            b.gep(base.getType(), b.getIntegerType(8), base, LLVM::GEPArg(i));
+        targetInfo.storeShared(b, b.getLoc(), ptr, word, pred);
+      }
+      return;
+    }
+  }
+
+  auto [before, writer, join] = createIfBlock(b, b.getLoc(), pred);
   b.setInsertionPointToStart(writer);
   if (!states.empty()) {
-    auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
     Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
     for (auto [i, state] : llvm::enumerate(states))
       b.store(b.i8_val(state), b.gep(base.getType(), b.getIntegerType(8), base,
@@ -678,8 +697,14 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
                          SmallVector<ValueRange>(partitionBlocks.size()));
 
   // Now add synchronization around the default regions.
-  for (auto [ws, stateMap] : llvm::zip_equal(wsOps, warpToState)) {
-    storeWorkerDispatch(ws, tid, targetInfo, stateMap);
+  for (auto [i, ws] : llvm::enumerate(wsOps)) {
+    // Share the entry comparison across setup and capture stores. The final
+    // handoff and return can recompute it after the register-heavy payload.
+    Block *block = ws->getBlock();
+    bool last = i + 1 == wsOps.size() || wsOps[i + 1]->getBlock() != block;
+    bool terminal = last && isa<LLVM::ReturnOp>(block->getTerminator());
+    storeWorkerDispatch(ws, tid, targetInfo, warpToState[i],
+                        terminal ? &callbacks : nullptr);
     rewriteDefaultRegion(ws, callbacks, switchLoopBarrierIdx,
                          /*direct=*/false);
   }
@@ -687,7 +712,7 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
   // Collect the returns before splitting their blocks to signal worker exit.
   SmallVector<int32_t> exitStates(numWorkers, exitState);
   for (auto op : llvm::to_vector(func.getBody().getOps<LLVM::ReturnOp>())) {
-    storeWorkerDispatch(op, tid, targetInfo, exitStates);
+    storeWorkerDispatch(op, tid, targetInfo, exitStates, &callbacks);
     TritonLLVMIRRewriter b(op.getLoc(), op);
     callbacks.createAllBarrier(b, switchLoopBarrierIdx);
   }

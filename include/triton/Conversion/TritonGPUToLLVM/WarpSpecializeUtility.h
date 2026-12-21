@@ -91,6 +91,12 @@ struct WarpSpecializeCallbacks {
   /// For direct dispatch, each partition uses the register adjustment of its
   /// representative. An empty map or a -1 entry requires no adjustment.
   SmallVector<int32_t> workerRegisterPartitions;
+
+  /// Predicate packed exit stores instead of branching to a shared writer.
+  bool predicateExit = false;
+
+  /// Optionally materialize a local comparison for terminal dispatch.
+  std::function<Value(TritonLLVMIRRewriter &, Value)> createWriterPredicate;
 };
 
 /// A single site can dispatch directly if every returning path executes it

@@ -1310,3 +1310,142 @@ llvm.func @gsan_dynamic_register_reallocation_disabled() attributes {allocation.
 }
 
 }
+
+// -----
+
+module attributes {ttg.maxnreg = 128 : i32, "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32} {
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// CHECK-LABEL: @cluster_dispatch
+// CHECK: [[TID:%.*]] = nvvm.read.ptx.sreg.tid.x
+// CHECK: [[START:%.*]] = llvm.icmp "eq" [[TID]],
+// CHECK-NEXT: llvm.cond_br [[START]]
+// CHECK: "first_default"
+// CHECK: [[NEXT:%.*]] = llvm.inline_asm has_side_effects {{.*}}setp.eq.u32 $0, $1, 0;{{.*}} [[TID]] : (i32) -> i1
+// CHECK-NEXT: llvm.cond_br [[NEXT]]
+// CHECK: "second_default"
+// CHECK: [[EXIT:%.*]] = llvm.inline_asm has_side_effects {{.*}}setp.eq.u32 $0, $1, 0;{{.*}} [[TID]] : (i32) -> i1
+// CHECK-NEXT: llvm.cond_br [[EXIT]]
+// CHECK: nvvm.barrier
+// CHECK-NEXT: llvm.return
+llvm.func @cluster_dispatch() attributes {allocation.offset = 32 : i32} {
+  ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>, actualRegisters = array<i32: 216, 40>}
+  default {
+    "first_default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    "first_worker"() : () -> ()
+    ttg.warp_return
+  } : () -> ()
+  ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+  default {
+    "second_default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    "second_worker"() : () -> ()
+    ttg.warp_return
+  } : () -> ()
+  llvm.return
+}
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32} {
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// CHECK-LABEL: @conditional_dispatch
+// CHECK: llvm.mlir.constant(16843009 : i32)
+// CHECK: [[TID:%.*]] = nvvm.read.ptx.sreg.tid.x
+// CHECK: "default"
+// CHECK: [[ACTIVE:%.*]] = llvm.icmp "eq" [[TID]],
+// CHECK: llvm.inline_asm {{.*}}@$2 st.shared::cta.b32 {{.*}} [[ACTIVE]] : (!llvm.ptr<3>, i32, i1)
+// CHECK-NEXT: nvvm.barrier
+// CHECK-NEXT: llvm.return
+// CHECK: [[BYPASS:%.*]] = llvm.icmp "eq" [[TID]],
+// CHECK: llvm.inline_asm {{.*}}@$2 st.shared::cta.b32 {{.*}} [[BYPASS]] : (!llvm.ptr<3>, i32, i1)
+// CHECK-NEXT: nvvm.barrier
+// CHECK-NEXT: llvm.return
+llvm.func @conditional_dispatch(%run: i1) attributes {allocation.offset = 32 : i32} {
+  llvm.cond_br %run, ^active, ^skip
+^active:
+  ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+  default {
+    "default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    "worker"() : () -> ()
+    ttg.warp_return
+  } : () -> ()
+  llvm.return
+^skip:
+  llvm.return
+}
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 6 : i32} {
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// CHECK-LABEL: @partial_exit_word
+// CHECK-NOT: st.shared::cta.b32
+// CHECK: "default"
+// CHECK-NOT: st.shared::cta.b32
+// CHECK: llvm.store {{.*}} : i8, !llvm.ptr<3>
+// CHECK: llvm.return
+// CHECK-NOT: st.shared::cta.b32
+// CHECK: llvm.store {{.*}} : i8, !llvm.ptr<3>
+// CHECK: llvm.return
+llvm.func @partial_exit_word(%run: i1) attributes {allocation.offset = 32 : i32} {
+  llvm.cond_br %run, ^active, ^skip
+^active:
+  ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+  default {
+    "default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(2) {
+    "worker"() : () -> ()
+    ttg.warp_return
+  } : () -> ()
+  llvm.return
+^skip:
+  llvm.return
+}
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 8 : i32} {
+llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
+
+// CHECK-LABEL: @misaligned_exit_word
+// CHECK-NOT: st.shared::cta.b32
+// CHECK: "default"
+// CHECK-NOT: st.shared::cta.b32
+// CHECK: llvm.store {{.*}} : i8, !llvm.ptr<3>
+// CHECK: llvm.return
+// CHECK-NOT: st.shared::cta.b32
+// CHECK: llvm.store {{.*}} : i8, !llvm.ptr<3>
+// CHECK: llvm.return
+llvm.func @misaligned_exit_word(%run: i1) attributes {allocation.offset = 33 : i32} {
+  llvm.cond_br %run, ^active, ^skip
+^active:
+  ttg.warp_specialize() attributes {warpGroupStartIds = array<i32: 4>}
+  default {
+    "default"() : () -> ()
+    ttg.warp_yield
+  }
+  partition0() num_warps(4) {
+    "worker"() : () -> ()
+    ttg.warp_return
+  } : () -> ()
+  llvm.return
+^skip:
+  llvm.return
+}
+}

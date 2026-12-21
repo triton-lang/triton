@@ -1,5 +1,6 @@
 #include "Dialect/NVGPU/IR/Dialect.h"
 #include "TargetInfo.h"
+#include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "Utility.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
@@ -201,6 +202,23 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
     createRegRealloc(b, maxnreg.getInt(), defRegs);
 
   WarpSpecializeCallbacks callbacks;
+  // Merging several exit branches into a shared writer can leave a divergent
+  // region spanning the whole default partition. Keep the exit stores local.
+  callbacks.predicateExit =
+      !llvm::hasSingleElement(func.getBody().getOps<LLVM::ReturnOp>());
+
+  // A single writer predicate can stay live across register reallocations
+  // and cause spills. Recompute it at the end of a cluster sequence.
+  if (wsOps.size() > 1 && TritonGPUDialect::getNumCTAs(module) > 1)
+    callbacks.createWriterPredicate = [](TritonLLVMIRRewriter &b, Value tid) {
+      PTXBuilder ptx;
+      auto *pred = ptx.newOperand("=b");
+      auto *id = ptx.newOperand(tid, "r");
+      ptx.create("setp")->o("eq").o("u32")(pred, id,
+                                           ptx.newConstantOperand("0"));
+      // Keep LLVM from merging comparisons across handoffs.
+      return ptx.launch(b, b.getLoc(), b.getI1Type(), /*hasSideEffect=*/true);
+    };
   if (auto regs = wsOps.front().getActualRegisters();
       direct && emitDynamicRegRealloc && regs) {
     // AllocateWarpGroups assigns a single limit to each hardware warpgroup.
