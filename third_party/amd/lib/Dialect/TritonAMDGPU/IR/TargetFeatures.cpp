@@ -124,7 +124,11 @@ int TargetFeatures::getSharedMemorySize() const {
   return info.getMaxAddressableLocalMemorySize().value_or(64 * 1024);
 }
 
-int TargetFeatures::getSharedMemoryBanks() const {
+int TargetFeatures::getSharedMemoryBanks(int32_t vecBitwidth) const {
+  // On CDNA4 (gfx950), wide LDS ops (b64/b128) access 64 banks (256 B/cycle),
+  // whereas <= 32-bit LDS ops (b8/b16/b32) only access 32 banks (128 B/cycle).
+  if (getISAFamily() == ISAFamily::CDNA4 && vecBitwidth < 64)
+    return 32;
   return info.getLDSBankCount().value_or(32);
 }
 
@@ -285,14 +289,12 @@ bool TargetFeatures::supportMaximumMinimum() const {
          getISAFamily() == ISAFamily::CDNA5;
 }
 
-bool TargetFeatures::supportDppBroadcast() const {
+bool TargetFeatures::supportDppCrossRow() const {
   switch (getISAFamily()) {
   case ISAFamily::CDNA2:
   case ISAFamily::CDNA3:
   case ISAFamily::CDNA4:
     return true;
-  case ISAFamily::CDNA5:
-    return false;
   default:
     return false;
   }

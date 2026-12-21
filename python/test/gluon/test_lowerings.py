@@ -429,6 +429,72 @@ def test_cluster_barrier_in_warp_specialize(device, num_ctas):
     torch.testing.assert_close(out, torch.arange(2 * BLOCK.value, device=device, dtype=torch.int32))
 
 
+@pytest.mark.skipif(not is_cuda(), reason="Requires NVIDIA")
+@pytest.mark.parametrize("size", [256, 512])
+def test_shared_store_predicated_scan(size, device):
+
+    @gluon.jit
+    def kernel(X, Y, N: ttgl.constexpr):
+        i = ttgl.arange(0, N, layout=ttgl.BlockedLayout([4], [32], [4], [0]))
+        ttgl.store(Y + i, ttgl.associative_scan(ttgl.load(X + i), 0, _combine))
+
+    x = torch.arange(size, device=device, dtype=torch.int32)
+    y = torch.empty_like(x)
+    compiled = kernel[(1, )](x, y, size, num_warps=4)
+    torch.testing.assert_close(y, x.cumsum(0, dtype=x.dtype))
+    # The predicate selects one lane per warp. At size 256, two warps
+    # still write each segment total.
+    ptx = compiled.asm["ptx"]
+    if size == 512:
+        assert "st.relaxed" not in ptx
+    op = "st.relaxed.cta.shared::cta.b32" if size == 256 else "st.shared::cta.b32"
+    assert any(line.strip().startswith("@") and op in line for line in ptx.splitlines())
+
+
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires NVIDIA Hopper or newer")
+@pytest.mark.parametrize("num_ctas", [1, 2])
+@pytest.mark.parametrize("vec, bits", [(2, 32), (4, 32), (2, 64)])
+@pytest.mark.parametrize("redundant", [False, True])
+def test_shared_store_width(num_ctas, vec, bits, redundant, device):
+    skip_if_unsupported_cluster_size(num_ctas)
+
+    @gluon.jit
+    def kernel(X, Y, V: ttgl.constexpr, REMOTE: ttgl.constexpr, REDUNDANT: ttgl.constexpr):
+        src_cga: ttgl.constexpr = ((1, 0), ) if REMOTE else ()
+        dst_cga: ttgl.constexpr = ((0, 1), ) if REMOTE else ()
+        # In the redundant layout, multiple warps cover the same columns.
+        src: ttgl.constexpr = ttgl.BlockedLayout([1, V], [2, 16] if REDUNDANT else [4, 8],
+                                                 [1, 4] if REDUNDANT else [4, 1], [1, 0], cga_layout=src_cga)
+        dst: ttgl.constexpr = ttgl.BlockedLayout([1, V], [4, 8], [4, 1], [1, 0], cga_layout=dst_cga)
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(V, 1, 8, [1, 0], cga_layout=dst_cga)
+        i = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, src))[:, None]
+        j = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, src))[None, :]
+        buf = ttgl.allocate_shared_memory(X.dtype.element_ty, [64, 64], shared)
+        buf.store(ttgl.load(X + i * 64 + j))
+        ttgl.barrier(cluster=REMOTE)
+        u = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, dst))[:, None]
+        v = ttgl.arange(0, 64, layout=ttgl.SliceLayout(0, dst))[None, :]
+        ttgl.store(Y + u * 64 + v, buf.load(dst))
+
+    x = torch.arange(64 * 64, device=device, dtype=torch.float32 if bits == 32 else torch.float64)
+    y = torch.empty_like(x)
+    compiled = kernel[(1, )](x, y, vec, num_ctas == 2, redundant, num_ctas=num_ctas, num_warps=4)
+    torch.testing.assert_close(y, x, rtol=0, atol=0)
+    scope = "cluster" if num_ctas == 2 else "cta"
+    ptx = compiled.asm["ptx"]
+    assert "exch.b128" not in ptx
+    if not redundant:
+        assert "st.shared" in ptx
+        assert "st.relaxed" not in ptx
+    elif vec * bits == 128:
+        op = f"st.relaxed.{scope}.shared::{scope}.v{vec}.b{bits}"
+        assert op in compiled.asm["llir"]
+        assert op in ptx
+    else:
+        assert "store atomic i64" in compiled.asm["llir"]
+        assert f"st.relaxed.{scope}.shared" in ptx
+
+
 @pytest.mark.skipif(not is_hopper_or_newer(), reason="Requires NVIDIA Hopper or newer")
 @pytest.mark.parametrize("use_worker_partition", [False, True])
 def test_convert_layout_cross_cta_in_warp_specialize(use_worker_partition, device):
@@ -2813,3 +2879,30 @@ def test_min_max_nan_keep_dims(axis, keep_dims, op, propagate_nan, device):
     layout = ttgl.BlockedLayout([1, 2], [4, THREADS_PER_WARP // 4], [4, 1], [1, 0])
     kernel[(1, )](x, values, axis, keep_dims, op, mode, layout)
     torch.testing.assert_close(values, expected_values, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("scope", ["cta", "cluster"])
+@pytest.mark.parametrize("arrive_sem, wait_sem", [("release", "acquire"), ("relaxed", "relaxed")])
+def test_mbarrier_phases(arrive_sem, wait_sem, scope):
+    from triton.experimental.gluon.language.nvidia.hopper import mbarrier
+
+    @gluon.jit
+    def kernel(arrive_sem: ttgl.constexpr, wait_sem: ttgl.constexpr, scope: ttgl.constexpr):
+        cluster: ttgl.constexpr = scope == "cluster"
+        bar = mbarrier.allocate_mbarrier(batch=1, two_ctas=cluster).index(0)
+        mbarrier.init(bar, count=1)
+        ttgl.barrier(cluster=cluster)
+        for i in range(6):
+            # Skip both operations on the initial iteration.
+            mbarrier.arrive(bar, pred=i > 0, sem=arrive_sem, scope=scope)
+            mbarrier.wait(bar, (i - 1) & 1, pred=i > 0, sem=wait_sem, scope=scope)
+            ttgl.barrier(cluster=cluster)
+
+    num_ctas = 2 if scope == "cluster" else 1
+    k = kernel[(1, )](arrive_sem, wait_sem, scope, num_ctas=num_ctas, num_warps=8)
+    torch.cuda.synchronize()
+    ptx = k.asm['ptx']
+    assert f"mbarrier.arrive.{arrive_sem}.{scope}.shared::{scope}" in ptx
+    assert f"mbarrier.try_wait.parity.{wait_sem}.{scope}.shared::cta" in ptx
+    assert "tcgen05.fence" not in ptx

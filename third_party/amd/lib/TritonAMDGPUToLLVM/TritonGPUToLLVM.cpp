@@ -229,6 +229,9 @@ struct ConvertTritonAMDGPUToLLVM
     mlir::triton::populateInstrumentationToLLVMPatterns(typeConverter, patterns,
                                                         targetInfo);
     mlir::triton::populateFpSanToLLVMPatterns(typeConverter, patterns);
+    auto gsanHooks = AMD::createGSanTargetHooks(targetInfo);
+    mlir::triton::populateGSanToLLVMPatterns(
+        typeConverter, patterns, axisInfoAnalysis, targetInfo, *gsanHooks);
 
     if (failed(applyPartialConversion(mod, convTarget, std::move(patterns)))) {
       return signalPassFailure();

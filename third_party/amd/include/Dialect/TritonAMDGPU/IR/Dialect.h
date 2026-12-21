@@ -84,6 +84,10 @@ namespace mlir::triton::amdgpu {
 /// Byte bound of the default descriptor used by pointer-based buffer ops.
 inline constexpr int64_t kDefaultBufferSizeBytes = (1LL << 31) - 2;
 
+/// The bytes per element of a buffer op on elements of `elemTy`, the unit of
+/// its `offsets` and `soffset` (one for packed FP4 and other sub-byte types).
+int64_t getBufferOpElemBytes(Type elemTy);
+
 /// The element type accessed through the base of a buffer op: the pointee of
 /// a scalar pointer or the element type of a buffer descriptor.
 Type getBufferElementType(Type base);

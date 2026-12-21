@@ -232,10 +232,11 @@ def inline_asm(asm, constraints="", args=(), result_types=(), is_pure=False, _se
     every element in their group. Use a string for explicitly numbered ties or
     clobbers.
 
-    Descriptor operands require ``is_pure=False``. The compiler does not model
-    their memory accesses or insert synchronization for them. Callers must
-    provide barriers, fences, and asynchronous completion before storage reuse.
-    All accesses must stay within the descriptor views.
+    Descriptor operands require ``is_pure=False``. The compiler treats each
+    tensor memory descriptor as both read and written when placing barriers
+    and tcgen05 fences. Assembly must complete its own asynchronous accesses,
+    including any required ``tcgen05.wait`` instructions. Callers provide shared
+    memory synchronization. All accesses must stay within the descriptor views.
 
     Example::
 

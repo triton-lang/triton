@@ -29,8 +29,10 @@ SmallVector<Value> lowerLocalScGt(Location loc, MemDescType memDescTy,
                                   const TargetInfoBase &targetInfo) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   bool isScatter = !storeVals.empty();
+  bool mayBeRedundant = false;
   auto offsetAndBlock = computeBlockLocalOffsets(
-      loc, memDescTy, regLayout, idxValues, axis, rewriter, targetInfo);
+      loc, memDescTy, regLayout, idxValues, axis, rewriter, targetInfo,
+      isScatter ? &mayBeRedundant : nullptr);
   SmallVector<LocalSharedMemoryAddress> addrs = materializeLocalAddrs(
       loc, memDescTy, smemObj, llvmElemTy, offsetAndBlock, rewriter);
 
@@ -41,7 +43,7 @@ SmallVector<Value> lowerLocalScGt(Location loc, MemDescType memDescTy,
   for (auto [i, addr] : llvm::enumerate(addrs)) {
     if (isScatter) {
       targetInfo.storeDShared(rewriter, loc, addr.ptr, addr.ctaId, storeVals[i],
-                              b.true_val());
+                              b.true_val(), mayBeRedundant);
     } else {
       results[i] = targetInfo.loadDShared(rewriter, loc, addr.ptr, addr.ctaId,
                                           llvmElemTy, b.true_val());
@@ -75,7 +77,8 @@ LogicalResult lowerLocalStore(Location loc, MLIRContext *ctx,
 
   lowerLocalLdSt(loc, ctx, cvt, inVals, llvmElemTy, memDescTy, smemObj,
                  rewriter, targetInfo,
-                 makeSharedStoreEmitter(targetInfo, b.true_val()));
+                 makeSharedStoreEmitter(targetInfo, b.true_val(),
+                                        mayHaveRedundantWriters(cvt)));
 
   return success();
 }

@@ -2764,6 +2764,55 @@ def test_tcgen05_mma_warp_specialize_partition(device, partition_warps, fresh_kn
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("mode", ["fpsan", "fpsan,consan"])
+def test_tcgen05_partition_tma_reuse(device, fresh_knobs, mode):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = mode
+    N = gl.constexpr(64)
+
+    @gluon.jit
+    def fill(desc, tile, ready, done):
+        for i in range(2):
+            mbarrier.expect(ready, N * N * 2)
+            hopper.tma.async_load(desc, [i * N, 0], ready, tile)
+            mbarrier.wait(done, phase=i)
+
+    @gluon.jit
+    def multiply(tile, acc, ready, done):
+        for i in range(2):
+            mbarrier.wait(ready, phase=i)
+            # The other partition can overwrite the tile as soon as the MMA completes.
+            tcgen05_mma(tile, tile.permute((1, 0)), acc, use_acc=i != 0, mbarriers=[done])
+
+    @gluon.jit
+    def kernel(desc, out):
+        tile = gl.allocate_shared_memory(gl.float16, [N, N], desc.layout)
+        acc = allocate_tensor_memory(gl.float32, [N, N], layout=TensorMemoryLayout((N, N), col_stride=1))
+        ready = mbarrier.allocate_mbarrier()
+        done = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(done, count=1)
+        gl.warp_specialize([(fill, (desc, tile, ready, done)), (multiply, (tile, acc, ready, done))], [2])
+        mbarrier.invalidate(ready)
+        mbarrier.invalidate(done)
+        row = gl.arange(0, N)[:, None]
+        col = gl.arange(0, N)[None, :]
+        gl.store(out + row * N + col, acc.load())
+
+    n = N.value
+    bits = _random_float_bits(np.random.RandomState(0), (2 * n, n), "f16")
+    x = torch.tensor(bits, device=device).view(torch.float16)
+    layout = gl.NVMMASharedLayout.get_default_for([n, n], gl.float16)
+    desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(x, [n, n], layout)
+    out = torch.empty((n, n), device=device, dtype=torch.float32)
+    kernel[(1, )](desc, out)
+    expected = None
+    for a in np.split(bits, 2):
+        expected = _mm_payload_bits(a, a.T, expected, "f16", "f16", "f32")
+    _assert_payload_equal(out, expected)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("num_ctas,async_uses", [(1, 0), (2, 0), (4, 0), (1, 1), (1, 2), (2, 2)])
 def test_tcgen05_mma_independent_ctas(device, num_ctas, async_uses, fresh_knobs):
     _require_cuda_backend(device)
@@ -3026,6 +3075,76 @@ def test_tcgen05_mma_scaled(device, type_a, type_b, m, n, k, scale_factor, scale
     kernel[(1, )](a, b, a_scale, b_scale, cw, outw, TYPE_A=type_a, TYPE_B=type_b, SCALE_DTYPE=scale_dtype)
 
     _assert_payload_equal(out, exp_bits)
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("view_access", ["load", "store", "both"])
+def test_tcgen05_mma_scaled_reinterpret(device, fresh_knobs, view_access):
+    _require_cuda_backend(device)
+    fresh_knobs.compilation.instrumentation_mode = "fpsan"
+
+    @gluon.jit
+    def kernel(A, B, AS, BS, Out, VIEW_ACCESS: gl.constexpr):
+        N: gl.constexpr = 128 if VIEW_ACCESS == "store" else (32 if VIEW_ACCESS == "both" else 64)
+        G: gl.constexpr = 4 if VIEW_ACCESS == "store" else 8
+        K: gl.constexpr = 32 * G
+        layout: gl.constexpr = gl.BlockedLayout([1, 1], [32, 1], [4, 1], [1, 0])
+        m = gl.arange(0, 128, layout=gl.SliceLayout(1, layout))[:, None]
+        n = gl.arange(0, N, layout=gl.SliceLayout(1, layout))[:, None]
+        k = gl.arange(0, K, layout=gl.SliceLayout(0, layout))[None, :]
+        a_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([128, K], gl.float8e4nv)
+        b_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([N, K], gl.float8e4nv)
+        a = gl.allocate_shared_memory(gl.float8e4nv, [128, K], a_layout, gl.load(A + m * K + k))
+        b = gl.allocate_shared_memory(gl.float8e4nv, [N, K], b_layout, gl.load(B + n * K + k))
+        acc = allocate_tensor_memory(gl.float32, [128, N], layout=TensorMemoryLayout((128, N), col_stride=1))
+        scales: gl.constexpr = TensorMemoryScalesLayout()
+        sa = allocate_tensor_memory(gl.int8, [128, G], layout=scales)
+        sb = allocate_tensor_memory(gl.int8, [128, G], layout=scales)
+        rows: gl.constexpr = 32 if VIEW_ACCESS == "both" else 64
+        narrow = sb.reinterpret(shape=[rows, 8])
+        dst = sb if VIEW_ACCESS == "load" else narrow
+        operand = sb if VIEW_ACCESS == "store" else narrow
+        la: gl.constexpr = sa.get_reg_layout()
+        lb: gl.constexpr = dst.get_reg_layout()
+        ar = gl.arange(0, 128, layout=gl.SliceLayout(1, la))[:, None]
+        ag = gl.arange(0, G, layout=gl.SliceLayout(0, la))[None, :]
+        br = gl.arange(0, dst.shape[0], layout=gl.SliceLayout(1, lb))[:, None]
+        bg = gl.arange(0, 8, layout=gl.SliceLayout(0, lb))[None, :]
+        sa.store(gl.load(AS + ar * G + ag))
+        dst.store(gl.load(BS + br * 8 + bg))
+        bar = gl.allocate_shared_memory(gl.int64, [1], gl.constexpr(mbarrier.MBarrierLayout()))
+        mbarrier.init(bar, count=1)
+        tcgen05_mma_scaled(a, b.permute((1, 0)), acc, sa, operand, "e4m3", "e4m3", use_acc=False, mbarriers=[bar])
+        mbarrier.wait(bar, phase=0)
+        mbarrier.invalidate(bar)
+        col = gl.arange(0, N, layout=gl.SliceLayout(0, layout))[None, :]
+        gl.store(Out + m * N + col, gl.convert_layout(acc.load(), layout))
+
+    # Each TMEM word packs four consecutive K groups. The second group
+    # of four in the narrow view is rows 64:128 of the first four in the
+    # wide view, not the next four groups of rows 0:64.
+    wide = np.random.RandomState(0).randint(125, 128, size=(128, 8), dtype=np.int8)
+    narrow = np.concatenate([wide[:64, :4], wide[64:, :4]], axis=1)
+    if view_access == "store":
+        stored, expected = narrow, wide[:, :4]
+    elif view_access == "load":
+        stored, expected = wide, narrow
+    else:
+        # At 32 rows one logical byte has multiple physical copies. The wide
+        # descriptor is never accessed, so there is no cross-view ambiguity.
+        stored = expected = wide[:32]
+    n, groups = expected.shape
+    # Select one scale group per row so that a permutation cannot cancel in the sum.
+    a = np.zeros((128, 32 * groups), dtype=np.uint8)
+    a[np.arange(128), 32 * (np.arange(128) % groups)] = 0x38
+    b = np.full((n, 32 * groups), 0x38, dtype=np.uint8)
+    sa = np.full((128, groups), 127, dtype=np.int8)
+    out = torch.empty((128, n), dtype=torch.float32, device=device)
+    kernel[(1, )](torch.tensor(a, device=device).view(torch.float8_e4m3fn),
+                  torch.tensor(b, device=device).view(torch.float8_e4m3fn), torch.tensor(sa, device=device),
+                  torch.tensor(stored, device=device), out, view_access)
+    ref = _mm_scaled_payload_u32(a, b.T, sa, expected, type_a="e4m3", type_b="e4m3")
+    _assert_payload_equal(out.view(torch.int32), ref)
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")

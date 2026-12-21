@@ -36,14 +36,14 @@ struct BaseOffset {
 ValueTableV2 getMmaOperandTable(const LLVMTypeConverter *typeConverter,
                                 Location loc,
                                 ConversionPatternRewriter &rewriter,
-                                SmallVector<Value> elems, int batch,
+                                ArrayRef<Value> uniqueElems, int batch,
                                 int repOuter, int repK, RankedTensorType type,
                                 const NumRegisters &numRegisters);
 
 std::array<SmallVector<Value>, 2>
 getMmaInputs(Location loc, ConversionPatternRewriter &rewriter, int batch,
              const BaseOffset &base, const NumRegisters &numRegisters,
-             Type operandTy, ValueTableV2 &ha, ValueTableV2 &hb);
+             Type operandTy, const ValueTableV2 &ha, const ValueTableV2 &hb);
 
 Value emitMma(Location loc, ConversionPatternRewriter &rewriter, Type resultTy,
               ValueRange a, ValueRange b, ValueRange c, ArrayRef<int64_t> shape,
