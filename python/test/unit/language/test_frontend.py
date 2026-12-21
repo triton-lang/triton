@@ -430,6 +430,20 @@ def test_chained_comparison_constexpr():
     run_parser(kernel)
 
 
+def test_fstring_format_spec():
+
+    @triton.jit
+    def kernel():
+        WIDTH: tl.constexpr = 4
+        tl.static_assert(f"{3}" == "3")
+        tl.static_assert(f"{3:04d}" == "0003")
+        tl.static_assert(f"{3:{WIDTH}d}" == "   3")
+        tl.static_assert(f"{255:02x}" == "ff")
+        tl.static_assert(f"{'ab'!r:>6}" == "  'ab'")
+
+    run_parser(kernel)
+
+
 def test_chained_comparison_scalar_promotion():
 
     @triton.jit
