@@ -476,9 +476,9 @@ struct ScaledUpcastFp8OpPattern
         if (toFp16) {
           results.push_back(b.fptrunc(f16_ty, mulF32));
         } else {
-          // Round to nearest even. The product's low 16 bits can only be
-          // nonzero when it is an f32 subnormal, and the NaNs it can be have
-          // zero low bits, so the carry never turns a NaN into a number.
+          // Round to nearest even. Only f32 subnormal products can have nonzero
+          // low 16 bits. All possible NaN results have zero low 16 bits, so
+          // rounding cannot turn a NaN into a number.
           Value bits = b.bitcast(mulF32, i32_ty);
           Value lsb = b.and_(b.lshr(bits, b.i32_val(16)), b.i32_val(1));
           Value rounded = b.add(b.add(bits, b.i32_val(0x7FFF)), lsb);
