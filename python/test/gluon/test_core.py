@@ -6608,6 +6608,29 @@ def test_stmatrix_replicated_writers(dtype, reg, lane, warp, use_matrix):
     assert ("stmatrix.sync.aligned" in compiled.asm["ptx"]) == use_matrix
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="stmatrix requires SM90 or newer")
+@pytest.mark.parametrize("uniform", [True, False])
+def test_replicated_shared_initializer(uniform):
+
+    @gluon.jit
+    def kernel(x, y, UNIFORM: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0])
+        i = ttgl.arange(0, 16, layout=layout)
+        value = ttgl.full((16, ), 0, ttgl.int32, layout=layout) + ttgl.load(x)
+        if not UNIFORM:
+            value = value + i // 4
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [16], shared, value)
+        ttgl.store(y + i, smem.gather(15 - i, axis=0))
+
+    x = torch.tensor(-17, dtype=torch.int32, device="cuda")
+    y = torch.empty((16, ), dtype=x.dtype, device=x.device)
+    compiled = kernel[(1, )](x, y, uniform, num_warps=4)
+    expected = x.expand_as(y) if uniform else x + torch.arange(15, -1, -1, dtype=x.dtype, device=x.device) // 4
+    torch.testing.assert_close(y, expected, atol=0, rtol=0)
+    assert ("st.shared::cta.v4.b32" in compiled.asm["ptx"]) == uniform
+
+
 @gluon.jit
 def in_thread_transpose_roundtrip_kernel(input, output, M: ttgl.constexpr, N: ttgl.constexpr,
                                          first_layout: ttgl.constexpr, second_layout: ttgl.constexpr,

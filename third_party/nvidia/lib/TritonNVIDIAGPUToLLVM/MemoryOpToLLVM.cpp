@@ -7,6 +7,7 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Analysis/Allocation.h"
+#include "triton/Analysis/AxisInfo.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -91,7 +92,7 @@ LogicalResult lowerLdStMatrix(
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     SharedMemoryObject smemObj, ConversionPatternRewriter &rewriter,
     const NVIDIA::TargetInfo &targetInfo,
-    const LLVMTypeConverter *typeConverter) {
+    const LLVMTypeConverter *typeConverter, bool uniformInit = false) {
   auto *ctx = loc.getContext();
   assert(regLayout.getFreeVariableMasks().lookup(str_attr("register")) == 0 &&
          "expected register broadcasting to be removed by the caller");
@@ -113,6 +114,25 @@ LogicalResult lowerLdStMatrix(
   auto smemBase = smemObj.getBase();
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
+  // A uniform allocation initializer has no lane-specific
+  // data. Replace replicated scalar stores with one vector per four words.
+  // A surjective layout covers the whole local allocation, without holes.
+  auto kOffset = str_attr("offset");
+  if (uniformInit && vals.size() == 1 && !cvt.isInjective() &&
+      cvt.isSurjective() && cvt.getOutDimSize(kOffset) >= 4) {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    int vectors = cvt.getOutDimSize(kOffset) / 4;
+    Value tid = getThreadId(rewriter, loc);
+    Value writer = b.icmp_ult(tid, b.i32_val(vectors));
+    Value idx = b.and_(tid, b.i32_val(vectors - 1));
+    Value offset = b.shl(idx, b.i32_val(2));
+    Value ptr = b.gep(smemBase.getType(), llvmElemTy, smemBase, offset,
+                      LLVM::GEPNoWrapFlags::inbounds);
+    Value splat = packLLVector(loc, SmallVector<Value>(4, vals[0]), rewriter);
+    targetInfo.storeDShared(rewriter, loc, ptr, Value(), splat, writer,
+                            /*mayBeRedundant=*/false);
+    return success();
+  }
   for (bool transpose : {false, true}) {
     auto result = LLVM::NVIDIA::lowerLdStMatrix(
         loc, cvt, transpose, vals, smemBase, affineOffset, masks.offset,
@@ -169,9 +189,10 @@ struct LocalAllocOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::LocalAllocOp> {
   LocalAllocOpConversion(const LLVMTypeConverter &converter,
                          const NVIDIA::TargetInfo &targetInfo,
+                         ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          PatternBenefit benefit = 1)
       : ConvertOpToLLVMPattern<triton::gpu::LocalAllocOp>(converter, benefit),
-        targetInfo(targetInfo) {}
+        targetInfo(targetInfo), axisInfoAnalysis(axisInfoAnalysis) {}
 
   LogicalResult
   matchAndRewrite(triton::gpu::LocalAllocOp op, OpAdaptor adaptor,
@@ -191,9 +212,15 @@ struct LocalAllocOpConversion
         toLinearLayout(regTy).removeZeroBasesAlongDim(str_attr("register"));
     auto values =
         unpackUniqueTensorElements(op.getLoc(), adaptor.getSrc(), rewriter);
+    auto *info = axisInfoAnalysis.getAxisInfo(op.getSrc());
+    auto offset = op->getAttrOfType<IntegerAttr>("allocation.offset");
+    bool uniformInit = op.getAlignmentOrDefault() >= 16 && offset &&
+                       offset.getInt() % 16 == 0 && llvmElemTy.isIntOrFloat() &&
+                       llvmElemTy.getIntOrFloatBitWidth() == 32 && info &&
+                       llvm::equal(info->getConstancy(), regTy.getShape());
     auto result =
         lowerLdStMatrix(op.getLoc(), regLayout, memDescType, values, smemObj,
-                        rewriter, targetInfo, getTypeConverter());
+                        rewriter, targetInfo, getTypeConverter(), uniformInit);
     if (failed(result)) {
       return failure();
     }
@@ -206,6 +233,7 @@ struct LocalAllocOpConversion
 
 private:
   const NVIDIA::TargetInfo &targetInfo;
+  ModuleAxisInfoAnalysis &axisInfoAnalysis;
 };
 
 struct LocalStoreOpConversion
@@ -439,8 +467,8 @@ void mlir::triton::NVIDIA::populateMemoryOpToLLVMPatterns(
     RewritePatternSet &patterns, ModuleAxisInfoAnalysis &axisInfoAnalysis,
     PatternBenefit benefit) {
   // Backend optimized memory ops get higher benefit
-  patterns.add<LocalAllocOpConversion>(typeConverter, targetInfo,
-                                       benefit.getBenefit() + 1);
+  patterns.add<LocalAllocOpConversion>(
+      typeConverter, targetInfo, axisInfoAnalysis, benefit.getBenefit() + 1);
   patterns.add<LocalStoreOpConversion>(typeConverter, targetInfo,
                                        benefit.getBenefit() + 1);
   patterns.add<AsyncSharedStoreOpConversion>(typeConverter, targetInfo,
