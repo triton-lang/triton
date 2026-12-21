@@ -1143,6 +1143,42 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 
 // -----
 
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [8], order = [0], CGALayout = [[0]]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0], [0, 32]], block = [[128, 0]]}>
+#slice = #ttg.slice<{dim = 0, parent = #linear}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // The source's warp bases are [32, 0, 0]. Only warps 0 and 1 store,
+  // then all eight warps synchronize before loading their slices.
+  // CHECK-LABEL: @convert_replicated_warps
+  // CHECK-DAG: %[[MASK:.*]] = llvm.mlir.constant(6 : i32)
+  // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+  // CHECK: %[[WARP:.*]] = ttg.warp_id
+  // CHECK-NEXT: %[[BITS:.*]] = llvm.and %[[WARP]], %[[MASK]]
+  // CHECK-NEXT: %[[OWNER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
+  // CHECK-NOT: nvvm.stmatrix
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: @$2 st.shared::cta.b32 {{.*}}, %[[OWNER]] :
+  // CHECK-NEXT: nvvm.barrier
+  // CHECK: llvm.load
+  tt.func private @convert_replicated_warps(%x: tensor<64xf32, #blocked>) -> tensor<64xf32, #slice> {
+    %out = ttg.convert_layout %x {allocation.offset = 0 : i32} : tensor<64xf32, #blocked> -> tensor<64xf32, #slice>
+    tt.return %out : tensor<64xf32, #slice>
+  }
+
+  // CHECK-LABEL: @store_unique
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: nvvm.stmatrix
+  // CHECK: llvm.return
+  tt.func private @store_unique(%smem: !ttg.memdesc<256xf32, #shared, #smem, mutable>, %x: tensor<256xf32, #blocked>) {
+    ttg.local_store %x, %smem : tensor<256xf32, #blocked> -> !ttg.memdesc<256xf32, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 #linear3 = #ttg.linear<{register = [[0, 0, 0, 1, 0], [0, 0, 0, 0, 8], [0, 0, 0, 8, 0], [0, 0, 0, 0, 16], [0, 0, 0, 0, 128]], lane = [[0, 0, 0, 2, 0], [0, 0, 0, 4, 0], [0, 0, 0, 0, 1], [0, 0, 0, 0, 2], [0, 0, 0, 0, 4]], warp = [[0, 0, 0, 0, 32], [0, 0, 0, 0, 64]], block = []}>
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 8, rank = 5}>
 #smem = #ttg.shared_memory

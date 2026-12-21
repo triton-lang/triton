@@ -6584,6 +6584,30 @@ def test_ldstmatrix_register_order(operation, dtype, transpose, reg_bases, lane_
     assert len(re.findall(opcode, compiled.asm["ptx"])) == total_bytes // (bytes_per_matrix * count)
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="stmatrix requires SM90 or newer")
+@pytest.mark.parametrize("dtype, reg, lane, warp, use_matrix", [
+    pytest.param(torch.int32, [32, 64], [1, 2, 4, 8, 16], [128, 0], True, id="warp"),
+    pytest.param(torch.int32, [32, 64, 128], [1, 2, 4, 8, 0], [16, 0], False, id="lane-and-warp"),
+    pytest.param(torch.float16, [64, 8, 128], [0, 32, 1, 2, 4], [16, 0], False, id="transposed-lane-and-warp"),
+])
+def test_stmatrix_replicated_writers(dtype, reg, lane, warp, use_matrix):
+
+    @gluon.jit
+    def kernel(x, y, src: ttgl.constexpr):
+        dst: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0])
+        smem = ttgl.allocate_shared_memory(x.dtype.element_ty, [256], shared)
+        smem.store(ttgl.load(x + ttgl.arange(0, 256, layout=src)))
+        ttgl.store(y + ttgl.arange(0, 256, layout=dst), smem.load(dst))
+
+    src = ttgl.DistributedLinearLayout([[b] for b in reg], [[b] for b in lane], [[b] for b in warp], [], [256])
+    x = torch.arange(256, device="cuda", dtype=dtype)
+    y = torch.full_like(x, -1)
+    compiled = kernel[(1, )](x, y, src, num_warps=4)
+    torch.testing.assert_close(y, x, atol=0, rtol=0)
+    assert ("stmatrix.sync.aligned" in compiled.asm["ptx"]) == use_matrix
+
+
 @gluon.jit
 def in_thread_transpose_roundtrip_kernel(input, output, M: ttgl.constexpr, N: ttgl.constexpr,
                                          first_layout: ttgl.constexpr, second_layout: ttgl.constexpr,

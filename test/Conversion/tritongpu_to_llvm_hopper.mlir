@@ -489,8 +489,17 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // CHECK-LABEL: distribute_to_swizzled_st_matrix_local_store
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @distribute_to_swizzled_st_matrix_local_store(%a: tensor<8x64xf16, #mma>) {
+    // Each warp holds the full tile. Keep vectorized stores on warp 0.
+    // CHECK-DAG: %[[MASK:.*]] = llvm.mlir.constant(3 : i32)
+    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+    // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]]
+    // CHECK-NEXT: %[[OWNER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
+    // CHECK-NEXT: llvm.cond_br %[[OWNER]], ^[[STORE:bb[0-9]+]], ^[[JOIN:bb[0-9]+]]
+    // CHECK: ^[[STORE]]:
     // CHECK-COUNT-2: nvvm.stmatrix
-    //          CHECK: llvm.return
+    // CHECK-NEXT: llvm.br ^[[JOIN]]
+    // CHECK: ^[[JOIN]]:
+    // CHECK-NEXT: llvm.return
     %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x64xf16, #shared, #smem, mutable>
     ttg.local_store %a, %b : tensor<8x64xf16, #mma> -> !ttg.memdesc<8x64xf16, #shared, #smem, mutable>
     tt.return
@@ -515,20 +524,20 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
 // -----
 
-// Stretching a bit the lowering. Feel free to kill this test if we restrain
-// the lowering a bit later on.
-// These layouts will have plenty of bank conflicts, so it'd make sense not to
-// lower them via stmatrix.
-// It is of course possible to design a shared memory layout that makes the lowering
-// via stmatrix not have any bank conflicts, but yeah.
+// Lane bit 2 broadcasts. Select the lower lane of each pair with predicated stores.
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #linear = #ttg.linear<{register = [[0, 1], [4, 0], [0, 0], [0, 16], [2, 0]], lane = [[0, 2], [0, 4], [0, 0], [8, 0], [0, 8]], warp = [[1, 0], [16, 0]], block = []}>
 #smem = #ttg.shared_memory
-// CHECK-LABEL: linear_to_swizzled_st_matrix_local_store
+// CHECK-LABEL: linear_to_swizzled_st_matrix_local_store_replicated
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @linear_to_swizzled_st_matrix_local_store(%a: tensor<32x32xf16, #linear>) {
-    // CHECK-COUNT-2: nvvm.stmatrix %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} layout = <row>, shape = <m = 8, n = 8>, element_type = <b16>
-    //          CHECK: llvm.return
+  tt.func @linear_to_swizzled_st_matrix_local_store_replicated(%a: tensor<32x32xf16, #linear>) {
+    // CHECK-DAG: %[[FOUR:.*]] = llvm.mlir.constant(4 : i32)
+    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+    // CHECK: %[[BIT:.*]] = llvm.and %{{.*}}, %[[FOUR]] : i32
+    // CHECK: %[[PRED:.*]] = llvm.icmp "eq" %[[BIT]], %[[ZERO]]
+    // CHECK-NOT: nvvm.stmatrix
+    // CHECK-COUNT-8: @$3 st.shared::cta.v2.b16 {{.*}}, %[[PRED]] :
+    // CHECK: llvm.return
     %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
     ttg.local_store %a, %b : tensor<32x32xf16, #linear> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
     tt.return
@@ -586,20 +595,23 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
 // -----
 
-// Stretching a bit the lowering. Feel free to kill this test if we restrain
-// the lowering a bit later on.
-// These layouts will have plenty of bank conflicts, so it'd make sense not to
-// lower them via stmatrix.
-// It is of course possible to design a shared memory layout that makes the lowering
-// via stmatrix not have any bank conflicts, but yeah.
+// Lane bit 0 and warp bit 0 both broadcast. Predicate in the original lane order.
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
 #linear = #ttg.linear<{register = [[0, 2], [0, 8], [0, 0], [0, 16], [0, 1]], lane = [[0, 0], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [[0, 0], [8, 0]], block = []}>
 #smem = #ttg.shared_memory
-// CHECK-LABEL: linear_to_swizzled_st_matrix_trans_local_store
+// CHECK-LABEL: linear_to_swizzled_st_matrix_trans_local_store_replicated
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @linear_to_swizzled_st_matrix_trans_local_store(%a: tensor<16x32xf16, #linear>) {
-    // CHECK-COUNT-2: nvvm.stmatrix %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}}, %{{.*}} layout = <col>, shape = <m = 8, n = 8>, element_type = <b16>
-    //          CHECK: llvm.return
+  tt.func @linear_to_swizzled_st_matrix_trans_local_store_replicated(%a: tensor<16x32xf16, #linear>) {
+    // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
+    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+    // CHECK: %[[LANE_BIT:.*]] = llvm.and %{{.*}}, %[[ONE]] : i32
+    // CHECK: %[[LANE_OK:.*]] = llvm.icmp "eq" %[[LANE_BIT]], %[[ZERO]]
+    // CHECK: %[[WARP_BIT:.*]] = llvm.and %{{.*}}, %[[ONE]] : i32
+    // CHECK: %[[WARP_OK:.*]] = llvm.icmp "eq" %[[WARP_BIT]], %[[ZERO]]
+    // CHECK: %[[PRED:.*]] = llvm.and %[[LANE_OK]], %[[WARP_OK]] : i1
+    // CHECK-NOT: nvvm.stmatrix
+    // CHECK-COUNT-16: @$2 st.shared::cta.b16 {{.*}}, %[[PRED]] :
+    // CHECK: llvm.return
     %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<16x32xf16, #shared, #smem, mutable>
     ttg.local_store %a, %b : tensor<16x32xf16, #linear> -> !ttg.memdesc<16x32xf16, #shared, #smem, mutable>
     tt.return

@@ -56,7 +56,7 @@ void createSyncWarp(Location loc, OpBuilder &builder);
 
 // Lower ldmatrix and stmatrix
 LogicalResult lowerLdStMatrix(
-    Location loc, LinearLayout cvt, bool transpose,
+    Location loc, const LinearLayout &cvt, bool transpose,
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     Value smemBase, Value affineOffset, uint64_t maskSpanAffineOffset,
     Type llvmElemTy, ConversionPatternRewriter &rewriter,

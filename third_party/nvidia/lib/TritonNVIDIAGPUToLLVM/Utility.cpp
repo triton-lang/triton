@@ -290,7 +290,7 @@ static ColumnAction getLdStMatrixRowPermutation(const LinearLayout &quot,
 }
 
 LogicalResult lowerLdStMatrix(
-    Location loc, LinearLayout cvt, bool transpose,
+    Location loc, const LinearLayout &cvt, bool transpose,
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     Value smemBase, Value affineOffset, uint64_t maskSpanAffineOffset,
     Type llvmElemTy, ConversionPatternRewriter &rewriter,
@@ -351,7 +351,6 @@ LogicalResult lowerLdStMatrix(
     }
     // Move offset to the front
     permLanes = ColumnAction({2, 3, 4, 0, 1}, kLane, 5);
-    cvt = permLanes.apply(cvt);
   }
 
   // If we are lowering a subslice, the subslice offsets shall not touch the
@@ -360,16 +359,47 @@ LogicalResult lowerLdStMatrix(
     return failure();
 
   // Find if there is a register permutation that allows us to divideLeft
-  auto maybePermutation = regPermForDivide(cvt, tile, /*left=*/true);
+  auto matrixCvt = transpose ? permLanes.apply(cvt) : cvt;
+  auto maybePermutation = regPermForDivide(matrixCvt, tile, /*left=*/true);
   if (!maybePermutation)
     return failure();
 
   // Accumulate the permutations to apply the inverse for loads
   ColumnAction regPerm = *maybePermutation;
-  cvt = regPerm.apply(cvt);
-  auto maybeQuot = divideLeft(cvt, tile);
+  auto maybeQuot = divideLeft(regPerm.apply(matrixCvt), tile);
   if (!maybeQuot.has_value()) {
     return failure();
+  }
+
+  auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
+  Block *continuation = nullptr;
+  if (isStore && !cvt.isInjective()) {
+    auto masks = cvt.getFreeVariableMasks();
+    auto pred = triton::gpu::emitRedundantThreadPredicate(masks, rewriter, loc,
+                                                          targetInfo);
+    // stmatrix.sync.aligned requires a full warp. Predicate ordinary
+    // stores when lanes alias, or when one word per lane suffices and
+    // we can avoid a branch without giving up vectorization.
+    bool singleWord = !transpose && cvt.getInDimSize(kReg) * bitwidth == 32;
+    if (masks.lookup(kLane) || (pred && singleWord)) {
+      auto storeCvt = cvt * LinearLayout::identity1D(1, kBlock, kBlock);
+      lowerLdSt(
+          loc, ctx, storeCvt, vals, llvmElemTy, smemBase,
+          /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
+          /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
+          warpId, rewriter, targetInfo, /*maybeMaxVecElems=*/{},
+          makeSharedStoreEmitter(targetInfo, pred, /*mayBeRedundant=*/false));
+      return success();
+    }
+
+    // For whole-warp replicas, keep one warp per tile. All warps rejoin
+    // before the caller's barrier and loads.
+    if (pred) {
+      Block *storeBlock;
+      std::tie(std::ignore, storeBlock, continuation) =
+          createIfBlock(rewriter, loc, pred);
+      rewriter.setInsertionPointToStart(storeBlock);
+    }
   }
 
   // From here on we perform the lowering
@@ -443,7 +473,6 @@ LogicalResult lowerLdStMatrix(
       LinearLayout::zeros1D(bitwidth / 8, kReg, kOffset, bitwidth / 8);
   auto i8AddrLayout = i8Tile * addrLayout;
 
-  auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
   auto regBase =
       applyLinearLayout(
           loc, rewriter, i8AddrLayout,
@@ -515,6 +544,8 @@ LogicalResult lowerLdStMatrix(
       }
     }
   }
+  if (continuation)
+    rewriter.setInsertionPointToStart(continuation);
   if (!isStore) {
     // apply all the inverse permutations in the reverse order
     assert(vals.size() == cvt.getInDimSize(kReg));
