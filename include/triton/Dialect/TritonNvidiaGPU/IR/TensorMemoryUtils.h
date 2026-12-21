@@ -11,6 +11,10 @@
 
 namespace mlir::triton::nvidia_gpu {
 
+// Whether an explicit release precedes an arrival or an explicit acquire
+// follows a wait, with no intervening change to tensor-memory visibility.
+bool hasExplicitTMemFence(Operation *op);
+
 // Get the maximum number of registers per thread based on the context. This is
 // by default 256, but it can be overridden by `ttg.maxnreg` set on the module
 // or a contextual register limit set by the compiler on partitions.

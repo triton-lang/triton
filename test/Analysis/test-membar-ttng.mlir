@@ -149,6 +149,32 @@ tt.func @waits_preserve_shared_writes(%data: tensor<128xi32, #blocked>) -> tenso
   tt.return %result : tensor<128xi32, #load>
 }
 
+// The TMA issuer can differ from the thread that observed the signal.
+// CHECK-LABEL: @sync_restrict_acquire_before_tma
+tt.func private @sync_restrict_acquire_before_tma(%desc: !tt.tensordesc<16x64xf16, #tma_shared>, %mem: !ttg.memdesc<16x64xf16, #tma_shared, #smem, mutable>) {
+  %c0 = arith.constant 0 : i32
+  // CHECK: ttng.fence_sync_restrict async_acquire
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+  ttng.fence_sync_restrict async_acquire
+  ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %mem : !tt.tensordesc<16x64xf16, #tma_shared>, !ttg.memdesc<16x64xf16, #tma_shared, #smem, mutable>
+  ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
+  tt.return
+}
+
+// A read-only release leaves the earlier shared write pending.
+// CHECK-LABEL: @sync_restrict_read_keeps_payload_hazard
+tt.func @sync_restrict_read_keeps_payload_hazard(%data: tensor<128xi32, #blocked>) -> tensor<128xi32, #load> {
+  // CHECK: ttg.local_alloc
+  // CHECK-NEXT: ttng.fence_sync_restrict async_release_read
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: {{.*}} = ttg.local_load
+  %mem = ttg.local_alloc %data : (tensor<128xi32, #blocked>) -> !ttg.memdesc<128xi32, #barrier_shared, #smem, mutable>
+  ttng.fence_sync_restrict async_release_read
+  %result = ttg.local_load %mem : !ttg.memdesc<128xi32, #barrier_shared, #smem, mutable> -> tensor<128xi32, #load>
+  tt.return %result : tensor<128xi32, #load>
+}
+
 // CHECK-LABEL: @clc_then_wait
 tt.func @clc_then_wait(%desc: !tt.tensordesc<16x64xf16, #tma_shared>) -> i128 {
   %c0 = arith.constant 0 : i32
@@ -993,6 +1019,104 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     // CHECK-NEXT: ttg.barrier local
     // CHECK-NEXT: ttng.arrive_barrier
     ttng.fence_async_shared {bCluster = false}
+    ttng.arrive_barrier %done, 1 : !barrier
+    tt.return
+  }
+
+  // The relaxed signal can be issued by a single thread. Gather the CTA's
+  // shared accesses before that thread executes its release fence.
+  // CHECK-LABEL: @sync_restrict_release_before_signal
+  tt.func private @sync_restrict_release_before_signal(%mem: !slot, %data: !values, %flag: !tt.ptr<i32>, %one: i32) {
+    // CHECK: ttg.local_store
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttng.fence_sync_restrict release
+    // CHECK-NEXT: {{.*}} = tt.atomic_rmw add, relaxed
+    ttg.local_store %data, %mem : !values -> !slot
+    ttng.fence_sync_restrict release
+    %old = tt.atomic_rmw add, relaxed, gpu, %flag, %one : (!tt.ptr<i32>, i32) -> i32
+    tt.return
+  }
+
+  // A wait completes each thread's copies. A cumulative release also
+  // needs to observe the copies completed by the other threads.
+  // CHECK-LABEL: @sync_restrict_release_after_wait
+  tt.func private @sync_restrict_release_after_wait() {
+    // CHECK: ttg.async_wait
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttng.fence_sync_restrict async_release
+    ttg.async_wait {num = 0 : i32}
+    ttng.fence_sync_restrict async_release
+    tt.return
+  }
+
+  // Scratch reads follow the layout conversion's internal barrier.
+  // CHECK-LABEL: @sync_restrict_release_after_scratch
+  tt.func private @sync_restrict_release_after_scratch(%input: !row_tile) -> !col_tile {
+    // CHECK: ttg.convert_layout
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttng.fence_sync_restrict release
+    %converted = ttg.convert_layout %input : !row_tile -> !col_tile
+    ttng.fence_sync_restrict release
+    tt.return %converted : !col_tile
+  }
+
+  // Order shared accesses across the call to the restricted release.
+  // CHECK-LABEL: @release_helper
+  tt.func private @release_helper() attributes {noinline = true} {
+    ttng.fence_sync_restrict async_release
+    tt.return
+  }
+
+  // CHECK-LABEL: @sync_restrict_release_in_callee
+  tt.func private @sync_restrict_release_in_callee(%mem: !slot, %src: !tt.ptr<i32>) -> (!values, i32) {
+    // CHECK: tt.load
+    // CHECK-NEXT: tt.call @release_helper
+    // CHECK-NEXT: {{.*}} = ttg.local_load
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: tt.call @release_helper
+    %value = tt.load %src : !tt.ptr<i32>
+    tt.call @release_helper() : () -> ()
+    %data = ttg.local_load %mem : !slot -> !values
+    tt.call @release_helper() : () -> ()
+    tt.return %data, %value : !values, i32
+  }
+
+  // Independent global reads may overlap the acquire. The shared access
+  // still needs the acquiring thread's observation.
+  // CHECK-LABEL: @sync_restrict_acquire_before_payload
+  tt.func private @sync_restrict_acquire_before_payload(%src: !tt.ptr<i32>, %mem: !slot) -> (!values, i32) {
+    // CHECK: ttng.fence_sync_restrict acquire
+    // CHECK-NEXT: {{.*}} = tt.load
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: {{.*}} = ttg.local_load
+    ttng.fence_sync_restrict acquire
+    %value = tt.load %src : !tt.ptr<i32>
+    %payload = ttg.local_load %mem : !slot -> !values
+    tt.return %payload, %value : !values, i32
+  }
+
+  // Non-cumulative releases run on the reading threads. Defer their
+  // rendezvous until the notification, even with a relaxed signal.
+  // CHECK-LABEL: @sync_restrict_read_before_signal
+  tt.func private @sync_restrict_read_before_signal(%mem: !slot, %flag: !tt.ptr<i32>, %one: i32) -> !values {
+    // CHECK: ttg.local_load
+    // CHECK-NEXT: ttng.fence_sync_restrict async_release_read
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: {{.*}} = tt.atomic_rmw add, relaxed
+    %data = ttg.local_load %mem : !slot -> !values
+    ttng.fence_sync_restrict async_release_read
+    %old = tt.atomic_rmw add, relaxed, gpu, %flag, %one : (!tt.ptr<i32>, i32) -> i32
+    tt.return %data : !values
+  }
+
+  // The release must finish on every thread before one thread signals,
+  // even when no payload is tracked here.
+  // CHECK-LABEL: @sync_restrict_read_before_arrival
+  tt.func private @sync_restrict_read_before_arrival(%done: !barrier) {
+    // CHECK: ttng.fence_sync_restrict async_release_read
+    // CHECK-NEXT: ttg.barrier local
+    // CHECK-NEXT: ttng.arrive_barrier
+    ttng.fence_sync_restrict async_release_read
     ttng.arrive_barrier %done, 1 : !barrier
     tt.return
   }

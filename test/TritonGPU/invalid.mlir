@@ -543,8 +543,38 @@ tt.func public @memdesc_reinterpret_padded_subview(%arg0: !ttg.memdesc<8x128xf16
 #partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #shared_inner}>
 #smem = #ttg.shared_memory
 tt.func public @memdesc_reinterpret_partitioned(%arg0: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
-    // expected-error @+1 {{cannot reinterpret partitioned shared layouts}}
-    %result = ttg.memdesc_reinterpret %arg0 : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xi16, #partitioned, #smem, mutable>
+    // expected-error @+1 {{cannot reinterpret between partitioned and non-partitioned layouts}}
+    %result = ttg.memdesc_reinterpret %arg0 : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xi16, #shared_inner, #smem, mutable>
+    tt.return
+}
+
+tt.func @memdesc_reinterpret_to_partitioned(%plain: !ttg.memdesc<128x16xf16, #shared_inner, #smem, mutable>) {
+    // expected-error @+1 {{cannot reinterpret between partitioned and non-partitioned layouts}}
+    %reverse = ttg.memdesc_reinterpret %plain : !ttg.memdesc<128x16xf16, #shared_inner, #smem, mutable> -> !ttg.memdesc<128x16xi16, #partitioned, #smem, mutable>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_count(%arg: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{partitioned reinterpret must preserve the partition count}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xf16, #ttg.partitioned_shared<{numPartitions = 4, numGroups = 2, partitionDim = 0, partitionLayout = #shared_inner}>, #smem, mutable>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_subview(%arg: !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable, 128x16>) {
+    // expected-error @+1 {{cannot reinterpret a partitioned source subview}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable, 128x16> -> !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_result_subview(%arg: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{result must not be a subview}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable, 128x16>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_capacity(%arg: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{result shared-memory footprint (4096 bytes) exceeds the source view (2048 bytes)}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xf32, #partitioned, #smem, mutable>
     tt.return
 }
 
@@ -1233,19 +1263,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %src = ttg.local_alloc : () -> !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable>
     // expected-error @+1 {{tile dimensions must be powers of two dividing the source}}
     %tile = tti.experimental_local_load_tile %src[%i, %j] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<16x128xi16, #tile>
-    tt.return
-  }
-}
-
-// -----
-
-#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [1, 1], instrShape = [16, 8]}>
-#a = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>
-#b = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
-  tt.func @short_i16_dot(%a: tensor<16x8xi16, #a>, %b: tensor<8x8xi16, #b>, %c: tensor<16x8xi32, #mma>) {
-    // expected-error @+1 {{expected K = 16 or a positive multiple of 32}}
-    %d = tti.dot_i16 %a, %b, %c : tensor<16x8xi16, #a> * tensor<8x8xi16, #b> -> tensor<16x8xi32, #mma>
     tt.return
   }
 }

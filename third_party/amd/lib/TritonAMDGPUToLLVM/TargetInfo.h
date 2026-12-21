@@ -42,8 +42,8 @@ public:
     return targetFeatures.getSharedMemorySize();
   }
 
-  int getSharedMemoryBanks() const override {
-    return targetFeatures.getSharedMemoryBanks();
+  int getSharedMemoryBanks(int32_t vecBitwidth) const override {
+    return targetFeatures.getSharedMemoryBanks(vecBitwidth);
   }
 
   size_t getSharedMemoryPartitionSize() const override {
@@ -54,8 +54,8 @@ public:
     return targetFeatures.supportMaximumMinimum();
   }
 
-  bool supportDppBroadcast() const {
-    return targetFeatures.supportDppBroadcast();
+  bool supportDppCrossRow() const {
+    return targetFeatures.supportDppCrossRow();
   }
 
   bool isGFX1250Strict() const { return targetFeatures.isGFX1250Strict(); }

@@ -293,8 +293,6 @@ void ConvertTritonGPUToLLVM::populateConversionPatterns(
   };
   mlir::triton::populateFpSanToLLVMPatterns(
       typeConverter, patterns, {copySign, /*packNarrowPayloads=*/true});
-  mlir::triton::populateGSanToLLVMPatterns(typeConverter, patterns,
-                                           axisInfoAnalysis, targetInfo);
 }
 
 LogicalResult ConvertTritonGPUToLLVM::lowerTritonGPUOps(
@@ -305,6 +303,10 @@ LogicalResult ConvertTritonGPUToLLVM::lowerTritonGPUOps(
   RewritePatternSet patterns(mod.getContext());
   populateConversionPatterns(typeConverter, patterns, axisInfoAnalysis,
                              targetInfo);
+  // The GSan patterns refer to the hooks until the conversion is applied.
+  auto gsanHooks = NVIDIA::createGSanTargetHooks(targetInfo);
+  mlir::triton::populateGSanToLLVMPatterns(
+      typeConverter, patterns, axisInfoAnalysis, targetInfo, *gsanHooks);
   TritonLLVMConversionTarget target(*mod.getContext());
   return applyPartialConversion(mod, target, std::move(patterns));
 }

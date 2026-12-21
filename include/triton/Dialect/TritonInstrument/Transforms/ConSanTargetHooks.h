@@ -30,8 +30,10 @@ struct MemEffectsOpInfo {
   // `mbarrier::complete_tx`.
   enum class BarrierTrackingMode {
     Frontier,
+    TensorMemory, // An explicit tcgen05 release only publishes TMEM.
     EffectWrites,
     AsyncCopies,
+    PhaseOnly, // Count relaxed arrivals without publishing memory accesses.
   };
   struct Effects {
     struct StaticSharedBuffer {
@@ -97,6 +99,8 @@ struct BarrierWaitInfo {
   Value phase;
   Value pred;
   Value done{}; // Null for blocking waits.
+  bool acquireShared = true;
+  bool acquireTensor = true;
 };
 
 struct BarrierInvalidateInfo {
