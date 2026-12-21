@@ -154,19 +154,10 @@ def _check_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOC
     k = triton.compile(src=src, target=target)
     amdgcn = k.asm["amdgcn"]
 
-    if a_dtype == "fp64":
-        assert "v_wmma_f64_16x16x4_f64" in amdgcn
-        return
-
-    wmma_pattern = "v_wmma_"
-    wmma_pattern += "f16_" if c_dtype == "fp16" else "f32_"
-    wmma_pattern += "16x16x" + str(k_dim) + "_"
-    if a_dtype == "fp32":
-        wmma_pattern += "f32"
-    if a_dtype in ("fp16", "bf16"):
-        a_ty = "f16" if a_dtype == "fp16" else "bf16"
-        wmma_pattern += a_ty
-    if a_dtype in ("fp8e4nv", "fp8e5"):
+    wmma_pattern = f"v_wmma_{c_dtype.replace('fp', 'f')}_16x16x{k_dim}_"
+    if a_dtype in ("fp16", "bf16", "fp32", "fp64"):
+        wmma_pattern += a_dtype.replace("fp", "f")
+    elif a_dtype in ("fp8e4nv", "fp8e5"):
         a_ty = "fp8" if a_dtype == "fp8e4nv" else "bf8"
         b_ty = "fp8" if b_dtype == "fp8e4nv" else "bf8"
         # NOTE: we always use transposed=True for wmma layout, which will swap A and B
@@ -514,7 +505,7 @@ def test_runtime_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_
 @pytest.mark.parametrize("M,N,K", [(32, 32, 64), (50, 46, 70)])
 def test_runtime_gemm_f64(M, N, K):
     target = get_current_target()
-    if target is None or target.backend != "hip" or target.arch != "gfx1251":
+    if target is None or target.arch != "gfx1251":
         pytest.skip("FP64 WMMA tests are not enabled on current arch")
     run_gemm("float64", "float64", 4, "float64", 2, BLOCK_M=32, BLOCK_N=32, BLOCK_K=32, M=M, N=N, K=K)
 

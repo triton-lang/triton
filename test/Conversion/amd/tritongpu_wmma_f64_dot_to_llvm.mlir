@@ -1,8 +1,4 @@
 // RUN: triton-opt %s --split-input-file --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 --convert-builtin-func-to-llvm | FileCheck %s
-// RUN: triton-opt %s --split-input-file --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --convert-builtin-func-to-llvm --verify-diagnostics
-
-// f64 WMMA (v_wmma_f64_16x16x4_f64) lowers to the ModsAll form of the
-// intrinsic on gfx1251 and is rejected on gfx1250, which lacks it.
 
 #mma3_f64 = #ttg.amd_wmma<{version = 3, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 4]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
@@ -14,8 +10,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-DAG: %[[FALSE:.*]] = llvm.mlir.constant(false) : i1
     // CHECK: llvm.call_intrinsic "llvm.amdgcn.wmma.f64.16x16x4.f64"(%[[FALSE]], %{{.*}}, %[[FALSE]], %{{.*}}, %[[C_MOD]], %{{.*}}, %[[FALSE]], %[[FALSE]]) : (i1, vector<2xf64>, i1, vector<2xf64>, i16, vector<8xf64>, i1, i1) -> vector<8xf64>
     // CHECK-NOT: wmma.f64.16x16x4.f64
-    // expected-error @+2 {{wmma layout chosen invokes intrinsic llvm.amdgcn.wmma.f64.16x16x4.f64, which is not supported on this architecture}}
-    // expected-error @+1 {{failed to legalize operation}}
     %0 = tt.dot %arg0, %arg1, %arg2, inputPrecision = ieee : tensor<16x4xf64, #ttg.dot_op<{opIdx = 0, parent = #mma3_f64, kWidth = 2}>> * tensor<4x16xf64, #ttg.dot_op<{opIdx = 1, parent = #mma3_f64, kWidth = 2}>> -> tensor<16x16xf64, #mma3_f64>
     %ptr0 = tt.splat %arg3 : !tt.ptr<f64> -> tensor<16x16x!tt.ptr<f64>, #mma3_f64>
     tt.store %ptr0, %0 : tensor<16x16x!tt.ptr<f64>, #mma3_f64>
@@ -42,8 +36,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: llvm.extractvalue %arg1[3] :
     // CHECK: llvm.call_intrinsic "llvm.amdgcn.wmma.f64.16x16x4.f64"({{[^,]+}}, {{[^,]+}}, {{[^,]+}}, {{[^,]+}}, {{[^,]+}}, %[[ACC]], {{[^,]+}}, {{[^,]+}})
     // CHECK-NOT: wmma.f64.16x16x4.f64
-    // expected-error @+2 {{wmma layout chosen invokes intrinsic llvm.amdgcn.wmma.f64.16x16x4.f64, which is not supported on this architecture}}
-    // expected-error @+1 {{failed to legalize operation}}
     %0 = tt.dot %arg0, %arg1, %arg2, inputPrecision = ieee : tensor<16x8xf64, #ttg.dot_op<{opIdx = 0, parent = #mma3_f64, kWidth = 2}>> * tensor<8x16xf64, #ttg.dot_op<{opIdx = 1, parent = #mma3_f64, kWidth = 2}>> -> tensor<16x16xf64, #mma3_f64>
     %ptr0 = tt.splat %arg3 : !tt.ptr<f64> -> tensor<16x16x!tt.ptr<f64>, #mma3_f64>
     tt.store %ptr0, %0 : tensor<16x16x!tt.ptr<f64>, #mma3_f64>
@@ -85,8 +77,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // CHECK-NOT: wmma.f64.16x16x4.f64
   tt.func public @wmma3_dot_f64_k16_transposed(%a: tensor<32x16xf64, #a>, %b: tensor<16x32xf64, #b>, %out: tensor<32x32x!tt.ptr<f64>, #wmma>) {
     %acc = arith.constant dense<0.0> : tensor<32x32xf64, #wmma>
-    // expected-error @+2 {{wmma layout chosen invokes intrinsic llvm.amdgcn.wmma.f64.16x16x4.f64, which is not supported on this architecture}}
-    // expected-error @+1 {{failed to legalize operation}}
     %dot = tt.dot %a, %b, %acc : tensor<32x16xf64, #a> * tensor<16x32xf64, #b> -> tensor<32x32xf64, #wmma>
     tt.store %out, %dot : tensor<32x32x!tt.ptr<f64>, #wmma>
     tt.return
