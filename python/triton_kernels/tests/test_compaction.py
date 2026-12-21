@@ -64,3 +64,63 @@ def test_compaction_non_contiguous_inputs(layout, device):
     yv_tri, yi_tri = compaction(yv, yi, bitmask)
     assert yv_tri.is_contiguous() and yi_tri.is_contiguous()
     assert torch.equal(yi_tri, yi_ref) and torch.equal(yv_tri, yv_ref)
+
+
+# Adapted from mercant1982's test_graph_controls.py (MIT license):
+# https://gist.github.com/mercant1982/54d81621cf790b6560b252d40cb7979d
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", ["sliced_offset", "transposed", "expanded_yi", "expanded_yv"])
+def test_compaction_graph_controls(dtype, layout, device):
+    if device != "cuda":
+        pytest.skip("CUDA graph controls require CUDA")
+    b, k = 16, 8
+    yv_vals = (torch.arange(b * k, device=device, dtype=torch.float32).reshape(b, k) - 32) / 16
+    yi_vals = (torch.arange(b * k, device=device, dtype=torch.int32).reshape(b, k) * 7 + 3) % 32
+    if layout == "sliced_offset":
+        backing_yv = torch.zeros((b, 2 * k + 3), device=device, dtype=dtype)
+        backing_yv[:, 3:3 + k] = yv_vals.to(dtype)
+        backing_yi = torch.zeros((b, 2 * k + 3), device=device, dtype=torch.int32)
+        backing_yi[:, 3:3 + k] = yi_vals
+        yv, yi = backing_yv[:, 3:3 + k], backing_yi[:, 3:3 + k]
+    elif layout == "transposed":
+        backing_yv = yv_vals.to(dtype).T.contiguous()
+        backing_yi = yi_vals.T.contiguous()
+        yv, yi = backing_yv.T, backing_yi.T
+    elif layout == "expanded_yi":
+        backing_yv = yv_vals.to(dtype).contiguous()
+        backing_yi = yi_vals[:1].contiguous()
+        yv, yi = backing_yv, backing_yi.expand(b, k)
+    else:
+        backing_yv = yv_vals[:1].to(dtype).contiguous()
+        backing_yi = yi_vals.contiguous()
+        yv, yi = backing_yv.expand(b, k), backing_yi
+    bitmask = torch.full((b, ), 0b10110101, device=device, dtype=torch.int32)
+
+    def check(yv_out, yi_out):
+        yv_ref, yi_ref = compaction_torch(yv, yi, bitmask)
+        assert yv_out.is_contiguous() and yi_out.is_contiguous()
+        assert torch.equal(yi_out, yi_ref)
+        assert torch.equal(yv_out, yv_ref)
+
+    yv_eager, yi_eager = compaction(yv, yi, bitmask)
+    check(yv_eager, yi_eager)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            compaction(yv, yi, bitmask)
+    torch.cuda.current_stream().wait_stream(stream)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        yv_graph, yi_graph = compaction(yv, yi, bitmask)
+    graph.replay()
+    torch.cuda.synchronize()
+    check(yv_graph, yi_graph)
+
+    backing_yv.mul_(-2)
+    backing_yi.copy_((backing_yi + 11) % 32)
+    graph.replay()
+    torch.cuda.synchronize()
+    check(yv_graph, yi_graph)
