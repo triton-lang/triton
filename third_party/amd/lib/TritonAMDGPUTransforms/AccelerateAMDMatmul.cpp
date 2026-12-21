@@ -869,7 +869,7 @@ public:
       reshapeScale = broadcastScale(rewriter, dotOp, scale, kDim,
                                     newScaleType.getEncoding());
     } else {
-      // This is an exponent carrier; restore NaNs after the native upcast.
+      // This is an exponent carrier; the upcast itself turns 0xFF into NaN.
       FloatType bf16Type = rewriter.getBF16Type();
       reshapeScale = extendAndBroadcastScale(rewriter, dotOp, scale, bf16Type,
                                              resultType.clone(bf16Type), opIdx,
@@ -886,8 +886,9 @@ public:
           rewriter, loc, resultType, v, reshapeScale);
     }
 
-    // If the scale is NaN, return NaN, else return the scaled value.
-    return maskNan(rewriter, dotOp, result, scale, kDim);
+    // Every scaled-upcast lowering returns NaN for an E8M0 NaN scale
+    // (0xFF), so no per-element select is needed here.
+    return result;
   }
 
 private:
