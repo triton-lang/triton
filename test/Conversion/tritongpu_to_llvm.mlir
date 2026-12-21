@@ -1747,7 +1747,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func private @convert_layout_transpose(%arg0: tensor<128x128xf8E5M2, #blocked>) -> tensor<128x128xf8E5M2, #blocked1> {
     // CHECK-COUNT-128: llvm.store {{.*}} vector<1xi8>
     // CHECK: nvvm.barrier
-    // CHECK-COUNT-32: llvm.load {{.*}} vector<4xi8>
+    // CHECK-COUNT-32: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<3> -> i32
     %0 = ttg.convert_layout %arg0 : tensor<128x128xf8E5M2, #blocked> -> tensor<128x128xf8E5M2, #blocked1>
     tt.return %0 : tensor<128x128xf8E5M2, #blocked1>
   }
@@ -2881,7 +2881,7 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic <alignment = 1> : i8, !llvm.ptr<3>
 // CHECK: nvvm.barrier
 // CHECK-NOT: nvvm.barrier
-// CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<3> -> vector<4xi16>
+// CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<3> -> vector<2xi32>
 // CHECK-NOT: nvvm.barrier
 // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> i8
 // CHECK-NOT: nvvm.barrier

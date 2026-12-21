@@ -95,9 +95,10 @@ tt.func private @test_scan_tuple_reverse(%a: !word, %b: !wide, %c: !word) -> (!w
 // span all the banks to avoid store conflicts. With 64 banks, two rows
 // can be interleaved, allowing each lane to load two totals at a time.
 // TUPLE-LABEL: llvm.func {{.*}}@test_scan_packed_bank
-// TUPLE: llvm.store {{.*}}vector<2xi16>, !llvm.ptr<3>
+// NV-TUPLE: llvm.store {{.*}} <alignment = 4> : vector<1xi32>, !llvm.ptr<3>
+// AMD-TUPLE: llvm.store {{.*}}vector<2xi16>, !llvm.ptr<3>
 // TUPLE: {{nvvm.barrier|rocdl.s.barrier}}
-// NV-TUPLE: llvm.load {{.*}}!llvm.ptr<3> -> vector<2xi16>
+// NV-TUPLE: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<3> -> i32
 // AMD-TUPLE: llvm.load {{.*}}!llvm.ptr<3> -> vector<4xi16>
 // TUPLE: llvm.return
 tt.func private @test_scan_packed_bank(%x: !t, %y: !t) -> (!t, !t) {

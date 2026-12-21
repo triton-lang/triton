@@ -206,7 +206,7 @@ tt.func private @experimental_fpsan_unembed(%arg0: i32) -> f32 {
 #shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
   // CHECK-LABEL: @load_shared_tile
-  // CHECK: llvm.load {{.*}} : !llvm.ptr<3> -> vector<4xi16>
+  // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<3> -> vector<2xi32>
   tt.func private @load_shared_tile(%i: i32, %j: i32) -> tensor<64x32xi16, #tile> {
     %src = ttg.local_alloc : () -> !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable>
     %tile = tti.experimental_local_load_tile %src[%i, %j] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<64x32xi16, #tile>

@@ -536,7 +536,7 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     // CHECK: %[[BIT:.*]] = llvm.and %{{.*}}, %[[FOUR]] : i32
     // CHECK: %[[PRED:.*]] = llvm.icmp "eq" %[[BIT]], %[[ZERO]]
     // CHECK-NOT: nvvm.stmatrix
-    // CHECK-COUNT-8: @$3 st.shared::cta.v2.b16 {{.*}}, %[[PRED]] :
+    // CHECK-COUNT-8: @$2 st.shared::cta.b32 {{.*}}, %[[PRED]] :
     // CHECK: llvm.return
     %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
     ttg.local_store %a, %b : tensor<32x32xf16, #linear> -> !ttg.memdesc<32x32xf16, #shared, #smem, mutable>
