@@ -1,11 +1,9 @@
 #include "Utility.h"
 #include "Dialect/NVGPU/IR/Dialect.h"
 #include "DotOpToLLVM/MMAHelpers.h"
-#include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
-#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/NvmmaSmemAttrs.h"
 #include "triton/Tools/GenericSwizzling.h"
 #include "triton/Tools/LayoutUtils.h"
@@ -291,43 +289,12 @@ static ColumnAction getLdStMatrixRowPermutation(const LinearLayout &quot,
   return ColumnAction(order, kReg, numRegBits);
 }
 
-// A warp dispatcher also needs a uniform warp ID. Let matrix stores
-// reuse that information without requesting a broadcast in other kernels.
-static bool hasWarpDispatcher(ConversionPatternRewriter &rewriter) {
-  auto func =
-      rewriter.getBlock()->getParent()->getParentOfType<FunctionOpInterface>();
-  if (!func || !triton::isKernel(func))
-    return false;
-  auto module = func->getParentOfType<ModuleOp>();
-  auto total = module->getAttrOfType<IntegerAttr>("ttg.total-num-warps");
-  return total && total.getInt() > triton::gpu::lookupNumWarps(func);
-}
-
-// Only warp-uniform predicates may suppress a collective matrix store.
-static void emitPredicatedStMatrixX1(ConversionPatternRewriter &rewriter,
-                                     Location loc, Value addr, Value input,
-                                     Value pred) {
-  PTXBuilder ptx;
-  auto &st = *ptx.create("stmatrix.sync.aligned.m8n8.x1.shared.b16");
-  auto *ptr = ptx.newAddrOperand(addr, "r");
-  auto *words = ptx.newListOperand();
-  words->listAppend(ptx.newOperand(input, "r"));
-  st(ptr, words).predicate(pred);
-
-  auto *ctx = rewriter.getContext();
-  LLVM::InlineAsmOp::create(
-      rewriter, loc, void_ty(ctx), ptx.getAllMLIRArgs(), ptx.dump(),
-      ptx.getConstraints() + ",~{memory}", /*has_side_effects=*/true,
-      /*is_align_stack=*/false, LLVM::TailCallKind::None, /*convergent=*/true,
-      LLVM::AsmDialectAttr::get(ctx, LLVM::AsmDialect::AD_ATT), ArrayAttr{});
-}
-
 LogicalResult lowerLdStMatrix(
     Location loc, const LinearLayout &cvt, bool transpose,
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     Value smemBase, Value affineOffset, uint64_t maskSpanAffineOffset,
     Type llvmElemTy, ConversionPatternRewriter &rewriter,
-    const ::triton::NVIDIA::TargetInfo &targetInfo, bool pairedMatrixLoad) {
+    const ::triton::NVIDIA::TargetInfo &targetInfo) {
   // Lower load via ldmatrix, store via stmatrix
 
   bool isStore = !vals.empty();
@@ -405,63 +372,33 @@ LogicalResult lowerLdStMatrix(
   }
 
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
-  constexpr unsigned maxBitsPerThread = 128;
   Block *continuation = nullptr;
-  Value matrixPred;
   if (isStore && !cvt.isInjective()) {
     auto masks = cvt.getFreeVariableMasks();
-    // stmatrix.sync.aligned requires a full warp. When whole warps alias,
-    // keep the matrix store for a paired matrix load. Otherwise a single
-    // word can use a predicated store without a branch.
-    auto bitsPerThread = cvt.getInDimSize(kReg) * bitwidth;
-    bool singleWord = !transpose && bitsPerThread == 32;
-    unsigned laneMask = masks.lookup(kLane);
-    bool warpBranch = !singleWord && !laneMask;
-    auto pred = triton::gpu::emitRedundantThreadPredicate(
-        masks, rewriter, loc, targetInfo,
-        /*omitUniformHint=*/!warpBranch || !hasWarpDispatcher(rewriter));
-    if (singleWord && !laneMask && pairedMatrixLoad)
-      matrixPred = pred;
-    bool ordinary = laneMask || (pred && singleWord && !pairedMatrixLoad);
-
-    // For packed x2/x4 transfers a branch lets redundant lanes skip
-    // packing. Predicate smaller payloads and transfers spanning several
-    // instructions. One matrix tile is 32 distinct bits per lane.
-    auto replicas = 1u << llvm::popcount(laneMask);
-    bool multiWord = !transpose && bitsPerThread > 32;
-    bool partialTile = bitsPerThread < 32 * replicas;
-    bool packedTile = multiWord && !partialTile && bitwidth < 32 &&
-                      bitsPerThread <= maxBitsPerThread;
-    if (pred && (warpBranch || packedTile)) {
-      Block *storeBlock;
-      std::tie(std::ignore, storeBlock, continuation) =
-          createIfBlock(rewriter, loc, pred);
-      rewriter.setInsertionPointToStart(storeBlock);
-      pred = b.true_val();
-    }
-    if (ordinary) {
+    auto pred = triton::gpu::emitRedundantThreadPredicate(masks, rewriter, loc,
+                                                          targetInfo);
+    // stmatrix.sync.aligned requires a full warp. Predicate ordinary
+    // stores when lanes alias, or when one word per lane suffices and
+    // we can avoid a branch without giving up vectorization.
+    bool singleWord = !transpose && cvt.getInDimSize(kReg) * bitwidth == 32;
+    if (masks.lookup(kLane) || (pred && singleWord)) {
       auto storeCvt = cvt * LinearLayout::identity1D(1, kBlock, kBlock);
-      // Keep the warp offset separate for small predicated transfers to avoid
-      // extending a masked thread index across the arithmetic producing the
-      // tile.
-      if (multiWord && partialTile) {
-        auto warpOffset = triton::gpu::matrixVectorProd(
-            b, cvt.sublayout({kWarp}, {kOffset}), warpId);
-        affineOffset = b.xor_(affineOffset, warpOffset);
-        warpId = b.i32_val(0);
-      }
-      // Predicated stores can reuse shifted indices across lanes.
-      // For packed tiles, retain the usual mask-first address calculation.
       lowerLdSt(
           loc, ctx, storeCvt, vals, llvmElemTy, smemBase,
           /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
           /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
           warpId, rewriter, targetInfo, /*maybeMaxVecElems=*/{},
-          makeSharedStoreEmitter(targetInfo, pred, /*mayBeRedundant=*/false),
-          /*shiftBeforeMask=*/!packedTile);
-      if (continuation)
-        rewriter.setInsertionPointToStart(continuation);
+          makeSharedStoreEmitter(targetInfo, pred, /*mayBeRedundant=*/false));
       return success();
+    }
+
+    // For whole-warp replicas, keep one warp per tile. All warps rejoin
+    // before the caller's barrier and loads.
+    if (pred) {
+      Block *storeBlock;
+      std::tie(std::ignore, storeBlock, continuation) =
+          createIfBlock(rewriter, loc, pred);
+      rewriter.setInsertionPointToStart(storeBlock);
     }
   }
 
@@ -482,8 +419,8 @@ LogicalResult lowerLdStMatrix(
     reps = permLanes.inverse().apply(reps);
   }
   // Sanity check (of the asymmetry between ldmatrix.b8 and stmatrix.b8):
-  // An x1 transfer moves 32 bits per lane, except for transposed
-  // ldmatrix.b8, which moves 64 bits per lane.
+  // All the instructions move 32 bytes of data on .x1 but ldmatrix.b8 which
+  // moves 64 bytes...
   auto regsPerCoreTile = fullTile.getInDimSize(kReg);
   assert(regsPerCoreTile * bitwidth ==
          ((!isStore && bitwidth == 8 && transpose) ? 64 : 32));
@@ -491,16 +428,8 @@ LogicalResult lowerLdStMatrix(
   // Choose the vectorisation factor
   // We want to send at most 128 bits of data per thread as that's the maximum
   // vectorisation for all the instructions (even the weird ldmatrix.b8)
-  auto vec =
-      std::min<int32_t>(maxBitsPerThread / bitwidth, reps.getInDimSize(kReg)) /
-      regsPerCoreTile;
-  // When packed rows repeat across lanes, an MMA operand can use each
-  // loaded word more than once. Independent loads let ptxas place each word
-  // directly in the operand tuple. Keep single-instruction loads intact.
-  if (!isStore && !transpose && bitwidth < 32 && vec == 4 &&
-      reps.getInDimSize(kReg) > vec * regsPerCoreTile && !cvt.isInjective() &&
-      cvt.getFreeVariableMasks().lookup(kLane))
-    vec = 1;
+  auto vec = std::min<int32_t>(128 / bitwidth, reps.getInDimSize(kReg)) /
+             regsPerCoreTile;
   assert(vec == 1 || vec == 2 || vec == 4);
   auto fullTileVec = fullTile * LinearLayout::identity1D(vec, kReg, kAddr);
   // just add warps as compose belowe requires the dimensions of both layouts to
@@ -593,15 +522,8 @@ LogicalResult lowerLdStMatrix(
               loc, ArrayRef(vals).slice(i + i2 + j, elemsPerVec), rewriter);
           inputs.push_back(b.bitcast(input, i32_ty));
         }
-        if (matrixPred) {
-          assert(inputs.size() == 1 && !transpose &&
-                 eltType == NVVM::LdStMatrixEltType::B16);
-          emitPredicatedStMatrixX1(rewriter, loc, vecAddr, inputs[0],
-                                   matrixPred);
-        } else {
-          NVVM::StMatrixOp::create(rewriter, loc, vecAddr, inputs, layout,
-                                   shape, eltType);
-        }
+        NVVM::StMatrixOp::create(rewriter, loc, vecAddr, inputs, layout, shape,
+                                 eltType);
       } else {
         unsigned numOutputRegs = elemsPerInstr / elemsPerVec;
         assert(numOutputRegs > 0 &&

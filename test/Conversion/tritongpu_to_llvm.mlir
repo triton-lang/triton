@@ -1617,52 +1617,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 
 // -----
 
-#shared = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 4, order = [1, 0]}>
-#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [1, 1], instrShape = [16, 8]}>
-#dot = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
-  // Each lane reuses eight distinct words to supply the repeated rows.
-  // CHECK-LABEL: @load_repeated_rows
-  // CHECK-COUNT-8: nvvm.ldmatrix {{.*}}num = 1, layout = <row>
-  // CHECK-NOT: nvvm.ldmatrix
-  // CHECK: llvm.return
-  tt.func private @load_repeated_rows(%src: !ttg.memdesc<4x64xf16, #shared, #smem>) -> tensor<4x64xf16, #dot> {
-    %x = ttg.local_load %src : !ttg.memdesc<4x64xf16, #shared, #smem> -> tensor<4x64xf16, #dot>
-    tt.return %x : tensor<4x64xf16, #dot>
-  }
-
-  // Four words per lane fit in one instruction even when rows repeat.
-  // CHECK-LABEL: @load_repeated_rows_once
-  // CHECK: nvvm.ldmatrix {{.*}}num = 4, layout = <row>
-  // CHECK-NOT: nvvm.ldmatrix
-  // CHECK: llvm.return
-  tt.func private @load_repeated_rows_once(%src: !ttg.memdesc<4x32xf16, #shared, #smem>) -> tensor<4x32xf16, #dot> {
-    %x = ttg.local_load %src : !ttg.memdesc<4x32xf16, #shared, #smem> -> tensor<4x32xf16, #dot>
-    tt.return %x : tensor<4x32xf16, #dot>
-  }
-}
-
-// -----
-
-#shared = #ttg.swizzled_shared<{vec = 8, perPhase = 1, maxPhase = 4, order = [1, 0]}>
-#mma = #ttg.nvidia_mma<{versionMajor = 2, warpsPerCTA = [2, 1], instrShape = [16, 8]}>
-#dot = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
-  // Both warps use all their rows. Keep eight words per lane in two loads.
-  // CHECK-LABEL: @load_distinct_rows
-  // CHECK-COUNT-2: nvvm.ldmatrix {{.*}}num = 4, layout = <row>
-  // CHECK-NOT: nvvm.ldmatrix
-  // CHECK: llvm.return
-  tt.func private @load_distinct_rows(%src: !ttg.memdesc<32x32xbf16, #shared, #smem>) -> tensor<32x32xbf16, #dot> {
-    %x = ttg.local_load %src : !ttg.memdesc<32x32xbf16, #shared, #smem> -> tensor<32x32xbf16, #dot>
-    tt.return %x : tensor<32x32xbf16, #dot>
-  }
-}
-
-// -----
-
 #src = #ttg.linear<{register=[[1], [2], [4], [32]], lane=[[0], [8], [16], [64], [128]], warp=[[256]], block=[]}>
 #dst = #ttg.linear<{register=[[1], [128], [256], [32]], lane=[[2], [4], [0], [8], [16]], warp=[[64]], block=[]}>
 // Common register basis 32 lets both rounds reuse the same 512 bytes.

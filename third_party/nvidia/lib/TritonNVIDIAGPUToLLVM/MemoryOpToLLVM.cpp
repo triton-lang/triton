@@ -7,8 +7,6 @@
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Analysis/Allocation.h"
-#include "triton/Analysis/AxisInfo.h"
-#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -93,7 +91,7 @@ LogicalResult lowerLdStMatrix(
     SmallVector<Value> &vals, // Input for stmatrix, output for ldmatrix
     SharedMemoryObject smemObj, ConversionPatternRewriter &rewriter,
     const NVIDIA::TargetInfo &targetInfo,
-    const LLVMTypeConverter *typeConverter, bool uniformInit = false) {
+    const LLVMTypeConverter *typeConverter) {
   auto *ctx = loc.getContext();
   assert(regLayout.getFreeVariableMasks().lookup(str_attr("register")) == 0 &&
          "expected register broadcasting to be removed by the caller");
@@ -115,48 +113,6 @@ LogicalResult lowerLdStMatrix(
   auto smemBase = smemObj.getBase();
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
-  // Distribute a uniform initializer in aligned groups of words. When
-  // each element has a unique owning warp, the barrier analysis may insert
-  // only a warp sync. In that case we cannot move writes between warps.
-  auto kOffset = str_attr("offset");
-  if (uniformInit && vals.size() == 1 && !cvt.isInjective() &&
-      cvt.isSurjective() && cvt.getOutDimSize(kOffset) >= 4 &&
-      (cvt.getInDimSize(str_attr("warp")) == 1 || !getWarpOwners(regLayout))) {
-    TritonLLVMOpBuilder b(loc, rewriter);
-    int words = cvt.getOutDimSize(kOffset);
-    int lanes = cvt.getInDimSize(str_attr("lane"));
-    int threads = lanes * cvt.getInDimSize(str_attr("warp"));
-    // When possible, let a full warp write with a warp-uniform predicate.
-    // Smaller initializers can use 128-bit stores from a subset of lanes.
-    int width = words < lanes ? 4 : std::min(4, words / lanes);
-    int vectors = words / width;
-    Value tid = getThreadId(rewriter, loc);
-    Value writer;
-    if (vectors >= lanes) {
-      // For power-of-two sizes, threads - vectors masks off the index
-      // within the active group. Share this mask among initializers without
-      // keeping it live across unrelated branches on the warp ID.
-      PTXBuilder ptx;
-      auto *dst = ptx.newOperand("=r");
-      auto *id = ptx.newOperand(tid, "r");
-      auto *mask = ptx.newConstantOperand(threads - vectors);
-      ptx.create("and")->o("b32")(dst, id, mask);
-      Value high = ptx.launch(rewriter, loc, rewriter.getI32Type(),
-                              /*hasSideEffect=*/false);
-      writer = b.icmp_eq(high, b.i32_val(0));
-    } else {
-      writer = b.icmp_ult(tid, b.i32_val(vectors));
-    }
-    Value idx = b.and_(tid, b.i32_val(vectors - 1));
-    Value offset = b.mul(idx, b.i32_val(width));
-    Value ptr = b.gep(smemBase.getType(), llvmElemTy, smemBase, offset,
-                      LLVM::GEPNoWrapFlags::inbounds);
-    Value splat =
-        packLLVector(loc, SmallVector<Value>(width, vals[0]), rewriter);
-    targetInfo.storeDShared(rewriter, loc, ptr, Value(), splat, writer,
-                            /*mayBeRedundant=*/false);
-    return success();
-  }
   for (bool transpose : {false, true}) {
     auto result = LLVM::NVIDIA::lowerLdStMatrix(
         loc, cvt, transpose, vals, smemBase, affineOffset, masks.offset,
@@ -213,10 +169,9 @@ struct LocalAllocOpConversion
     : public ConvertOpToLLVMPattern<triton::gpu::LocalAllocOp> {
   LocalAllocOpConversion(const LLVMTypeConverter &converter,
                          const NVIDIA::TargetInfo &targetInfo,
-                         ModuleAxisInfoAnalysis &axisInfoAnalysis,
                          PatternBenefit benefit = 1)
       : ConvertOpToLLVMPattern<triton::gpu::LocalAllocOp>(converter, benefit),
-        targetInfo(targetInfo), axisInfoAnalysis(axisInfoAnalysis) {}
+        targetInfo(targetInfo) {}
 
   LogicalResult
   matchAndRewrite(triton::gpu::LocalAllocOp op, OpAdaptor adaptor,
@@ -236,15 +191,9 @@ struct LocalAllocOpConversion
         toLinearLayout(regTy).removeZeroBasesAlongDim(str_attr("register"));
     auto values =
         unpackUniqueTensorElements(op.getLoc(), adaptor.getSrc(), rewriter);
-    auto *info = axisInfoAnalysis.getAxisInfo(op.getSrc());
-    auto offset = op->getAttrOfType<IntegerAttr>("allocation.offset");
-    bool uniformInit = op.getAlignmentOrDefault() >= 16 && offset &&
-                       offset.getInt() % 16 == 0 && llvmElemTy.isIntOrFloat() &&
-                       llvmElemTy.getIntOrFloatBitWidth() == 32 && info &&
-                       llvm::equal(info->getConstancy(), regTy.getShape());
     auto result =
         lowerLdStMatrix(op.getLoc(), regLayout, memDescType, values, smemObj,
-                        rewriter, targetInfo, getTypeConverter(), uniformInit);
+                        rewriter, targetInfo, getTypeConverter());
     if (failed(result)) {
       return failure();
     }
@@ -257,7 +206,6 @@ struct LocalAllocOpConversion
 
 private:
   const NVIDIA::TargetInfo &targetInfo;
-  ModuleAxisInfoAnalysis &axisInfoAnalysis;
 };
 
 struct LocalStoreOpConversion
@@ -491,8 +439,8 @@ void mlir::triton::NVIDIA::populateMemoryOpToLLVMPatterns(
     RewritePatternSet &patterns, ModuleAxisInfoAnalysis &axisInfoAnalysis,
     PatternBenefit benefit) {
   // Backend optimized memory ops get higher benefit
-  patterns.add<LocalAllocOpConversion>(
-      typeConverter, targetInfo, axisInfoAnalysis, benefit.getBenefit() + 1);
+  patterns.add<LocalAllocOpConversion>(typeConverter, targetInfo,
+                                       benefit.getBenefit() + 1);
   patterns.add<LocalStoreOpConversion>(typeConverter, targetInfo,
                                        benefit.getBenefit() + 1);
   patterns.add<AsyncSharedStoreOpConversion>(typeConverter, targetInfo,

@@ -389,8 +389,7 @@ LLVM::LLVMFuncOp appendOrGetExternFuncOp(RewriterBase &rewriter, Operation *op,
                                          StringRef libpath = "");
 
 // Multiply a square layout with 1 input and output dimension with a vector
-Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x,
-                       bool shiftBeforeMask = false);
+Value matrixVectorProd(TritonLLVMOpBuilder &b, const LinearLayout &A, Value x);
 
 // Return a predicate that is true only if the current thread holds unique data,
 // according to freeVarsMask. The predicate may be null to indicate no
@@ -626,8 +625,7 @@ Value dot(RewriterBase &rewriter, Location loc, ArrayRef<Value> offsets,
 SmallVector<std::pair<StringAttr, Value>>
 applyLinearLayout(Location loc, RewriterBase &rewriter,
                   const LinearLayout &layout,
-                  ArrayRef<std::pair<StringAttr, Value>> indices,
-                  bool shiftBeforeMask = false);
+                  ArrayRef<std::pair<StringAttr, Value>> indices);
 
 // Apply a layout to several registers with the same thread coordinates.
 SmallVector<SmallVector<std::pair<StringAttr, Value>>>
@@ -732,7 +730,7 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
           Value affineBlockOffset, uint64_t maskSpanAffineBlock, Value laneId,
           Value warpId, RewriterBase &rewriter,
           const TargetInfoBase &targetInfo, std::optional<int> maybeMaxVecElems,
-          LowerLdStCallback lowerInst, bool shiftBeforeMask = false);
+          LowerLdStCallback lowerInst);
 
 // Load a shared memory view into the operation's distributed tensor result.
 Value lowerLocalLoad(Operation *op, triton::gpu::MemDescType srcTy,
