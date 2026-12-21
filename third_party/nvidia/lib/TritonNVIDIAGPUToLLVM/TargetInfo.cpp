@@ -403,14 +403,24 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
     return;
   }
 
-  // Keep contiguous halfwords and bytes in 32-bit registers, including
-  // predicated stores. Preserve the element granularity of relaxed PTX
-  // stores. Vectors wider than v4 already require packing for PTX.
+  // Keep contiguous halfwords and bytes packed, including in predicated
+  // stores. Preserve the element granularity of small relaxed stores.
+  // Vectors wider than v4 already require packing for PTX.
   if (elemBitwidth < 32 &&
       (vec > 4 || (vec * elemBitwidth >= 32 && !mayBeRedundant))) {
-    auto packedTy = vec_ty(i32_ty, vec * elemBitwidth / 32);
-    storeDShared(rewriter, loc, ptr, ctaId, b.bitcast(val, packedTy), pred,
-                 mayBeRedundant);
+    assert(llvm::isPowerOf2_32(vec));
+    int elemsPerPack = 32 / elemBitwidth;
+    SmallVector<Value> oldVals = unpackLLVector(loc, val, rewriter);
+
+    SmallVector<Value> newVals;
+    for (int i = 0; i < vec / elemsPerPack; i++) {
+      Value v = packLLVector(
+          loc, ArrayRef(oldVals).slice(i * elemsPerPack, elemsPerPack),
+          rewriter);
+      newVals.push_back(b.bitcast(v, i32_ty));
+    }
+    storeDShared(rewriter, loc, ptr, ctaId,
+                 packLLVector(loc, newVals, rewriter), pred, mayBeRedundant);
     return;
   }
 
@@ -521,12 +531,22 @@ Value TargetInfo::loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
     return packLLVector(loc, vals, rewriter);
   }
 
-  // Read whole words and recover the original element type without
-  // changing the width, alignment or predicate of the access.
+  // Unpack one 32-bit word at a time. Bitcasting the entire result can
+  // turn wide shared loads into a series of byte loads.
   if (elemBitwidth < 32 && vec * elemBitwidth >= 32) {
-    auto packedTy = vec_ty(i32_ty, vec * elemBitwidth / 32);
-    auto packed = loadDShared(rewriter, loc, ptr, ctaId, packedTy, pred);
-    return b.bitcast(packed, vecTy);
+    int newVec = vec / (32 / elemBitwidth);
+    auto newVecTy = vec_ty(i32_ty, newVec);
+    auto res = loadDShared(rewriter, loc, ptr, ctaId, newVecTy, pred);
+
+    // Unpack the b32's into the original vector type.
+    SmallVector<Value> vals;
+    for (Value v : unpackLLVector(loc, res, rewriter)) {
+      Value vv = b.bitcast(v, vec_ty(elemTy, 32 / elemBitwidth));
+      for (Value vvv : unpackLLVector(loc, vv, rewriter)) {
+        vals.push_back(vvv);
+      }
+    }
+    return packLLVector(loc, vals, rewriter);
   }
 
   if (vec * elemBitwidth > 128) {
