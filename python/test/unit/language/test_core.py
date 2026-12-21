@@ -5417,6 +5417,79 @@ def test_scaled_dot_minimum_scale(rhs_scale, normal_type, fast_math, device):
         torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0, equal_nan=True)
 
 
+@triton.jit
+def _scaled_dot_mx_identity_kernel(MX, S, EYE, Y, NROWS, MX_FORMAT: tl.constexpr, NORMAL_TYPE: tl.constexpr,
+                                   RHS_SCALE: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr):
+    PACKED_K: tl.constexpr = K // 2 if MX_FORMAT == "e2m1" else K
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    ks = tl.arange(0, K)
+    scales = tl.load(S + rows[:, None] * (K // 32) + tl.arange(0, K // 32)[None, :])
+    eye = tl.load(EYE + ks[:, None] * K + ks[None, :])
+    if RHS_SCALE:
+        mx = tl.load(MX + tl.arange(0, PACKED_K)[:, None] * NROWS + rows[None, :])
+        y = tl.dot_scaled(eye, None, NORMAL_TYPE, mx, scales, MX_FORMAT)
+        tl.store(Y + ks[:, None] * NROWS + rows[None, :], y)
+    else:
+        mx = tl.load(MX + rows[:, None] * PACKED_K + tl.arange(0, PACKED_K)[None, :])
+        y = tl.dot_scaled(mx, scales, MX_FORMAT, eye, None, NORMAL_TYPE)
+        tl.store(Y + rows[:, None] * K + ks[None, :], y)
+
+
+@pytest.mark.parametrize("rhs_scale", [False, True])
+@pytest.mark.parametrize("normal_type", ["bf16", "fp16"])
+@pytest.mark.parametrize("mxfp_type", ["e2m1", "e4m3", "e5m2"])
+def test_scaled_dot_mx_nan_inf_codes(mxfp_type, normal_type, rhs_scale, device):
+    if not (is_hip_cdna3() or is_hip_cdna4() or is_hip_cdna5()):
+        pytest.skip("checks the AMD bf16/fp16 x MX upcast")
+    # Every MX element code against every E8M0 scale byte. The other operand is the identity, so each output is one
+    # upcast element plus exact zeros: a 0xFF scale gives NaN for every code, the NaN codes (e4m3 S.1111.111, e5m2
+    # S.11111.{01,10,11}) give NaN, the e5m2 Inf codes (S.11111.00) give Inf, and everything else is exactly
+    # RNE(value * 2^(scale - 127)) in normal_type. A non-finite element poisons the rest of its output row (column
+    # for rhs_scale) through 0 * NaN or 0 * Inf.
+    K, BLOCK = 128, 128
+    if mxfp_type == "e2m1":
+        lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+        lut = torch.cat([lut, -lut])
+    else:
+        fp8 = torch.float8_e4m3fn if mxfp_type == "e4m3" else torch.float8_e5m2
+        lut = torch.arange(256, dtype=torch.uint8).view(fp8).float()
+    torch_type = torch.bfloat16 if normal_type == "bf16" else torch.float16
+
+    # One row per (code, scale byte). The code sits at a position that moves across the scale blocks; the other
+    # elements are +0 and the other blocks have scale 1.0.
+    codes = torch.arange(lut.numel()).repeat_interleave(256)
+    scale_bytes = torch.arange(256).repeat(lut.numel())
+    nrows = codes.numel()
+    rows = torch.arange(nrows)
+    pos = (codes * 5 + scale_bytes) % K
+    elems = torch.zeros((nrows, K), dtype=torch.uint8)
+    elems[rows, pos] = codes.to(torch.uint8)
+    scales = torch.full((nrows, K // 32), 127, dtype=torch.uint8)
+    scales[rows, pos // 32] = scale_bytes.to(torch.uint8)
+
+    # The reference and the comparison run on the CPU: GPU kernels may flush the f32 subnormals that bf16 results
+    # below 2^-126 need.
+    up = lut[elems.long()].double() * torch.exp2(scales.double() - 127).repeat_interleave(32, dim=1)
+    up[scales.repeat_interleave(32, dim=1) == 0xFF] = float("nan")
+    up = up.float().to(torch_type).float()
+    nonfinite = ~up.isfinite()
+    expected = torch.where(nonfinite.sum(1, keepdim=True) - nonfinite.int() > 0, float("nan"), up)
+
+    elems, scales = elems.to(device), scales.to(device)
+    mx = (elems[:, 0::2] | (elems[:, 1::2] << 4)) if mxfp_type == "e2m1" else elems
+    eye = torch.eye(K, dtype=torch_type, device=device)
+    grid = (nrows // BLOCK, )
+    if rhs_scale:
+        out = torch.empty((K, nrows), dtype=torch.float32, device=device)
+        _scaled_dot_mx_identity_kernel[grid](mx.T.contiguous(), scales, eye, out, nrows, mxfp_type, normal_type, True,
+                                             K, BLOCK)
+        out = out.T
+    else:
+        out = torch.empty((nrows, K), dtype=torch.float32, device=device)
+        _scaled_dot_mx_identity_kernel[grid](mx, scales, eye, out, nrows, mxfp_type, normal_type, False, K, BLOCK)
+    torch.testing.assert_close(out.cpu(), expected, atol=0, rtol=0, equal_nan=True)
+
+
 @pytest.mark.interpreter
 @pytest.mark.parametrize("rhs_scale", [False, True])
 @pytest.mark.parametrize("normal_type", ["bf16", "fp16"])
