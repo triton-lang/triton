@@ -47,7 +47,7 @@ void mlir::triton::NVIDIA::createFenceMBarrierInitReleaseCluster(
     OpBuilder &builder, Location loc, Value pred) {
   PTXBuilder ptxBuilder;
   auto &fence = *ptxBuilder.create("fence.mbarrier_init.release.cluster");
-  fence().predicate(pred);
+  fence().maybePredicate(pred);
   ptxBuilder.launch(builder, loc, void_ty(builder.getContext()));
 }
 
@@ -246,9 +246,8 @@ struct FenceMBarrierInitReleaseClusterOpConversion
     Location loc = op.getLoc();
 
     // The fence only orders initializations issued by the same thread.
-    Value pred = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
-
-    NVIDIA::createFenceMBarrierInitReleaseCluster(rewriter, loc, pred);
+    // Cover the initializer without a second election.
+    NVIDIA::createFenceMBarrierInitReleaseCluster(rewriter, loc, /*pred=*/{});
 
     rewriter.eraseOp(op);
     return success();
