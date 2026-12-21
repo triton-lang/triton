@@ -883,7 +883,7 @@ public:
           rewriter, loc, resultType, v, reshapeScale, kDim);
     } else {
       result = triton::amdgpu::ScaledUpcastFp8Op::create(
-          rewriter, loc, resultType, v, reshapeScale);
+          rewriter, loc, resultType, v, reshapeScale, kDim);
     }
 
     // If the scale is NaN, return NaN, else return the scaled value.

@@ -47,14 +47,21 @@ inline int getTensorDescNumDwords(triton::TensorDescType type) {
   return (shape.size() > 2) ? (4 + 8 + 4 + 4) : (4 + 8);
 }
 
-/// Derives the scale layout an fp4 scaled upcast requires from the layout of
-/// its output. `scaleShape` must have the same rank as the output and match it
-/// on every dimension but `axis`, where it must divide the output extent. The
-/// result is canonical: broadcast (zero) register bases are dropped so a thread
-/// keeps one register per distinct scale value.
-FailureOr<triton::LinearLayout> inferScaledUpcastFp4ScaleLayout(
+class TargetFeatures;
+
+/// Derives the scale layout a scaled upcast requires from the layout of its
+/// output. `scaleShape` must have the same rank as the output and match it on
+/// every dimension but `axis`, where it must divide the output extent.
+/// `groupSize` is the number of register-consecutive output values one
+/// conversion applies a single scale to (8 for fp4 and for the fp8
+/// v_cvt_scale_pk8 path, 4 for the fp8 v_cvt_scalef32_pk path, 1 for software
+/// emulation); a compact scale must keep each such group within one scale
+/// block. The result is canonical: broadcast (zero) register bases are dropped
+/// so a thread keeps one register per distinct scale value.
+FailureOr<triton::LinearLayout> inferScaledUpcastScaleLayout(
     const triton::LinearLayout &outputLL, ArrayRef<int64_t> scaleShape,
-    int64_t axis, function_ref<InFlightDiagnostic()> emitError = nullptr);
+    int64_t axis, int64_t groupSize,
+    function_ref<InFlightDiagnostic()> emitError = nullptr);
 
 /// Number of elements of `elementType` in one 256-byte TDM prefetch.
 int getTDMPrefetchWidthInElem(Type elementType);
