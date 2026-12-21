@@ -8,6 +8,7 @@
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Analysis/Allocation.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
@@ -114,12 +115,13 @@ LogicalResult lowerLdStMatrix(
   auto smemBase = smemObj.getBase();
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
-  // A uniform allocation initializer has no lane-specific
-  // data. Replace replicated scalar stores with one vector per four words.
-  // A surjective layout covers the whole local allocation, without holes.
+  // Distribute a uniform initializer in groups of four adjacent words. When
+  // each element has a unique owning warp, the barrier analysis may insert
+  // only a warp sync. In that case we cannot move writes between warps.
   auto kOffset = str_attr("offset");
   if (uniformInit && vals.size() == 1 && !cvt.isInjective() &&
-      cvt.isSurjective() && cvt.getOutDimSize(kOffset) >= 4) {
+      cvt.isSurjective() && cvt.getOutDimSize(kOffset) >= 4 &&
+      (cvt.getInDimSize(str_attr("warp")) == 1 || !getWarpOwners(regLayout))) {
     TritonLLVMOpBuilder b(loc, rewriter);
     int vectors = cvt.getOutDimSize(kOffset) / 4;
     Value tid = getThreadId(rewriter, loc);

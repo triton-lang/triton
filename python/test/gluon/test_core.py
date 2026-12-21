@@ -6631,6 +6631,28 @@ def test_replicated_shared_initializer(uniform):
     assert ("st.shared::cta.v4.b32" in compiled.asm["ptx"]) == uniform
 
 
+@pytest.mark.skipif(not is_hopper_or_newer(), reason="stmatrix requires SM90 or newer")
+def test_replicated_shared_initializer_warp_owners():
+
+    @gluon.jit
+    def kernel(x, y):
+        layout: ttgl.constexpr = ttgl.DistributedLinearLayout(reg_bases=[], lane_bases=[[1], [2], [4], [8], [0]],
+                                                              warp_bases=[[16], [32]], block_bases=[], shape=[64])
+        shared: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [0])
+        value = ttgl.full((64, ), 0, ttgl.int32, layout=layout) + ttgl.load(x)
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [64], shared, value)
+        i = ttgl.arange(0, 64, layout=layout)
+        ttgl.store(y + i, tile.load(layout))
+
+    x = torch.tensor(79, dtype=torch.int32, device="cuda")
+    y = torch.empty((64, ), dtype=x.dtype, device=x.device)
+    compiled = kernel[(1, )](x, y, num_warps=4)
+    # Each warp reads its own 16 words after a warp-local barrier.
+    assert "bar.warp.sync" in compiled.asm["ptx"]
+    assert "st.shared::cta.v4.b32" not in compiled.asm["ptx"]
+    torch.testing.assert_close(y, x.expand_as(y), atol=0, rtol=0)
+
+
 @gluon.jit
 def in_thread_transpose_roundtrip_kernel(input, output, M: ttgl.constexpr, N: ttgl.constexpr,
                                          first_layout: ttgl.constexpr, second_layout: ttgl.constexpr,
