@@ -467,3 +467,14 @@ def test_constexpr_tuple_arg_subscript(device):
     out = torch.zeros(1, dtype=torch.int32, device=device)
     kernel[(1, )](out, shape=(8, 4, 2))
     assert out.item() == 842
+
+
+def test_constexpr_tuple_arg_value_attr(device):
+    @triton.jit
+    def kernel(out_ptr, shape: tl.constexpr):
+        tl.store(out_ptr, shape.value[0])
+        tl.store(out_ptr + 1, shape.value[1])
+
+    out = torch.zeros(2, dtype=torch.int32, device=device)
+    kernel[(1, )](out, (2, 3, 4))
+    assert out.tolist() == [2, 3]
