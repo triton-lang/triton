@@ -1157,9 +1157,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   // CHECK: %[[WARP:.*]] = ttg.warp_id
   // CHECK-NEXT: %[[BITS:.*]] = llvm.and %[[WARP]], %[[MASK]]
   // CHECK-NEXT: %[[OWNER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
-  // CHECK-NOT: nvvm.stmatrix
-  // CHECK-NOT: llvm.cond_br
-  // CHECK: @$2 st.shared::cta.b32 {{.*}}, %[[OWNER]] :
+  // CHECK-NEXT: llvm.cond_br %[[OWNER]], ^[[WRITE:bb[0-9]+]], ^[[JOIN:bb[0-9]+]]
+  // CHECK: ^[[WRITE]]:
+  // CHECK: nvvm.stmatrix
+  // CHECK-NEXT: llvm.br ^[[JOIN]]
+  // CHECK: ^[[JOIN]]:
   // CHECK-NEXT: nvvm.barrier
   // CHECK: llvm.load
   tt.func private @convert_replicated_warps(%x: tensor<64xf32, #blocked>) -> tensor<64xf32, #slice> {

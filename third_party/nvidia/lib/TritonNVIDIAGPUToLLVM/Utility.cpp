@@ -377,11 +377,8 @@ LogicalResult lowerLdStMatrix(
     auto masks = cvt.getFreeVariableMasks();
     auto pred = triton::gpu::emitRedundantThreadPredicate(masks, rewriter, loc,
                                                           targetInfo);
-    // stmatrix.sync.aligned requires a full warp. Predicate ordinary
-    // stores when lanes alias, or when one word per lane suffices and
-    // we can avoid a branch without giving up vectorization.
-    bool singleWord = !transpose && cvt.getInDimSize(kReg) * bitwidth == 32;
-    if (masks.lookup(kLane) || (pred && singleWord)) {
+    // stmatrix.sync.aligned requires all lanes of a warp to participate.
+    if (masks.lookup(kLane)) {
       auto storeCvt = cvt * LinearLayout::identity1D(1, kBlock, kBlock);
       lowerLdSt(
           loc, ctx, storeCvt, vals, llvmElemTy, smemBase,
