@@ -4,7 +4,7 @@
 // Included by GSanLibrary.cu after assert_msg is defined.
 
 #include "GSan.h"
-#include "TMA.cuh"
+#include "TensorDesc.cuh"
 
 extern "C" GSAN_DEVICE void __assertfail(const char *assertion,
                                          const char *file, unsigned line,
@@ -26,7 +26,8 @@ static constexpr uint32_t kWaveSize = 32;
 // load/store checks lock per lane.
 static constexpr bool kWaveCooperativeTensorAccess = false;
 
-// TMA accesses run in the async proxy and need a proxy fence to observe
+// Whether the shared descriptor checks in GSanLibrary.cu use the async-proxy
+// clock. TMA accesses run in the async proxy and need a proxy fence to observe
 // earlier generic accesses of the same CTA.
 static constexpr bool kDescAccessIsAsyncProxy = true;
 

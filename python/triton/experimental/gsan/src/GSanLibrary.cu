@@ -1,6 +1,6 @@
 #include "GSan.h"
 #include "Hash.cuh"
-#include "TMA.cuh"
+#include "TensorDesc.cuh"
 
 // The algorithm below is shared between targets. Target-specific primitives
 // live in GSanTargetNVIDIA.cuh and GSanTargetAMD.cuh:

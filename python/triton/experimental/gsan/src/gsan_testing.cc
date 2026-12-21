@@ -1,5 +1,5 @@
 #include "python/triton/experimental/gsan/src/GSan.h"
-#include "python/triton/experimental/gsan/src/TMA.cuh"
+#include "python/triton/experimental/gsan/src/TensorDesc.cuh"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>

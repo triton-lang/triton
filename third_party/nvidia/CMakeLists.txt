@@ -9,7 +9,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
       "${GSAN_RUNTIME_DIR}/GSan.h"
       "${GSAN_RUNTIME_DIR}/GSanTargetNVIDIA.cuh"
       "${GSAN_RUNTIME_DIR}/Compat.h"
-      "${GSAN_RUNTIME_DIR}/TMA.cuh"
+      "${GSAN_RUNTIME_DIR}/TensorDesc.cuh"
       "${GSAN_RUNTIME_DIR}/AllocationProfile.h"
       "${GSAN_RUNTIME_DIR}/Hash.cuh")
 

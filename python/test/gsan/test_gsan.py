@@ -2758,7 +2758,7 @@ def test_gsan_amd_direct_async_masks_bounds_update_shadow(with_gsan):
 
 
 @gluon.jit
-def _gsan_gfx1250_tdm_copy_kernel(src, dst, row, enabled, COMPLETION: gl.constexpr):
+def _gsan_cdna5_tdm_copy_kernel(src, dst, row, enabled, COMPLETION: gl.constexpr):
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     src_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(src, [32, 128], [128, 1], [16, 64], shared)
     dst_desc = gl.amd.cdna5.tdm.make_tensor_descriptor(dst, [32, 128], [128, 1], [16, 64], shared)
@@ -2787,12 +2787,12 @@ def _gsan_gfx1250_tdm_copy_kernel(src, dst, row, enabled, COMPLETION: gl.constex
 @pytest.mark.parametrize("row", [0, 24])
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("completion", [False, True])
-def test_gsan_gfx1250_tdm_offsets_bounds_predicate(with_gsan, row, enabled, completion):
+def test_gsan_cdna5_tdm_offsets_bounds_predicate(with_gsan, row, enabled, completion):
     src = torch.arange(32 * 128, dtype=torch.int32, device="cuda").reshape(32, 128)
     dst = torch.full_like(src, -1)
     before_src = _shadow_cells_for_tensor(src)
     before_dst = _shadow_cells_for_tensor(dst)
-    _gsan_gfx1250_tdm_copy_kernel[(1, )](src, dst, row, enabled, completion)
+    _gsan_cdna5_tdm_copy_kernel[(1, )](src, dst, row, enabled, completion)
     expected = torch.full_like(src, -1)
     reads = torch.zeros((32, 128), dtype=torch.bool)
     writes = torch.zeros_like(reads)
@@ -2830,8 +2830,8 @@ def test_gsan_gfx1250_async_store_mask_updates_shadow(with_gsan):
 
 
 @gluon.jit
-def _gsan_gfx1250_tdm_indexed_kernel(src, dst, enabled, COL: gl.constexpr, INDEX16: gl.constexpr, PADDED: gl.constexpr,
-                                     ROW_BASE: gl.constexpr = 0, COMPLETION: gl.constexpr = False):
+def _gsan_cdna5_tdm_indexed_kernel(src, dst, enabled, COL: gl.constexpr, INDEX16: gl.constexpr, PADDED: gl.constexpr,
+                                   ROW_BASE: gl.constexpr = 0, COMPLETION: gl.constexpr = False):
     shared: gl.constexpr = (gl.PaddedSharedLayout.with_identity_for([[64, 4]], [16, 64], [1, 0])
                             if PADDED else gl.SwizzledSharedLayout(1, 1, 1, [1, 0]))
     parent: gl.constexpr = gl.BlockedLayout([16, 1], [1, 32], [1, 4], [1, 0])
@@ -2872,12 +2872,12 @@ def _gsan_gfx1250_tdm_indexed_kernel(src, dst, enabled, COL: gl.constexpr, INDEX
 @pytest.mark.parametrize("index16", [False, True])
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("completion", [False, True])
-def test_gsan_gfx1250_tdm_indexed_footprints(with_gsan, enabled, col, index16, padded, completion):
+def test_gsan_cdna5_tdm_indexed_footprints(with_gsan, enabled, col, index16, padded, completion):
     src = torch.arange(32 * 144, dtype=torch.int32, device="cuda").reshape(32, 144)
     dst = torch.full_like(src, -1)
     before_src = _shadow_cells_for_tensor(src)
     before_dst = _shadow_cells_for_tensor(dst)
-    kernel = _gsan_gfx1250_tdm_indexed_kernel[(1, )](src, dst, enabled, col, index16, padded, COMPLETION=completion)
+    kernel = _gsan_cdna5_tdm_indexed_kernel[(1, )](src, dst, enabled, col, index16, padded, COMPLETION=completion)
     expected = torch.full_like(src, -1)
     touched = torch.zeros((32, 144), dtype=torch.bool)
     if enabled:
@@ -2891,7 +2891,7 @@ def test_gsan_gfx1250_tdm_indexed_footprints(with_gsan, enabled, col, index16, p
 
 
 @gluon.jit
-def _gsan_gfx1250_tdm_fused_kernel(src0, src1, dst0, dst1, enabled):
+def _gsan_cdna5_tdm_fused_kernel(src0, src1, dst0, dst1, enabled):
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     desc0 = gl.amd.cdna5.tdm.make_tensor_descriptor(src0, [32, 128], [128, 1], [16, 64], shared)
     desc1 = gl.amd.cdna5.tdm.make_tensor_descriptor(src1, [32, 128], [128, 1], [16, 64], shared)
@@ -2911,13 +2911,13 @@ def _gsan_gfx1250_tdm_fused_kernel(src0, src1, dst0, dst1, enabled):
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
 @pytest.mark.parametrize("enabled", [False, True])
-def test_gsan_gfx1250_tdm_fused_member_footprints(with_gsan, enabled):
+def test_gsan_cdna5_tdm_fused_member_footprints(with_gsan, enabled):
     src0 = torch.arange(32 * 128, dtype=torch.int32, device="cuda").reshape(32, 128)
     src1 = src0 + 10000
     dst0 = torch.full((16, 64), -1, dtype=torch.int32, device="cuda")
     dst1 = torch.full_like(dst0, -1)
     before0, before1 = _shadow_cells_for_tensor(src0), _shadow_cells_for_tensor(src1)
-    _gsan_gfx1250_tdm_fused_kernel[(1, )](src0, src1, dst0, dst1, enabled)
+    _gsan_cdna5_tdm_fused_kernel[(1, )](src0, src1, dst0, dst1, enabled)
     torch.testing.assert_close(dst0, src0[:16, 16:80])
     expected1 = torch.zeros_like(dst1) if enabled else torch.full_like(dst1, -1)
     if enabled:
@@ -2933,14 +2933,14 @@ def test_gsan_gfx1250_tdm_fused_member_footprints(with_gsan, enabled):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
-def test_gsan_gfx1250_tdm_unsigned16_row_indices(with_gsan):
+def test_gsan_cdna5_tdm_unsigned16_row_indices(with_gsan):
     # A signed extension would drop every high-bit index while hardware reads
     # rows >= 32768.  Inspect only that tail's shadow cells.
     src = torch.arange((32768 + 32) * 144, dtype=torch.int32, device="cuda").reshape(-1, 144)
     dst = torch.full_like(src, -1)
     before_src = _shadow_cells_for_tensor(src[32768:])
     before_dst = _shadow_cells_for_tensor(dst[32768:])
-    _gsan_gfx1250_tdm_indexed_kernel[(1, )](src, dst, True, 32, True, False, 32768)
+    _gsan_cdna5_tdm_indexed_kernel[(1, )](src, dst, True, 32, True, False, 32768)
     expected = torch.full_like(dst[32768:], -1)
     expected[:29:2, 32:96] = src[32768:32797:2, 32:96]
     torch.testing.assert_close(dst[32768:], expected)
@@ -2951,7 +2951,7 @@ def test_gsan_gfx1250_tdm_unsigned16_row_indices(with_gsan):
 
 
 @gluon.jit
-def _gsan_gfx1250_tdm_unsigned32_broadcast_kernel(src, dst, nrows):
+def _gsan_cdna5_tdm_unsigned32_broadcast_kernel(src, dst, nrows):
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     parent: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [1, 4], [1, 0])
     # Broadcast rows map to the same allocated row.  One indexed row avoids
@@ -2970,13 +2970,13 @@ def _gsan_gfx1250_tdm_unsigned32_broadcast_kernel(src, dst, nrows):
 @pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
 @pytest.mark.parametrize("sanitized", [False, True])
 @pytest.mark.parametrize("in_bounds", [False, True])
-def test_gsan_gfx1250_tdm_unsigned32_broadcast_footprint(with_gsan, sanitized, in_bounds):
+def test_gsan_cdna5_tdm_unsigned32_broadcast_footprint(with_gsan, sanitized, in_bounds):
     triton.knobs.compilation.instrumentation_mode = "gsan" if sanitized else ""
     src = torch.arange(64, dtype=torch.int32, device="cuda").reshape(1, 64)
     dst = torch.full_like(src, -1)
     before_src = _shadow_cells_for_tensor(src)
     before_dst = _shadow_cells_for_tensor(dst)
-    _gsan_gfx1250_tdm_unsigned32_broadcast_kernel[(1, )](src, dst, 0x80000010 if in_bounds else 0x80000000)
+    _gsan_cdna5_tdm_unsigned32_broadcast_kernel[(1, )](src, dst, 0x80000010 if in_bounds else 0x80000000)
     torch.testing.assert_close(dst, src if in_bounds else torch.full_like(src, -1))
     if sanitized:
         touched = torch.full((1, 64), in_bounds, dtype=torch.bool)
@@ -2985,7 +2985,7 @@ def test_gsan_gfx1250_tdm_unsigned32_broadcast_footprint(with_gsan, sanitized, i
 
 
 @gluon.jit
-def _gsan_gfx1250_named_barrier_kernel(out, selector):
+def _gsan_cdna5_named_barrier_kernel(out, selector):
     bars = gl.allocate_shared_memory(gl.int64, [2, 1], gl.amd.cdna5.mbarrier.MBarrierLayout())
     gl.amd.cdna5.mbarrier.init(bars.index(0), count=256)
     gl.amd.cdna5.mbarrier.init(bars.index(1), count=256)
@@ -3001,14 +3001,14 @@ def _gsan_gfx1250_named_barrier_kernel(out, selector):
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Named barriers require AMD gfx1250")
 @pytest.mark.parametrize("selector", [0, 1])
-def test_gsan_gfx1250_named_barrier_dynamic_alias_phases(with_gsan, selector):
+def test_gsan_cdna5_named_barrier_dynamic_alias_phases(with_gsan, selector):
     out = torch.empty(8, dtype=torch.int32, device="cuda")
-    _gsan_gfx1250_named_barrier_kernel[(1, )](out, selector, num_warps=4)
+    _gsan_cdna5_named_barrier_kernel[(1, )](out, selector, num_warps=4)
     torch.testing.assert_close(out, torch.tensor([0, 0, 1, 1, 0, 0, 1, 1], dtype=torch.int32, device="cuda"))
 
 
 @gluon.jit
-def _gsan_gfx1250_async_completion_kernel(src, dst):
+def _gsan_cdna5_async_completion_kernel(src, dst):
     layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
     rows = gl.arange(0, 16, gl.SliceLayout(1, layout))
@@ -3025,15 +3025,15 @@ def _gsan_gfx1250_async_completion_kernel(src, dst):
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Completion barriers require AMD gfx1250")
-def test_gsan_gfx1250_async_completion_barrier_payload(with_gsan):
+def test_gsan_cdna5_async_completion_barrier_payload(with_gsan):
     src = torch.arange(1024, dtype=torch.int32, device="cuda")
     dst = torch.empty_like(src)
-    _gsan_gfx1250_async_completion_kernel[(1, )](src, dst, num_warps=4)
+    _gsan_cdna5_async_completion_kernel[(1, )](src, dst, num_warps=4)
     torch.testing.assert_close(dst, src)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
-def test_gsan_gfx1250_tdm_mixed_pools(fresh_knobs):
+def test_gsan_cdna5_tdm_mixed_pools(fresh_knobs):
     triton.knobs.compilation.instrumentation_mode = "gsan"
     fine_pool = create_mem_pool(shadow_granularity=4)
     coarse_pool = create_mem_pool(shadow_granularity=16)
@@ -3045,7 +3045,7 @@ def test_gsan_gfx1250_tdm_mixed_pools(fresh_knobs):
     assert get_shadow_granularity(dst.data_ptr()) == 4
     before_src = _shadow_cells_for_tensor(src)
     before_dst = _shadow_cells_for_tensor(dst)
-    _gsan_gfx1250_tdm_copy_kernel[(1, )](src, dst, 24, True, False)
+    _gsan_cdna5_tdm_copy_kernel[(1, )](src, dst, 24, True, False)
     expected = torch.full_like(dst, -1)
     expected[24:, 16:80] = src[24:, 32:96]
     torch.testing.assert_close(dst, expected)
@@ -3058,7 +3058,7 @@ def test_gsan_gfx1250_tdm_mixed_pools(fresh_knobs):
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_copy_kernel(src, dst, CTAS: gl.constexpr, REPLICATED: gl.constexpr):
+def _gsan_cdna5_cluster_copy_kernel(src, dst, CTAS: gl.constexpr, REPLICATED: gl.constexpr):
     distributed: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0],
                                                  cga_layout=(((1, ), ) if CTAS == 2 else
                                                              ((1, ), (2, )) if CTAS == 4 else
@@ -3079,7 +3079,7 @@ def _gsan_gfx1250_cluster_copy_kernel(src, dst, CTAS: gl.constexpr, REPLICATED: 
     gl.store(dst + offsets, values)
 
 
-def _run_gsan_gfx1250_cluster_copy(ctas, replicated, sanitized, granularity):
+def _run_gsan_cdna5_cluster_copy(ctas, replicated, sanitized, granularity):
     from triton.experimental.gsan import configure
     configure(num_slots=max(1024, 256 * ctas), clock_buffer_size=4)
     triton.knobs.compilation.instrumentation_mode = "gsan" if sanitized else ""
@@ -3087,7 +3087,7 @@ def _run_gsan_gfx1250_cluster_copy(ctas, replicated, sanitized, granularity):
     with torch.cuda.use_mem_pool(pool):
         src = torch.arange(128 * ctas, dtype=torch.int32, device="cuda")
         dst = torch.empty_like(src)
-        compiled = _gsan_gfx1250_cluster_copy_kernel[(1, )](src, dst, ctas, replicated, num_ctas=ctas)
+        compiled = _gsan_cdna5_cluster_copy_kernel[(1, )](src, dst, ctas, replicated, num_ctas=ctas)
         torch.testing.assert_close(dst, src)
         if not sanitized:
             return
@@ -3112,13 +3112,13 @@ def _run_gsan_gfx1250_cluster_copy(ctas, replicated, sanitized, granularity):
 @pytest.mark.parametrize("replicated", [False, True])
 @pytest.mark.parametrize("sanitized", [False, True])
 @pytest.mark.gsan_fine_granularity("White-box reader checks use 4-byte elements")
-def test_gsan_gfx1250_cluster_copy_participants(shadow_granularity, ctas, replicated, sanitized):
-    run_clean(_run_gsan_gfx1250_cluster_copy, ctas, replicated, sanitized, shadow_granularity)
+def test_gsan_cdna5_cluster_copy_participants(shadow_granularity, ctas, replicated, sanitized):
+    run_clean(_run_gsan_cdna5_cluster_copy, ctas, replicated, sanitized, shadow_granularity)
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_tdm_kernel(src, dst, CTAS: gl.constexpr, MULTICAST: gl.constexpr,
-                                     COMPLETION: gl.constexpr = False):
+def _gsan_cdna5_cluster_tdm_kernel(src, dst, CTAS: gl.constexpr, MULTICAST: gl.constexpr,
+                                   COMPLETION: gl.constexpr = False):
     cga: gl.constexpr = ((((0, 1), (0, 0)) if CTAS == 4 else ((0, 1), (0, 0), (0, 0)) if CTAS == 8 else
                           ((0, 1), (0, 2), (0, 0), (0, 0))) if MULTICAST == 2 else ((0, 1), ) if CTAS == 2 else
                          ((0, 1), (0, 2)))
@@ -3147,7 +3147,7 @@ def _gsan_gfx1250_cluster_tdm_kernel(src, dst, CTAS: gl.constexpr, MULTICAST: gl
     gl.store(dst + rows[:, None] * 64 + cols[None, :], values)
 
 
-def _run_gsan_gfx1250_cluster_tdm(ctas, multicast, granularity, completion=False):
+def _run_gsan_cdna5_cluster_tdm(ctas, multicast, granularity, completion=False):
     from triton.experimental.gsan import configure
     configure(num_slots=max(1024, ctas * 256), clock_buffer_size=16)
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -3155,7 +3155,7 @@ def _run_gsan_gfx1250_cluster_tdm(ctas, multicast, granularity, completion=False
     with torch.cuda.use_mem_pool(pool):
         src = torch.arange(1024, dtype=torch.int32, device="cuda").reshape(16, 64)
         dst = torch.empty_like(src)
-        _gsan_gfx1250_cluster_tdm_kernel[(1, )](src, dst, ctas, multicast, completion, num_ctas=ctas)
+        _gsan_cdna5_cluster_tdm_kernel[(1, )](src, dst, ctas, multicast, completion, num_ctas=ctas)
         torch.testing.assert_close(dst, src)
         for offset in [0, 63, 1023]:
             cell = shadow_cell_from_address(src.data_ptr() + offset * 4)
@@ -3177,12 +3177,12 @@ def _run_gsan_gfx1250_cluster_tdm(ctas, multicast, granularity, completion=False
 @pytest.mark.parametrize("ctas", [2, 4])
 @pytest.mark.parametrize("multicast", [False, True])
 @pytest.mark.gsan_fine_granularity("White-box reader checks use 4-byte elements")
-def test_gsan_gfx1250_cluster_tdm_recipient_footprints(shadow_granularity, ctas, multicast):
-    run_clean(_run_gsan_gfx1250_cluster_tdm, ctas, multicast, shadow_granularity)
+def test_gsan_cdna5_cluster_tdm_recipient_footprints(shadow_granularity, ctas, multicast):
+    run_clean(_run_gsan_cdna5_cluster_tdm, ctas, multicast, shadow_granularity)
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_atomic_handoff_kernel(payload, flag, out, CTAS: gl.constexpr):
+def _gsan_cdna5_cluster_atomic_handoff_kernel(payload, flag, out, CTAS: gl.constexpr):
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=((1, ), ) if CTAS == 2 else ((1, ), (2, )))
     offsets = gl.arange(0, 128 * CTAS, layout)
     consumer = (offsets > 0) & (offsets % 128 == 0)
@@ -3195,7 +3195,7 @@ def _gsan_gfx1250_cluster_atomic_handoff_kernel(payload, flag, out, CTAS: gl.con
     gl.store(out + offsets // 128, value, mask=consumer)
 
 
-def _run_gsan_gfx1250_cluster_atomic_handoff(ctas):
+def _run_gsan_cdna5_cluster_atomic_handoff(ctas):
     from triton.experimental.gsan import configure
     configure(num_slots=1024, clock_buffer_size=16)
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -3204,7 +3204,7 @@ def _run_gsan_gfx1250_cluster_atomic_handoff(ctas):
         payload = torch.zeros(1, dtype=torch.int32, device="cuda")
         flag = torch.zeros_like(payload)
         out = torch.zeros(ctas, dtype=torch.int32, device="cuda")
-        _gsan_gfx1250_cluster_atomic_handoff_kernel[(1, )](payload, flag, out, ctas, num_ctas=ctas)
+        _gsan_cdna5_cluster_atomic_handoff_kernel[(1, )](payload, flag, out, ctas, num_ctas=ctas)
         torch.testing.assert_close(out[1:], torch.full_like(out[1:], 7))
         cell = shadow_cell_from_address(payload.data_ptr())
         readers = [clock for clock in cell.read_clocks if clock.epoch != 0]
@@ -3217,12 +3217,12 @@ def _run_gsan_gfx1250_cluster_atomic_handoff(ctas):
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster atomics require AMD gfx1250")
 @pytest.mark.parametrize("ctas", [2, 4])
-def test_gsan_gfx1250_cluster_atomic_release_acquire(ctas):
-    run_clean(_run_gsan_gfx1250_cluster_atomic_handoff, ctas)
+def test_gsan_cdna5_cluster_atomic_release_acquire(ctas):
+    run_clean(_run_gsan_cdna5_cluster_atomic_handoff, ctas)
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_release_producer_kernel(payload, flag):
+def _gsan_cdna5_cluster_release_producer_kernel(payload, flag):
     split: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=((1, ), ))
     # Replicated in both CTAs, so the atomic issues from one CTA only.
     replicated: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=((0, ), ))
@@ -3235,7 +3235,7 @@ def _gsan_gfx1250_cluster_release_producer_kernel(payload, flag):
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_release_consumer_kernel(payload, flag, out):
+def _gsan_cdna5_cluster_release_consumer_kernel(payload, flag, out):
     gl.atomic_poll(flag, 1, sem="acquire", scope="gpu")
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0])
     offsets = gl.arange(0, 128, layout)
@@ -3243,7 +3243,7 @@ def _gsan_gfx1250_cluster_release_consumer_kernel(payload, flag, out):
     gl.store(out + offsets, gl.load(payload + offsets, mask=mask), mask=mask)
 
 
-def _run_gsan_gfx1250_cluster_release():
+def _run_gsan_cdna5_cluster_release():
     from triton.experimental.gsan import configure
     configure(num_slots=1024, clock_buffer_size=16)
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -3257,26 +3257,26 @@ def _run_gsan_gfx1250_cluster_release():
             stream.wait_stream(torch.cuda.current_stream())
         # Only the flag orders the consumer after the producer.
         with torch.cuda.stream(producer):
-            _gsan_gfx1250_cluster_release_producer_kernel[(1, )](payload, flag, num_ctas=2)
+            _gsan_cdna5_cluster_release_producer_kernel[(1, )](payload, flag, num_ctas=2)
         with torch.cuda.stream(consumer):
-            _gsan_gfx1250_cluster_release_consumer_kernel[(1, )](payload, flag, out)
+            _gsan_cdna5_cluster_release_consumer_kernel[(1, )](payload, flag, out)
         for stream in (producer, consumer):
             stream.synchronize()
         torch.testing.assert_close(out, torch.tensor([7, 8], dtype=torch.int32, device="cuda"))
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster atomics require AMD gfx1250")
-def test_gsan_gfx1250_cluster_release_publishes_every_cta():
-    run_clean(_run_gsan_gfx1250_cluster_release)
+def test_gsan_cdna5_cluster_release_publishes_every_cta():
+    run_clean(_run_gsan_cdna5_cluster_release)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster completion TDM requires AMD gfx1250")
 @pytest.mark.parametrize("ctas", [2, 4])
-def test_gsan_gfx1250_cluster_tdm_local_completion(ctas):
-    run_clean(_run_gsan_gfx1250_cluster_tdm, ctas, True, 4, True)
+def test_gsan_cdna5_cluster_tdm_local_completion(ctas):
+    run_clean(_run_gsan_cdna5_cluster_tdm, ctas, True, 4, True)
 
 
-def _run_gsan_gfx1250_cluster_streams(ctas):
+def _run_gsan_cdna5_cluster_streams(ctas):
     from triton.experimental.gsan import configure
     configure(num_slots=1024, clock_buffer_size=16)
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -3288,7 +3288,7 @@ def _run_gsan_gfx1250_cluster_streams(ctas):
         for stream, out in zip(streams, outputs):
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                _gsan_gfx1250_cluster_copy_kernel[(300, )](src, out, ctas, False, num_ctas=ctas)
+                _gsan_cdna5_cluster_copy_kernel[(300, )](src, out, ctas, False, num_ctas=ctas)
         for stream in streams:
             stream.synchronize()
         for out in outputs:
@@ -3297,11 +3297,11 @@ def _run_gsan_gfx1250_cluster_streams(ctas):
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Clusters require AMD gfx1250")
 @pytest.mark.parametrize("ctas", [2, 4])
-def test_gsan_gfx1250_cluster_oversubscribed_streams(ctas):
-    run_clean(_run_gsan_gfx1250_cluster_streams, ctas)
+def test_gsan_cdna5_cluster_oversubscribed_streams(ctas):
+    run_clean(_run_gsan_cdna5_cluster_streams, ctas)
 
 
-def _run_gsan_gfx1250_cluster_insufficient_slots():
+def _run_gsan_cdna5_cluster_insufficient_slots():
     from triton.experimental.gsan import configure
     configure(num_slots=2, clock_buffer_size=16)
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -3310,22 +3310,22 @@ def _run_gsan_gfx1250_cluster_insufficient_slots():
         src = torch.zeros(256, dtype=torch.int32, device="cuda")
         out = torch.empty_like(src)
         with pytest.raises(RuntimeError, match="GSan cluster launch needs at least .*runtime slots"):
-            _gsan_gfx1250_cluster_copy_kernel[(1, )](src, out, 2, False, num_ctas=2)
+            _gsan_cdna5_cluster_copy_kernel[(1, )](src, out, 2, False, num_ctas=2)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Clusters require AMD gfx1250")
-def test_gsan_gfx1250_cluster_insufficient_slots_rejected():
-    run_clean(_run_gsan_gfx1250_cluster_insufficient_slots)
+def test_gsan_cdna5_cluster_insufficient_slots_rejected():
+    run_clean(_run_gsan_cdna5_cluster_insufficient_slots)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Clusters require AMD gfx1250")
 @pytest.mark.parametrize("ctas", [8, 16])
-def test_gsan_gfx1250_cluster_large_launch_contract(ctas):
-    run_clean(_run_gsan_gfx1250_cluster_copy, ctas, False, True, 4)
+def test_gsan_cdna5_cluster_large_launch_contract(ctas):
+    run_clean(_run_gsan_cdna5_cluster_copy, ctas, False, True, 4)
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_indexed_kernel(src, dst, CTAS: gl.constexpr):
+def _gsan_cdna5_cluster_indexed_kernel(src, dst, CTAS: gl.constexpr):
     cga: gl.constexpr = ((0, 1), ) if CTAS == 2 else ((0, 1), (0, 2))
     idx_cga: gl.constexpr = ((0, 0), ) if CTAS == 2 else ((0, 0), (0, 0))
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0], cga)
@@ -3342,7 +3342,7 @@ def _gsan_gfx1250_cluster_indexed_kernel(src, dst, CTAS: gl.constexpr):
     gl.amd.cdna5.tdm.async_wait(0)
 
 
-def _run_gsan_gfx1250_cluster_indexed(ctas):
+def _run_gsan_cdna5_cluster_indexed(ctas):
     from triton.experimental.gsan import configure
     configure(num_slots=1024, clock_buffer_size=16)
     triton.knobs.compilation.instrumentation_mode = "gsan"
@@ -3350,7 +3350,7 @@ def _run_gsan_gfx1250_cluster_indexed(ctas):
     with torch.cuda.use_mem_pool(pool):
         src = (1 + torch.arange(32 * 80, dtype=torch.int32, device="cuda")).reshape(32, 80)
         dst = torch.zeros_like(src)
-        _gsan_gfx1250_cluster_indexed_kernel[(1, )](src, dst, ctas, num_ctas=ctas)
+        _gsan_cdna5_cluster_indexed_kernel[(1, )](src, dst, ctas, num_ctas=ctas)
         expected = torch.zeros_like(src)
         expected[:31:2, 8:64] = src[:31:2, 8:64]
         torch.testing.assert_close(dst, expected)
@@ -3369,11 +3369,11 @@ def _run_gsan_gfx1250_cluster_indexed(ctas):
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster indexed TDM requires AMD gfx1250")
 @pytest.mark.parametrize("ctas", [2, 4])
-def test_gsan_gfx1250_cluster_indexed_column_footprints(ctas):
-    run_clean(_run_gsan_gfx1250_cluster_indexed, ctas)
+def test_gsan_cdna5_cluster_indexed_column_footprints(ctas):
+    run_clean(_run_gsan_cdna5_cluster_indexed, ctas)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Multicast subgroups require AMD gfx1250")
 @pytest.mark.parametrize("ctas", [4, 8, 16])
-def test_gsan_gfx1250_cluster_multicast_nonrecipient_independence(ctas):
-    run_clean(_run_gsan_gfx1250_cluster_tdm, ctas, 2, 4)
+def test_gsan_cdna5_cluster_multicast_nonrecipient_independence(ctas):
+    run_clean(_run_gsan_cdna5_cluster_tdm, ctas, 2, 4)

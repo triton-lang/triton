@@ -1613,7 +1613,7 @@ def _run_amd_tdm_handoff(kind, ordered, completion=False):
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
 @pytest.mark.parametrize("kind", ["raw", "war", "waw", "fused"])
-def test_gsan_gfx1250_tdm_unordered_handoff(kind, monkeypatch):
+def test_gsan_cdna5_tdm_unordered_handoff(kind, monkeypatch):
     monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
     marker = {
         "raw": "tdm.async_gather", "war": "tdm.async_scatter", "waw": "tdm.async_scatter", "fused":
@@ -1628,14 +1628,14 @@ def test_gsan_gfx1250_tdm_unordered_handoff(kind, monkeypatch):
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="TDM requires AMD gfx1250")
 @pytest.mark.parametrize("kind", ["raw", "war", "waw", "fused"])
-def test_gsan_gfx1250_tdm_ordered_handoff(kind):
+def test_gsan_cdna5_tdm_ordered_handoff(kind):
     run_clean(_run_amd_tdm_handoff, kind, True)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Completion barriers require AMD gfx1250")
 @pytest.mark.parametrize("kind", ["raw", "war", "waw"])
 @pytest.mark.parametrize("ordered", [False, True])
-def test_gsan_gfx1250_local_completion_barrier_handoff(kind, ordered, monkeypatch):
+def test_gsan_cdna5_local_completion_barrier_handoff(kind, ordered, monkeypatch):
     if ordered:
         run_clean(_run_amd_tdm_handoff, kind, True, True)
     else:
@@ -1689,7 +1689,7 @@ def test_gsan_amd_warp_pipeline_missing_release(monkeypatch):
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_execution_race_kernel(payload, out):
+def _gsan_cdna5_cluster_execution_race_kernel(payload, out):
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=[[1]])
     offsets = gl.arange(0, 256, layout)
     gl.store(payload + offsets * 0, 7, mask=offsets == 0)
@@ -1700,23 +1700,23 @@ def _gsan_gfx1250_cluster_execution_race_kernel(payload, out):
 
 
 @run_with_gsan
-def _run_gsan_gfx1250_cluster_execution_race():
+def _run_gsan_cdna5_cluster_execution_race():
     payload = torch.zeros(1, dtype=torch.int32, device="cuda")
     out = torch.zeros_like(payload)
-    _gsan_gfx1250_cluster_execution_race_kernel[(1, )](payload, out, num_ctas=2)
+    _gsan_cdna5_cluster_execution_race_kernel[(1, )](payload, out, num_ctas=2)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Clusters require AMD gfx1250")
 @pytest.mark.gsan_fine_granularity("The payload uses 4-byte cells")
-def test_gsan_gfx1250_cluster_execution_barrier_does_not_acquire(shadow_granularity, monkeypatch):
+def test_gsan_cdna5_cluster_execution_barrier_does_not_acquire(shadow_granularity, monkeypatch):
     monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
-    _run_failure_case("gfx1250_execution_cluster", shadow_granularity, runner=_run_gsan_gfx1250_cluster_execution_race,
-                      source_function=_gsan_gfx1250_cluster_execution_race_kernel.fn, marker="value = gl.load(payload",
+    _run_failure_case("cdna5_execution_cluster", shadow_granularity, runner=_run_gsan_cdna5_cluster_execution_race,
+                      source_function=_gsan_cdna5_cluster_execution_race_kernel.fn, marker="value = gl.load(payload",
                       error="Read after write race detected")
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_replicated_load_race_kernel(payload, out):
+def _gsan_cdna5_cluster_replicated_load_race_kernel(payload, out):
     # Both CTAs hold the whole tensor: the store issues only from the
     # representative CTA, while the load issues from both.
     layout: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=[[0]])
@@ -1731,22 +1731,22 @@ def _gsan_gfx1250_cluster_replicated_load_race_kernel(payload, out):
 
 
 @run_with_gsan
-def _run_gsan_gfx1250_cluster_replicated_load_race():
+def _run_gsan_cdna5_cluster_replicated_load_race():
     payload = torch.zeros(1, dtype=torch.int32, device="cuda")
     out = torch.zeros_like(payload)
-    _gsan_gfx1250_cluster_replicated_load_race_kernel[(1, )](payload, out, num_ctas=2)
+    _gsan_cdna5_cluster_replicated_load_race_kernel[(1, )](payload, out, num_ctas=2)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Clusters require AMD gfx1250")
-def test_gsan_gfx1250_cluster_replicated_load_checked_in_each_cta(monkeypatch):
+def test_gsan_cdna5_cluster_replicated_load_checked_in_each_cta(monkeypatch):
     monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
-    _run_failure_case("gfx1250_replicated_cluster_load", 4, runner=_run_gsan_gfx1250_cluster_replicated_load_race,
-                      source_function=_gsan_gfx1250_cluster_replicated_load_race_kernel.fn,
+    _run_failure_case("cdna5_replicated_cluster_load", 4, runner=_run_gsan_cdna5_cluster_replicated_load_race,
+                      source_function=_gsan_cdna5_cluster_replicated_load_race_kernel.fn,
                       marker="value = gl.load(payload", error="Read after write race detected")
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_release_not_acquired_kernel(payload, flag, out):
+def _gsan_cdna5_cluster_release_not_acquired_kernel(payload, flag, out):
     split: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=((1, ), ))
     # Replicated in both CTAs, so the atomic issues from CTA 0 only.
     replicated: gl.constexpr = gl.BlockedLayout([1], [32], [4], [0], cga_layout=((0, ), ))
@@ -1761,22 +1761,22 @@ def _gsan_gfx1250_cluster_release_not_acquired_kernel(payload, flag, out):
 
 
 @run_with_gsan
-def _run_gsan_gfx1250_cluster_release_not_acquired():
+def _run_gsan_cdna5_cluster_release_not_acquired():
     payload = torch.zeros(1, dtype=torch.int32, device="cuda")
     flag = torch.zeros_like(payload)
     out = torch.zeros_like(payload)
-    _gsan_gfx1250_cluster_release_not_acquired_kernel[(1, )](payload, flag, out, num_ctas=2)
+    _gsan_cdna5_cluster_release_not_acquired_kernel[(1, )](payload, flag, out, num_ctas=2)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster atomics require AMD gfx1250")
-def test_gsan_gfx1250_cluster_release_does_not_acquire_in_other_ctas():
-    _run_failure_case("gfx1250_cluster_release_not_acquired", 4, runner=_run_gsan_gfx1250_cluster_release_not_acquired,
-                      source_function=_gsan_gfx1250_cluster_release_not_acquired_kernel.fn,
+def test_gsan_cdna5_cluster_release_does_not_acquire_in_other_ctas():
+    _run_failure_case("cdna5_cluster_release_not_acquired", 4, runner=_run_gsan_cdna5_cluster_release_not_acquired,
+                      source_function=_gsan_cdna5_cluster_release_not_acquired_kernel.fn,
                       marker="value = gl.load(payload", error="Read after write race detected")
 
 
 @gluon.jit
-def _gsan_gfx1250_cluster_duplicate_tdm_store_kernel(dst):
+def _gsan_cdna5_cluster_duplicate_tdm_store_kernel(dst):
     shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0], ((0, 0), ))
     layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0], cga_layout=((0, 0), ))
     desc = gl.amd.cdna5.tdm.make_tensor_descriptor(dst, [16, 64], [64, 1], [16, 64], shared)
@@ -1790,14 +1790,14 @@ def _gsan_gfx1250_cluster_duplicate_tdm_store_kernel(dst):
 
 
 @run_with_gsan
-def _run_gsan_gfx1250_cluster_duplicate_tdm_store():
+def _run_gsan_cdna5_cluster_duplicate_tdm_store():
     dst = torch.zeros((16, 64), dtype=torch.int32, device="cuda")
-    _gsan_gfx1250_cluster_duplicate_tdm_store_kernel[(1, )](dst, num_ctas=2)
+    _gsan_cdna5_cluster_duplicate_tdm_store_kernel[(1, )](dst, num_ctas=2)
 
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Cluster TDM requires AMD gfx1250")
-def test_gsan_gfx1250_cluster_duplicate_tdm_writers_detected(monkeypatch):
+def test_gsan_cdna5_cluster_duplicate_tdm_writers_detected(monkeypatch):
     monkeypatch.setenv("TRITON_TEST_PROCESS_TIMEOUT", "60")
-    _run_failure_case("gfx1250_duplicate_cluster_tdm_store", 4, runner=_run_gsan_gfx1250_cluster_duplicate_tdm_store,
-                      source_function=_gsan_gfx1250_cluster_duplicate_tdm_store_kernel.fn,
+    _run_failure_case("cdna5_duplicate_cluster_tdm_store", 4, runner=_run_gsan_cdna5_cluster_duplicate_tdm_store,
+                      source_function=_gsan_cdna5_cluster_duplicate_tdm_store_kernel.fn,
                       marker="gl.amd.cdna5.tdm.async_store(desc", error="Write after write race detected")

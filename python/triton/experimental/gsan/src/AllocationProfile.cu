@@ -1,5 +1,5 @@
 #include "AllocationProfile.h"
-#include "TMA.cuh"
+#include "TensorDesc.cuh"
 
 namespace gsan_profile {
 using namespace gsan;

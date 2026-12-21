@@ -5,7 +5,7 @@
 
 #include "GSan.h"
 #include "Hash.cuh"
-#include "TMA.cuh"
+#include "TensorDesc.cuh"
 
 extern "C" {
 GSAN_DEVICE __UINT64_TYPE__ __ockl_fprintf_stderr_begin();
@@ -72,8 +72,9 @@ static constexpr uint32_t kWaveSize = 32;
 // so load/store checks use tensorAccessCooperative.
 static constexpr bool kWaveCooperativeTensorAccess = true;
 
-// AMD has no separate async proxy, so TDM descriptor accesses are checked
-// against the generic clock.
+// Every target defines kDescAccessIsAsyncProxy for the shared descriptor
+// checks in GSanLibrary.cu. AMD has no async proxy: TDM accesses need no proxy
+// fence to observe earlier generic accesses, so they use the generic clock.
 static constexpr bool kDescAccessIsAsyncProxy = false;
 
 // Descriptor accesses pass native TDM descriptors.
