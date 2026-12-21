@@ -83,60 +83,6 @@ bool isSyncedViaAsyncWait(Operation *op) {
   return cast<BoolAttr>(attr).getValue();
 }
 
-namespace {
-LLVM::AliasScopeDomainAttr getLoadScopeDomain(MLIRContext *ctx) {
-  Builder b(ctx);
-  return b.getAttr<LLVM::AliasScopeDomainAttr>(
-      b.getStringAttr("amdg.AsyncOps"),
-      b.getStringAttr(
-          "Domain to hold alias scopes to specify aliasing information between "
-          "AsyncCopyGlobalToLocal, BufferLoadToLocal and LocalLoad ops"));
-}
-
-LLVM::AliasScopeAttr getAsyncCopyScope(MLIRContext *ctx) {
-  Builder b(ctx);
-  auto name = b.getStringAttr("amdg.AsyncCopies");
-  auto desc = b.getStringAttr(
-      "Scope containing all AsyncCopyGlobalToLocal and BufferLoadToLocal ops");
-  return b.getAttr<LLVM::AliasScopeAttr>(name, getLoadScopeDomain(ctx), desc);
-}
-
-LLVM::AliasScopeAttr getLoadCopyScope(MLIRContext *ctx) {
-  Builder b(ctx);
-  auto name = b.getStringAttr("amdg.LocalLoads");
-  auto desc = b.getStringAttr("Scope containing all LocalLoad ops");
-  return b.getAttr<LLVM::AliasScopeAttr>(name, getLoadScopeDomain(ctx), desc);
-}
-} // namespace
-
-void addAsyncCopyAliasScope(LLVM::AliasAnalysisOpInterface directToLdsOp) {
-  auto ctx = directToLdsOp->getContext();
-  Builder b(ctx);
-  directToLdsOp.setAliasScopes(b.getArrayAttr(getAsyncCopyScope(ctx)));
-}
-
-void addLocalLoadNoAliasScope(Operation *localLoadOp,
-                              LLVM::AliasAnalysisOpInterface llLoadOp) {
-  if (!localLoadOp->hasTrait<OpTrait::LocalLoadTrait>())
-    return;
-  if (!isSyncedViaAsyncWait(localLoadOp))
-    return;
-
-  return addLocalLoadNoAliasScope(llLoadOp);
-}
-
-void addLocalLoadNoAliasScope(LLVM::AliasAnalysisOpInterface llLoadOp) {
-  auto ctx = llLoadOp->getContext();
-
-  // Do not alias with AsyncCopies
-  auto noAliasScopes = ArrayAttr::get(ctx, getAsyncCopyScope(ctx));
-  llLoadOp.setNoAliasScopes(noAliasScopes);
-
-  // Add to different scope as ops without any scope alias with everything
-  auto aliasScopes = ArrayAttr::get(ctx, getLoadCopyScope(ctx));
-  llLoadOp.setAliasScopes(aliasScopes);
-}
-
 static bool isRedundantThreadPredWarpUniform(RankedTensorType ptrType) {
   auto kLane = StringAttr::get(ptrType.getContext(), "lane");
   return gpu::toLinearLayout(ptrType).getFreeVariableMasks().lookup(kLane) == 0;

@@ -159,13 +159,6 @@ public:
     return targetFeatures.supportsDirectToLdsScatter();
   }
 
-  // Some architectures (GFX9) require alias information on direct-to-lds loads
-  // and loads from LDS so LLVM does not add conservative waits between those
-  // ops. For such case we ensure synchronization between data hazards via
-  // ttg.async_wait
-  bool requiresAliasInfoForAsyncOps() const {
-    return targetFeatures.requiresAliasInfoForAsyncOps();
-  }
   bool supportsDirectToLdsLoadBitWidth(int bitWidth) const {
     return targetFeatures.supportsDirectToLdsLoadBitWidth(bitWidth);
   }

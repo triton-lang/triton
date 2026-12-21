@@ -133,10 +133,9 @@ Value BufferEmitter::emitAtomicLoad(Type type, Value rsrcDesc, Value offset,
   return b.bitcast(data, type);
 }
 
-ROCDL::RawPtrBufferLoadAsyncLdsOp
-BufferEmitter::emitLoadToLds(Type type, Value byteWidth, Value rsrcDesc,
-                             Value offset, Value soffsetBytes, Value dst,
-                             Value pred, int32_t aux) {
+void BufferEmitter::emitLoadToLds(Type type, Value byteWidth, Value rsrcDesc,
+                                  Value offset, Value soffsetBytes, Value dst,
+                                  Value pred, int32_t aux) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   SmallVector<Value, 6> commonArgs;
   fillCommonArgs(type, rsrcDesc, offset, soffsetBytes, pred,
@@ -145,7 +144,7 @@ BufferEmitter::emitLoadToLds(Type type, Value byteWidth, Value rsrcDesc,
   // buffer_load_to_lds is only supported on gfx942/gfx950 which always use
   // asyncmark. Emit the async intrinsic so LLVM's SIInsertWaitcnts tracks
   // these operations via asyncmark/wait_asyncmark.
-  return ROCDL::RawPtrBufferLoadAsyncLdsOp::create(
+  ROCDL::RawPtrBufferLoadAsyncLdsOp::create(
       rewriter, loc,
       commonArgs[0], // ArgIndex 0: rsrc
       dst,           // ArgIndex 1: LDS base ptr

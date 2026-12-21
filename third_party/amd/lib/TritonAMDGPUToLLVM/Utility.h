@@ -72,22 +72,16 @@ std::pair<bool, bool>
 getCacheModifierFlagsForLoadStore(const triton::CacheModifier &cm, MemoryOp op);
 
 // Loads from shared or global memory with predication.
-// `otherElems` is used to mask out the elements that are not loaded
-// forceNoAliasAsyncLoads=true adds alias information to the llvm.load to
-// signal its not aliasing with any AsyncCopyGlobalToLocal/BufferLoadToLocal to
-// avoid conservative waits. See `addLocalLoadNoAliasScope` for more details
+// `falseVal` is used to mask out the elements that are not loaded
 Value llLoad(RewriterBase &rewriter, Location loc, Value ptr, Type elemTy,
              Value pred, Value falseVal, Value multicastMask,
              triton::CacheModifier cm = triton::CacheModifier::NONE,
-             bool isVolatile = false, bool forceNoAliasAsyncLoads = false);
+             bool isVolatile = false);
 
 // Stores to shared or global memory with predication.
-// forceNoAliasAsyncLoads=true adds alias information to the llvm.store to
-// signal its not aliasing with any AsyncCopyGlobalToLocal/BufferLoadToLocal to
-// avoid conservative waits. See `addLocalLoadNoAliasScope` for more details
 void llStore(RewriterBase &rewriter, Location loc, Value ptr, Value val,
-             Value pred, triton::CacheModifier cm = triton::CacheModifier::NONE,
-             bool forceNoAliasAsyncLoads = false);
+             Value pred,
+             triton::CacheModifier cm = triton::CacheModifier::NONE);
 
 // Get cache modifier information for creating load or store instruction
 // Get flags <volatile, nontemporal> for a predicated Load or Store
