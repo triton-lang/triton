@@ -1888,3 +1888,70 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#shared = #ttg.shared_linear<{offset = [[1], [2], [4]]}, alignment = 16>
+!mem = !ttg.memdesc<8xi32, #shared, #ttg.shared_memory, mutable>
+#unaligned = #ttg.shared_linear<{offset = [[1], [2], [4]]}, alignment = 4>
+!small = !ttg.memdesc<8xi32, #unaligned, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // Only two lanes are needed to initialize eight adjacent words.
+  // CHECK-LABEL: @initialize_replicated_tile
+  // CHECK: %[[TWO:.*]] = llvm.mlir.constant(2 : i32)
+  // CHECK: %[[ACTIVE:.*]] = llvm.icmp "ult" %{{.*}}, %[[TWO]]
+  // CHECK-NOT: nvvm.stmatrix
+  // CHECK: @$5 st.shared::cta.v4.b32 {{.*}}, %[[ACTIVE]] :
+  // CHECK: llvm.return
+  tt.func private @initialize_replicated_tile() -> tensor<8xi32, #blocked> {
+    %c = arith.constant dense<7> : tensor<8xi32, #blocked>
+    %mem = ttg.local_alloc %c {allocation.offset = 0 : i32} : (tensor<8xi32, #blocked>) -> !mem
+    %v = ttg.local_load %mem : !mem -> tensor<8xi32, #blocked>
+    tt.return %v : tensor<8xi32, #blocked>
+  }
+
+  // Non-uniform elements must stay with their original lanes.
+  // CHECK-LABEL: @initialize_varying_tile
+  // CHECK-NOT: st.shared::cta.v4
+  // CHECK: @$2 st.shared::cta.b32
+  // CHECK: llvm.return
+  tt.func private @initialize_varying_tile(%x: tensor<8xi32, #blocked>) -> tensor<8xi32, #blocked> {
+    %mem = ttg.local_alloc %x {allocation.offset = 0 : i32} : (tensor<8xi32, #blocked>) -> !mem
+    %v = ttg.local_load %mem : !mem -> tensor<8xi32, #blocked>
+    tt.return %v : tensor<8xi32, #blocked>
+  }
+
+  // A runtime splat is just as uniform as a constant.
+  // CHECK-LABEL: @initialize_uniform_tile
+  // CHECK: @$5 st.shared::cta.v4.b32
+  tt.func private @initialize_uniform_tile(%value: i32) -> tensor<8xi32, #blocked> {
+    %x = tt.splat %value : i32 -> tensor<8xi32, #blocked>
+    %mem = ttg.local_alloc %x {allocation.offset = 16 : i32} : (tensor<8xi32, #blocked>) -> !mem
+    %v = ttg.local_load %mem : !mem -> tensor<8xi32, #blocked>
+    tt.return %v : tensor<8xi32, #blocked>
+  }
+
+  // Groups of four are constant, but the two groups can differ.
+  // CHECK-LABEL: @initialize_partial_tile
+  // CHECK-NOT: st.shared::cta.v4
+  // CHECK: @$2 st.shared::cta.b32
+  tt.func private @initialize_partial_tile() -> tensor<8xi32, #blocked> {
+    %i = tt.make_range {start = 0 : i32, end = 8 : i32} : tensor<8xi32, #blocked>
+    %four = arith.constant dense<4> : tensor<8xi32, #blocked>
+    %x = arith.divui %i, %four : tensor<8xi32, #blocked>
+    %mem = ttg.local_alloc %x {allocation.offset = 0 : i32} : (tensor<8xi32, #blocked>) -> !mem
+    %v = ttg.local_load %mem : !mem -> tensor<8xi32, #blocked>
+    tt.return %v : tensor<8xi32, #blocked>
+  }
+
+  // CHECK-LABEL: @initialize_unaligned_tile
+  // CHECK-NOT: st.shared::cta.v4
+  // CHECK: @$2 st.shared::cta.b32
+  tt.func private @initialize_unaligned_tile() -> tensor<8xi32, #blocked> {
+    %x = arith.constant dense<7> : tensor<8xi32, #blocked>
+    %mem = ttg.local_alloc %x {allocation.offset = 4 : i32, alignment = 4 : i32} : (tensor<8xi32, #blocked>) -> !small
+    %v = ttg.local_load %mem : !small -> tensor<8xi32, #blocked>
+    tt.return %v : tensor<8xi32, #blocked>
+  }
+}
