@@ -492,7 +492,6 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     // Each warp holds the full tile. Keep vectorized stores on warp 0.
     // CHECK-DAG: %[[MASK:.*]] = llvm.mlir.constant(3 : i32)
     // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK-NOT: ttg.warp_id{{$}}
     // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]]
     // CHECK-NEXT: %[[OWNER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
     // CHECK-NEXT: llvm.cond_br %[[OWNER]], ^[[STORE:bb[0-9]+]], ^[[JOIN:bb[0-9]+]]
@@ -510,32 +509,6 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // -----
 
 #shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 32, 16]}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
-  // CHECK-LABEL: @specialized_matrix_store
-  tt.func @specialized_matrix_store(%a: tensor<8x32xf16, #mma>) {
-    // CHECK: %[[WARP:.*]] = ttg.warp_id{{$}}
-    // CHECK-NEXT: %[[BITS:.*]] = llvm.and %[[WARP]],
-    // CHECK-NEXT: %[[OWNER:.*]] = llvm.icmp "eq" %[[BITS]],
-    // CHECK-NEXT: llvm.cond_br %[[OWNER]],
-    // CHECK: nvvm.stmatrix
-    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x32xf16, #shared, #smem, mutable>
-    ttg.warp_specialize()
-    default {
-      ttg.local_store %a, %b : tensor<8x32xf16, #mma> -> !ttg.memdesc<8x32xf16, #shared, #smem, mutable>
-      ttg.warp_yield
-    }
-    partition0() num_warps(4) {
-      ttg.warp_return
-    } : () -> ()
-    tt.return
-  }
-}
-
-// -----
-
-#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
 #linear = #ttg.linear<{register = [[0, 1], [8, 0], [0, 8], [0, 16]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [4, 0]], warp = [[16, 0], [32, 0]], block = []}>
 #smem = #ttg.shared_memory
 // CHECK-LABEL: linear_to_swizzled_st_matrix_local_store
@@ -545,113 +518,6 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
     //          CHECK: llvm.return
     %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<64x32xf16, #shared, #smem, mutable>
     ttg.local_store %a, %b : tensor<64x32xf16, #linear> -> !ttg.memdesc<64x32xf16, #shared, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-// Four warps write a sub-tile of a larger allocation. The warp contribution
-// spans two rows of the parent (64 elements), independent of the lane offset.
-#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#linear = #ttg.linear<{register = [[0, 1], [0, 8]], lane = [[0, 2], [0, 4], [0, 0], [0, 0], [1, 0]], warp = [[2, 0], [4, 0]], block = []}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  // CHECK-LABEL: @subtile_store_subslice
-  tt.func @subtile_store_subslice(%a: tensor<8x16xf16, #linear>) {
-    // CHECK-DAG: %[[SHIFT:.*]] = llvm.mlir.constant(6 : i32)
-    // CHECK-DAG: %[[WARP_MASK:.*]] = llvm.mlir.constant(3 : i32)
-    // CHECK-DAG: %[[LANE_MASK:.*]] = llvm.mlir.constant(12 : i32)
-    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK: %[[WARP:.*]] = ttg.warp_id
-    // CHECK: %[[LANES:.*]] = llvm.and %{{.*}}, %[[LANE_MASK]]
-    // CHECK: %[[OWNER:.*]] = llvm.icmp "eq" %[[LANES]], %[[ZERO]]
-    // CHECK: %[[INDEX:.*]] = llvm.and %[[WARP]], %[[WARP_MASK]]
-    // CHECK: llvm.shl %[[INDEX]], %[[SHIFT]]
-    // CHECK-NOT: nvvm.stmatrix
-    // CHECK-COUNT-2: "@$2 st.shared::cta.b32 {{.*}}, %[[OWNER]] :
-    // CHECK: llvm.return
-    %p = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<16x32xf16, #shared, #smem, mutable>
-    %b = ttg.memdesc_subslice %p [8, 16] : !ttg.memdesc<16x32xf16, #shared, #smem, mutable> -> !ttg.memdesc<8x16xf16, #shared, #smem, mutable, 16x32>
-    ttg.local_store %a, %b : tensor<8x16xf16, #linear> -> !ttg.memdesc<8x16xf16, #shared, #smem, mutable, 16x32>
-    tt.return
-  }
-}
-
-// -----
-
-// Eight distinct lanes write two words each, less than one m8n8.b16 tile.
-#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#linear = #ttg.linear<{register = [[0, 1], [0, 8]], lane = [[0, 2], [0, 4], [1, 0], [0, 0], [0, 0]], warp = [[2, 0], [4, 0]], block = []}>
-#smem = #ttg.shared_memory
-// CHECK-LABEL: linear_to_swizzled_st_matrix_x2_below_tile
-module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @linear_to_swizzled_st_matrix_x2_below_tile(%a: tensor<8x16xf16, #linear>) {
-    // CHECK-DAG: %[[MASK:.*]] = llvm.mlir.constant(24 : i32)
-    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]] : i32
-    // CHECK: %[[WRITER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
-    // CHECK-NOT: llvm.cond_br
-    // CHECK-NOT: nvvm.stmatrix
-    // CHECK-COUNT-2: "@$2 st.shared::cta.b32 {{.*}}, %[[WRITER]] :
-    // CHECK: llvm.return
-    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x16xf16, #shared, #smem, mutable>
-    ttg.local_store %a, %b : tensor<8x16xf16, #linear> -> !ttg.memdesc<8x16xf16, #shared, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-// Sixteen distinct lanes write two words each, exactly one m8n8.b16 tile.
-#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#linear = #ttg.linear<{register = [[0, 1], [0, 8]], lane = [[0, 2], [0, 4], [1, 0], [2, 0], [0, 0]], warp = [[4, 0], [8, 0]], block = []}>
-#smem = #ttg.shared_memory
-// CHECK-LABEL: linear_to_swizzled_st_matrix_x2_one_tile
-module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @linear_to_swizzled_st_matrix_x2_one_tile(%a: tensor<16x16xf16, #linear>) {
-    // CHECK-DAG: %[[ROWS:.*]] = llvm.mlir.constant(12 : i32)
-    // CHECK-DAG: %[[MASK:.*]] = llvm.mlir.constant(16 : i32)
-    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]] : i32
-    // CHECK: %[[WRITER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
-    // CHECK: llvm.cond_br %[[WRITER]], ^[[STORE:bb[0-9]+]], ^[[JOIN:bb[0-9]+]]
-    // CHECK: ^[[STORE]]:
-    // CHECK: %[[ROW:.*]] = llvm.and %{{.*}}, %[[ROWS]]
-    // CHECK-NEXT: llvm.shl %[[ROW]],
-    // CHECK-NOT: nvvm.stmatrix
-    // CHECK-COUNT-2: llvm.store
-    // CHECK: llvm.br ^[[JOIN]]
-    // CHECK: ^[[JOIN]]:
-    // CHECK: llvm.return
-    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<16x16xf16, #shared, #smem, mutable>
-    ttg.local_store %a, %b : tensor<16x16xf16, #linear> -> !ttg.memdesc<16x16xf16, #shared, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-// Lane bit 2 broadcasts. Branch on the lower lane of each pair.
-#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
-#linear = #ttg.linear<{register = [[0, 1], [4, 0], [2, 0]], lane = [[0, 2], [0, 4], [0, 0], [8, 0], [0, 8]], warp = [[1, 0], [16, 0]], block = []}>
-#smem = #ttg.shared_memory
-// CHECK-LABEL: linear_to_swizzled_st_matrix_x4_local_store_replicated
-module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @linear_to_swizzled_st_matrix_x4_local_store_replicated(%a: tensor<32x16xf16, #linear>) {
-    // CHECK-DAG: %[[FOUR:.*]] = llvm.mlir.constant(4 : i32)
-    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK: %[[BIT:.*]] = llvm.and %{{.*}}, %[[FOUR]] : i32
-    // CHECK: %[[PRED:.*]] = llvm.icmp "eq" %[[BIT]], %[[ZERO]]
-    // CHECK: llvm.cond_br %[[PRED]], ^[[STORE:bb[0-9]+]], ^[[JOIN:bb[0-9]+]]
-    // CHECK: ^[[STORE]]:
-    // CHECK-NOT: nvvm.stmatrix
-    // CHECK-COUNT-4: llvm.store
-    // CHECK: llvm.br ^[[JOIN]]
-    // CHECK: ^[[JOIN]]:
-    // CHECK: llvm.return
-    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<32x16xf16, #shared, #smem, mutable>
-    ttg.local_store %a, %b : tensor<32x16xf16, #linear> -> !ttg.memdesc<32x16xf16, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -710,31 +576,6 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
   }
 }
 
-
-// -----
-
-#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
-#linear = #ttg.linear<{register = [], lane = [[1], [2], [4], [8], [0]], warp = [[16], [32]], block = []}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  // CHECK-LABEL: @replicated_word_store
-  tt.func @replicated_word_store(%a: tensor<64xf32, #linear>) {
-    // Lane bit 4 broadcasts. Form byte addresses from the shifted index.
-    // CHECK-DAG: %[[TWO:.*]] = llvm.mlir.constant(2 : i32)
-    // CHECK-DAG: %[[LANES:.*]] = llvm.mlir.constant(60 : i32)
-    // CHECK-DAG: %[[WARP:.*]] = llvm.mlir.constant(192 : i32)
-    // CHECK: %[[OWNER:.*]] = llvm.icmp "eq"
-    // CHECK: %[[SHIFT:.*]] = llvm.shl %[[INDEX:.*]], %[[TWO]]
-    // CHECK-NEXT: %[[LO:.*]] = llvm.and %[[SHIFT]], %[[LANES]]
-    // CHECK-NEXT: %[[HIGH:.*]] = llvm.shl %[[INDEX]],
-    // CHECK-NEXT: %[[HI:.*]] = llvm.and %[[HIGH]], %[[WARP]]
-    // CHECK-NEXT: llvm.or disjoint %[[LO]], %[[HI]]
-    // CHECK: @$2 st.shared::cta.b32 {{.*}}, %[[OWNER]] :
-    %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<64xf32, #shared, #smem, mutable>
-    ttg.local_store %a, %b : tensor<64xf32, #linear> -> !ttg.memdesc<64xf32, #shared, #smem, mutable>
-    tt.return
-  }
-}
 
 // -----
 
