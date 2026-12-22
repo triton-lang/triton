@@ -514,8 +514,8 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
   if (failed(verifyTDMSharedMemorySubview(op, smemTy)))
     return failure();
 
-  // Whole-buffer transfers bypass verifyTDMContiguousRegion, so verify here
-  // that non-partitioned buffers use a row-major shared layout.
+  // TDM transfers each tile in row-major order. When the transfer covers the
+  // entire non-partitioned buffer, check that the shared layout is row-major.
   if (isa<gpu::SwizzledSharedEncodingAttr, gpu::PaddedSharedEncodingAttr>(
           originalEnc)) {
     Attribute enc = smemTy.getEncoding();
