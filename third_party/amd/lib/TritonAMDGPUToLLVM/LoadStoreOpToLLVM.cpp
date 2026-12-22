@@ -2665,15 +2665,19 @@ struct AtomicRMWOpConversion
         freeVarMasks, rewriter, loc, targetInfo);
 
     SmallVector<Value> resultVals(elemsPerThread);
-    // For multi-element release-only atomics, emit a single unconditional
-    // release fence before the per-element masked branches and lower every
-    // element as monotonic. Putting `release` on element 0 alone would place
-    // the release sequence inside element 0's mask branch, skipping the fence
-    // whenever element 0 is masked off while a later element executes.
-    if (elemsPerThread > vec && op.getSem() == MemSemantic::RELEASE) {
-      if (failed(emitFence(op, rewriter, loc, op.getSem(), op.getScope(),
-                           /*preAtomic=*/true)))
-        return failure();
+    // For multi-element non-relaxed atomics, emit unconditional release/acquire
+    // fences outside the per-element masked branches and lower every element as
+    // monotonic. Placing release/acquire on only the first/last element puts
+    // the ordering inside a predicated branch (skipping the fence whenever that
+    // element is masked off), while leaving release/acquire on every element
+    // inserts redundant cache writebacks/invalidates per element.
+    bool hoistFences =
+        elemsPerThread > vec && op.getSem() != MemSemantic::RELAXED;
+    auto [emitAcquireFence, emitReleaseFence] = getOrderingFlags(op.getSem());
+    if (hoistFences) {
+      if (emitReleaseFence)
+        LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::release,
+                              targetInfo.getAtomicSyncScope(op.getScope()));
       emitter.setAtomicOrdering(LLVM::AtomicOrdering::monotonic);
     }
     for (size_t i = 0; i < elemsPerThread; i += vec) {
@@ -2695,29 +2699,6 @@ struct AtomicRMWOpConversion
           valElement = vecVal;
         }
 
-        // If we have a single tl.atomic_rmw that is lowered into multiple
-        // llvm.atomic_rmw, and we set the ordering for each to aql_rel (the
-        // default if no sem value is explicitly set in the DSL level
-        // tl.atomic_add. The llvm backend will insert extra buffer invalidates
-        // and L2 write backs causing a performance degradation. To avoid this
-        // we set the ordering to release for the first, acquire for the last,
-        // and relaxed for anything in between so that only a single set of
-        // buffer_inv and buffer_wbl2 instructions are inserted by the backend
-        // for any "cluster" of atomic ops.
-        if ((vec > 1 || elemsPerThread > 1) &&
-            op.getSem() == MemSemantic::ACQUIRE_RELEASE) {
-          if (i == 0) {
-            // First
-            emitter.setAtomicOrdering(LLVM::AtomicOrdering::release);
-          } else if (i == elemsPerThread - vec) {
-            // Last
-            emitter.setAtomicOrdering(LLVM::AtomicOrdering::acquire);
-          } else {
-            // Middle
-            emitter.setAtomicOrdering(LLVM::AtomicOrdering::monotonic);
-          }
-        }
-
         Value retVal =
             emitter.emitAtomicRMW(rewriter, ptrElements[i], valElement, rmwMask,
                                   enableIntraWaveReduce);
@@ -2729,6 +2710,9 @@ struct AtomicRMWOpConversion
         }
       }
     }
+    if (hoistFences && emitAcquireFence)
+      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
+                            targetInfo.getAtomicSyncScope(op.getScope()));
     finalizeAtomicResults(op, rewriter, resultVals, threadPred, targetInfo,
                           getTypeConverter());
     return success();
