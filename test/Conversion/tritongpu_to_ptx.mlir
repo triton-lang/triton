@@ -14,7 +14,7 @@
 
 // RUN: triton-opt %t/mixed-reduce.mlir --allocate-shared-memory-nv='compute-capability=107 ptx-version=94' --convert-triton-gpu-to-llvm='compute-capability=107 ptx-version=94' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_107a -mattr=+ptx94 | FileCheck %s --check-prefix=SM107
 
-// DEFINE: %{tmem_ptx} = triton-opt --tritongpu-allocate-warp-groups --allocate-shared-memory-nv='compute-capability=100 ptx-version=87' --triton-tensor-memory-allocation --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=87' --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' --canonicalize-llvm-ir --convert-warp-specialize-to-llvm --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_100a -mattr=+ptx87
+// DEFINE: %{tmem_ptx} = triton-opt --tritongpu-allocate-warp-groups --allocate-shared-memory-nv='compute-capability=100 ptx-version=87' --triton-tensor-memory-allocation --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=87' --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=87' --canonicalize-llvm-ir --convert-warp-specialize-to-llvm --convert-nv-gpu-to-llvm --convert-nvvm-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_100a -mattr=+ptx87
 // RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-cta.mlir | %{tmem_ptx} | FileCheck %s --check-prefix=FENCE
 // RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | %{tmem_ptx} > %t/handoff4.ptx
 // RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | sed 's/num_warps(4)/num_warps(8)/; /!producer =/s/#blocked4/#blocked8/' | %{tmem_ptx} > %t/handoff8.ptx
@@ -121,8 +121,8 @@ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-w
   // Use register-only producers so no global load forces a warp barrier.
   // Check each partition independently of its position in the PTX.
   // PRODUCER-LABEL: .entry tcgen05_fence_handoff(
-  // WARPS4: mbarrier.init.{{.*}}, 4;
-  // WARPS8: mbarrier.init.{{.*}}, 8;
+  // WARPS4: @%p{{[0-9]+}} mbarrier.init.{{.*}}, 4;
+  // WARPS8: @%p{{[0-9]+}} mbarrier.init.{{.*}}, 8;
   // PRODUCER: tcgen05.st.sync.aligned
   // PRODUCER: tcgen05.wait::st.sync.aligned
   // PRODUCER: tcgen05.fence::before_thread_sync
