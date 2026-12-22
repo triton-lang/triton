@@ -3235,7 +3235,7 @@ def test_block_scaled_attn_fwd(q_type, kv_type, batch, seqlen_q, seqlen_k, num_q
                 instr.startswith("v_permlane16_swap") for instr in v_permlane_instrs)
         # check there is no v_readfirstlane
         # TODO: On gfx1251, LLVM pairs the 64-bit address math of adjacent TDM loads into v_pk_add_nc_u64
-        # (llvm/llvm-project#203682) and reads the result back into SGPRs with v_readfirstlane.
+        # and reads the result back into SGPRs with v_readfirstlane.
         if kernel.metadata.arch != "gfx1251":
             assert all(not re.match(r'v_readfirstlane', instr) for instr in instrs)
 
