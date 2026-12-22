@@ -1189,6 +1189,10 @@ linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
   auto kOffset = StringAttr::get(ctx, "offset");
   auto kBlock = StringAttr::get(ctx, "block");
   auto kPartition = StringAttr::get(ctx, "partition");
+  // Single-CTA only: partitionedSharedToLinearLayout factors the CGA out before
+  // it adds the partition and group bits, so block bases cannot be rebuilt.
+  if (!ll.getBases().lookup(kBlock).empty())
+    return {};
   auto partBases = ll.getBases().lookup(kPartition);
   if (partBases.empty())
     return {};
@@ -1209,7 +1213,7 @@ linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
   offsetBases.resize(offsetBases.size() - numGroupBits);
   LinearLayout::BasesT localBases;
   localBases[kOffset] = std::move(offsetBases);
-  localBases[kBlock] = ll.getBases().lookup(kBlock);
+  localBases[kBlock] = {};
   SmallVector<std::pair<StringAttr, int32_t>> pieceDims;
   for (auto [k, name] : llvm::enumerate(standardOutDimNames(ctx, shape.size())))
     pieceDims.push_back(

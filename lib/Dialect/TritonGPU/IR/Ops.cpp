@@ -645,16 +645,33 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
     }
     dstEnc = PaddedSharedEncodingAttr::get(ctx, intervalPads, std::move(dst));
     return success();
-  } else if (isa<PartitionedSharedEncodingAttr>(srcEnc)) {
+  } else if (auto partitionedSrc =
+                 dyn_cast<PartitionedSharedEncodingAttr>(srcEnc)) {
     // The generic path below wraps the reshaped layout in a shared_linear
     // encoding, which has no "partition" input, so the partition would be
     // silently dropped. Rebuild a partitioned encoding from it instead.
-    auto dstLL = reshapeLayout(ctx, toLinearLayout(srcShape, srcEnc), dstShape);
+    auto dstLL = reshapeLayout(
+        ctx, toLinearLayoutIgnoringPadding(srcShape, srcEnc), dstShape);
     auto alignment = cast<SharedEncodingTrait>(srcEnc).getAlignment();
     auto partitioned =
         linearLayoutToPartitionedShared(ctx, dstLL, dstShape, alignment);
     if (!partitioned)
       return failure();
+    // Padding is a function of the offset alone and a reshape leaves the
+    // offset unchanged, so a padded piece layout keeps its intervals around
+    // the reshaped linear component.
+    if (auto padded = dyn_cast<PaddedSharedEncodingAttr>(
+            partitionedSrc.getPartitionLayout())) {
+      auto pieceLL =
+          cast<SharedLinearEncodingAttr>(partitioned.getPartitionLayout())
+              .getLinearLayout();
+      partitioned = PartitionedSharedEncodingAttr::get(
+          ctx, partitioned.getNumPartitions(), partitioned.getNumGroups(),
+          partitioned.getPartitionDim(),
+          PaddedSharedEncodingAttr::get(ctx, padded.getIntervals(),
+                                        padded.getPaddings(),
+                                        std::move(pieceLL)));
+    }
     dstEnc = partitioned;
     return success();
   }
