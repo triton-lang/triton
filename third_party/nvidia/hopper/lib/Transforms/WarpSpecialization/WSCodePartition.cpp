@@ -1209,8 +1209,11 @@ void foldLocalLoads(triton::FuncOp funcOp) {
   funcOp.walk([&](ttg::LocalAllocOp localAlloc) {
     if (auto src = localAlloc.getSrc()) {
       if (auto localLoad = dyn_cast<ttg::LocalLoadOp>(src.getDefiningOp())) {
-        // Only fold within the same tasks
-        if (getAsyncTaskIds(localLoad) == getAsyncTaskIds(localAlloc)) {
+        // The copy may convert the TMA buffer to the K-major layout
+        // required by FP8 WGMMA.
+        if (localLoad.getSrc().getType().getEncoding() ==
+                localAlloc.getType().getEncoding() &&
+            getAsyncTaskIds(localLoad) == getAsyncTaskIds(localAlloc)) {
           opsToReplace[localAlloc] = localLoad.getSrc();
         }
       }
