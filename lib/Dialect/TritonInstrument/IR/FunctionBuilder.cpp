@@ -2027,6 +2027,7 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
   }
 
   RankedTensorType directedType, directedTrackingType;
+  bool clearPeerVisibility = false;
   if (memType == MemType::SHARED_MEM && !auxData.directedVisibility.empty()) {
     auto append = [&](auto &map, RankedTensorType &type) {
       auto entry = map.at(insertPoint);
@@ -2036,6 +2037,8 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
     };
     append(auxData.directedTracking, directedTrackingType);
     append(auxData.directedVisibility, directedType);
+    clearPeerVisibility = genericWriter && ttg::lookupNumCTAs(b) > 1;
+    specializationArgs.append(static_cast<uint64_t>(clearPeerVisibility));
     uint64_t owner =
         genericWriter ? (1ULL << (*genericWriter + writerOffset)) : 0;
     args.push_back(arith::ConstantIntOp::create(b, owner, 64));
@@ -2046,7 +2049,8 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
       [directedType, directedTrackingType, publishWrite, clearWrites,
        clearReads, clearReadTracking, clearCopies, asyncLoad, unpublishedWrite,
        copiesType, writeVisibilityType, writeTrackingType, readVisibilityType,
-       readTrackingType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+       readTrackingType,
+       clearPeerVisibility](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value bufferMask = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value threadMaskVal = entryBlock->getArgument(2);
@@ -2068,14 +2072,29 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
                   ? createCTASetMask(fb, writeVisibilityType, 0, effectCTAs)
                   : createLeadCTAEffectMask(fb, writeVisibilityType,
                                             effectCTAs);
-          visibilityMask =
-              arith::AndIOp::create(fb, visibilityMask, relationMask);
+          Value storeMask = relationMask;
+          if (clearPeerVisibility) {
+            // A local overwrite retires the previous generation's permissions
+            // in every peer CTA. Only the writer sees the new generation.
+            Value local =
+                arith::AndIOp::create(fb, effectCTAs, createCurrentCTAMask(fb));
+            storeMask = arith::OrIOp::create(
+                fb, relationMask,
+                createCTASetMask(fb, writeVisibilityType, 0, local));
+          }
+          visibilityMask = arith::AndIOp::create(fb, visibilityMask, storeMask);
           auto elemType =
               cast<IntegerType>(writeVisibilityType.getElementType());
           Value threadMaskElem =
               adjustIntegerWidth(fb, threadMaskVal, elemType);
           Value threadMaskTensor =
               triton::SplatOp::create(fb, writeVisibilityType, threadMaskElem);
+          if (clearPeerVisibility) {
+            Value zero = tti::createConstIntTensor(fb, fb.getLoc(), 0,
+                                                   writeVisibilityType);
+            threadMaskTensor = arith::SelectOp::create(fb, relationMask,
+                                                       threadMaskTensor, zero);
+          }
           tti::createStoreScratchMemory(fb, fb.getLoc(), visibilityPtr,
                                         threadMaskTensor, writeVisibilityType,
                                         /*currentCTAOnly=*/false,
@@ -3052,12 +3071,16 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
                              effectCTAs};
   ManglingArgs specialization{writeVisibilityType};
   RankedTensorType directedType;
-  if (asyncIssuer && !auxData.directedVisibility.empty()) {
+  if (memType == MemType::SHARED_MEM && !auxData.directedVisibility.empty() &&
+      (asyncIssuer || ttg::lookupNumCTAs(b) > 1)) {
     auto state = auxData.directedVisibility.at(insertPoint);
     directedType = cast<RankedTensorType>(state.type);
     args.push_back(state.value);
-    args.push_back(
-        arith::ConstantIntOp::create(b, *asyncIssuer + acquiredOffset, 64));
+    // Generic accesses must also see peer writers, but only async accesses
+    // can use an acquire in place of ordinary visibility.
+    uint64_t acquireMask =
+        asyncIssuer ? (1ULL << (*asyncIssuer + acquiredOffset)) : 0;
+    args.push_back(arith::ConstantIntOp::create(b, acquireMask, 64));
     specialization.append(directedType);
   }
   createCallToCachedFunction(
@@ -3079,10 +3102,8 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
         bufferMask = arith::AndIOp::create(fb, bufferMask, relationMask);
         Value writeVisibilityZero =
             tti::createConstIntTensor(fb, fb.getLoc(), 0, writeVisibilityType);
-        Value noOneIsWriting = arith::CmpIOp::create(
+        Value ordinaryAllowed = arith::CmpIOp::create(
             fb, arith::CmpIPredicate::eq, writeVisibility, writeVisibilityZero);
-        noOneIsWriting =
-            selectWriteSlot(fb, noOneIsWriting, WriteSlot::Ordinary);
         auto elemType = cast<IntegerType>(writeVisibilityType.getElementType());
         Value threadElem = adjustIntegerWidth(fb, threadVal, elemType);
         Value threadMask =
@@ -3095,28 +3116,30 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
             arith::AndIOp::create(fb, writeVisibility, bufferThreadBit);
         bufferHasVisibility = arith::CmpIOp::create(
             fb, arith::CmpIPredicate::eq, bufferHasVisibility, bufferThreadBit);
-        Value writeVisible =
-            arith::OrIOp::create(fb, noOneIsWriting, bufferHasVisibility);
         if (directedType) {
-          // Both the async engine and the TMA issuer check can observe
-          // an acquired generic write. Keep ordinary visibility intact
-          // so generic accesses and async-load completion still check it.
           Value state = tti::createLoadScratchMemory(
               fb, fb.getLoc(), entryBlock->getArgument(5), directedType);
-          Value shift = triton::SplatOp::create(fb, directedType,
-                                                entryBlock->getArgument(6));
-          Value acquired = arith::ShRUIOp::create(fb, state, shift);
-          acquired = arith::TruncIOp::create(
-              fb,
-              RankedTensorType::get(directedType.getShape(), fb.getI1Type(),
-                                    directedType.getEncoding()),
-              acquired);
+          // A zero visibility mask can mean the writer is in a peer CTA.
+          // The directed record identifies the writer for every observer.
+          Value zero =
+              tti::createConstIntTensor(fb, fb.getLoc(), 0, directedType);
+          Value noWriter =
+              arith::CmpIOp::create(fb, arith::CmpIPredicate::eq, state, zero);
+          Value mask = triton::SplatOp::create(fb, directedType,
+                                               entryBlock->getArgument(6));
+          Value acquired = arith::CmpIOp::create(
+              fb, arith::CmpIPredicate::ne,
+              arith::AndIOp::create(fb, state, mask), zero);
+          noWriter =
+              convertAndBroadcast(fb, noWriter, {0, 1, 2}, writeVisibilityType);
           acquired =
               convertAndBroadcast(fb, acquired, {0, 1, 2}, writeVisibilityType);
-          writeVisible = arith::OrIOp::create(
-              fb, writeVisible,
-              selectWriteSlot(fb, acquired, WriteSlot::Ordinary));
+          ordinaryAllowed =
+              arith::SelectOp::create(fb, noWriter, ordinaryAllowed, acquired);
         }
+        Value writeVisible = arith::OrIOp::create(
+            fb, bufferHasVisibility,
+            selectWriteSlot(fb, ordinaryAllowed, WriteSlot::Ordinary));
         Value allWritesVisible = reduceAll<arith::AndIOp>(fb, writeVisible);
 
         Value vTrue =

@@ -726,6 +726,79 @@ def test_directed_fence_handoff(case, device, run_wrapper, monkeypatch):
     torch.testing.assert_close(observed, output + 9)
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires Blackwell or newer")
+@pytest.mark.parametrize("paired", [False, True], ids=["independent", "paired"])
+@pytest.mark.parametrize("reuse", [False, True], ids=["fresh", "reuse"])
+def test_directed_fence_two_cta_mma(paired, reuse, device, run_wrapper, monkeypatch):
+    if run_wrapper and not paired:
+        result = run_in_process(test_directed_fence_two_cta_mma, (paired, reuse, device, False, monkeypatch))
+        assert_expected_cuda_failure(result.exc)
+        assert "Buffer being accessed has outstanding writes. Operand: A" in result.driver_stderr_output
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def fill(a, b, value: ttgl.constexpr):
+        a_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0],
+                                                      cga_layout=a.type.layout.cga_layout)
+        b_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0],
+                                                      cga_layout=b.type.layout.cga_layout)
+        a.store(ttgl.full(a.shape, value, a.dtype, a_layout))
+        b.store(ttgl.full(b.shape, value, b.dtype, b_layout))
+
+    @gluon.jit
+    def producer(a, b, ready):
+        fill(a, b, 1)
+        # Ensure both stores have been checked without publishing either tile.
+        hopper.cluster.barrier(relaxed=True)
+        hopper.fence_sync_restrict("async_release")
+        mbarrier.arrive(ready, scope="cluster", sem="relaxed")
+
+    @gluon.jit
+    def consumer(a, b, acc, ready, done):
+        # Only the paired barrier carries CTA 1's stores to the MMA issuer in CTA 0.
+        mbarrier.wait(ready, 0, scope="cluster", sem="relaxed")
+        hopper.fence_sync_restrict("async_acquire")
+        blackwell.tcgen05_mma(a, b, acc, use_acc=False)
+        blackwell.tcgen05_commit(done)
+        mbarrier.wait(done, 0, deps=[a, b])
+
+    @gluon.jit
+    def kernel(out, PAIRED: ttgl.constexpr, REUSE: ttgl.constexpr):
+        a_layout: ttgl.constexpr = ttgl.NVMMASharedLayout.get_default_for([256, 64], ttgl.float16,
+                                                                          cga_layout=((1, 0), ))
+        b_layout: ttgl.constexpr = ttgl.NVMMASharedLayout.get_default_for([64, 128], ttgl.float16,
+                                                                          cga_layout=((0, 1), ))
+        a = ttgl.allocate_shared_memory(ttgl.float16, [256, 64], a_layout)
+        b = ttgl.allocate_shared_memory(ttgl.float16, [64, 128], b_layout)
+        acc_layout: ttgl.constexpr = blackwell.TensorMemoryLayout([128, 128], col_stride=1, cga_layout=((1, 0), ),
+                                                                  two_ctas=True)
+        acc = blackwell.allocate_tensor_memory(ttgl.float32, [256, 128], acc_layout)
+        ready = mbarrier.allocate_mbarrier(two_ctas=PAIRED)
+        done = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=1)
+        mbarrier.init(done, count=1)
+        if REUSE:
+            # Make the previous generation visible to both CTAs.
+            fill(a, b, 0)
+            hopper.fence_async_shared()
+            ttgl.barrier(cluster=True)
+        ttgl.warp_specialize([(consumer, (a, b, acc, ready, done)), (producer, (a, b, ready))], [4])
+        result = acc.load()
+        layout: ttgl.constexpr = result.type.layout
+        rows = ttgl.arange(0, 256, ttgl.SliceLayout(1, layout))
+        cols = ttgl.arange(0, 128, ttgl.SliceLayout(0, layout))
+        ttgl.store(out + rows[:, None] * 128 + cols[None, :], result)
+
+    out = torch.empty((256, 128), device=device)
+    kernel[(1, )](out, paired, reuse, num_warps=4, num_ctas=2)
+    if paired:
+        torch.testing.assert_close(out, torch.full_like(out, 64.0))
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
 @pytest.mark.parametrize("FAILURE", [True, False])
 def test_async_tma_multicast_kernel(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
