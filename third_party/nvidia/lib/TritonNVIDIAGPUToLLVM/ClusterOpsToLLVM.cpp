@@ -57,17 +57,6 @@ static void createClusterWait(OpBuilder &b, Location loc) {
   NVVM::ClusterWaitOp::create(b, loc, UnitAttr::get(b.getContext()));
 }
 
-static void createMBarrierInit(OpBuilder &b, Location loc, Value pred,
-                               Value barrierPtr, int count) {
-  PTXBuilder ptxBuilder;
-  auto &init = *ptxBuilder.create("@$0 mbarrier.init.shared::cta.b64 [$1], " +
-                                  std::to_string(count) + ";");
-  init({ptxBuilder.newOperand(pred, "b"),
-        ptxBuilder.newOperand(barrierPtr, "r")},
-       /*onlyAttachMLIRArgs=*/true);
-  ptxBuilder.launch(b, loc, void_ty(b.getContext()));
-}
-
 static void createMBarrierArrive(OpBuilder &b, Location loc, Value pred,
                                  Value barrierPtr, bool relaxed,
                                  Value multicastMask = {}) {
@@ -229,8 +218,7 @@ struct InitializeWSClusterBarriers
     TritonLLVMIRRewriter rewriter(loc, mod.getContext());
     rewriter.setInsertionPointToStart(&kernel.getBody().front());
     auto b = TritonLLVMOpBuilder(loc, rewriter);
-    Value tid = NVVM::ThreadIdXOp::create(rewriter, loc, i32_ty);
-    Value initPred = b.icmp_eq(tid, b.i32_val(0));
+    Value initPred = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
     auto sharedAttr = mod->getAttrOfType<IntegerAttr>("ttg.shared");
     int64_t shared = sharedAttr ? sharedAttr.getInt() : 0;
     int64_t count = countAttr.getInt();
@@ -249,14 +237,15 @@ struct InitializeWSClusterBarriers
               loc, rewriter, kernel,
               offset + slot * triton::nvidia_gpu::kClusterBarrierMbarSlotSize,
               targetInfo);
-        createMBarrierInit(rewriter, loc, initPred, barrierPtr, numCTAs - 1);
+        NVIDIA::createMBarrierInit(rewriter, loc, barrierPtr, numCTAs - 1,
+                                   initPred, targetInfo);
       }
       auto ptrTy = cast<LLVM::LLVMPointerType>(barrierPtr0.getType());
       Value counterPtr = b.gep(ptrTy, i8_ty, barrierPtr0, LLVM::GEPArg(8));
       targetInfo.storeShared(rewriter, loc, counterPtr, b.i32_val(0), initPred);
     }
 
-    NVIDIA::createFenceMBarrierInitReleaseCluster(rewriter, loc, initPred);
+    NVVM::FenceMbarrierInitOp::create(rewriter, loc);
     emitClusterSyncForAllWarps(rewriter, loc, kernel, [&](OpBuilder &b) {
       createClusterArrive(b, loc, /*relaxed=*/true);
       createClusterWait(b, loc);

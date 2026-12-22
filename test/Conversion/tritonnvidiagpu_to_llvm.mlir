@@ -14,10 +14,17 @@
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: init_barrier
   tt.func @init_barrier(%alloc: !ttg.memdesc<1xi64, #shared0, #smem>) {
-    // CHECK: "@$0 mbarrier.init.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
-    // PTX86: "@$0 mbarrier.init.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
-    // PTX93: "@$0 mbarrier.init.layout::v1.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
-    // RUBIN: "@$0 mbarrier.init.layout::v1.shared::cta.b64 [$1], 1;", "b,r" %{{.*}}, %{{.*}} : (i1, !llvm.ptr<3>) -> !llvm.void
+    // CHECK-DAG: [[ONE:%.*]] = llvm.mlir.constant(1 : i32)
+    // CHECK-DAG: [[ZERO:%.*]] = llvm.mlir.constant(0 : i32)
+    // CHECK: [[WARP:%.*]] = ttg.warp_id
+    // CHECK: [[WARP0:%.*]] = llvm.icmp "eq" [[WARP]], [[ZERO]]
+    // CHECK: [[ELECT:%.*]] = nvvm.elect.sync
+    // CHECK: [[ISSUER:%.*]] = llvm.and [[WARP0]], [[ELECT]] : i1
+    // CHECK: nvvm.mbarrier.init %{{.*}}, [[ONE]], predicate = [[ISSUER]]
+    // PTX86: [[ONE:%.*]] = llvm.mlir.constant(1 : i32)
+    // PTX86: nvvm.mbarrier.init %{{.*}}, [[ONE]], predicate =
+    // PTX93: nvvm.mbarrier.init {{.*}} layout = 1, predicate =
+    // RUBIN: nvvm.mbarrier.init {{.*}} layout = 1, predicate =
     ttng.init_barrier %alloc, 1 : !ttg.memdesc<1xi64, #shared0, #smem>
     tt.return
   }
@@ -47,11 +54,12 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
   // CLUSTER-MASK-LABEL: init_barrier_cluster_broadcast
   tt.func @init_barrier_cluster_broadcast() {
     %alloc = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<1xi64, #shared0, #smem, mutable>
-    // CHECK: nvg.cluster_id
+    // CHECK-DAG: [[TWO:%.*]] = llvm.mlir.constant(2 : i32)
+    // CHECK-DAG: nvg.cluster_id
     // CLUSTER-MASK: [[CTA:%.*]] = nvg.cluster_id
     // CLUSTER-MASK-NOT: llvm.and [[CTA]], {{.*}} : i32
     // CLUSTER-MASK: llvm.icmp "eq" [[CTA]], {{.*}} : i32
-    // CHECK: @$0 mbarrier.init.shared::cta.b64 [$1], 2;
+    // CHECK: nvvm.mbarrier.init %{{.*}}, [[TWO]], predicate =
     ttng.init_barrier %alloc, 1 : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
     ttng.inval_barrier %alloc : !ttg.memdesc<1xi64, #shared0, #smem, mutable>
     tt.return
@@ -784,7 +792,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @mbarrier_sync_cluster_init() {
     // CHECK-NOT: nvvm.elect.sync
-    // CHECK: "fence.mbarrier_init.release.cluster
+    // CHECK: nvvm.fence.mbarrier.init
     // CHECK-NEXT: nvvm.cluster.arrive.relaxed
     // CHECK-NEXT: nvvm.cluster.wait
     ttng.fence_mbarrier_init_release_cluster
@@ -1024,10 +1032,15 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-DAG: ttg.shared = 40 : i32
   // CHECK-DAG: ttg.ws_cluster_barrier_count = 1 : i32
   // CHECK-LABEL: @cluster_barrier_inside_warp_specialize
-  // CHECK-COUNT-2: "@$0 mbarrier.init.shared::cta.b64 [$1], 1;"
-  // CHECK: st.shared::cta.b32
+  // CHECK: [[WARP:%.*]] = ttg.warp_id
+  // CHECK: [[ZERO:%.*]] = llvm.mlir.constant(0 : i32)
+  // CHECK: [[WARP0:%.*]] = llvm.icmp "eq" [[WARP]], [[ZERO]]
+  // CHECK: [[ELECT:%.*]] = nvvm.elect.sync
+  // CHECK: [[INIT:%.*]] = llvm.and [[WARP0]], [[ELECT]] : i1
+  // CHECK-COUNT-2: nvvm.mbarrier.init {{.*}}, predicate = [[INIT]]
+  // CHECK: st.shared::cta.b32 {{.*}}, [[INIT]] :
   // CHECK-NOT: st.shared::cta.b32
-  // CHECK: "@$0 fence.mbarrier_init.release.cluster
+  // CHECK: nvvm.fence.mbarrier.init
   // CHECK: nvvm.cluster.arrive.relaxed
   // CHECK-NEXT: nvvm.cluster.wait
   tt.func @cluster_barrier_inside_warp_specialize() {
@@ -1084,7 +1097,9 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 0 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @cluster_barrier_inside_warp_specialize_rubin
-  // CHECK-COUNT-2: mbarrier.init.shared::cta.b64 [$1], 3;
+  // CHECK: [[THREE:%.*]] = llvm.mlir.constant(3 : i32)
+  // CHECK: nvvm.mbarrier.init %{{.*}}, [[THREE]], predicate =
+  // CHECK: nvvm.mbarrier.init
   // CHECK: nvvm.barrier
   // CHECK: %[[RAW_TID:.*]] = nvvm.read.ptx.sreg.tid.x
   // CHECK: %[[TID:.*]] = llvm.and %[[RAW_TID]], %{{.*}} : i32
@@ -1097,7 +1112,8 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64
   // CHECK: nvvm.barrier
   // RUBIN-LABEL: @cluster_barrier_inside_warp_specialize_rubin
-  // RUBIN-COUNT-2: mbarrier.init.shared::cta.b64 [$1], 3;
+  // RUBIN-COUNT-2: nvvm.mbarrier.init {{.*}} layout = 1, predicate =
+  // RUBIN: nvvm.fence.mbarrier.init
   // RUBIN: nvvm.cluster.wait
   // RUBIN-DAG: %[[ALL_CTAS:.*]] = llvm.mlir.constant(15 : i32) : i32
   // RUBIN-NOT: nvvm.barrier
@@ -1134,8 +1150,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-DAG: ttg.shared = 104 : i32
   // CHECK-DAG: ttg.ws_cluster_barrier_count = 3 : i32
   // CHECK-LABEL: @cluster_barrier_inside_warp_specialize_reuses_slots
-  // CHECK-COUNT-6: mbarrier.init.shared::cta.b64
-  // CHECK-COUNT-1: fence.mbarrier_init.release.cluster
+  // CHECK-COUNT-6: nvvm.mbarrier.init
+  // CHECK-COUNT-1: nvvm.fence.mbarrier.init
   // CHECK-COUNT-1: nvvm.cluster.arrive.relaxed
   // CHECK-COUNT-3: mbarrier.arrive.release.cluster.shared::cluster.b64
   tt.func @cluster_barrier_inside_warp_specialize_reuses_slots() {
@@ -1176,7 +1192,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK: ttg.ws_cluster_barrier_count = 1 : i32
   // CHECK-LABEL: @cluster_barrier_created_during_conversion
   // CHECK-DAG: llvm.mlir.constant(8 : i32)
-  // CHECK: mbarrier.init.shared::cta.b64
+  // CHECK: nvvm.mbarrier.init
   // CHECK: mbarrier.arrive.release.cluster.shared::cluster.b64
   tt.func @cluster_barrier_created_during_conversion(%arg0: !tt.ptr<i32>) {
     ttg.warp_specialize()
@@ -1201,7 +1217,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 512 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK: ttg.ws_cluster_barrier_count = 1 : i32
   // CHECK-LABEL: @tensor_atomic_cluster_barrier_created_during_conversion
-  // CHECK: mbarrier.init.shared::cta.b64
+  // CHECK: nvvm.mbarrier.init
   // CHECK: mbarrier.arrive.release.cluster.shared::cluster.b64
   tt.func @tensor_atomic_cluster_barrier_created_during_conversion(%arg0: !tt.ptr<i32>) {
     ttg.warp_specialize()
@@ -1228,7 +1244,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.shared = 16384 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK: ttg.ws_cluster_barrier_count = 1 : i32
   // CHECK-LABEL: @cluster_barrier_created_within_reduce_lowering
-  // CHECK: mbarrier.init.shared::cta.b64
+  // CHECK: nvvm.mbarrier.init
   // CHECK: mbarrier.arrive.release.cluster.shared::cluster.b64
   tt.func @cluster_barrier_created_within_reduce_lowering() {
     ttg.warp_specialize()
