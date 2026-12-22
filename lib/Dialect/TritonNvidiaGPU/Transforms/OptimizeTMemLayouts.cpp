@@ -334,6 +334,27 @@ public:
     if (!tmemEnc)
       return failure();
     int numWarps = ttg::lookupNumWarps(tmemLoadOp);
+    // If TMemLoadReducePattern would also fire on this load, defer to it:
+    // split-long-M avoids a cross-warp reduce for axis-1 reductions, and the
+    // two patterns targeting different encodings would otherwise oscillate
+    // (issue #13370).
+    if (numWarps == 8) {
+      bool foundReductionAlongN = false;
+      auto reduceFilter = [&](Operation *op) {
+        if (isa<ttg::ConvertLayoutOp>(op) ||
+            op->hasTrait<OpTrait::Elementwise>())
+          return true;
+        if (auto reduce = dyn_cast<triton::ReduceOp>(op))
+          foundReductionAlongN |= reduce.getAxis() == 1;
+        return false;
+      };
+      ForwardSliceOptions fwdOpt;
+      fwdOpt.filter = reduceFilter;
+      SetVector<Operation *> fwdSlices;
+      getForwardSlice(tmemLoadOp.getResult(), &fwdSlices, fwdOpt);
+      if (foundReductionAlongN)
+        return failure();
+    }
     auto oldType = tmemLoadOp.getType();
     auto memType = cast<gpu::MemDescType>(tmemLoadOp.getSrc().getType());
     // Compute the alternative layout.
