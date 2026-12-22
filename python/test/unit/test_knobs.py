@@ -98,6 +98,31 @@ def _register_pressure_scheduler_kernel():
 
 
 @pytest.mark.skipif(is_hip(), reason="NVPTX code generation is unavailable on AMD")
+@pytest.mark.parametrize("arch,tool,ptx_version", [
+    (80, "ptxas", 88),
+    (90, "ptxas-blackwell", 94),
+    (100, "ptxas-blackwell", 94),
+    (103, "ptxas-blackwell", 94),
+    (107, "ptxas-rubin", 95),
+    (120, "ptxas-blackwell", 94),
+    (121, "ptxas-blackwell", 94),
+])
+def test_nvidia_ptxas_only_rubin_uses_ptxas_rubin(arch, tool, ptx_version, monkeypatch):
+    from types import SimpleNamespace
+
+    from triton.backends.nvidia import compiler
+
+    tools = SimpleNamespace(
+        ptxas=compiler.knobs.NvidiaTool("ptxas", "12.9"),
+        ptxas_blackwell=compiler.knobs.NvidiaTool("ptxas-blackwell", "13.4"),
+        ptxas_rubin=compiler.knobs.NvidiaTool("ptxas-rubin", "13.5"),
+    )
+    monkeypatch.setattr(compiler.knobs, "nvidia", tools)
+    assert compiler.get_ptxas(arch).path == tool
+    assert compiler.get_ptx_version_from_options(SimpleNamespace(ptx_version=None), arch) == ptx_version
+
+
+@pytest.mark.skipif(is_hip(), reason="NVPTX code generation is unavailable on AMD")
 @pytest.mark.parametrize("link_hip_first", [False, True])
 def test_nvidia_register_pressure_scheduler_hook(link_hip_first, fresh_triton_cache):
     backend, source = _register_pressure_scheduler_kernel()
