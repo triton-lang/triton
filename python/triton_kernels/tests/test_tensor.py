@@ -16,6 +16,7 @@ from triton_kernels.tensor import (
     convert_layout,
     dtype_to_torch_dtype,
     empty,
+    is_tma_compliant,
     make_ragged_tensor_metadata,
     make_ragged_tensor_metadata_torch,
     remap_ragged_tensor_metadata,
@@ -212,6 +213,18 @@ import triton_kernels.matmul
 assert not torch.cuda.is_initialized()
 """
     ], check=True)
+
+
+def test_is_tma_compliant_matrix_strides(monkeypatch):
+    monkeypatch.setattr("triton_kernels.tensor.cuda_capability_geq", lambda major, minor: True)
+    data = torch.empty((16, 128), dtype=torch.bfloat16)
+    assert is_tma_compliant(wrap_torch_tensor(data))
+    assert is_tma_compliant(wrap_torch_tensor(data.T))
+    assert not is_tma_compliant(wrap_torch_tensor(torch.empty((16, 17), dtype=torch.bfloat16)))
+
+    # These views have 16-byte aligned matrix strides, but neither matrix axis is contiguous.
+    assert not is_tma_compliant(wrap_torch_tensor(data[:, ::8]))
+    assert not is_tma_compliant(wrap_torch_tensor(data.view(16, 16, 8).movedim(-1, 0)))
 
 
 @pytest.mark.parametrize("shape", [(6, 10), (2, 6, 10), (2, 4, 6, 10)])
