@@ -2665,6 +2665,17 @@ struct AtomicRMWOpConversion
         freeVarMasks, rewriter, loc, targetInfo);
 
     SmallVector<Value> resultVals(elemsPerThread);
+    // For multi-element release-only atomics, emit a single unconditional
+    // release fence before the per-element masked branches and lower every
+    // element as monotonic. Putting `release` on element 0 alone would place
+    // the release sequence inside element 0's mask branch, skipping the fence
+    // whenever element 0 is masked off while a later element executes.
+    if (elemsPerThread > vec && op.getSem() == MemSemantic::RELEASE) {
+      if (failed(emitFence(op, rewriter, loc, op.getSem(), op.getScope(),
+                           /*preAtomic=*/true)))
+        return failure();
+      emitter.setAtomicOrdering(LLVM::AtomicOrdering::monotonic);
+    }
     for (size_t i = 0; i < elemsPerThread; i += vec) {
       // TODO: in case llMask is zero we can create only one branch for all
       // elemsPerThread.

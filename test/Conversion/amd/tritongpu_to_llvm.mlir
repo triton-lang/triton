@@ -1068,6 +1068,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %7 = tt.atomic_rmw fadd, acq_rel, gpu, %6, %cst_0, %cst : (tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xf32, #blocked>, tensor<1024xi1, #blocked>) -> tensor<1024xf32, #blocked>
     tt.return
   }
+
+  // Multi-element release-only atomic with a dynamic mask must hoist a single
+  // unconditional release fence before the per-element masked branches and
+  // lower all elements as monotonic so masking element 0 never skips the fence.
+  // CHECK-LABEL: llvm.func @atomic_kernel_fp32_release_masked
+  // CHECK: llvm.fence syncscope("agent") release
+  // CHECK: llvm.atomicrmw fadd %{{.*}}, %{{.*}} syncscope("agent") monotonic
+  // CHECK: llvm.atomicrmw fadd %{{.*}}, %{{.*}} syncscope("agent") monotonic
+  // CHECK: llvm.atomicrmw fadd %{{.*}}, %{{.*}} syncscope("agent") monotonic
+  // CHECK: llvm.atomicrmw fadd %{{.*}}, %{{.*}} syncscope("agent") monotonic
+  // CHECK-NOT: llvm.atomicrmw {{.*}} release
+  tt.func public @atomic_kernel_fp32_release_masked(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32) {
+    %cst_0 = arith.constant dense<1.000000e+00> : tensor<1024xf32, #blocked>
+    %2 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32, #blocked>
+    %n_splat = tt.splat %n : i32 -> tensor<1024xi32, #blocked>
+    %mask = arith.cmpi slt, %2, %n_splat : tensor<1024xi32, #blocked>
+    %5 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>, #blocked>
+    %6 = tt.addptr %5, %2 : tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xi32, #blocked>
+    %7 = tt.atomic_rmw fadd, release, gpu, %6, %cst_0, %mask : (tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xf32, #blocked>, tensor<1024xi1, #blocked>) -> tensor<1024xf32, #blocked>
+    tt.return
+  }
 }
 
 // -----
