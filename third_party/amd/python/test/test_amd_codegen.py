@@ -296,6 +296,7 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim, arch):
     ("gfx1251", 32, True, True),
 ])
 def test_cdna5_features_in_compiled_kernel(arch, warp_size, async_copy, cdna5):
+
     @triton.jit
     def matmul(a_ptr, b_ptr, c_ptr, K_ITERS: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
                BLOCK_K: tl.constexpr):
