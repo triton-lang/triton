@@ -490,15 +490,16 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @distribute_to_swizzled_st_matrix_local_store(%a: tensor<8x64xf16, #mma>) {
     // Each warp holds the full tile. Keep vectorized stores on warp 0.
-    // CHECK-DAG: %[[MASK:.*]] = llvm.mlir.constant(3 : i32)
-    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]]
-    // CHECK-NEXT: %[[OWNER:.*]] = llvm.icmp "eq" %[[BITS]], %[[ZERO]]
-    // CHECK-NEXT: llvm.cond_br %[[OWNER]], ^[[STORE:bb[0-9]+]], ^[[JOIN:bb[0-9]+]]
-    // CHECK: ^[[STORE]]:
-    // CHECK-COUNT-2: nvvm.stmatrix
-    // CHECK-NEXT: llvm.br ^[[JOIN]]
-    // CHECK: ^[[JOIN]]:
+    // CHECK: %[[BOUND:.*]] = llvm.mlir.constant(127 : i32)
+    // CHECK: nvvm.read.ptx.sreg.tid.x
+    // CHECK-NOT: llvm.cond_br
+    // CHECK: %[[TID0:.*]] = nvvm.read.ptx.sreg.tid.x
+    // CHECK-NEXT: %[[LOCAL0:.*]] = llvm.and %[[TID0]], %[[BOUND]]
+    // CHECK-NEXT: llvm.inline_asm has_side_effects convergent {{.*}}and.b32 id, $5, 96; setp.eq.u32 p, id, 0; @p stmatrix.sync.aligned.m8n8.x4.shared.b16 {{.*}}~{memory}" {{.*}}, %[[LOCAL0]] :
+    // CHECK-NOT: llvm.cond_br
+    // CHECK: %[[TID1:.*]] = nvvm.read.ptx.sreg.tid.x
+    // CHECK-NEXT: %[[LOCAL1:.*]] = llvm.and %[[TID1]], %[[BOUND]]
+    // CHECK-NEXT: llvm.inline_asm has_side_effects convergent {{.*}}and.b32 id, $5, 96; setp.eq.u32 p, id, 0; @p stmatrix.sync.aligned.m8n8.x4.shared.b16 {{.*}}~{memory}" {{.*}}, %[[LOCAL1]] :
     // CHECK-NEXT: llvm.return
     %b = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x64xf16, #shared, #smem, mutable>
     ttg.local_store %a, %b : tensor<8x64xf16, #mma> -> !ttg.memdesc<8x64xf16, #shared, #smem, mutable>
@@ -531,10 +532,7 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // CHECK-LABEL: linear_to_swizzled_st_matrix_local_store_replicated
 module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @linear_to_swizzled_st_matrix_local_store_replicated(%a: tensor<32x32xf16, #linear>) {
-    // CHECK-DAG: %[[FOUR:.*]] = llvm.mlir.constant(4 : i32)
-    // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK: %[[BIT:.*]] = llvm.and %{{.*}}, %[[FOUR]] : i32
-    // CHECK: %[[PRED:.*]] = llvm.icmp "eq" %[[BIT]], %[[ZERO]]
+    // CHECK: %[[PRED:.*]] = llvm.inline_asm {{.*}}and.b32 id, $1, 4; setp.eq.u32 $0, id, 0;
     // CHECK-NOT: nvvm.stmatrix
     // CHECK-COUNT-8: @$2 st.shared::cta.b32 {{.*}}, %[[PRED]] :
     // CHECK: llvm.return
@@ -604,8 +602,7 @@ module attributes {"ttg.target" = "cuda:90", "ttg.num-ctas" = 1 : i32, "ttg.num-
   tt.func @linear_to_swizzled_st_matrix_trans_local_store_replicated(%a: tensor<16x32xf16, #linear>) {
     // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1 : i32)
     // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
-    // CHECK: %[[LANE_BIT:.*]] = llvm.and %{{.*}}, %[[ONE]] : i32
-    // CHECK: %[[LANE_OK:.*]] = llvm.icmp "eq" %[[LANE_BIT]], %[[ZERO]]
+    // CHECK: %[[LANE_OK:.*]] = llvm.inline_asm {{.*}}and.b32 id, $1, 1; setp.eq.u32 $0, id, 0;
     // CHECK: %[[WARP_BIT:.*]] = llvm.and %{{.*}}, %[[ONE]] : i32
     // CHECK: %[[WARP_OK:.*]] = llvm.icmp "eq" %[[WARP_BIT]], %[[ZERO]]
     // CHECK: %[[PRED:.*]] = llvm.and %[[LANE_OK]], %[[WARP_OK]] : i1

@@ -1,6 +1,7 @@
 #include "Utility.h"
 #include "Dialect/NVGPU/IR/Dialect.h"
 #include "DotOpToLLVM/MMAHelpers.h"
+#include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
@@ -372,13 +373,30 @@ LogicalResult lowerLdStMatrix(
   }
 
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
-  Block *continuation = nullptr;
-  if (isStore && !cvt.isInjective()) {
+  uint32_t warpMask = 0;
+  if (isStore) {
     auto masks = cvt.getFreeVariableMasks();
-    auto pred = triton::gpu::emitRedundantThreadPredicate(masks, rewriter, loc,
-                                                          targetInfo);
-    // stmatrix.sync.aligned requires all lanes of a warp to participate.
-    if (masks.lookup(kLane)) {
+    int32_t laneMask = masks.lookup(kLane);
+    warpMask = masks.lookup(kWarp);
+    // A lane-varying writer mask is invalid for a warp collective.
+    // A replicated scalar can use a predicated store directly.
+    if (laneMask || (warpMask && vals.size() == 1)) {
+      Value lanePred;
+      if (laneMask) {
+        // Keep the lane test together so ptxas can predicate the stores
+        // without introducing divergent branches around groups of words.
+        PTXBuilder ptx;
+        std::string code = "{ .reg .u32 id; and.b32 id, $1, " +
+                           std::to_string(laneMask) +
+                           "; setp.eq.u32 $0, id, 0; }";
+        (*ptx.create(code))({ptx.newOperand("=b"), ptx.newOperand(laneId, "r")},
+                            /*onlyAttachMLIRArgs=*/true);
+        lanePred = ptx.launch(rewriter, loc, i1_ty, /*hasSideEffect=*/false);
+        masks[kLane] = 0;
+      }
+      Value pred = triton::gpu::emitRedundantThreadPredicate(masks, rewriter,
+                                                             loc, targetInfo);
+      pred = triton::gpu::maybeAnd(rewriter, loc, lanePred, pred);
       auto storeCvt = cvt * LinearLayout::identity1D(1, kBlock, kBlock);
       lowerLdSt(
           loc, ctx, storeCvt, vals, llvmElemTy, smemBase,
@@ -388,15 +406,7 @@ LogicalResult lowerLdStMatrix(
           makeSharedStoreEmitter(targetInfo, pred, /*mayBeRedundant=*/false));
       return success();
     }
-
-    // For whole-warp replicas, keep one warp per tile. All warps rejoin
-    // before the caller's barrier and loads.
-    if (pred) {
-      Block *storeBlock;
-      std::tie(std::ignore, storeBlock, continuation) =
-          createIfBlock(rewriter, loc, pred);
-      rewriter.setInsertionPointToStart(storeBlock);
-    }
+    warpMask *= triton::gpu::lookupThreadsPerWarp(rewriter);
   }
 
   // From here on we perform the lowering
@@ -519,8 +529,35 @@ LogicalResult lowerLdStMatrix(
               loc, ArrayRef(vals).slice(i + i2 + j, elemsPerVec), rewriter);
           inputs.push_back(b.bitcast(input, i32_ty));
         }
-        NVVM::StMatrixOp::create(rewriter, loc, vecAddr, inputs, layout, shape,
-                                 eltType);
+        if (warpMask) {
+          PTXBuilder ptx;
+          auto &st = ptx.create("stmatrix.sync.aligned")
+                         ->o("m" + std::to_string(m) + "n" + std::to_string(n))
+                         .o("x" + std::to_string(inputs.size()))
+                         .o("trans", transpose)
+                         .o("shared")
+                         .b(eltType == NVVM::LdStMatrixEltType::B8 ? 8 : 16);
+          auto *addr = ptx.newAddrOperand(vecAddr, "r");
+          auto *words = ptx.newListOperand();
+          for (Value word : inputs)
+            words->listAppend(ptx.newOperand(word, "r"));
+          st(addr, words);
+          // Keep the warp-uniform predicate local to this collective.
+          auto *tid = ptx.newOperand(getThreadId(rewriter, loc), "r");
+          std::string code = "{ .reg .pred p; .reg .u32 id; and.b32 id, " +
+                             tid->dump() + ", " + std::to_string(warpMask) +
+                             "; setp.eq.u32 p, id, 0; @p " + ptx.dump() + " }";
+          LLVM::InlineAsmOp::create(
+              rewriter, loc, void_ty(ctx), ptx.getAllMLIRArgs(), code,
+              ptx.getConstraints() + ",~{memory}", /*has_side_effects=*/true,
+              /*is_align_stack=*/false, LLVM::TailCallKind::None,
+              /*convergent=*/true,
+              LLVM::AsmDialectAttr::get(ctx, LLVM::AsmDialect::AD_ATT),
+              ArrayAttr{});
+        } else {
+          NVVM::StMatrixOp::create(rewriter, loc, vecAddr, inputs, layout,
+                                   shape, eltType);
+        }
       } else {
         unsigned numOutputRegs = elemsPerInstr / elemsPerVec;
         assert(numOutputRegs > 0 &&
@@ -541,8 +578,6 @@ LogicalResult lowerLdStMatrix(
       }
     }
   }
-  if (continuation)
-    rewriter.setInsertionPointToStart(continuation);
   if (!isStore) {
     // apply all the inverse permutations in the reverse order
     assert(vals.size() == cvt.getInDimSize(kReg));
