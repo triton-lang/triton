@@ -252,6 +252,35 @@ module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 
 // -----
 
+#rows128 = #ttg.swizzled_shared<{vec = 16, perPhase = 2, maxPhase = 16, order = [1, 0]}>
+#rows256 = #ttg.swizzled_shared<{vec = 16, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#src = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #rows128}>
+#dst = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #rows256}>
+#regrouped = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #rows256}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @partitioned_reinterpret_rows
+  tt.func @partitioned_reinterpret_rows(%arg: !ttg.memdesc<512x128xi8, #src, #smem, mutable>) {
+    // The ticket's two views address the same bytes without moving them.
+    // CHECK: ttg.memdesc_reinterpret
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<256x256xi8, #dst, #smem, mutable>
+    // Capacity, not mapping equality, governs regrouping and dtype changes.
+    // CHECK: ttg.memdesc_reinterpret
+    %smaller = ttg.memdesc_reinterpret %arg : !ttg.memdesc<512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<128x128xi16, #regrouped, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: @partitioned_reinterpret_pipeline_slice
+  tt.func @partitioned_reinterpret_pipeline_slice(%arg: !ttg.memdesc<4x512x128xi8, #src, #smem, mutable>) {
+    %slice = ttg.memdesc_subslice %arg [1, 0, 0] : !ttg.memdesc<4x512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<2x512x128xi8, #src, #smem, mutable, 4x512x128>
+    // CHECK: ttg.memdesc_reinterpret
+    %view = ttg.memdesc_reinterpret %slice : !ttg.memdesc<2x512x128xi8, #src, #smem, mutable, 4x512x128> -> !ttg.memdesc<4x128x256xi8, #dst, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: memdesc_reinterpret_smaller_tmem

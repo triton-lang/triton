@@ -1,5 +1,27 @@
 // RUN: triton-opt %s -triton-loop-aware-cse -allow-unregistered-dialect | FileCheck %s
 
+// TMEM fences allow reuse of a global load until a store intervenes.
+// CHECK-LABEL: @tcgen05_fence_global_loads
+// CHECK:      [[X:%.*]] = tt.load
+// CHECK-NEXT: ttng.tc_gen5_fence {before = true}
+// CHECK-NEXT: ttng.tc_gen5_fence {before = false}
+// CHECK-NEXT: ttng.tc_gen5_fence {before = true}
+// CHECK-NEXT: tt.store
+// CHECK-NEXT: ttng.tc_gen5_fence {before = false}
+// CHECK-NEXT: [[Z:%.*]] = tt.load
+// CHECK-NEXT: tt.return [[X]], [[X]], [[Z]]
+tt.func @tcgen05_fence_global_loads(%ptr: !tt.ptr<i32>, %value: i32) -> (i32, i32, i32) {
+  %x = tt.load %ptr : !tt.ptr<i32>
+  ttng.tc_gen5_fence {before = true}
+  ttng.tc_gen5_fence {before = false}
+  %y = tt.load %ptr : !tt.ptr<i32>
+  ttng.tc_gen5_fence {before = true}
+  tt.store %ptr, %value : !tt.ptr<i32>
+  ttng.tc_gen5_fence {before = false}
+  %z = tt.load %ptr : !tt.ptr<i32>
+  tt.return %x, %y, %z : i32, i32, i32
+}
+
 // CHECK-LABEL: @loop_buffer_phase_args
 tt.func @loop_buffer_phase_args(%arg0: i32) {
   %c2_i32 = arith.constant 2 : i32

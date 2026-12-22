@@ -80,6 +80,23 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 
+  // A restricted fence does not synchronize the distributed scratch reads
+  // from the layout conversion with reuse by a different CTA.
+  // CHECK-LABEL: @sync_restrict_keeps_cluster_hazard
+  // CHECK: ttg.convert_layout
+  // CHECK: ttng.fence_sync_restrict async_release
+  // CHECK-NEXT: ttng.fence_sync_restrict async_acquire
+  // CHECK-NEXT: ttng.cluster_barrier{{$}}
+  // CHECK-NEXT: ttg.local_alloc
+  tt.func @sync_restrict_keeps_cluster_hazard(%data: tensor<256x128xf16, #blockedSplitM>) -> tensor<256x128xf16, #blockedSplitM> {
+    %cvt = ttg.convert_layout %data : tensor<256x128xf16, #blockedSplitM> -> tensor<256x128xf16, #blockedSplitN>
+    ttng.fence_sync_restrict async_release
+    ttng.fence_sync_restrict async_acquire
+    %buf = ttg.local_alloc %cvt : (tensor<256x128xf16, #blockedSplitN>) -> !ttg.memdesc<256x128xf16, #shared, #smem, mutable>
+    %ld = ttg.local_load %buf : !ttg.memdesc<256x128xf16, #shared, #smem, mutable> -> tensor<256x128xf16, #blockedSplitM>
+    tt.return %ld : tensor<256x128xf16, #blockedSplitM>
+  }
+
   // A relaxed cluster barrier does not synchronize memory. A strong barrier
   // is still required before reusing shared memory touched by convert_layout.
   // CHECK-LABEL: @relaxed_cluster_barrier_does_not_sync_memory
@@ -722,6 +739,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
   // CHECK: ttng.wait_barrier
   // CHECK: ttng.cluster_barrier{{$}}
   // CHECK: cf.cond_br
+  // CHECK-NOT: ttng.tc_gen5_fence
   // CHECK: ttng.tc_gen5_mma
   // CHECK: ttng.cluster_barrier{{$}}
   // CHECK: ttng.wait_barrier
@@ -1554,7 +1572,9 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NOT: ttng.tmem_wait store
   // CHECK: ttng.arrive_barrier
   // CHECK: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma
   // CHECK: ttng.tc_gen5_commit
   tt.func @multicast_commit_keeps_lhs_local() {
@@ -1609,14 +1629,20 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
   // Both CTAs signal the lead CTA and multicast completion. Each MMA
   // reads only its own accumulator, so the store can wait until the MMA.
+  // The subsequent load still has to acquire the MMA result.
   // CHECK-LABEL: @independent_mmas_keep_accumulator_local
   // CHECK: ttng.tmem_alloc
   // CHECK-NOT: ttng.tmem_wait store
   // CHECK: ttng.arrive_barrier
   // CHECK: ttng.tmem_wait store
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = true}
   // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.tc_gen5_fence {before = false}
   // CHECK-NEXT: ttng.tc_gen5_mma
-  tt.func @independent_mmas_keep_accumulator_local() {
+  // CHECK: ttng.wait_barrier
+  // CHECK: ttng.tc_gen5_fence {before = false}
+  // CHECK-NEXT: ttng.tmem_load
+  tt.func @independent_mmas_keep_accumulator_local() -> tensor<128x128xf32, #accRegs> {
     %true = arith.constant true
     %c0 = arith.constant 0 : i32
     %input = arith.constant dense<1.0> : tensor<128x128xf16, #accRegs>
@@ -1633,7 +1659,8 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.wait_barrier %ready, %c0 : !ready
     %tok = ttng.tc_gen5_mma %tile, %tile, %acc[], %true, %true, %done[%true] {is_async, multicast} : !operand, !operand, !accTile, !counter
     ttng.wait_barrier %done, %c0 deps %tile : !counter, !operand
-    tt.return
+    %result = ttng.tmem_load %acc : !accTile -> tensor<128x128xf32, #accRegs>
+    tt.return %result : tensor<128x128xf32, #accRegs>
   }
 
   // Multicast MMA completion also fans out to per-CTA barriers without

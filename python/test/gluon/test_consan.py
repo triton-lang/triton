@@ -3296,8 +3296,70 @@ def test_multibuffered_wgmma_loop(FAILURE, device, run_wrapper, monkeypatch, num
     kernel[(1, )](a_desc, b_desc, FAILURE=FAILURE, num_warps=4, num_ctas=num_ctas)
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 10, reason="Requires Blackwell")
+@pytest.mark.parametrize("case", ["fenced", "ordered_arrive", "ordered_wait", "no_release", "no_acquire", "shared"])
+def test_relaxed_mbarrier_tmem_handoff(case, device, run_wrapper, monkeypatch):
+    if run_wrapper:
+        result = run_in_process(test_relaxed_mbarrier_tmem_handoff, (case, device, False, monkeypatch))
+        if case in ("fenced", "ordered_arrive", "ordered_wait"):
+            assert result.exc is None
+            assert result.driver_stderr_output == ""
+        else:
+            assert_expected_cuda_failure(result.exc)
+            assert "Buffer being accessed has outstanding writes" in result.driver_stderr_output
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def producer(tile, bar, layout: ttgl.constexpr, CASE: ttgl.constexpr):
+        tile.store(ttgl.full([128, 128], 7, ttgl.int32, layout))
+        if CASE == "ordered_arrive":
+            mbarrier.arrive(bar)
+        else:
+            if CASE != "no_release":
+                blackwell.tcgen05_fence(sem="release")
+            mbarrier.arrive(bar, sem="relaxed")
+
+    @gluon.jit
+    def consumer(tile, bar, layout: ttgl.constexpr, CASE: ttgl.constexpr, output):
+        if CASE == "ordered_wait":
+            mbarrier.wait(bar, 0)
+        else:
+            mbarrier.wait(bar, 0, sem="relaxed")
+            if CASE != "no_acquire":
+                blackwell.tcgen05_fence(sem="acquire")
+        values = tile.load(layout)
+        rows = ttgl.arange(0, 128, ttgl.SliceLayout(1, layout))
+        cols = ttgl.arange(0, 128, ttgl.SliceLayout(0, layout))
+        ttgl.store(output + rows[:, None] * 128 + cols[None, :], values)
+
+    @gluon.jit
+    def kernel(output, CASE: ttgl.constexpr):
+        bar = mbarrier.allocate_mbarrier()
+        mbarrier.init(bar, count=1)
+        if CASE == "shared":
+            # The same fences must never publish a shared-memory store.
+            smem_layout: ttgl.constexpr = ttgl.NVMMASharedLayout(128, 32, rank=2)
+            tile = ttgl.allocate_shared_memory(ttgl.int32, [128, 128], smem_layout)
+            layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+        else:
+            tmem_layout: ttgl.constexpr = blackwell.TensorMemoryLayout([128, 128], col_stride=1)
+            tile = blackwell.allocate_tensor_memory(ttgl.int32, [128, 128], tmem_layout)
+            layout: ttgl.constexpr = tile.get_reg_layout()
+        ttgl.warp_specialize([(consumer, (tile, bar, layout, CASE, output)), (producer, (tile, bar, layout, CASE))],
+                             [4])
+        mbarrier.invalidate(bar)
+
+    output = torch.empty(128 * 128, device=device, dtype=torch.int32)
+    kernel[(1, )](output, case, num_warps=4)
+    torch.testing.assert_close(output, torch.full_like(output, 7))
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper")
-@pytest.mark.parametrize("FAILURE", [True, False])
+@pytest.mark.parametrize("FAILURE", [None, "skip_wait", "relaxed_arrive", "relaxed_wait", "relaxed_both"])
 def test_ws_store_wait_load(FAILURE, device, run_wrapper, monkeypatch, num_ctas):
     if run_wrapper:
         result = run_in_process(test_ws_store_wait_load, (FAILURE, device, False, monkeypatch, num_ctas))
@@ -3314,7 +3376,8 @@ def test_ws_store_wait_load(FAILURE, device, run_wrapper, monkeypatch, num_ctas)
 
     @gluon.jit
     def ws_default(smem, bar, FAILURE: ttgl.constexpr, layout: ttgl.constexpr):
-        mbarrier.wait(bar.index(0), phase=0, pred=(not FAILURE))
+        sem: ttgl.constexpr = "relaxed" if FAILURE == "relaxed_wait" or FAILURE == "relaxed_both" else None
+        mbarrier.wait(bar.index(0), phase=0, pred=FAILURE != "skip_wait", sem=sem)
         val = smem.index(0).load(layout)
         smem.index(1).store(val)
         mbarrier.arrive(bar.index(1), count=1)
@@ -3323,7 +3386,8 @@ def test_ws_store_wait_load(FAILURE, device, run_wrapper, monkeypatch, num_ctas)
     def ws_1(smem, bar, FAILURE: ttgl.constexpr, layout: ttgl.constexpr):
         block_x: ttgl.constexpr = XBLOCK * ttgl.num_ctas()
         smem.index(0).store(ttgl.arange(0, block_x, layout).to(ttgl.float16))
-        mbarrier.arrive(bar.index(0), count=1)
+        sem: ttgl.constexpr = "relaxed" if FAILURE == "relaxed_arrive" or FAILURE == "relaxed_both" else None
+        mbarrier.arrive(bar.index(0), count=1, sem=sem)
 
     @gluon.jit
     def ws_kernel(output, FAILURE: ttgl.constexpr):
@@ -4414,9 +4478,10 @@ def test_deadlock_user_cluster_barrier_inside_warp_specialize(CLUSTER_PARTITION,
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper")
-def test_deadlock_overarrival(device, run_wrapper, monkeypatch, num_ctas):
+@pytest.mark.parametrize("sem", [None, "relaxed"])
+def test_deadlock_overarrival(device, run_wrapper, monkeypatch, num_ctas, sem):
     if run_wrapper:
-        result = run_in_process(test_deadlock_overarrival, (device, False, monkeypatch, num_ctas))
+        result = run_in_process(test_deadlock_overarrival, (device, False, monkeypatch, num_ctas, sem))
         assert_expected_cuda_failure(result.exc)
         assert "Deadlock detected" in result.driver_stderr_output
         return
@@ -4425,16 +4490,16 @@ def test_deadlock_overarrival(device, run_wrapper, monkeypatch, num_ctas):
     knobs.refresh_knobs()
 
     @gluon.jit
-    def kernel():
+    def kernel(SEM: ttgl.constexpr):
         bar = mbarrier.allocate_mbarrier(batch=2)
         mbarrier.init(bar.index(0), count=1)
         mbarrier.init(bar.index(1), count=1)
 
-        mbarrier.arrive(bar.index(0), count=1)
-        mbarrier.arrive(bar.index(0), count=1)
-        mbarrier.wait(bar.index(0), phase=0)
+        mbarrier.arrive(bar.index(0), count=1, sem=SEM)
+        mbarrier.arrive(bar.index(0), count=1, sem=SEM)
+        mbarrier.wait(bar.index(0), phase=0, sem=SEM)
 
-    kernel[(1, )](num_warps=4, num_ctas=num_ctas)
+    kernel[(1, )](sem, num_warps=4, num_ctas=num_ctas)
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper")
