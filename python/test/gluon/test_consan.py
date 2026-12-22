@@ -634,6 +634,98 @@ def test_async_shared_store_proxy_handoff(FENCE, device, run_wrapper, monkeypatc
     torch.testing.assert_close(output, torch.full_like(output, 42.0))
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires Hopper or newer")
+@pytest.mark.parametrize("case", ["ordered", "early_release", "early_acquire", "generic_reader", "stale_phase"])
+def test_directed_fence_handoff(case, device, run_wrapper, monkeypatch):
+    if run_wrapper and case != "ordered":
+        result = run_in_process(test_directed_fence_handoff, (case, device, False, monkeypatch))
+        assert_expected_cuda_failure(result.exc)
+        if case in ("early_release", "early_acquire"):
+            assert "Async shared-memory access is missing fence_async_shared" in result.driver_stderr_output
+        else:
+            assert "Buffer being accessed has outstanding writes" in result.driver_stderr_output
+        return
+
+    monkeypatch.setenv("TRITON_INSTRUMENTATION_MODE", "consan")
+    monkeypatch.setenv("CUDA_LAUNCH_BLOCKING", "1")
+    knobs.refresh_knobs()
+
+    @gluon.jit
+    def producer(tile, ordinary, ready, ack, progress, layout: ttgl.constexpr, CASE: ttgl.constexpr):
+        for i in ttgl.static_range(3):
+            if CASE != "stale_phase" or i < 2:
+                # Publish a different tile through the ordinary arrival.
+                ordinary.store(ttgl.full([128, 128], 10 + i, ttgl.float16, layout))
+                mbarrier.arrive(ready, scope="cluster")
+                if CASE == "early_release" and i == 2:
+                    hopper.fence_sync_restrict("async_release")
+                if CASE != "stale_phase" or i == 0:
+                    tile.store(ttgl.full([128, 128], i + 1, ttgl.float16, layout))
+                if CASE != "early_release" or i != 2:
+                    hopper.fence_sync_restrict("async_release")
+                # Separate the fence and arrival with runtime control flow.
+                for _ in range(ttgl.load(progress + 2)):
+                    ttgl.atomic_add(progress, 1, sem="relaxed")
+                mbarrier.arrive(ready, scope="cluster", sem="relaxed")
+                if CASE == "stale_phase":
+                    mbarrier.wait(ready, i % 2, scope="cluster", sem="relaxed")
+                else:
+                    mbarrier.wait(ack, i % 2)
+        if CASE == "stale_phase":
+            mbarrier.arrive(ack, sem="relaxed")
+
+    @gluon.jit
+    def consumer(tile, ordinary, ready, ack, progress, output, observed, layout: ttgl.constexpr, CASE: ttgl.constexpr):
+        if CASE == "stale_phase":
+            # First use of ready by this partition is phase 2. Neither
+            # arrival in that phase carries the producer's publication.
+            mbarrier.wait(ack, 0, sem="relaxed")
+            mbarrier.arrive(ready, scope="cluster", sem="relaxed")
+            mbarrier.arrive(ready, scope="cluster", sem="relaxed")
+
+        for i in ttgl.static_range(3):
+            if CASE != "stale_phase" or i == 2:
+                if CASE == "early_acquire" and i == 2:
+                    hopper.fence_sync_restrict("async_acquire")
+                mbarrier.wait(ready, i % 2, scope="cluster", deps=[ordinary, tile])
+                for _ in range(ttgl.load(progress + 2)):
+                    ttgl.atomic_add(progress + 1, 1, sem="relaxed")
+                if CASE != "early_acquire" or i != 2:
+                    hopper.fence_sync_restrict("async_acquire")
+                if CASE != "stale_phase":
+                    rows = ttgl.arange(0, 128, ttgl.SliceLayout(1, layout))
+                    cols = ttgl.arange(0, 128, ttgl.SliceLayout(0, layout))
+                    value = ordinary.load(layout)
+                    if CASE == "generic_reader" and i == 2:
+                        value += tile.load(layout)
+                    ttgl.store(observed + (i * 128 + rows[:, None]) * 128 + cols[None, :], value)
+                tma.async_store(output, [i * 128, 0], tile)
+                tma.store_wait(0, deps=[tile])
+                if CASE != "stale_phase":
+                    mbarrier.arrive(ack)
+
+    @gluon.jit
+    def kernel(output, observed, progress, CASE: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1, 4], [4, 8], [4, 1], [1, 0])
+        tile = ttgl.allocate_shared_memory(ttgl.float16, [128, 128], ttgl.NVMMASharedLayout(128, 16, rank=2))
+        ordinary = ttgl.allocate_shared_memory(ttgl.float16, [128, 128], ttgl.NVMMASharedLayout(128, 16, rank=2))
+        ready = mbarrier.allocate_mbarrier()
+        ack = mbarrier.allocate_mbarrier()
+        mbarrier.init(ready, count=2)
+        mbarrier.init(ack, count=1)
+        ttgl.warp_specialize([(producer, (tile, ordinary, ready, ack, progress, layout, CASE)),
+                              (consumer, (tile, ordinary, ready, ack, progress, output, observed, layout, CASE))], [4])
+
+    output = torch.empty((384, 128), device=device, dtype=torch.float16)
+    observed = torch.empty_like(output)
+    progress = torch.tensor([0, 0, 2], device=device, dtype=torch.int32)
+    desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(output, [128, 128], ttgl.NVMMASharedLayout(128, 16, rank=2))
+    kernel[(1, )](desc, observed, progress, case, num_warps=4)
+    expected = torch.arange(1, 4, dtype=output.dtype, device=device)
+    torch.testing.assert_close(output.view(3, 128, 128), expected[:, None, None].expand(3, 128, 128))
+    torch.testing.assert_close(observed, output + 9)
+
+
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] < 9, reason="Requires hopper or newer")
 @pytest.mark.parametrize("FAILURE", [True, False])
 def test_async_tma_multicast_kernel(FAILURE, device, run_wrapper, monkeypatch, num_ctas):

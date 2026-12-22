@@ -573,6 +573,7 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
   hasAsyncProxyFenceTracking =
       hooks.needsAsyncProxyFenceTracking(module) &&
       bufferStatePlans[(int)MemType::SHARED_MEM].numLanes != 0;
+  bool directed = hasDirectedHandoff(module);
   int captureCounter = 0;
   int64_t captureBytes = 0;
 
@@ -692,6 +693,18 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
         SmallVector<int64_t> shape{numCTAs, numBufs, numCTAs, numBarriers, 2};
         if (hasClusterLoads && memType == MemType::SHARED_MEM)
           shape.push_back(2);
+        if (directed && hasAsyncProxyFenceTracking &&
+            memType == MemType::SHARED_MEM) {
+          auto allocate = [&](RegionToValueMap &map, ArrayRef<int64_t> dims,
+                              int bits) {
+            map.insert(entryRegion,
+                       createZeroInitStateTensor(b, dims, bits, fb));
+            passValueToWarpSpecialize(map.at(entryRegion), map);
+          };
+          allocate(directedVisibility, {numCTAs, numBufs, numCTAs}, 64);
+          allocate(directedTracking,
+                   {numCTAs, numBufs, numCTAs, numBarriers, 2}, 8);
+        }
         writeTracking[iMemType].insert(
             entryRegion, createZeroInitStateTensor(b, shape, 8, fb));
         passValueToWarpSpecialize(writeTracking[iMemType].at(entryRegion),
@@ -769,7 +782,7 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
       numCommitKinds += !commits[i].empty();
     int expected = estimateConSanCaptureCount(
         numActiveMemTypes, numMBarriers > 0, !clusterBarrierSlots.empty(),
-        numCommitKinds, hasAsyncProxyFenceTracking);
+        numCommitKinds, hasAsyncProxyFenceTracking, directed);
     assert(captureCounter == expected &&
            "capture count changed -- update estimateConSanCaptureCount if this "
            "is expected!");
@@ -1098,4 +1111,24 @@ void AuxDataMap::createInWarpSpecialize(
   });
 }
 
+std::optional<DirectedFence> getDirectedFence(Operation *op) {
+  if (auto fence = dyn_cast<nvidia_gpu::FenceSyncRestrictOp>(op)) {
+    using Kind = nvidia_gpu::FenceSyncRestrictKind;
+    if (fence.getKind() == Kind::ASYNC_RELEASE)
+      return DirectedFence::Release;
+    if (fence.getKind() == Kind::ASYNC_ACQUIRE)
+      return DirectedFence::Acquire;
+  }
+  return std::nullopt;
+}
+
+bool hasDirectedHandoff(ModuleOp module) {
+  bool release = false, acquire = false;
+  module.walk([&](nvidia_gpu::FenceSyncRestrictOp fence) {
+    auto kind = getDirectedFence(fence);
+    release |= kind == DirectedFence::Release;
+    acquire |= kind == DirectedFence::Acquire;
+  });
+  return release && acquire;
+}
 } // namespace mlir::triton::instrument
