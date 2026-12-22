@@ -434,72 +434,81 @@ static void rewritePartitionRegion(WarpSpecializeOp ws, Region &partition,
   }
 }
 
-// Dispatch state and captures are uniform across the default warp group. Have
-// one thread per CTA publish both, then rejoin before the all-thread barrier.
+unsigned mlir::triton::getWorkerStateStoreWidth(IntegerAttr offset,
+                                                unsigned size, unsigned start) {
+  unsigned width = 1;
+  while (width < 16 && 2 * width <= size - start && offset &&
+         (offset.getInt() + start) % (2 * width) == 0)
+    width *= 2;
+  return width;
+}
+
+// One thread publishes the command and its captures. All default threads
+// rejoin before the barrier that releases the workers.
 static void storeWorkerDispatch(Operation *op, Value tid,
                                 const TargetInfoBase &targetInfo,
                                 const WarpSpecializeCallbacks &callbacks,
-                                ArrayRef<int32_t> states = {},
-                                bool terminal = false) {
+                                ArrayRef<int32_t> states = {}) {
   auto ws = dyn_cast<WarpSpecializeOp>(op);
   bool hasCaptures = ws && ws.getPartitionOp().getNumOperands();
   if (states.empty() && !hasCaptures)
     return;
 
   TritonLLVMIRRewriter b(op->getLoc(), op);
-  auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
-  // Only predicate commands that fit aligned words at both allocations.
-  // Capture storage is a packed struct, so every field must have word size.
-  auto wordAligned = [](Operation *allocation) {
-    auto offset = allocation->getAttrOfType<IntegerAttr>("allocation.offset");
-    return offset && offset.getInt() % 4 == 0;
-  };
-  // Predicate one launch word and at most one capture word. Longer
-  // publications share a branch. Exit words are uniform across workers.
-  bool packed =
-      callbacks.predicateDispatch && wordAligned(func) &&
-      (ws ? states.size() == 4 : states.size() % 4 == 0) &&
-      (!hasCaptures ||
-       (wordAligned(ws) && ws.getPartitionOp().getNumOperands() == 1 &&
-        ws.getPartitionOp().getOperandTypes().front().isInteger(32)));
-  bool localWriter =
-      (ws && packed) || (terminal && callbacks.rematerializeTerminal);
-  Value pred = localWriter
-                   ? callbacks.createWriterPredicate(b, tid, /*capture=*/false)
-                   : b.icmp_eq(tid, b.i32_val(0));
-  if (!packed) {
+  bool predicated = static_cast<bool>(callbacks.createWriterPredicate);
+  Value pred = predicated ? callbacks.createWriterPredicate(b)
+                          : b.icmp_eq(tid, b.i32_val(0));
+  auto enterWriter = [&] {
     auto [before, writer, join] = createIfBlock(b, b.getLoc(), pred);
     b.setInsertionPointToStart(writer);
-  }
+  };
+  if (!predicated)
+    enterWriter();
 
   if (!states.empty()) {
+    auto func = op->getParentOfType<LLVM::LLVMFuncOp>();
     Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
-    for (unsigned i = 0; i < states.size(); i += packed ? 4 : 1) {
+    auto offset = func->getAttrOfType<IntegerAttr>("allocation.offset");
+    for (unsigned i = 0; i < states.size();) {
       Value ptr =
           b.gep(base.getType(), b.getIntegerType(8), base, LLVM::GEPArg(i));
-      if (packed) {
-        uint32_t word = 0;
-        for (unsigned j = 0; j < 4; ++j)
-          word |= uint32_t(states[i + j]) << (8 * j);
-        targetInfo.storeShared(b, b.getLoc(), ptr, b.i32_val(word), pred);
-      } else {
-        b.store(b.i8_val(states[i]), ptr);
+      if (!predicated) {
+        b.store(b.i8_val(states[i++]), ptr);
+        continue;
       }
+      unsigned width = getWorkerStateStoreWidth(offset, states.size(), i);
+      // A single constant lets LLVM select packed words at control-flow joins.
+      auto bytes = llvm::to_vector_of<uint8_t>(states.slice(i, width));
+      auto type = VectorType::get({width}, b.getI8Type());
+      Value packet = LLVM::ConstantOp::create(
+          b, b.getLoc(), type, DenseIntElementsAttr::get(type, bytes));
+      targetInfo.storeShared(b, b.getLoc(), ptr, packet, pred);
+      i += width;
     }
   }
-  if (hasCaptures) {
-    // Keep the command and its captures predicated independently. Both
-    // comparisons select the same CTA-local writer.
-    if (packed)
-      pred = callbacks.createWriterPredicate(b, tid, /*capture=*/true);
-    forEachCapture(b, ws, ws.getPartitionOp().getOperands(), targetInfo,
-                   [&](Value value, Value ptr) {
-                     if (packed)
-                       targetInfo.storeShared(b, b.getLoc(), ptr, value, pred);
-                     else
-                       b.store(value, ptr, /*align=*/1);
-                   });
+
+  if (!hasCaptures)
+    return;
+  // A packed struct of identical scalars keeps every field naturally
+  // aligned if the first field is aligned. Store each field at its own width.
+  if (predicated) {
+    auto offset = ws->getAttrOfType<IntegerAttr>("allocation.offset");
+    auto types = ws.getPartitionOp().getOperandTypes();
+    Type type = types.front();
+    unsigned bits = type.isIntOrFloat() ? type.getIntOrFloatBitWidth() : 0;
+    predicated = offset && llvm::all_equal(types) &&
+                 llvm::is_contained({8u, 16u, 32u, 64u}, bits) &&
+                 offset.getInt() % (bits / 8) == 0;
+    if (!predicated)
+      enterWriter();
   }
+  forEachCapture(b, ws, ws.getPartitionOp().getOperands(), targetInfo,
+                 [&](Value value, Value ptr) {
+                   if (predicated)
+                     targetInfo.storeShared(b, b.getLoc(), ptr, value, pred);
+                   else
+                     b.store(value, ptr, /*align=*/1);
+                 });
 }
 
 static void rewriteDefaultRegion(WarpSpecializeOp ws,
@@ -721,13 +730,7 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
 
   // Now add synchronization around the default regions.
   for (auto [i, ws] : llvm::enumerate(wsOps)) {
-    // Share the entry comparison across setup and capture stores. The final
-    // handoff and return can recompute it after the register-heavy payload.
-    Block *block = ws->getBlock();
-    bool last = i + 1 == wsOps.size() || wsOps[i + 1]->getBlock() != block;
-    bool terminal = last && isa<LLVM::ReturnOp>(block->getTerminator());
-    storeWorkerDispatch(ws, tid, targetInfo, callbacks, warpToState[i],
-                        terminal);
+    storeWorkerDispatch(ws, tid, targetInfo, callbacks, warpToState[i]);
     rewriteDefaultRegion(ws, callbacks, switchLoopBarrierIdx,
                          /*direct=*/false);
   }
@@ -735,8 +738,7 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
   // Collect the returns before splitting their blocks to signal worker exit.
   SmallVector<int32_t> exitStates(numWorkers, exitState);
   for (auto op : llvm::to_vector(func.getBody().getOps<LLVM::ReturnOp>())) {
-    storeWorkerDispatch(op, tid, targetInfo, callbacks, exitStates,
-                        /*terminal=*/true);
+    storeWorkerDispatch(op, tid, targetInfo, callbacks, exitStates);
     TritonLLVMIRRewriter b(op.getLoc(), op);
     callbacks.createAllBarrier(b, switchLoopBarrierIdx);
   }

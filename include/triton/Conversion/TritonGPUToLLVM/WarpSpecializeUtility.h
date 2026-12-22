@@ -92,19 +92,17 @@ struct WarpSpecializeCallbacks {
   /// representative. An empty map or a -1 entry requires no adjustment.
   SmallVector<int32_t> workerRegisterPartitions;
 
-  /// Predicate short aligned commands.
-  bool predicateDispatch = false;
-
-  /// Materialize a local comparison for packed launches and optionally
-  /// for terminal dispatches.
-  bool rematerializeTerminal = false;
-  std::function<Value(TritonLLVMIRRewriter &, Value, bool)>
-      createWriterPredicate;
+  /// Select thread zero on targets supporting predicated stores.
+  std::function<Value(TritonLLVMIRRewriter &)> createWriterPredicate;
 };
 
 /// A single site can dispatch directly if every returning path executes it
 /// once.
 bool canDirectDispatch(ArrayRef<gpu::WarpSpecializeOp> wsOps);
+
+/// Number of state bytes a naturally aligned store can publish at start.
+unsigned getWorkerStateStoreWidth(IntegerAttr offset, unsigned size,
+                                  unsigned start = 0);
 
 /// Common implementation of warp specialize lowering.
 /// Uses callbacks for backend-specific barrier and register reallocation

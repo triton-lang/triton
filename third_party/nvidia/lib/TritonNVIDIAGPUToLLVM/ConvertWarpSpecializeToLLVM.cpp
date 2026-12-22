@@ -14,6 +14,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/WarpSpecializeUtility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/ADT/bit.h"
 
 namespace mlir::triton {
 #define GEN_PASS_DEF_CONVERTWARPSPECIALIZETOLLVM
@@ -198,45 +199,38 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   LLVM::CondBrOp::create(b, b.getLoc(), isDefault, entry, switchLoop);
 
   b.setInsertionPointToStart(entry);
+
+  WarpSpecializeCallbacks callbacks;
+  // Only the default partition publishes commands and captures. Keep
+  // enough low bits to distinguish every thread in that partition.
+  unsigned mask = llvm::bit_ceil(defaultNumWarps * threadsPerWarp) - 1;
+  callbacks.createWriterPredicate = [tid, mask](TritonLLVMIRRewriter &b) {
+    // Materialize the masked ID separately so its lifetime ends at the test.
+    PTXBuilder index, cmp;
+    auto *id = index.newOperand("=r");
+    index.create("and")->o("b32")(id, index.newOperand(tid, "r"),
+                                  index.newConstantOperand(mask));
+    Value local =
+        index.launch(b, b.getLoc(), b.getI32Type(), /*hasSideEffect=*/true);
+    auto *pred = cmp.newOperand("=b");
+    cmp.create("setp")->o("eq").o("u32")(pred, cmp.newOperand(local, "r"),
+                                         cmp.newConstantOperand(0));
+    return cmp.launch(b, b.getLoc(), b.getI1Type(), /*hasSideEffect=*/true);
+  };
+  // Keep the predicate local to each handoff unless the state table needs
+  // multiple stores. In that case share one test at the default entry.
+  auto offset = func->getAttrOfType<IntegerAttr>("allocation.offset");
+  unsigned numStates = totalNumWarpsAttr.getInt() - defaultNumWarps;
+  if (!direct && getWorkerStateStoreWidth(offset, numStates) < numStates) {
+    Value writer = callbacks.createWriterPredicate(b);
+    callbacks.createWriterPredicate = [writer](TritonLLVMIRRewriter &) {
+      return writer;
+    };
+  }
+
   if (emitDynamicRegRealloc && maxnreg)
     createRegRealloc(b, maxnreg.getInt(), defRegs);
 
-  // Only default warps reach the direct capture stores. Their local thread
-  // ID equals the absolute ID, so use the same mask as getThreadId to let
-  // the capture writer share an existing thread-zero comparison.
-  unsigned defaultThreads = defaultNumWarps * threadsPerWarp;
-  if (direct && wsOps.front().getPartitionOp().getNumOperands() &&
-      llvm::isPowerOf2_32(defaultThreads)) {
-    WarpSpecializeOp ws = wsOps.front();
-    TritonLLVMIRRewriter writer(ws.getLoc(), ws);
-    tid = writer.and_(tid, writer.i32_val(defaultThreads - 1));
-  }
-
-  WarpSpecializeCallbacks callbacks;
-  // Merging several exit branches into a shared writer can leave a divergent
-  // region spanning the whole default partition. Keep the exit stores local.
-  callbacks.predicateDispatch =
-      !llvm::hasSingleElement(func.getBody().getOps<LLVM::ReturnOp>());
-
-  // Reusing a single comparison across register-heavy regions can cause
-  // spills. Rematerialize it on predicated launches and terminal cluster
-  // handoffs, preserving the original comparison for other commands.
-  callbacks.rematerializeTerminal =
-      wsOps.size() > 1 && TritonGPUDialect::getNumCTAs(module) > 1;
-  if (callbacks.predicateDispatch || callbacks.rematerializeTerminal)
-    callbacks.createWriterPredicate = [](TritonLLVMIRRewriter &b, Value tid,
-                                         bool capture) {
-      PTXBuilder ptx;
-      auto *pred = ptx.newOperand("=b");
-      auto *id = ptx.newOperand(tid, "r");
-      // Both comparisons identify thread zero. Distinct predicate forms
-      // avoid merging adjacent state and capture stores into a branch.
-      ptx.create("setp")
-          ->o(capture ? "lt" : "eq")
-          .o("u32")(pred, id, ptx.newConstantOperand(capture ? "1" : "0"));
-      // Keep LLVM from merging comparisons across handoffs.
-      return ptx.launch(b, b.getLoc(), b.getI1Type(), /*hasSideEffect=*/true);
-    };
   if (auto regs = wsOps.front().getActualRegisters();
       direct && emitDynamicRegRealloc && regs) {
     // AllocateWarpGroups assigns a single limit to each hardware warpgroup.
