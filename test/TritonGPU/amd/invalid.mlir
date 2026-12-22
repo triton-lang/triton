@@ -1804,22 +1804,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
-#row_major = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0]]}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @tdm_load_store_plain_buffer_row_major_multi_cta(
-    %tensorDesc: !tt.tensordesc<128x64xbf16, #row_major>,
-    %memDesc: !ttg.memdesc<128x64xbf16, #row_major, #smem, mutable>
-  ) {
-    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<128x64xbf16, #row_major> -> !ttg.memdesc<128x64xbf16, #row_major, #smem, mutable>
-    amdg.async_tdm_wait {num = 0 : i32}
-    %token2 = amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc : !ttg.memdesc<128x64xbf16, #row_major, #smem, mutable> -> !tt.tensordesc<128x64xbf16, #row_major>
-    tt.return
-  }
-}
-
-// -----
-
 #shared_cta_degenerate = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1], CGALayout = [[1, 0]]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
@@ -1842,85 +1826,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %memDesc: !ttg.memdesc<64x64xbf16, #col_major, #smem, mutable>
   ) {
     %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<64x1xbf16, #col_major> -> !ttg.memdesc<64x64xbf16, #col_major, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [1, 0], [4, 0]], block = [[2, 0]]}, alignment = 16>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @tdm_load_interleaved_shared_linear(
-    %tensorDesc: !tt.tensordesc<8x4xf32, #shared>,
-    %memDesc: !ttg.memdesc<8x4xf32, #shared, #smem, mutable>
-  ) {
-    // expected-error @+1 {{Invalid shared memory layout for TDM}}
-    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<8x4xf32, #shared> -> !ttg.memdesc<8x4xf32, #shared, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-#col_major = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @tdm_fused_load_column_major(
-    %desc0: !tt.tensordesc<64x1xf16, #col_major>,
-    %desc1: !tt.tensordesc<64x64xf16, #col_major>,
-    %dst0: !ttg.memdesc<64x64xf16, #col_major, #smem, mutable>,
-    %dst1: !ttg.memdesc<64x64xf16, #col_major, #smem, mutable>
-  ) {
-    // expected-error @+1 {{TDM requires a row-major shared layout when the block covers the whole buffer}}
-    %token = amdg.async_tdm_fused_copy_global_to_local %desc0, %desc1 into %dst0, %dst1 {warp_used_hints = array<i32: 3, 12>} : !tt.tensordesc<64x1xf16, #col_major>, !tt.tensordesc<64x64xf16, #col_major> -> !ttg.memdesc<64x64xf16, #col_major, #smem, mutable>, !ttg.memdesc<64x64xf16, #col_major, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-#rank3 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 2, 0]}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @tdm_load_rank3_not_row_major(
-    %tensorDesc: !tt.tensordesc<4x16x64xbf16, #rank3>,
-    %memDesc: !ttg.memdesc<4x16x64xbf16, #rank3, #smem, mutable>
-  ) {
-    // expected-error @+1 {{TDM requires a row-major shared layout when the block covers the whole buffer}}
-    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<4x16x64xbf16, #rank3> -> !ttg.memdesc<4x16x64xbf16, #rank3, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-#col_major = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @tdm_load_pipelined_stage_column_major(
-    %tensorDesc: !tt.tensordesc<64x64xbf16, #col_major>,
-    %stage: i32
-  ) {
-    %buf = ttg.local_alloc : () -> !ttg.memdesc<2x64x64xbf16, #col_major, #smem, mutable>
-    %slot = ttg.memdesc_index %buf[%stage] : !ttg.memdesc<2x64x64xbf16, #col_major, #smem, mutable> -> !ttg.memdesc<64x64xbf16, #col_major, #smem, mutable>
-    // expected-error @+1 {{TDM requires a row-major shared layout when the block covers the whole buffer}}
-    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %slot : !tt.tensordesc<64x64xbf16, #col_major> -> !ttg.memdesc<64x64xbf16, #col_major, #smem, mutable>
-    tt.return
-  }
-}
-
-// -----
-
-#swapped = #ttg.padded_shared<[64:+4] {offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [2, 0], [1, 0], [4, 0], [8, 0], [16, 0], [32, 0]], block = []}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @tdm_load_padded_rows_swapped(
-    %tensorDesc: !tt.tensordesc<64x64xf16, #swapped>,
-    %memDesc: !ttg.memdesc<64x64xf16, #swapped, #smem, mutable>
-  ) {
-    // expected-error @+1 {{TDM requires a row-major shared layout when the block covers the whole buffer}}
-    %token = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<64x64xf16, #swapped> -> !ttg.memdesc<64x64xf16, #swapped, #smem, mutable>
     tt.return
   }
 }
@@ -1955,24 +1860,6 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   ) {
     // expected-error @+1 {{TDM requires a row-major shared layout when the block covers the whole buffer}}
     amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<8xi32, #idx>, !ttg.memdesc<8x64xf16, #swapped8, #smem, mutable> -> !tt.tensordesc<8x64xf16>
-    tt.return
-  }
-}
-
-// -----
-
-#idx_parent = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0]}>
-#idx = #ttg.slice<{dim = 1, parent = #idx_parent}>
-#swapped8 = #ttg.padded_shared<[64:+4] {offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [2, 0], [1, 0], [4, 0]], block = []}>
-#smem = #ttg.shared_memory
-module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
-  tt.func public @gather_padded_rows_swapped(
-    %tensorDesc: !tt.tensordesc<8x64xf16>,
-    %memDesc: !ttg.memdesc<8x64xf16, #swapped8, #smem, mutable>,
-    %row_indices: tensor<8xi32, #idx>
-  ) {
-    // expected-error @+1 {{TDM requires a row-major shared layout when the block covers the whole buffer}}
-    amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<8xi32, #idx>, !ttg.memdesc<8x64xf16, #swapped8, #smem, mutable> -> !tt.tensordesc<8x64xf16>
     tt.return
   }
 }

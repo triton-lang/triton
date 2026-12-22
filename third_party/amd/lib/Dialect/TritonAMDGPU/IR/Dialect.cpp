@@ -514,10 +514,8 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
   if (failed(verifyTDMSharedMemorySubview(op, smemTy)))
     return failure();
 
-  // A subview or a partial block is compared against the layout by
-  // verifyTDMContiguousRegion; a block covering the whole buffer is not, and
-  // the lowerings write each warp's part of it row-major whatever the order.
-  // Partitioned buffers are checked per piece above.
+  // Whole-buffer transfers bypass verifyTDMContiguousRegion, so verify here
+  // that non-partitioned buffers use a row-major shared layout.
   if (isa<gpu::SwizzledSharedEncodingAttr, gpu::PaddedSharedEncodingAttr>(
           originalEnc)) {
     Attribute enc = smemTy.getEncoding();
