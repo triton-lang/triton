@@ -517,3 +517,41 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.thr
     tt.return %0 : !ttg.memdesc<2x64x64xf16, #nvmma, #smem>
   }
 }
+
+// -----
+
+// Keep a convert whose fold would narrow the shared-memory stores to 16 bits;
+// still fold when the folded stores stay at least 64 bits wide.
+#row = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#col = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 1], order = [0, 1]}>
+#vec4 = #ttg.blocked<{sizePerThread = [2, 4], threadsPerWarp = [8, 4], warpsPerCTA = [1, 1], order = [0, 1]}>
+#shared = #ttg.padded_shared<[64:+8] {order = [1, 0], shape = [64, 64]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: local_alloc_keep_narrowing_convert
+  tt.func @local_alloc_keep_narrowing_convert(%arg0: tensor<64x64xbf16, #col>) -> !ttg.memdesc<64x64xbf16, #shared, #smem> {
+    // CHECK: %[[CVT:.+]] = ttg.convert_layout %arg0
+    // CHECK-NEXT: ttg.local_alloc %[[CVT]]
+    %0 = ttg.convert_layout %arg0 : tensor<64x64xbf16, #col> -> tensor<64x64xbf16, #row>
+    %1 = ttg.local_alloc %0 : (tensor<64x64xbf16, #row>) -> !ttg.memdesc<64x64xbf16, #shared, #smem>
+    tt.return %1 : !ttg.memdesc<64x64xbf16, #shared, #smem>
+  }
+
+  // CHECK-LABEL: local_store_keep_narrowing_convert
+  tt.func @local_store_keep_narrowing_convert(%arg0: tensor<64x64xbf16, #col>, %arg1: !ttg.memdesc<64x64xbf16, #shared, #smem, mutable>) {
+    // CHECK: %[[CVT:.+]] = ttg.convert_layout %arg0
+    // CHECK-NEXT: ttg.local_store %[[CVT]]
+    %0 = ttg.convert_layout %arg0 : tensor<64x64xbf16, #col> -> tensor<64x64xbf16, #row>
+    ttg.local_store %0, %arg1 : tensor<64x64xbf16, #row> -> !ttg.memdesc<64x64xbf16, #shared, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: local_alloc_fold_64bit_convert
+  tt.func @local_alloc_fold_64bit_convert(%arg0: tensor<64x64xbf16, #vec4>) -> !ttg.memdesc<64x64xbf16, #shared, #smem> {
+    // CHECK-NOT: ttg.convert_layout
+    // CHECK: ttg.local_alloc %arg0
+    %0 = ttg.convert_layout %arg0 : tensor<64x64xbf16, #vec4> -> tensor<64x64xbf16, #row>
+    %1 = ttg.local_alloc %0 : (tensor<64x64xbf16, #row>) -> !ttg.memdesc<64x64xbf16, #shared, #smem>
+    tt.return %1 : !ttg.memdesc<64x64xbf16, #shared, #smem>
+  }
+}

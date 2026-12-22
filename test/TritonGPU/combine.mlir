@@ -5064,3 +5064,26 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32} {
     tt.return
   }
 }
+
+// -----
+
+// Do not push a transposing convert into a local_load that would then read
+// shared memory element by element.
+#row = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [4, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#col = #ttg.blocked<{sizePerThread = [8, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 1], order = [0, 1]}>
+#shared = #ttg.padded_shared<[64:+8] {order = [1, 0], shape = [64, 64]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @no_remat_narrowing_local_load
+  tt.func @no_remat_narrowing_local_load(%src: !ttg.memdesc<64x64xbf16, #shared, #smem, mutable>, %dst: !ttg.memdesc<64x64xbf16, #shared, #smem, mutable>) {
+    // CHECK: ttg.local_load %{{.+}} -> tensor<64x64xbf16, #[[ROW:.+]]>
+    // CHECK: tt.trans
+    // CHECK: ttg.convert_layout %{{.+}} -> tensor<64x64xbf16, #[[ROW]]>
+    // CHECK: ttg.local_store
+    %0 = ttg.local_load %src : !ttg.memdesc<64x64xbf16, #shared, #smem, mutable> -> tensor<64x64xbf16, #row>
+    %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #row> -> tensor<64x64xbf16, #col>
+    %2 = ttg.convert_layout %1 : tensor<64x64xbf16, #col> -> tensor<64x64xbf16, #row>
+    ttg.local_store %2, %dst : tensor<64x64xbf16, #row> -> !ttg.memdesc<64x64xbf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
