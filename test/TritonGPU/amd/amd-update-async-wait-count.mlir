@@ -36,6 +36,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// The inner padding interval limits each copy to two f32 elements.
+// Eight elements per thread therefore take four instructions.
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#inner = #ttg.padded_shared<[2:+2] {order = [1, 0], shape = [8, 32]}>
+#shared = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: partitioned_padded_waitcnt
+  tt.func public @partitioned_padded_waitcnt(
+      %ptr: tensor<32x32x!tt.ptr<f32>, #blocked> {tt.divisibility = dense<16> : tensor<2xi32>, tt.contiguity = dense<[1, 4]> : tensor<2xi32>},
+      %dst: !ttg.memdesc<32x32xf32, #shared, #smem, mutable>) {
+    %copy = ttg.async_copy_global_to_local %ptr, %dst : tensor<32x32x!tt.ptr<f32>, #blocked> -> <32x32xf32, #shared, #smem, mutable>
+    %group = ttg.async_commit_group
+    // CHECK: amdg.async_wait {{.*}}num_inst = 4 : i32
+    %wait = ttg.async_wait {num = 1 : i32}
+    tt.return
+  }
+}
+
+// -----
+
 // Simple case with amdg.buffer_load_to_local
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
