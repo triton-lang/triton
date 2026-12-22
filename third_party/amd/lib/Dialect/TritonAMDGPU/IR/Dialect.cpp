@@ -513,13 +513,8 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
   // A subview or a partial block is compared against the layout by
   // verifyTDMContiguousRegion; a block covering the whole buffer is not, and
   // the lowerings write each warp's part of it row-major whatever the order.
-  // Partitioned buffers are checked per piece above. Gather/scatter are
-  // included: their own verifier misses order permutations in the linear
-  // component.
-  if (isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp,
-          AsyncTDMCopyLocalToGlobalOp, AsyncTDMGatherOp, AsyncTDMScatterOp>(
-          op) &&
-      isa<gpu::SwizzledSharedEncodingAttr, gpu::PaddedSharedEncodingAttr>(
+  // Partitioned buffers are checked per piece above.
+  if (isa<gpu::SwizzledSharedEncodingAttr, gpu::PaddedSharedEncodingAttr>(
           originalEnc)) {
     Attribute enc = smemTy.getEncoding();
     auto shape = gpu::dropPipeliningDim(smemTy.getShape(), enc);
