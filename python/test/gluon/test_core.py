@@ -2093,7 +2093,7 @@ def test_mbarrier_multiple_tma_expectations(device, expect_before_copy, synchron
     ptx = compiled.asm["ptx"]
     # Check the physical counts before launch so a mismatch fails without hanging.
     initial_count = "2" if synchronize_expect else "8"
-    assert re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)",
+    assert re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared(?:::cta)?\.b64\s+\[[^\]]+\],\s*(\d+)",
                       ptx) == [initial_count]
     expectations = list(re.finditer(r"mbarrier\.arrive\.expect_tx\.shared::cta\.b64\s+_,\s*\[[^\]]+\],\s*(\d+)", ptx))
     byte_counts = [expect.group(1) for expect in expectations]
@@ -2273,7 +2273,7 @@ def test_mbarrier_automatic_warp_arrivals(producer_warps, num_ctas):
     compiled = kernel.warmup(inp, out, iterations, block, producer_warps, grid=(8, ), num_warps=4, num_ctas=num_ctas)
 
     ptx = compiled.asm["ptx"]
-    init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
+    init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared(?:::cta)?\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
     # Each empty slot counts four consumer warps. Producers can signal per warp
     # when each warp owns its writes. Replicated writes require a region join.
     ready_count = producer_warps if block >= num_ctas * producer_warps * 32 else 1
@@ -2383,7 +2383,7 @@ def test_mbarrier_automatic_warp_arrivals_cross_cta(num_ctas, from_cta, two_ctas
     out = torch.zeros((1, ), device="cuda", dtype=torch.int32)
     compiled = kernel.warmup(out, from_cta, two_ctas, grid=(1, ), num_warps=4, num_ctas=num_ctas)
     ptx = compiled.asm["ptx"]
-    init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
+    init_counts = re.findall(r"mbarrier\.init(?:\.layout::v1)?\.shared(?:::cta)?\.b64\s+\[[^\]]+\],\s*(\d+)", ptx)
     assert sorted(map(int, init_counts)) == ([2, 4] if two_ctas else [1])
     arrive_counts = re.findall(
         r"mbarrier\.arrive\.shared::cluster(?:\.multicast::cluster::32b)?\.b64\s+_,\s*\[[^\]]+\](?:,\s*(\d+))?(?:,\s*%r\d+)?;",
