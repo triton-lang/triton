@@ -2580,15 +2580,8 @@ struct AtomicRMWOpConversion
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
     Type atomicElementType = getElementTypeOrSelf(op.getVal().getType());
-    auto binOp = matchAtomicOp(op.getAtomicRmwOp());
-    // MAX/MIN normally denote signed integer atomics. Float-typed Triton IR
-    // uses the same RMW enum values, so select LLVM's floating operations.
-    if (isa<FloatType>(atomicElementType)) {
-      if (op.getAtomicRmwOp() == RMWOp::MAX)
-        binOp = LLVM::AtomicBinOp::fmax;
-      else if (op.getAtomicRmwOp() == RMWOp::MIN)
-        binOp = LLVM::AtomicBinOp::fmin;
-    }
+    auto binOp = LLVM::AMD::matchAtomicOpForElemType(op.getAtomicRmwOp(),
+                                                     atomicElementType);
     if (!binOp)
       return rewriter.notifyMatchFailure(op, "Unsupported RMW operation");
 

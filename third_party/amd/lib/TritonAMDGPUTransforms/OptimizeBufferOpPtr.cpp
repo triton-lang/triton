@@ -443,6 +443,7 @@ struct AdvanceBasePointer : public OpRewritePattern<scf::ForOp> {
     auto newForOp =
         scf::ForOp::create(rewriter, forOp.getLoc(), forOp.getLowerBound(),
                            forOp.getUpperBound(), forOp.getStep(), newLoopArgs);
+    newForOp->setAttrs(forOp->getAttrs());
     // Clone old loop body without terminator
     IRMapping mapping;
     auto oldBlock = forOp.getBody();

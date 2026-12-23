@@ -323,6 +323,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !values = tensor<128xi32, #store>
 !result = tensor<128xi32, #load>
 !buffer = !ttg.memdesc<128xi32, #shared, #smem, mutable>
+!counter = !ttg.memdesc<1xi64, #shared, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // The CTA barrier before reading b also orders the overwrite of a.
   // The first read of a only needs a warp barrier.
@@ -367,6 +368,76 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     ttng.arrive_barrier %bar, 1 : !ttg.memdesc<1xi64, #shared, #smem, mutable>
     ttng.wait_barrier %bar, %phase : !ttg.memdesc<1xi64, #shared, #smem, mutable>
     ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #shared, #smem, mutable>
+    tt.return
+  }
+
+  // Each warp leader must see its warp's writes before executing the
+  // cumulative release. A rendezvous after the fence would be too late.
+  // CHECK-LABEL: @restricted_release_before_arrival
+  // CHECK: ttg.local_store
+  // CHECK-NEXT: ttg.barrier local
+  // CHECK-NEXT: ttng.fence_sync_restrict async_release
+  // CHECK-NEXT: ttng.arrive_barrier {{.*}}, 1 sem relaxed scope cluster :
+  // FOLD-LABEL: @restricted_release_before_arrival
+  // FOLD: ttng.init_barrier {{.*}}, 4 :
+  // FOLD: ttg.local_store
+  // FOLD-NEXT: ttg.barrier warp local
+  // FOLD-NEXT: ttng.fence_sync_restrict async_release
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 4 sem relaxed scope cluster {per_warp}
+  tt.func @restricted_release_before_arrival(%data: !values) {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    %mem = ttg.local_alloc : () -> !buffer
+    ttng.init_barrier %bar, 1 : !counter
+    ttg.barrier local
+    ttg.local_store %data, %mem : !values -> !buffer
+    ttng.fence_sync_restrict async_release
+    ttng.arrive_barrier %bar, 1 sem relaxed scope cluster : !counter
+    ttng.wait_barrier %bar, %phase sem relaxed scope cluster : !counter
+    tt.return
+  }
+
+  // The CTA barrier covers the arrival but comes too late to let one
+  // thread release the whole payload. Keep all four contributions.
+  // FOLD-LABEL: @restricted_release_before_covered_arrival
+  // FOLD: ttg.local_store
+  // FOLD-NEXT: ttg.barrier warp local
+  // FOLD-NEXT: ttng.fence_sync_restrict release
+  // FOLD-NEXT: ttg.barrier local
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 4 sem relaxed scope cluster {per_warp}
+  tt.func @restricted_release_before_covered_arrival(%data: !values) {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    %mem = ttg.local_alloc : () -> !buffer
+    ttng.init_barrier %bar, 1 : !counter
+    ttg.barrier local
+    ttg.local_store %data, %mem : !values -> !buffer
+    ttng.fence_sync_restrict release
+    ttg.barrier local
+    ttng.arrive_barrier %bar, 1 sem relaxed scope cluster : !counter
+    ttng.wait_barrier %bar, %phase sem relaxed scope cluster : !counter
+    tt.return
+  }
+
+  // The same release can also pair with a scalar signal on another path.
+  // FOLD-LABEL: @restricted_release_mixed_signals
+  // FOLD: ttg.local_store
+  // FOLD-NEXT: ttg.barrier local
+  // FOLD-NEXT: ttng.fence_sync_restrict release
+  // FOLD-NEXT: ttng.arrive_barrier {{.*}}, 1 sem relaxed scope cluster :
+  tt.func @restricted_release_mixed_signals(%data: !values, %flag: !tt.ptr<i32>, %signal: i1) {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    %mem = ttg.local_alloc : () -> !buffer
+    ttng.init_barrier %bar, 1 : !counter
+    ttg.barrier local
+    ttg.local_store %data, %mem : !values -> !buffer
+    ttng.fence_sync_restrict release
+    ttng.arrive_barrier %bar, 1 sem relaxed scope cluster : !counter
+    scf.if %signal {
+      tt.atomic_store relaxed, gpu, %flag, %phase : !tt.ptr<i32>
+    }
+    ttng.wait_barrier %bar, %phase sem relaxed scope cluster : !counter
     tt.return
   }
 

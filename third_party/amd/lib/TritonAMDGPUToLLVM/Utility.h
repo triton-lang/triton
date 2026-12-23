@@ -15,6 +15,12 @@ namespace mlir::LLVM::AMD {
 // memory operations. Target-specific cache policy attributes are rejected.
 FailureOr<triton::CacheModifier> getCacheModifier(Attribute cachePolicy);
 
+// Map a Triton atomic RMW kind to an LLVM atomic binop for operands of
+// elemTy. MAX/MIN normally denote signed integer atomics, but float-typed
+// Triton IR uses the same RMW kinds, so those map to fmax/fmin.
+std::optional<AtomicBinOp> matchAtomicOpForElemType(triton::RMWOp atomicOp,
+                                                    Type elemTy);
+
 // Here is a partial definition of DppCtrl enums. For the complete definition,
 // please check:
 // https://github.com/llvm/llvm-project/blob/8c75290/llvm/lib/Target/AMDGPU/SIDefines.h#L939

@@ -1,5 +1,7 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1250" | FileCheck %s --check-prefixes=COMMON,CHECK,GFX1250
-// RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1250-strict" | FileCheck %s --check-prefixes=COMMON,STRICT
+// RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1250-strict" | FileCheck %s --check-prefixes=COMMON,STRICT,WMMA16
+// RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1250 matrix-instruction-size=16" | FileCheck %s --check-prefixes=COMMON,WMMA16 --implicit-check-not="instrShape = [32, 16"
+// WMMA16 checks are shared by the runs that keep the 16x16 FP4 WMMA.
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -39,8 +41,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #blocked = #ttg.blocked<{sizePerThread = [16, 2], threadsPerWarp = [2, 16], warpsPerCTA = [1, 4], order = [0, 1]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [2, 16], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked2 = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
-// CHECK{LITERAL}: #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 128]}>
-// CHECK{LITERAL}: #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 64]}>
+// GFX1250{LITERAL}: #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 128]}>
+// GFX1250{LITERAL}: #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 64]}>
+// WMMA16{LITERAL}: #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 128]}>
+// WMMA16{LITERAL}: #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 64]}>
 // COMMON-LABEL: wmma_dot_scaled_mxfp4_mxfp4_packed_mn
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
   tt.func public @wmma_dot_scaled_mxfp4_mxfp4_packed_mn(
@@ -48,14 +52,81 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
       %arg1: tensor<128x32xi8, #blocked1>,
       %arg2: tensor<64x64x!tt.ptr<f32>, #blocked2>
       ) {
-    // CHECK: %[[A_ALLOC:.+]] = ttg.local_alloc %arg0
-    // CHECK: %[[A:.+]] = amdg.local_load_packed_transposed %[[A_ALLOC]] {{.*}} -> tensor<64x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma1, kWidth = 16}>>
-    // CHECK: %[[B_ALLOC:.+]] = ttg.local_alloc %arg1
-    // CHECK: %[[B:.+]] = amdg.local_load_packed_transposed %[[B_ALLOC]] {{.*}} -> tensor<64x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma1, kWidth = 16}>>
-    // CHECK: tt.dot_scaled %[[A]] scale %{{.*}}, %[[B]] scale %{{.*}}, %{{.*}} lhs = e2m1 rhs = e2m1
+    // COMMON: %[[A_ALLOC:.+]] = ttg.local_alloc %arg0
+    // COMMON: %[[A:.+]] = amdg.local_load_packed_transposed %[[A_ALLOC]] {{.*}} -> tensor<64x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma1, kWidth = 16}>>
+    // COMMON: %[[B_ALLOC:.+]] = ttg.local_alloc %arg1
+    // COMMON: %[[B:.+]] = amdg.local_load_packed_transposed %[[B_ALLOC]] {{.*}} -> tensor<64x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma1, kWidth = 16}>>
+    // COMMON: tt.dot_scaled %[[A]] scale %{{.*}}, %[[B]] scale %{{.*}}, %{{.*}} lhs = e2m1 rhs = e2m1
     %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #blocked2>
     %0 = tt.dot_scaled %arg0, %arg1, %cst lhs = e2m1 rhs = e2m1 {fastMath = false, lhs_k_pack = false, rhs_k_pack = false} : tensor<32x128xi8, #blocked> * tensor<128x32xi8, #blocked1> -> tensor<64x64xf32, #blocked2>
     tt.store %arg2, %0 : tensor<64x64x!tt.ptr<f32>, #blocked2>
+    tt.return
+  }
+}
+
+// -----
+
+// A tile with a 16x32 WMMA tile per warp uses the 32x16 FP4 WMMA where the
+// target has it; the 32x32 tile in wmma_dot_scaled_mxfp4_mxfp4 stays on 16x16.
+// The 16-row A scale packs the next M tile into lanes 16-31; the 32-row B
+// scale fills all 32 lanes.
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked3 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+// GFX1250{LITERAL}: #linear = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [32, 0]], warp = [[0, 0], [16, 0]], block = []}>
+// GFX1250{LITERAL}: #linear1 = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [0, 0]], block = []}>
+// GFX1250{LITERAL}: #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 128]}>
+// GFX1250{LITERAL}: #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 64]}>
+// The strict target and matrix-instruction-size=16 keep the 16x16 WMMA.
+// WMMA16{LITERAL}: #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 128]}>
+// WMMA16{LITERAL}: #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 64]}>
+// COMMON-LABEL: wmma_dot_scaled_mxfp4_mxfp4_32x16
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @wmma_dot_scaled_mxfp4_mxfp4_32x16(
+      %arg0: tensor<64x64xi8, #blocked>,
+      %arg1: tensor<64x64xi8, #blocked1>,
+      %arg2: tensor<64x4xi8, #blocked2>,
+      %arg3: tensor<64x4xi8, #blocked2>,
+      %arg4: tensor<64x64x!tt.ptr<f32>, #blocked3>
+      ) {
+    // GFX1250: tt.dot_scaled {{.*}} lhs = e2m1 rhs = e2m1 {{.*}} : tensor<64x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma1, kWidth = 16}>>, tensor<64x4xi8, #linear> * tensor<64x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma1, kWidth = 16}>>, tensor<64x4xi8, #linear1> -> tensor<64x64xf32, #mma>
+    // WMMA16: tt.dot_scaled {{.*}} lhs = e2m1 rhs = e2m1 {{.*}} : tensor<64x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma1, kWidth = 16}>>{{.*}} * tensor<64x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma1, kWidth = 16}>>{{.*}} -> tensor<64x64xf32, #mma>
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #blocked3>
+    %1 = tt.dot_scaled %arg0 scale %arg2, %arg1 scale %arg3, %cst lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<64x64xi8, #blocked>, tensor<64x4xi8, #blocked2> * tensor<64x64xi8, #blocked1>, tensor<64x4xi8, #blocked2> -> tensor<64x64xf32, #blocked3>
+    tt.store %arg4, %1 : tensor<64x64x!tt.ptr<f32>, #blocked3>
+    tt.return
+  }
+}
+
+// -----
+
+// Scale16 (E4M3 scales) also selects the 32x16 FP4 WMMA; each lane holds 8
+// scales along K.
+#blocked = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked3 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+// GFX1250{LITERAL}: #linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [32, 0]], warp = [[0, 0], [16, 0]], block = []}>
+// GFX1250{LITERAL}: #linear1 = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [0, 0]], block = []}>
+// GFX1250{LITERAL}: #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 128]}>
+// GFX1250{LITERAL}: #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [32, 16, 64]}>
+// WMMA16{LITERAL}: #mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 128]}>
+// WMMA16{LITERAL}: #mma1 = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 64]}>
+// COMMON-LABEL: wmma_dot_scaled_mxfp4_mxfp4_32x16_scale16
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @wmma_dot_scaled_mxfp4_mxfp4_32x16_scale16(
+      %arg0: tensor<64x64xi8, #blocked>,
+      %arg1: tensor<64x64xi8, #blocked1>,
+      %arg2: tensor<64x8xf8E4M3FN, #blocked2>,
+      %arg3: tensor<64x8xf8E4M3FN, #blocked2>,
+      %arg4: tensor<64x64x!tt.ptr<f32>, #blocked3>
+      ) {
+    // GFX1250: tt.dot_scaled {{.*}} lhs = e2m1 rhs = e2m1 {{.*}} : tensor<64x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma1, kWidth = 16}>>, tensor<64x8xf8E4M3FN, #linear> * tensor<64x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma1, kWidth = 16}>>, tensor<64x8xf8E4M3FN, #linear1> -> tensor<64x64xf32, #mma>
+    // WMMA16: tt.dot_scaled {{.*}} lhs = e2m1 rhs = e2m1 {{.*}} : tensor<64x64xi8, #ttg.dot_op<{opIdx = 0, parent = #mma1, kWidth = 16}>>{{.*}} * tensor<64x64xi8, #ttg.dot_op<{opIdx = 1, parent = #mma1, kWidth = 16}>>{{.*}} -> tensor<64x64xf32, #mma>
+    %cst = arith.constant dense<0.000000e+00> : tensor<64x64xf32, #blocked3>
+    %1 = tt.dot_scaled %arg0 scale %arg2, %arg1 scale %arg3, %cst lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<64x64xi8, #blocked>, tensor<64x8xf8E4M3FN, #blocked2> * tensor<64x64xi8, #blocked1>, tensor<64x8xf8E4M3FN, #blocked2> -> tensor<64x64xf32, #blocked3>
+    tt.store %arg4, %1 : tensor<64x64x!tt.ptr<f32>, #blocked3>
     tt.return
   }
 }
@@ -238,8 +309,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[SCALE_CVT:.*]] = ttg.convert_layout {{.*}} : tensor<32x4xi8, #blocked1> -> tensor<32x4xi8, #ttg.slice<{dim = 2, parent = #[[RESHAPE_LAYOUT:.+]]}>>
     // CHECK: %[[SCALE:.*]] = tt.reshape {{.*}} : tensor<32x4x32xi8, #[[RESHAPE_LAYOUT]]> -> tensor<32x128xi8, #[[UPCAST_LAYOUT:.+]]>
     // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp8 {{.*}} scale %[[SCALE]] : tensor<32x128xf8E4M3FN, #[[UPCAST_LAYOUT]]>, tensor<32x128xi8, #[[UPCAST_LAYOUT]]> -> tensor<32x128xbf16, #[[UPCAST_LAYOUT]]>
-    // CHECK: %[[SEL:.*]] = arith.select {{.*}}, {{.*}}, %[[UPCASTED]]
-    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[SEL]] : tensor<32x128xbf16, #[[UPCAST_LAYOUT]]> -> tensor<32x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>>
+    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[UPCASTED]] : tensor<32x128xbf16, #[[UPCAST_LAYOUT]]> -> tensor<32x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>>
     // CHECK: %[[OPND0:.*]] = ttg.convert_layout %[[CVT1]] : tensor<32x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>> -> tensor<32x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>
     // CHECK: tt.dot %[[OPND0]]
     %a = tt.load %arg0 : tensor<32x128x!tt.ptr<f8E4M3FN>, #blocked4>
@@ -269,8 +339,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[SCALE_CVT:.*]] = ttg.convert_layout {{.*}} : tensor<4x32xi8, #{{.*}}> -> tensor<4x32xi8, #ttg.slice<{dim = 1, parent = #[[RESHAPE_LAYOUT:.+]]}>>
     // CHECK: %[[SCALE:.*]] = tt.reshape {{.*}} : tensor<4x32x32xi8, #[[RESHAPE_LAYOUT]]> -> tensor<128x32xi8, #[[UPCAST_LAYOUT:.+]]>
     // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp8 {{.*}} scale %[[SCALE]] : tensor<128x32xf8E5M2, #[[UPCAST_LAYOUT]]>, tensor<128x32xi8, #[[UPCAST_LAYOUT]]> -> tensor<128x32xf16, #[[UPCAST_LAYOUT]]>
-    // CHECK: %[[SEL:.*]] = arith.select {{.*}}, %cst, %[[UPCASTED]] : tensor<128x32xi1, #[[UPCAST_LAYOUT]]>, tensor<128x32xf16, #[[UPCAST_LAYOUT]]>
-    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[SEL]] : tensor<128x32xf16, #[[UPCAST_LAYOUT]]> -> tensor<128x32xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>>
+    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[UPCASTED]] : tensor<128x32xf16, #[[UPCAST_LAYOUT]]> -> tensor<128x32xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>>
     // CHECK: %[[OPND1:.*]] = ttg.convert_layout %[[CVT1]] : tensor<128x32xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>> -> tensor<128x32xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
     // CHECK: = tt.dot {{.*}}, %[[OPND1]]
     %a = tt.load %arg0 : tensor<32x128x!tt.ptr<f16>, #blocked4>
@@ -302,8 +371,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[SCALE_CVT:.*]] = ttg.convert_layout {{.*}} : tensor<16x2xi8, #blocked1> -> tensor<16x2xi8, #ttg.slice<{dim = 2, parent = #[[RESHAPE_LAYOUT:.+]]}>>
     // CHECK: %[[SCALE:.*]] = tt.reshape {{.*}} : tensor<16x2x32xi8, #[[RESHAPE_LAYOUT]]> -> tensor<16x64xi8, #[[UPCAST_LAYOUT:.+]]>
     // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp4 {{.+}} scale %[[SCALE]] {axis = 1 : i32} : tensor<16x32xi8, #{{.*}}>, tensor<16x64xi8, #[[UPCAST_LAYOUT]]> -> tensor<16x64xbf16, #[[UPCAST_LAYOUT]]>
-    // CHECK: %[[SEL:.*]] = arith.select {{.*}}, %{{.*}}, %[[UPCASTED]] : tensor<16x64xi1, #[[UPCAST_LAYOUT]]>, tensor<16x64xbf16, #[[UPCAST_LAYOUT]]>
-    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[SEL]] : tensor<16x64xbf16, #[[UPCAST_LAYOUT]]> -> tensor<16x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>>
+    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[UPCASTED]] : tensor<16x64xbf16, #[[UPCAST_LAYOUT]]> -> tensor<16x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>>
     // CHECK: %[[OPND0:.*]] = ttg.convert_layout %[[CVT1]] : tensor<16x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked2}>> -> tensor<16x64xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 8}>>
     // CHECK: tt.dot %[[OPND0]]
     %a = tt.load %arg0 : tensor<16x32x!tt.ptr<i8>, #blocked5>
@@ -334,8 +402,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: %[[SCALE_CVT:.*]] = ttg.convert_layout {{.*}} : tensor<2x16xi8, #[[SCALE_SRC_LAYOUT:.+]]> -> tensor<2x16xi8, #ttg.slice<{dim = 1, parent = #[[RESHAPE_LAYOUT:.+]]}>>
     // CHECK: %[[SCALE:.*]] = tt.reshape {{.*}} : tensor<2x32x16xi8, #[[RESHAPE_LAYOUT]]> -> tensor<64x16xi8, #[[UPCAST_LAYOUT:.+]]>
     // CHECK: %[[UPCASTED:.*]] = amdg.scaled_upcast_fp4 {{.+}} scale %[[SCALE]] {axis = 0 : i32} : tensor<32x16xi8, #{{.*}}>, tensor<64x16xi8, #[[UPCAST_LAYOUT]]> -> tensor<64x16xf16, #[[UPCAST_LAYOUT]]>
-    // CHECK: %[[SEL:.*]] = arith.select {{.*}}, %cst, %[[UPCASTED]] : tensor<64x16xi1, #[[UPCAST_LAYOUT]]>, tensor<64x16xf16, #[[UPCAST_LAYOUT]]>
-    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[SEL]] : tensor<64x16xf16, #[[UPCAST_LAYOUT]]> -> tensor<64x16xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>>
+    // CHECK: %[[CVT1:.*]] = ttg.convert_layout %[[UPCASTED]] : tensor<64x16xf16, #[[UPCAST_LAYOUT]]> -> tensor<64x16xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>>
     // CHECK: %[[OPND1:.*]] = ttg.convert_layout %[[CVT1]] : tensor<64x16xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked2}>> -> tensor<64x16xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 8}>>
     // CHECK: tt.dot {{.*}}, %[[OPND1]]
     %a = tt.load %arg0 : tensor<16x64x!tt.ptr<f16>, #blocked5>

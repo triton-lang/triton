@@ -208,6 +208,14 @@ static SmallVector<int32_t> getMMACompletionMulticastMasks(ValueRange descs,
   return masks;
 }
 
+// All warps of a CTA already share a GSan clock. Only cluster-scoped
+// releases and acquires can transfer clocks between CTAs. An omitted scope
+// defaults to CTA, independently of the physical barrier address.
+template <typename Op> static bool transfersClusterClock(Op op) {
+  return op.getScope() == ttng::MBarrierScope::CLUSTER &&
+         op.getSem() != MemSemantic::RELAXED;
+}
+
 static SmallVector<MBarrierArrivalInfo>
 getMBarrierArrivals(Operation *op, OpBuilder &builder) {
   SmallVector<MBarrierArrivalInfo> arrivals;
@@ -229,13 +237,14 @@ getMBarrierArrivals(Operation *op, OpBuilder &builder) {
       multicast = true;
       sourceBroadcastMask = broadcastMask;
     }
-    arrivals.push_back({arrive.getBarrier(), pred,
-                        static_cast<int32_t>(arrive.getCount()),
-                        std::move(multicastMasks), multicast,
-                        sourceBroadcastMask, /*publishClock=*/true});
+    arrivals.push_back(
+        {arrive.getBarrier(), pred, static_cast<int32_t>(arrive.getCount()),
+         std::move(multicastMasks), multicast, sourceBroadcastMask,
+         /*publishClock=*/transfersClusterClock(arrive)});
     return arrivals;
   }
 
+  // arrive.expect_tx has implicit CTA scope.
   if (auto expect = dyn_cast<ttng::BarrierExpectOp>(op)) {
     Value pred = expect.getPred();
     SmallVector<int32_t> multicastMasks;
@@ -250,7 +259,7 @@ getMBarrierArrivals(Operation *op, OpBuilder &builder) {
     }
     arrivals.push_back({expect.getBarrier(), pred, /*count=*/1,
                         std::move(multicastMasks), multicast,
-                        sourceBroadcastMask, /*publishClock=*/true});
+                        sourceBroadcastMask, /*publishClock=*/false});
     return arrivals;
   }
 
@@ -337,9 +346,9 @@ instrumentMBarrierOps(ModuleOp module,
       builder.setInsertionPointAfter(op);
       Value pred =
           wait.getPred() ? wait.getPred() : trueValue(builder, op->getLoc());
-      ExperimentalGSanMBarrierWaitOp::create(builder, op->getLoc(), scratch,
-                                             wait.getBarrier(), wait.getPhase(),
-                                             pred);
+      ExperimentalGSanMBarrierWaitOp::create(
+          builder, op->getLoc(), scratch, wait.getBarrier(), wait.getPhase(),
+          pred, /*acquireClock=*/transfersClusterClock(wait));
       ttg::BarrierOp::create(builder, op->getLoc(), ttg::AddrSpace::Local);
       continue;
     }
@@ -627,7 +636,7 @@ public:
           .Case([&](tt::AtomicCASOp op) {
             auto newOp = ExperimentalGSanAtomicCASOp::create(
                 b, op.getLoc(), op.getType(), op.getPtr(), op.getCmp(),
-                op.getVal(), op.getSem(), op.getScope());
+                op.getVal(), /*mask=*/Value(), op.getSem(), op.getScope());
             newOp->setAttrs(op->getAttrs());
             b.replaceOp(op, newOp);
           })
