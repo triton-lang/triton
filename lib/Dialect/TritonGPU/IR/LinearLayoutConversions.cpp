@@ -1179,10 +1179,9 @@ partitionedSharedToLinearLayout(ArrayRef<int64_t> shape,
 //   localLayout: (offset, block) -> one piece, pieceSize long along d
 //   partLayout:  identity1D(numPartitions, "partition", d)
 //   extension:   identity1D(numGroups, "offset", d)
-// The product stacks partLayout above localLayout and extension above both, so
-// partition basis 0 is pieceSize along d, numPartitions is the size of the
-// "partition" input, numGroups is what remains of d, and extension's bases are
-// the last log2(numGroups) offset bases. The bases left over are localLayout.
+// Partition basis 0 gives d and pieceSize, numPartitions is the size of the
+// "partition" input, and numGroups is what remains of d. Factoring extension
+// and partLayout off the right recovers localLayout.
 PartitionedSharedEncodingAttr
 linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
                                 ArrayRef<int64_t> shape, int32_t alignment) {
@@ -1191,7 +1190,8 @@ linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
   auto kPartition = StringAttr::get(ctx, "partition");
   // Single-CTA only: partitionedSharedToLinearLayout factors the CGA out before
   // it adds the partition and group bits, so block bases cannot be rebuilt.
-  if (!ll.getBases().lookup(kBlock).empty())
+  if (!ll.isSurjective() || !ll.hasInDim(kOffset) || !ll.hasInDim(kBlock) ||
+      !ll.getBases().lookup(kBlock).empty())
     return {};
   auto partBases = ll.getBases().lookup(kPartition);
   if (partBases.empty())
@@ -1206,31 +1206,25 @@ linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
   if (!llvm::isPowerOf2_64(pieceSize) || shape[dim] < groupSize)
     return {};
   unsigned numGroups = shape[dim] / groupSize;
-  auto offsetBases = ll.getBases().lookup(kOffset);
-  unsigned numGroupBits = llvm::Log2_32(numGroups);
-  if (offsetBases.size() < numGroupBits)
+
+  auto outDimNames = standardOutDimNames(ctx, shape.size());
+  LinearLayout partLayout =
+      LinearLayout::identity1D(numPartitions, kPartition, outDimNames[dim]);
+  LinearLayout extension =
+      LinearLayout::identity1D(numGroups, kOffset, outDimNames[dim]);
+
+  auto withoutExt = divideRight(ll, extension);
+  if (!withoutExt)
     return {};
-  offsetBases.resize(offsetBases.size() - numGroupBits);
-  LinearLayout::BasesT localBases;
-  localBases[kOffset] = std::move(offsetBases);
-  localBases[kBlock] = {};
-  SmallVector<std::pair<StringAttr, int32_t>> pieceDims;
-  for (auto [k, name] : llvm::enumerate(standardOutDimNames(ctx, shape.size())))
-    pieceDims.push_back(
-        {name, static_cast<int32_t>(k == dim ? pieceSize : shape[k])});
-  // Fails if a basis falls outside the piece or the piece is not covered.
-  auto localLayout = LinearLayout::tryCreate(std::move(localBases), pieceDims,
-                                             /*requireSurjective=*/true);
+  auto localLayout = divideRight(*withoutExt, partLayout);
   if (!localLayout)
     return {};
-  auto result = PartitionedSharedEncodingAttr::get(
+  // divideRight keeps the now-empty "partition" input dim; drop it for
+  // shared_linear which expects ("offset", "block").
+  auto pieceLayout = localLayout->sublayout({kOffset, kBlock}, outDimNames);
+  return PartitionedSharedEncodingAttr::get(
       ctx, numPartitions, numGroups, dim,
-      SharedLinearEncodingAttr::get(ctx, std::move(*localLayout), alignment));
-  // toLinearLayout rebuilds localLayout * partLayout * extension. It equals ll
-  // only if the partition and group bases have the form read above.
-  if (toLinearLayout(shape, result) != ll)
-    return {};
-  return result;
+      SharedLinearEncodingAttr::get(ctx, std::move(pieceLayout), alignment));
 }
 
 LinearLayout TritonGPUDialect::toLinearLayout(ArrayRef<int64_t> shape,

@@ -2838,6 +2838,96 @@ def test_partitioned_shared_layout(M, K, num_partitions, num_groups, partition_d
     torch.testing.assert_close(output_tensor, input_tensor, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not is_hip(), reason="PartitionedSharedLayout is supported only on AMD backend")
+@pytest.mark.parametrize("src_shape, dst_shape, partition_dim, num_partitions, num_groups, swizzle_cfg", [
+    ((16, 64), (2, 8, 64), 0, 2, 1, (4, 2, 4)),
+    ((8, 64), (512, ), 1, 2, 1, (1, 1, 1)),
+    ((512, ), (8, 64), 0, 2, 8, (1, 1, 1)),
+])
+@pytest.mark.parametrize("partition_layout_type", ["swizzled", "padded"])
+def test_partitioned_shared_layout_reshape(src_shape, dst_shape, partition_dim, num_partitions, num_groups, swizzle_cfg,
+                                           partition_layout_type, device):
+
+    def make_blocked(shape):
+        rank = len(shape)
+        if rank == 1:
+            return ttgl.BlockedLayout(size_per_thread=[2], threads_per_warp=[THREADS_PER_WARP], warps_per_cta=[4],
+                                      order=[0])
+        if rank == 2:
+            return ttgl.BlockedLayout(size_per_thread=[1, 1], threads_per_warp=[2, THREADS_PER_WARP // 2],
+                                      warps_per_cta=[4, 1], order=[1, 0])
+        assert rank == 3
+        return ttgl.BlockedLayout(size_per_thread=[1, 1, 1], threads_per_warp=[1, 2, THREADS_PER_WARP // 2],
+                                  warps_per_cta=[2, 2, 1], order=[2, 1, 0])
+
+    @gluon.jit
+    def make_offsets(shape: ttgl.constexpr, layout: ttgl.constexpr):
+        if len(shape) == 1:
+            return ttgl.arange(0, shape[0], layout=layout)
+        elif len(shape) == 2:
+            i0 = ttgl.arange(0, shape[0], layout=ttgl.SliceLayout(1, layout))[:, None]
+            i1 = ttgl.arange(0, shape[1], layout=ttgl.SliceLayout(0, layout))[None, :]
+            return i0 * shape[1] + i1
+        else:
+            i0 = ttgl.arange(0, shape[0], layout=ttgl.SliceLayout(1, ttgl.SliceLayout(2, layout)))[:, None, None]
+            i1 = ttgl.arange(0, shape[1], layout=ttgl.SliceLayout(0, ttgl.SliceLayout(2, layout)))[None, :, None]
+            i2 = ttgl.arange(0, shape[2], layout=ttgl.SliceLayout(0, ttgl.SliceLayout(1, layout)))[None, None, :]
+            return (i0 * shape[1] + i1) * shape[2] + i2
+
+    @gluon.jit
+    def kernel(
+        input_ptr,
+        output_ptr,
+        src_shape: ttgl.constexpr,
+        dst_shape: ttgl.constexpr,
+        src_blocked: ttgl.constexpr,
+        dst_blocked: ttgl.constexpr,
+        partitioned_layout: ttgl.constexpr,
+    ):
+        src_offs = make_offsets(src_shape, src_blocked)
+        data = ttgl.load(input_ptr + src_offs)
+        smem = ttgl.allocate_shared_memory(ttgl.float16, src_shape, partitioned_layout, data)
+        loaded = smem.reshape(dst_shape).load(dst_blocked)
+        dst_offs = make_offsets(dst_shape, dst_blocked)
+        ttgl.store(output_ptr + dst_offs, loaded)
+
+    order = list(reversed(range(len(src_shape))))
+    if partition_layout_type == "swizzled":
+        vec, per_phase, max_phase = swizzle_cfg
+        inner_layout = ttgl.SwizzledSharedLayout(vec=vec, per_phase=per_phase, max_phase=max_phase, order=order)
+    else:
+        piece_shape = list(src_shape)
+        piece_shape[partition_dim] //= num_partitions * num_groups
+        inner_layout = ttgl.PaddedSharedLayout.with_identity_for(
+            interval_padding_pairs=[[16, 4]],
+            shape=piece_shape,
+            order=order,
+        )
+
+    partitioned_layout = PartitionedSharedLayout(
+        num_partitions=num_partitions,
+        num_groups=num_groups,
+        partition_dim=partition_dim,
+        partition_layout=inner_layout,
+    )
+
+    input_tensor = torch.arange(math.prod(src_shape), device=device, dtype=torch.float16).reshape(src_shape)
+    output_tensor = torch.empty(dst_shape, device=device, dtype=torch.float16)
+
+    kernel[(1, )](
+        input_tensor,
+        output_tensor,
+        src_shape,
+        dst_shape,
+        make_blocked(src_shape),
+        make_blocked(dst_shape),
+        partitioned_layout,
+        num_warps=4,
+    )
+
+    torch.testing.assert_close(output_tensor, input_tensor.reshape(dst_shape), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("axis, keep_dims", [(None, False), (0, False), (0, True), (1, False), (1, True)])
 @pytest.mark.parametrize("op", ["max", "min"])
 @pytest.mark.parametrize("propagate_nan", [False, True])

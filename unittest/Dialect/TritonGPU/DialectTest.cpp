@@ -619,34 +619,6 @@ protected:
   MLIRContext ctx;
 };
 
-constexpr const char *kPartitionedRows =
-    "!ttg.memdesc<16x64xf16, #ttg.partitioned_shared<{numPartitions = 2, "
-    "numGroups = 1, partitionDim = 0, partitionLayout = "
-    "#ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, "
-    "0]}>}>, #ttg.shared_memory, mutable>";
-constexpr const char *kPartitionedCols =
-    "!ttg.memdesc<4x64xf16, #ttg.partitioned_shared<{numPartitions = 2, "
-    "numGroups = 1, partitionDim = 1, partitionLayout = "
-    "#ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, "
-    "0]}>}>, #ttg.shared_memory, mutable>";
-
-TEST_F(MemDescReshapeTest, PartitionedRowsToLeadingDim) {
-  checkPartitionedReshape(kPartitionedRows, {2, 8, 64}, /*partitionDim=*/0,
-                          /*numGroups=*/1);
-}
-
-TEST_F(MemDescReshapeTest, PartitionedColsToMiddleDim) {
-  checkPartitionedReshape(kPartitionedCols, {4, 2, 32}, /*partitionDim=*/1,
-                          /*numGroups=*/1);
-}
-
-// Flattening interleaves the two column halves of every row, so the flat view
-// needs one group per row.
-TEST_F(MemDescReshapeTest, PartitionedColsFlattened) {
-  checkPartitionedReshape(kPartitionedCols, {256}, /*partitionDim=*/0,
-                          /*numGroups=*/4);
-}
-
 // Reshaping a multi-group flat buffer back to 2D folds the group bits into the
 // outer row dimension, reducing numGroups from 4 to 1.
 TEST_F(MemDescReshapeTest, PartitionedMultiGroupUnflattened) {
@@ -657,24 +629,6 @@ TEST_F(MemDescReshapeTest, PartitionedMultiGroupUnflattened) {
       "order = [0]}>}>, #ttg.shared_memory, mutable>";
   checkPartitionedReshape(kPartitionedFlatMultiGroup, {4, 64},
                           /*partitionDim=*/1, /*numGroups=*/1);
-}
-
-// A padded piece layout keeps its intervals; only its linear component is
-// reshaped.
-TEST_F(MemDescReshapeTest, PartitionedPaddedRowsToLeadingDim) {
-  constexpr const char *kPartitionedPaddedRows =
-      "!ttg.memdesc<16x64xf16, #ttg.partitioned_shared<{numPartitions = 2, "
-      "numGroups = 1, partitionDim = 0, partitionLayout = "
-      "#ttg.padded_shared<[64:+4] {order = [1, 0], shape = [8, 64]}>}>, "
-      "#ttg.shared_memory, mutable>";
-  auto dstEnc = checkPartitionedReshape(kPartitionedPaddedRows, {2, 8, 64},
-                                        /*partitionDim=*/0, /*numGroups=*/1);
-  ASSERT_TRUE(dstEnc);
-  auto dstPiece =
-      dyn_cast<PaddedSharedEncodingAttr>(dstEnc.getPartitionLayout());
-  ASSERT_TRUE(dstPiece) << "padding dropped by reshape";
-  EXPECT_THAT(dstPiece.getIntervals(), testing::ElementsAre(64));
-  EXPECT_THAT(dstPiece.getPaddings(), testing::ElementsAre(4));
 }
 
 // Flattening a padded column-partitioned buffer changes numGroups while
@@ -720,7 +674,7 @@ TEST_F(MemDescReshapeTest, PartitionedMultiCTARejected) {
       "!ttg.memdesc<16x64xf16, #ttg.partitioned_shared<{numPartitions = 2, "
       "numGroups = 1, partitionDim = 0, partitionLayout = "
       "#ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, "
-      "0], CGALayout = [[0, 1]]}>}>, #ttg.shared_memory, mutable>",
+      "0], CGALayout = [[0, 0]]}>}>, #ttg.shared_memory, mutable>",
       &ctx));
   auto ll = toLinearLayout(ty.getShape(), ty.getEncoding());
   ASSERT_FALSE(ll.getBases().lookup(StringAttr::get(&ctx, "block")).empty());
