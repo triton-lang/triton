@@ -202,24 +202,21 @@ llvm.func @rewrite_barriers() attributes {allocation.offset = 32 : i32} {
 
 // -----
 
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 11 : i32} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 12 : i32} {
 
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
 
 // COMMON-LABEL: @generate_switch_loop
 llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 : i32} {
   // CHECK-DAG: [[CNEG1:%.*]] = llvm.mlir.constant(-1 : i32)
-  // COMMON-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)
+  // CHECK-DAG: [[C0:%.*]] = llvm.mlir.constant(0 : i32)
   // CHECK-DAG: [[C1:%.*]] = llvm.mlir.constant(1 : i32)
   // COMMON-DAG: [[C4:%.*]] = llvm.mlir.constant(4 : i32)
   // CHECK-DAG: [[C31:%.*]] = llvm.mlir.constant(31 : i32)
   // CHECK-DAG: [[C32:%.*]] = llvm.mlir.constant(32 : i32)
 
-  // COMMON-DAG: [[ONES:%.*]] = llvm.mlir.constant([[#0x0101]] : i16)
-  // COMMON-DAG: [[EXIT_WORD:%.*]] = llvm.mlir.constant([[#0x03030303]] : i32)
-  // COMMON-DAG: [[EXIT_PAIR:%.*]] = llvm.mlir.constant([[#0x0303]] : i16)
-  // COMMON-DAG: [[C2_i8:%.*]] = llvm.mlir.constant(2 : i8)
-  // COMMON-DAG: [[C3_i8:%.*]] = llvm.mlir.constant(3 : i8)
+  // COMMON-DAG: [[COMMAND:%.*]] = llvm.mlir.constant([[#0x0202010100000000]] : i64)
+  // COMMON-DAG: [[EXIT_WORD:%.*]] = llvm.mlir.constant([[#0x0303030303030303]] : i64)
 
   // COMMON-DAG: [[SMEM_ADDR:%.*]] = llvm.mlir.addressof @global_smem
 
@@ -267,11 +264,7 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // CHECK-NEXT: "before"
   // CHECK: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
-  // CHECK-NEXT: llvm.store [[C0]], [[SMEM_BASE]] atomic syncscope("block") monotonic <alignment = 4>
-  // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
-  // CHECK-NEXT: llvm.store [[ONES]], [[PTR]] atomic syncscope("block") monotonic <alignment = 2>
-  // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
-  // CHECK-NEXT: llvm.store [[C2_i8]], [[PTR]] atomic syncscope("block") monotonic <alignment = 1>
+  // CHECK-NEXT: llvm.store [[COMMAND]], [[SMEM_BASE]] atomic syncscope("block") monotonic <alignment = 8>
 
   // CHECK: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
@@ -320,11 +313,7 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
   // AMD-NEXT: "before"
   // AMD: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
-  // AMD-NEXT: llvm.store [[C0]], [[SMEM_BASE]] atomic syncscope("workgroup") monotonic <alignment = 4>
-  // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
-  // AMD-NEXT: llvm.store [[ONES]], [[PTR]] atomic syncscope("workgroup") monotonic <alignment = 2>
-  // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
-  // AMD-NEXT: llvm.store [[C2_i8]], [[PTR]] atomic syncscope("workgroup") monotonic <alignment = 1>
+  // AMD-NEXT: llvm.store [[COMMAND]], [[SMEM_BASE]] atomic syncscope("workgroup") monotonic <alignment = 8>
 
   // AMD: rocdl.barrier
   // AMD-NEXT: rocdl.barrier
@@ -348,7 +337,7 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
     "partition1"() : () -> ()
     ttg.warp_return
   }
-  partition2() num_warps(1) {
+  partition2() num_warps(2) {
     "partition2"() : () -> ()
     ttg.warp_return
   } : () -> ()
@@ -358,11 +347,7 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
 
   // CHECK: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
-  // CHECK-NEXT: llvm.store [[EXIT_WORD]], [[SMEM_BASE]] atomic syncscope("block") monotonic <alignment = 4>
-  // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
-  // CHECK-NEXT: llvm.store [[EXIT_PAIR]], [[PTR]] atomic syncscope("block") monotonic <alignment = 2>
-  // CHECK-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
-  // CHECK-NEXT: llvm.store [[C3_i8]], [[PTR]] atomic syncscope("block") monotonic <alignment = 1>
+  // CHECK-NEXT: llvm.store [[EXIT_WORD]], [[SMEM_BASE]] atomic syncscope("block") monotonic <alignment = 8>
   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
   // CHECK-NEXT: llvm.return
 
@@ -372,11 +357,7 @@ llvm.func @generate_switch_loop(%again: i1) attributes {allocation.offset = 32 :
 
   // AMD: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]][32]
 
-  // AMD-NEXT: llvm.store [[EXIT_WORD]], [[SMEM_BASE]] atomic syncscope("workgroup") monotonic <alignment = 4>
-  // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
-  // AMD-NEXT: llvm.store [[EXIT_PAIR]], [[PTR]] atomic syncscope("workgroup") monotonic <alignment = 2>
-  // AMD-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][6]
-  // AMD-NEXT: llvm.store [[C3_i8]], [[PTR]] atomic syncscope("workgroup") monotonic <alignment = 1>
+  // AMD-NEXT: llvm.store [[EXIT_WORD]], [[SMEM_BASE]] atomic syncscope("workgroup") monotonic <alignment = 8>
   // AMD-NEXT: rocdl.barrier
   // AMD-NEXT: llvm.return
 
@@ -471,19 +452,17 @@ llvm.func @pass_captures() attributes {allocation.offset = 32 : i32} {
 
 // -----
 
-module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 18 : i32} {
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 16 : i32} {
 
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
 
 // COMMON-LABEL: @partition_warpid_order
 llvm.func @partition_warpid_order(%enabled: i1) attributes {allocation.offset = 32 : i32} {
   // COMMON-DAG: [[SMEM_ADDR:%.*]] = llvm.mlir.addressof @global_smem
-  // COMMON-DAG: [[FIRST:%.*]] = llvm.mlir.constant([[#0x0202000000000101]] : i64)
+  // COMMON-DAG: [[FIRST:%.*]] = llvm.mlir.constant([[#0x0202020202020202]] : i64)
   // COMMON-DAG: [[EXIT_FIRST:%.*]] = llvm.mlir.constant([[#0x0303030303030303]] : i64)
-  // COMMON-DAG: [[TWOS:%.*]] = llvm.mlir.constant([[#0x02020202]] : i32)
-  // COMMON-DAG: [[TAIL:%.*]] = llvm.mlir.constant([[#0x0202]] : i16)
+  // COMMON-DAG: [[TAIL:%.*]] = llvm.mlir.constant([[#0x01010000]] : i32)
   // COMMON-DAG: [[EXIT_STATE:%.*]] = llvm.mlir.constant([[#0x03030303]] : i32)
-  // COMMON-DAG: [[EXIT_TAIL:%.*]] = llvm.mlir.constant([[#0x0303]] : i16)
 
   // COMMON: [[STATE:%.*]] = llvm.load {{.*}} : !llvm.ptr<3> -> i8
   // COMMON-NEXT: llvm.switch [[STATE]] : i8
@@ -502,17 +481,15 @@ llvm.func @partition_warpid_order(%enabled: i1) attributes {allocation.offset = 
 
   // COMMON-NEXT: llvm.store [[FIRST]], [[SMEM_BASE]] atomic syncscope({{.*}}) monotonic <alignment = 8>
   // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][8]
-  // COMMON-NEXT: llvm.store [[TWOS]], [[PTR]]
-  // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][12]
-  // COMMON-NEXT: llvm.store [[TAIL]], [[PTR]]
+  // COMMON-NEXT: llvm.store [[TAIL]], [[PTR]] atomic syncscope({{.*}}) monotonic <alignment = 4>
   llvm.cond_br %enabled, ^specialize, ^done
 ^specialize:
-  ttg.warp_specialize() attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 6, 4, 10>}
+  ttg.warp_specialize() attributes {allocation.offset = 0 : i32, warpGroupStartIds = array<i32: 12, 14, 4>}
   default {
     "ws0_default"() : () -> ()
     ttg.warp_yield
   }
-  partition0() num_warps(4) {
+  partition0() num_warps(2) {
     "ws0_partition0"() : () -> ()
     ttg.warp_return
   }
@@ -527,8 +504,7 @@ llvm.func @partition_warpid_order(%enabled: i1) attributes {allocation.offset = 
   llvm.br ^done
 ^done:
   // COMMON: llvm.store [[EXIT_FIRST]], {{.*}} atomic syncscope({{.*}}) monotonic <alignment = 8>
-  // COMMON: llvm.store [[EXIT_STATE]],
-  // COMMON: llvm.store [[EXIT_TAIL]],
+  // COMMON: llvm.store [[EXIT_STATE]], {{.*}} atomic syncscope({{.*}}) monotonic <alignment = 4>
   // CHECK: nvvm.barrier
   // AMD: rocdl.barrier
   // COMMON-NEXT: llvm.return

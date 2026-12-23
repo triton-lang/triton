@@ -11,7 +11,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/MapVector.h"
-#include "llvm/ADT/bit.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
@@ -637,6 +637,13 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
                               switchLoopBarrierIdx);
     return success();
   }
+
+  // AllocateWarpGroups pads workers to groups of four, one byte per warp.
+  unsigned stateOffset = LLVM::getPartitionOffsets(func).front();
+  if (numWorkers % 4 || stateOffset % 4)
+    return func.emitError("expected a multiple of four worker warps and a "
+                          "4-byte aligned state buffer");
+
   TritonLLVMIRRewriter b(func.getLoc(), func.getContext());
   Type int8Type = b.getIntegerType(8);
   auto ptrTy = ptr_ty(b.getContext(), targetInfo.getSharedAddressSpace());
@@ -706,20 +713,17 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
                          caseValues, partitionBlocks,
                          SmallVector<ValueRange>(partitionBlocks.size()));
 
-  // Pack aligned words without writing past the last worker. Dispatch and
-  // exit must use the same width at each address.
-  unsigned stateOffset = LLVM::getPartitionOffsets(func).front();
+  // Combine two warp groups when the command address is 8-byte aligned.
   auto storeStates = [&](TritonLLVMIRRewriter &b, ArrayRef<uint8_t> states) {
     Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
     for (unsigned i = 0; i < states.size();) {
-      unsigned alignment = llvm::MinAlign(sizeof(uint64_t), stateOffset + i);
-      unsigned width = llvm::bit_floor(std::min(alignment, numWorkers - i));
-      uint64_t word = 0;
-      for (unsigned j = 0; j < width; ++j)
-        word |= uint64_t(states[i + j]) << (8 * j);
-      storeDispatch(b, b.gep(ptrTy, int8Type, base, LLVM::GEPArg(i)),
-                    b.int_val(8 * width, word), targetInfo);
-      i += width;
+      bool wide = (stateOffset + i) % 8 == 0 && i + 8 <= states.size();
+      const auto *data = states.data() + i;
+      Value word = wide ? b.i64_val(llvm::support::endian::read64le(data))
+                        : b.i32_val(llvm::support::endian::read32le(data));
+      storeDispatch(b, b.gep(ptrTy, int8Type, base, LLVM::GEPArg(i)), word,
+                    targetInfo);
+      i += wide ? 8 : 4;
     }
   };
 
