@@ -472,9 +472,10 @@ static gpu::MemDescType getSinglePieceView(gpu::MemDescType smemTy) {
 }
 
 // Verify the TDM layout constraints common to all TDM ops
-LogicalResult verifyTDMCommonLayout(Operation *op,
-                                    triton::TensorDescType descTy,
-                                    gpu::MemDescType smemTy) {
+LogicalResult
+verifyTDMCommonLayout(Operation *op, triton::TensorDescType descTy,
+                      gpu::MemDescType smemTy,
+                      std::optional<int64_t> numRows = std::nullopt) {
   if (failed(verifyTDMDescriptor(op, descTy)))
     return failure();
   Attribute originalEnc = smemTy.getEncoding();
@@ -524,8 +525,12 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
     auto dropLeadingUnitDims = [](ArrayRef<int64_t> dims) {
       return dims.drop_while([](int64_t d) { return d == 1; });
     };
+    auto blockShape = llvm::to_vector(descTy.getShape());
+    // Gather/scatter transfer one row per index, not the descriptor's rows.
+    if (numRows)
+      blockShape[0] = *numRows;
     bool blockCoversBuffer =
-        dropLeadingUnitDims(descTy.getShape()) == dropLeadingUnitDims(shape);
+        dropLeadingUnitDims(blockShape) == dropLeadingUnitDims(shape);
     if (shape == allocShape && blockCoversBuffer &&
         !isTDMRowMajorLayout(enc, shape))
       return op->emitOpError("TDM requires a row-major shared layout when the "
@@ -2165,7 +2170,8 @@ LogicalResult AsyncTDMScatterOp::verify() {
   if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy, numIndices)))
     return failure();
 
-  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy,
+                                   numIndices)))
     return failure();
 
   if (auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
@@ -2240,7 +2246,8 @@ LogicalResult AsyncTDMGatherOp::verify() {
   if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy, numIndices)))
     return failure();
 
-  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy,
+                                   numIndices)))
     return failure();
 
   if (auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {

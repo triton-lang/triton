@@ -1862,6 +1862,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     amdg.async_tdm_scatter %tensorDesc[%row_indices] from %memDesc : tensor<8xi32, #idx>, !ttg.memdesc<8x64xf16, #swapped8, #smem, mutable> -> !tt.tensordesc<8x64xf16>
     tt.return
   }
+
+  tt.func public @gather_padded_rows_swapped_different_desc_rows(
+    %tensorDesc: !tt.tensordesc<32x64xf16>,
+    %memDesc: !ttg.memdesc<8x64xf16, #swapped8, #smem, mutable>,
+    %row_indices: tensor<8xi32, #idx>
+  ) {
+    // expected-error @+1 {{TDM requires a row-major shared layout when the block covers the whole buffer}}
+    amdg.async_tdm_gather %tensorDesc[%row_indices] to %memDesc : tensor<8xi32, #idx>, !ttg.memdesc<8x64xf16, #swapped8, #smem, mutable> -> !tt.tensordesc<32x64xf16>
+    tt.return
+  }
 }
 
 // -----
