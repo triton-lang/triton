@@ -31,11 +31,6 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
 
   // K=64 requires two mixed m16n8k32 instructions for a single output tile.
   // CHECK-LABEL: @sm120_fp8_fp4
-  // CHECK: [[BYTES:%.*]] = call i32 @llvm.nvvm.prmt(i32 {{.*}}, i32 0, i32 16704)
-  // CHECK-DAG: [[LO:%.*]] = shl i32 [[BYTES]], 2
-  // CHECK-DAG: [[HI:%.*]] = shl i32 [[BYTES]], 6
-  // CHECK: [[BOTH:%.*]] = or i32 [[LO]], [[HI]]
-  // CHECK: and i32 [[BOTH]], 1010580540
   // CHECK-COUNT-2: call {{.*}} @llvm.nvvm.mma.block.scale.m16n8k32.row.col.mxf8f6f4.scale.1x.f32.e4m3.e2m1.f32.ue8m0(
   tt.func private @sm120_fp8_fp4(
     %a: tensor<16x64xf8E4M3FN, #blocked>, %sa: tensor<16x2xf8E8M0FNU, #blocked>,
@@ -49,17 +44,17 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
     tt.return %d : tensor<16x8xf32, #blocked>
   }
 
+  // At K=32 the packed left operand contains only 16 bytes per row.
   // CHECK-LABEL: @sm120_fp4_fp8
-  // CHECK: call i32 @llvm.nvvm.prmt
-  // CHECK-COUNT-2: call {{.*}} @llvm.nvvm.mma.block.scale.m16n8k32.row.col.mxf8f6f4.scale.1x.f32.e2m1.e4m3.f32.ue8m0(
+  // CHECK: call {{.*}} @llvm.nvvm.mma.block.scale.m16n8k32.row.col.mxf8f6f4.scale.1x.f32.e2m1.e4m3.f32.ue8m0(
   tt.func private @sm120_fp4_fp8(
-    %a: tensor<16x32xi8, #blocked>, %sa: tensor<16x2xi8, #blocked>,
-    %b: tensor<64x8xf8E4M3FN, #blocked_k>, %sb: tensor<8x2xi8, #blocked>
+    %a: tensor<16x16xi8, #blocked>, %sa: tensor<16x1xi8, #blocked>,
+    %b: tensor<32x8xf8E4M3FN, #blocked_k>, %sb: tensor<8x1xi8, #blocked>
   ) -> tensor<16x8xf32, #blocked> {
     %c = arith.constant dense<0.0> : tensor<16x8xf32, #blocked>
     %d = tt.dot_scaled %a scale %sa, %b scale %sb, %c lhs = e2m1 rhs = e4m3 {fastMath = false}
-      : tensor<16x32xi8, #blocked>, tensor<16x2xi8, #blocked>
-        * tensor<64x8xf8E4M3FN, #blocked_k>, tensor<8x2xi8, #blocked>
+      : tensor<16x16xi8, #blocked>, tensor<16x1xi8, #blocked>
+        * tensor<32x8xf8E4M3FN, #blocked_k>, tensor<8x1xi8, #blocked>
         -> tensor<16x8xf32, #blocked>
     tt.return %d : tensor<16x8xf32, #blocked>
   }

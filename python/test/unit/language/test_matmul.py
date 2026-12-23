@@ -1674,14 +1674,13 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] != 12, reason="Requires SM120")
 @pytest.mark.parametrize("dtype, fmt", [(torch.float8_e4m3fn, "e4m3"), (torch.float8_e5m2, "e5m2")])
-@pytest.mark.parametrize("M, N, K, block_k, num_warps, stages, k_contiguous, scale_dtype", [
-    (16, 8, 32, 32, 1, 1, True, torch.uint8),
-    (32, 64, 64, 64, 4, 1, False, torch.uint8),
-    (64, 128, 512, 128, 4, 3, True, torch.uint8),
-    (64, 128, 512, 128, 4, 3, False, torch.float8_e8m0fnu),
+@pytest.mark.parametrize("M, N, K, block_k, num_warps, stages, k_contiguous, native_types", [
+    (16, 8, 32, 32, 1, 1, True, False),
+    (64, 128, 512, 128, 4, 3, False, True),
+    (128, 128, 512, 128, 8, 3, True, False),
 ])
 @pytest.mark.parametrize("transposed", [False, True])
-def test_mxfp8_mxfp4_sm120(dtype, fmt, M, N, K, block_k, num_warps, stages, k_contiguous, scale_dtype, transposed,
+def test_mxfp8_mxfp4_sm120(dtype, fmt, M, N, K, block_k, num_warps, stages, k_contiguous, native_types, transposed,
                            device):
     torch.manual_seed(42)
     a = torch.randn((M, K), device=device).to(dtype)
@@ -1692,9 +1691,14 @@ def test_mxfp8_mxfp4_sm120(dtype, fmt, M, N, K, block_k, num_warps, stages, k_co
     sa = torch.randint(124, 128, (M, K // 32), dtype=torch.uint8, device=device)
     sb = torch.randint(124, 128, (N, K // 32), dtype=torch.uint8, device=device)
     out = torch.empty((M, N), dtype=torch.float32, device=device)
-    kernel = mxfp8_mxfp4_matmul[(1, )](a, b, out, sa.view(scale_dtype), sb.view(scale_dtype), M, N, K, sa.stride(0),
-                                       *a.stride(), *b.stride(), *out.stride(), True, fmt, "e2m1", M, N, block_k,
-                                       stages, TRANSPOSED=transposed, num_warps=num_warps)
+    a_scale, b_scale = sa, sb
+    if native_types:
+        b = triton.reinterpret(b, tl.float4e2m1x2)
+        a_scale = triton.reinterpret(sa, tl.float8e8m0fnu)
+        b_scale = triton.reinterpret(sb, tl.float8e8m0fnu)
+    kernel = mxfp8_mxfp4_matmul[(1, )](a, b, out, a_scale, b_scale, M, N, K, sa.stride(0), *a.stride(), *b.stride(),
+                                       *out.stride(), True, fmt, "e2m1", M, N, block_k, stages, TRANSPOSED=transposed,
+                                       num_warps=num_warps)
     if is_compile_warmup():
         return
     a_ref = a.float() * fp8e8m0_to_float32(sa).repeat_interleave(32, dim=1)

@@ -879,19 +879,17 @@ public:
       return elemType == ScaleDotElemType::E2M1;
     };
 
-    bool isFP8xFP8 = isFP8(aElemType) && isFP8(bElemType);
-    bool isFP4xFP4 = isFP4(aElemType) && isFP4(bElemType);
-    bool isFP8xFP4 = isFP8(aElemType) && isFP4(bElemType);
-    bool isFP4xFP8 = isFP4(aElemType) && isFP8(bElemType);
-    bool isMixed = isFP8xFP4 || isFP4xFP8;
-    if (!isFP8xFP8 && !isFP4xFP4 && !isMixed)
+    if ((!isFP8(aElemType) && !isFP4(aElemType)) ||
+        (!isFP8(bElemType) && !isFP4(bElemType)))
       return rewriter.notifyMatchFailure(dotOp,
                                          "unsupported SM120 MMA formats");
     if ((isFP4(aElemType) && !dotOp.getLhsKPack()) ||
         (isFP4(bElemType) && !dotOp.getRhsKPack()))
       return rewriter.notifyMatchFailure(
           dotOp, "SM120 native FP4 requires K-packed operands");
-    if (isMixed) {
+    bool padA = isFP4(aElemType) && isFP8(bElemType);
+    bool padB = isFP8(aElemType) && isFP4(bElemType);
+    if (padA || padB) {
       // The MMAv2 scale indices do not account for batch repetitions.
       if (dotOp.getA().getType().getRank() != 2)
         return rewriter.notifyMatchFailure(dotOp,
@@ -904,7 +902,7 @@ public:
     }
 
     // The FP4 side of mixed m16n8k32 consumes only 16 packed bytes.
-    int minKBytesA = isFP4xFP8 ? 16 : 32;
+    int minKBytesA = padA ? 16 : 32;
     if (dotOp.getA().getType().getShape().back() < minKBytesA)
       return rewriter.notifyMatchFailure(dotOp,
                                          "K tile is too small for scaled MMA");
@@ -933,8 +931,8 @@ public:
 
     // Each packed FP4 byte occupies two register bytes in m16n8k32.
     // Give the packed operand kWidth=2 until it is padded in MMA lowering.
-    int aWidth = isFP4xFP8 ? 2 * bitwidthA : minBitwidth;
-    int bWidth = isFP8xFP4 ? 2 * bitwidthB : minBitwidth;
+    int aWidth = padA ? 2 * bitwidthA : minBitwidth;
+    int bWidth = padB ? 2 * bitwidthB : minBitwidth;
     Value newA =
         convertDotOperandForMMA(a, 0, aWidth, mmaResult.newRetType, rewriter);
     Value newB =
