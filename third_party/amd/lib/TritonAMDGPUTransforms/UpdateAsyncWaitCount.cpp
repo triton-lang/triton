@@ -285,10 +285,8 @@ int getNumberOfAsyncCopyInstructions(RankedTensorType globalType,
       std::min(ptrContig, globalToSharedLayout.getNumConsecutiveInOut());
 
   // For padded layouts the padding interval limits the vectorization.
-  auto srcEnc = sharedType.getEncoding();
-  if (auto padEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(srcEnc)) {
+  if (auto padEnc = ttg::getPaddedEncoding(sharedType.getEncoding()))
     ptrContig = std::min<int>(ptrContig, padEnc.getMinInterval());
-  }
 
   // Divide number of registers by contig to get the number of async intrinsics.
   // Strip zero bases from the register dimension first — a zero basis means

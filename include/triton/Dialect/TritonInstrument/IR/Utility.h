@@ -71,7 +71,8 @@ constexpr int kCaptureSizeBytes = 8;
 inline int estimateConSanCaptureCount(int numActiveMemTypes, bool hasMBarriers,
                                       bool hasClusterBarriers,
                                       int numCommitKinds,
-                                      bool hasAsyncProxyFenceTracking) {
+                                      bool hasAsyncProxyFenceTracking,
+                                      bool directed) {
   int perMemType = kCapturesPerMemType * numActiveMemTypes;
   int barrierCaptures =
       hasMBarriers || hasClusterBarriers ? kBarrierBaseCaptures : 0;
@@ -82,10 +83,15 @@ inline int estimateConSanCaptureCount(int numActiveMemTypes, bool hasMBarriers,
           ? kProxyFenceBaseCaptures +
                 (hasMBarriers ? kProxyFenceBarrierCaptures : 0)
           : 0;
+  if (hasMBarriers && hasAsyncProxyFenceTracking && directed)
+    barrierCaptures += 2;
   return perMemType + barrierCaptures + proxyFenceCaptures + kFixedCaptures +
          numCommitKinds;
 }
 
+enum class DirectedFence { Release, Acquire };
+std::optional<DirectedFence> getDirectedFence(Operation *op);
+bool hasDirectedHandoff(ModuleOp module);
 bool tracksLoadSeparately(Operation *op);
 
 void createAssertInThread(ImplicitLocOpBuilder &b, Value condition,
@@ -278,6 +284,14 @@ struct AuxDataMap {
   // covered by fence.proxy.async on the path to that consumer. CTA dimensions
   // distinguish source and consumer CTAs.
   RegionToValueMap proxyAccessVisibility;
+
+  // [storage CTA, buffer, observer CTA]. For the current local generic
+  // write, keep four partition masks: its writer, partitions that released
+  // it and partitions that waited on its publication or acquired it.
+  RegionToValueMap directedVisibility;
+  // [storage CTA, buffer, barrier CTA, barrier, phase]. Independent of
+  // ordinary tracking so arrivals of either kind can accumulate in a phase.
+  RegionToValueMap directedTracking;
 
   // scratch, <Cbuf x B x Cbar x K x Cmask x F x i64>
   // Phase-specific barrier publication table for packed proxyAccessVisibility
