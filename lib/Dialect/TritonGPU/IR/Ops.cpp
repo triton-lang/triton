@@ -1714,7 +1714,8 @@ size_t getSharedMemorySize(Type type) {
     if (!isa<SharedMemorySpaceAttr>(desc.getMemorySpace()))
       return 8;
     // A partitioned descriptor carries one 32-bit shared pointer per base.
-    if (auto layout = dyn_cast<PartitionedSharedEncodingAttr>(desc.getEncoding()))
+    if (auto layout =
+            dyn_cast<PartitionedSharedEncodingAttr>(desc.getEncoding()))
       return 4 * (layout.getNumPartitions() + desc.getRank());
     return 8 + desc.getRank() * 4;
   }
