@@ -162,12 +162,13 @@ enum class TensorCoreType : uint8_t {
   INT32_INT8_INT8_INT32,
   // double precision tensor core instr
   FP64_FP64_FP64_FP64,
-  // scaled mxfp8 x (mxfp8 or mxfp4) matmul
+  // scaled mxfp8 matmul, including mixed mxfp4 operands
   FP32_FP8E5M2_FP8E5M2_FP32_SCALE_VEC_1X,
   FP32_FP8E5M2_FP8E4M3FN_FP32_SCALE_VEC_1X,
   FP32_FP8E4M3FN_FP8E5M2_FP32_SCALE_VEC_1X,
   FP32_FP8E4M3FN_FP8E4M3FN_FP32_SCALE_VEC_1X,
   FP32_FP8_FP4E2M1_FP32_SCALE_VEC_1X,
+  FP32_FP4E2M1_FP8_FP32_SCALE_VEC_1X,
   //
   FP32_FP4E2M1_FP4E2M1_FP32_SCALE_VEC_2X,
   FP32_NVFP4_NVFP4_FP32_SCALE_VEC_4X,
@@ -198,6 +199,9 @@ static TensorCoreType getMmaTypeDotScaled(DotScaledOp op, RankedTensorType aTy,
     if (isa<Float8E4M3FNType, Float8E5M2Type>(aTy.getElementType()) &&
         op.getBElemType() == ScaleDotElemType::E2M1)
       return TensorCoreType::FP32_FP8_FP4E2M1_FP32_SCALE_VEC_1X;
+    if (op.getAElemType() == ScaleDotElemType::E2M1 &&
+        isa<Float8E4M3FNType, Float8E5M2Type>(bTy.getElementType()))
+      return TensorCoreType::FP32_FP4E2M1_FP8_FP32_SCALE_VEC_1X;
     if (op.getBElemType() == ScaleDotElemType::E2M1 &&
         op.getAElemType() == ScaleDotElemType::E2M1) {
       if (isa<mlir::Float8E4M3FNType>(
@@ -340,13 +344,12 @@ using EmitMmaCallback = std::function<Value(
     unsigned batchOffset, const ValueTableV2 &ha, const ValueTableV2 &hb,
     ArrayRef<Value> fc, Type resultTy, int repK)>;
 
-LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
-                             Value llvmC,
-                             const LLVMTypeConverter *typeConverter,
-                             ConversionPatternRewriter &rewriter,
-                             const NumRegisters &numRegisters,
-                             const EmitMmaCallback &emitMma,
-                             bool padFP4B = false) {
+LogicalResult
+convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB, Value llvmC,
+               const LLVMTypeConverter *typeConverter,
+               ConversionPatternRewriter &rewriter,
+               const NumRegisters &numRegisters, const EmitMmaCallback &emitMma,
+               std::optional<unsigned> paddedOperand = std::nullopt) {
   auto loc = op.getLoc();
   auto aTensorTy = cast<RankedTensorType>(op.getA().getType());
   auto bTensorTy = cast<RankedTensorType>(op.getB().getType());
@@ -357,7 +360,9 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
   auto aShapePerCTA = triton::gpu::getShapePerCTA(aTensorTy);
   auto bShapePerCTA = triton::gpu::getShapePerCTA(bTensorTy);
   // Count m16n8k32 repetitions in logical K elements, not packed bytes.
-  if (padFP4B)
+  if (paddedOperand == 0)
+    aShapePerCTA.back() *= 2;
+  if (paddedOperand == 1)
     bShapePerCTA[bShapePerCTA.size() - 2] *= 2;
 
   int bitwidth = getIntOrFloatOrPtrBitWidth(aTensorTy.getElementType());
@@ -366,7 +371,7 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
     return op.emitOpError(
         "K tile is too small for the selected MMA instruction");
   auto dotOpA = cast<DotOperandEncodingAttr>(aTensorTy.getEncoding());
-  int kWidth = dotOpA.getKWidth();
+  int kWidth = dotOpA.getKWidth() * (paddedOperand == 0 ? 2 : 1);
   auto repA =
       cast<NvidiaMmaEncodingAttr>(dotOpA.getParent())
           .getRepForOperand(aShapePerCTA, bitwidth, kWidth, dotOpA.getOpIdx());
@@ -387,7 +392,8 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
                                                        /*kContig=*/true));
   auto ha = getMmaOperandTable(typeConverter, loc, rewriter,
                                unpackUniqueTensorElements(loc, llvmA, rewriter),
-                               repBatch, repM, repK, aTensorTy, numRegisters);
+                               repBatch, repM, repK, aTensorTy, numRegisters,
+                               paddedOperand == 0);
 
   assert(dotOpB.getRepOrder() == getOrderForDotOperand(dotOpB.getOpIdx(),
                                                        bShapePerCTA.size(),
@@ -395,7 +401,7 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
   auto hb = getMmaOperandTable(typeConverter, loc, rewriter,
                                unpackUniqueTensorElements(loc, llvmB, rewriter),
                                repBatch, repN, repK, bTensorTy, numRegisters,
-                               padFP4B);
+                               paddedOperand == 1);
 
   Type resElemTy = dTensorTy.getElementType();
   unsigned numMmaRets = resElemTy.isF16() || resElemTy.isF64() ? 2 : 4;
@@ -623,7 +629,10 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
     return mma.getResult();
   };
 
+  std::optional<unsigned> paddedOperand;
+  if (isFp4A != isFp4B)
+    paddedOperand = isFp4A ? 0 : 1;
   return convertMMAImpl(op, adaptor.getA(), adaptor.getB(), adaptor.getC(),
                         typeConverter, rewriter, numRegisters, emit,
-                        /*padFP4B=*/isFp4B && !isFp4A);
+                        paddedOperand);
 }

@@ -882,25 +882,29 @@ public:
     bool isFP8xFP8 = isFP8(aElemType) && isFP8(bElemType);
     bool isFP4xFP4 = isFP4(aElemType) && isFP4(bElemType);
     bool isFP8xFP4 = isFP8(aElemType) && isFP4(bElemType);
-    if (!isFP8xFP8 && !isFP4xFP4 && !isFP8xFP4)
+    bool isFP4xFP8 = isFP4(aElemType) && isFP8(bElemType);
+    bool isMixed = isFP8xFP4 || isFP4xFP8;
+    if (!isFP8xFP8 && !isFP4xFP4 && !isMixed)
       return rewriter.notifyMatchFailure(dotOp,
                                          "unsupported SM120 MMA formats");
     if ((isFP4(aElemType) && !dotOp.getLhsKPack()) ||
         (isFP4(bElemType) && !dotOp.getRhsKPack()))
       return rewriter.notifyMatchFailure(
           dotOp, "SM120 native FP4 requires K-packed operands");
-    if (isFP8xFP4) {
+    if (isMixed) {
       // The MMAv2 scale indices do not account for batch repetitions.
       if (dotOp.getA().getType().getRank() != 2)
-        return rewriter.notifyMatchFailure(dotOp, "batched SM120 FP8xFP4");
+        return rewriter.notifyMatchFailure(dotOp,
+                                           "batched SM120 mixed FP8/FP4");
       if (!aScaleType.getElementType().isInteger(8) ||
           dotOp.deduceScaleFactor() != 32)
         return rewriter.notifyMatchFailure(
-            dotOp, "SM120 FP8xFP4 requires E8M0 scales in groups of 32");
+            dotOp, "SM120 mixed FP8/FP4 requires E8M0 scales in groups of 32");
     }
 
-    // All supported instructions consume 32 bytes of A along K.
-    if (dotOp.getA().getType().getShape().back() < 32)
+    // The FP4 side of mixed m16n8k32 consumes only 16 packed bytes.
+    int minKBytesA = isFP4xFP8 ? 16 : 32;
+    if (dotOp.getA().getType().getShape().back() < minKBytesA)
       return rewriter.notifyMatchFailure(dotOp,
                                          "K tile is too small for scaled MMA");
 
@@ -926,11 +930,12 @@ public:
     int bitwidthB = getIntOrFloatOrPtrBitWidth(oldBType.getElementType());
     int minBitwidth = std::min(bitwidthA, bitwidthB);
 
-    Value newA = convertDotOperandForMMA(a, 0, minBitwidth,
-                                         mmaResult.newRetType, rewriter);
     // Each packed FP4 byte occupies two register bytes in m16n8k32.
-    // Use the padded width to give B kWidth=2 and keep it packed until MMA.
+    // Give the packed operand kWidth=2 until it is padded in MMA lowering.
+    int aWidth = isFP4xFP8 ? 2 * bitwidthA : minBitwidth;
     int bWidth = isFP8xFP4 ? 2 * bitwidthB : minBitwidth;
+    Value newA =
+        convertDotOperandForMMA(a, 0, aWidth, mmaResult.newRetType, rewriter);
     Value newB =
         convertDotOperandForMMA(b, 1, bWidth, mmaResult.newRetType, rewriter);
     const auto mmaWarps = mmaResult.mmaEnc.getWarpsPerCTA(); // [wM, wN]

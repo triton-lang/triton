@@ -1041,6 +1041,23 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
     tt.return %d : tensor<16x8xf32, #blocked>
   }
 
+  // Logical K=32 requires just 16 bytes on the packed left side.
+  // CHECK-LABEL: @sm120_dot_scaled_fp4_fp8
+  // CHECK: tt.dot_scaled {{.*}} lhs = e2m1 rhs = e4m3
+  // CHECK-SAME: tensor<16x16xi8, #ttg.dot_op<{opIdx = 0, parent = #[[PARENT:mma[0-9]*]], kWidth = 2}>>
+  // CHECK-SAME: tensor<32x8xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #[[PARENT]], kWidth = 4}>>
+  tt.func public @sm120_dot_scaled_fp4_fp8(
+    %a: tensor<16x16xi8, #blocked>, %sa: tensor<16x1xi8, #blocked>,
+    %b: tensor<32x8xf8E4M3FN, #blocked_k>, %sb: tensor<8x1xi8, #blocked>
+  ) -> tensor<16x8xf32, #blocked> {
+    %c = arith.constant dense<0.0> : tensor<16x8xf32, #blocked>
+    %d = tt.dot_scaled %a scale %sa, %b scale %sb, %c lhs = e2m1 rhs = e4m3 {fastMath = false}
+      : tensor<16x16xi8, #blocked>, tensor<16x1xi8, #blocked>
+        * tensor<32x8xf8E4M3FN, #blocked_k>, tensor<8x1xi8, #blocked>
+        -> tensor<16x8xf32, #blocked>
+    tt.return %d : tensor<16x8xf32, #blocked>
+  }
+
   // CHECK-LABEL: @sm120_dot_scaled_fp8_fp4_n_packed
   // CHECK: ttg.fp4_to_fp {{.*}} {axis = 1 : i32}
   // CHECK: tt.dot {{.*}} : tensor<16x32xbf16,
