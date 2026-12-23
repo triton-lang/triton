@@ -261,9 +261,8 @@ Value selectLdsAddressForPredicate(TritonLLVMOpBuilder &b, Value pred,
   return b.select(pred, shmemAddr, outOfRangeAddress);
 }
 
-// Clamps globalAddr to INT32_MAX if pred is false, so that it always lies
-// withing the virtual memory space. INT32_MAX is used to lower to a single
-// 32bit select.
+// Clears the upper 32 bits of globalAddr if pred is false so it is always a
+// legal virtual address. Lowers to a single 32-bit select.
 Value legalizeGlobalAddressForPredicate(TritonLLVMOpBuilder &b, Value pred,
                                         Value globalAddr) {
   Value addrMask = b.select(pred, b.i64_val(-1), b.i64_val(0xFFFFFFFF));
