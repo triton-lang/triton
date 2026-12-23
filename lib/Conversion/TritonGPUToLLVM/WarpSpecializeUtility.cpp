@@ -11,6 +11,8 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/bit.h"
+#include "llvm/Support/MathExtras.h"
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -381,19 +383,72 @@ static void disableLICM(LLVM::BrOp latchBr) {
 // lowerWarpSpecializeCommon
 //===----------------------------------------------------------------------===//
 
-static void forEachCapture(TritonLLVMIRRewriter &b, WarpSpecializeOp ws,
-                           ValueRange captures,
-                           const TargetInfoBase &targetInfo,
-                           llvm::function_ref<void(Value, Value)> access) {
+// Every default thread writes the same state and capture values. Relaxed
+// atomic stores prevent races among the writers. The existing CTA barriers
+// order the worker loads and protect reuse of the storage.
+static void storeDispatch(TritonLLVMIRRewriter &b, Value ptr, Value value,
+                          const TargetInfoBase &targetInfo) {
+  b.store(value, ptr, value.getType().getIntOrFloatBitWidth() / 8,
+          /*isVolatile=*/false, /*isNonTemporal=*/false,
+          /*isInvariantGroup=*/false, LLVM::AtomicOrdering::monotonic,
+          targetInfo.getAtomicSyncScope(MemSyncScope::CTA));
+}
+
+// Pack scalar fields in capture order. In particular, do not introduce
+// LLVM struct padding around memory descriptors inside the scratch allocation.
+static void transferCaptures(TritonLLVMIRRewriter &b, WarpSpecializeOp ws,
+                             ValueRange captures,
+                             const TargetInfoBase &targetInfo, bool store) {
   if (captures.empty())
     return;
-  auto type = LLVM::LLVMStructType::getLiteral(
-      b.getContext(), llvm::to_vector(captures.getTypes()), /*isPacked=*/true);
   Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, ws);
-  auto ptrTy = ptr_ty(b.getContext(), targetInfo.getSharedAddressSpace());
-  for (auto [i, value] : llvm::enumerate(captures))
-    access(value, b.gep(ptrTy, type, base,
-                        ArrayRef<LLVM::GEPArg>{0, static_cast<int32_t>(i)}));
+  unsigned offset = 0;
+  auto transfer = [&](Type type, Value value = {}) -> Value {
+    auto pointer = dyn_cast<LLVM::LLVMPointerType>(type);
+    unsigned bits = getIntOrFloatOrPtrBitWidth(type);
+    if (pointer &&
+        pointer.getAddressSpace() == targetInfo.getSharedAddressSpace())
+      bits = 32;
+    unsigned bytes = llvm::divideCeil(bits, 8u);
+    unsigned alignment = llvm::MinAlign(ws.getCaptureAlign(), offset);
+    unsigned width = llvm::MinAlign(alignment, bytes);
+    Value ptr =
+        b.gep(base.getType(), b.getI8Type(), base, LLVM::GEPArg(offset));
+    offset += bytes;
+    Type storage = b.getIntegerType(8 * bytes);
+    if (!store) {
+      if (pointer)
+        return b.inttoptr(pointer, b.load(storage, ptr, width).getResult());
+      return b.load(type, ptr, width);
+    }
+
+    if (pointer)
+      value = b.ptrtoint(storage, value);
+    else if (bits < bytes * 8)
+      value = b.zext(storage, value);
+    // Split packed fields into naturally aligned atomic stores.
+    Type wordTy = b.getIntegerType(8 * width);
+    Type wordsTy =
+        width == bytes ? wordTy : VectorType::get(bytes / width, wordTy);
+    auto words = unpackLLVector(b.getLoc(), b.bitcast(value, wordsTy), b);
+    for (auto [i, word] : llvm::enumerate(words))
+      storeDispatch(b, b.gep(ptr.getType(), wordTy, ptr, LLVM::GEPArg(i)), word,
+                    targetInfo);
+    return {};
+  };
+  for (Value capture : captures) {
+    if (store) {
+      for (Value field : unpackLLElements(b.getLoc(), capture, b))
+        transfer(field.getType(), field);
+    } else if (auto type = dyn_cast<LLVM::LLVMStructType>(capture.getType())) {
+      Value result = b.undef(type);
+      for (auto [i, field] : llvm::enumerate(type.getBody()))
+        result = b.insert_val(type, result, transfer(field), i);
+      b.replaceAllUsesWith(capture, result);
+    } else {
+      b.replaceAllUsesWith(capture, transfer(capture.getType()));
+    }
+  }
 }
 
 static void rewritePartitionRegion(WarpSpecializeOp ws, Region &partition,
@@ -407,10 +462,8 @@ static void rewritePartitionRegion(WarpSpecializeOp ws, Region &partition,
                                RegisterReallocPhase::WorkerPartitionStart,
                                partition.getRegionNumber());
 
-  forEachCapture(
-      b, ws, partition.getArguments(), targetInfo, [&](Value arg, Value ptr) {
-        b.replaceAllUsesWith(arg, b.load(arg.getType(), ptr, /*align=*/1));
-      });
+  transferCaptures(b, ws, partition.getArguments(), targetInfo,
+                   /*store=*/false);
   partition.front().eraseArguments(0, partition.getNumArguments());
 
   // Capture storage can be reused as soon as all workers have read it.
@@ -443,9 +496,7 @@ static void rewriteDefaultRegion(WarpSpecializeOp ws,
   Block *after = b.splitBlock(before, ws->getIterator());
   b.setInsertionPointToEnd(before);
   auto partOp = ws.getPartitionOp();
-  forEachCapture(
-      b, ws, partOp.getOperands(), targetInfo,
-      [&](Value value, Value ptr) { b.store(value, ptr, /*align=*/1); });
+  transferCaptures(b, ws, partOp.getOperands(), targetInfo, /*store=*/true);
   callbacks.createAllBarrier(b, barrierId);
   callbacks.reallocRegisters(b, ws, RegisterReallocPhase::DefaultPartitionStart,
                              0);
@@ -612,8 +663,8 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
   // This represents the data that the default warp group will fill into the
   // state pointer before entering each `warp_specialize` region, which maps
   // a warp ID to a state ID in the switch.
-  SmallVector<SmallVector<int32_t>> warpToState(
-      wsOps.size(), SmallVector<int32_t>(numWorkers));
+  SmallVector<SmallVector<uint8_t>> warpToState(
+      wsOps.size(), SmallVector<uint8_t>(numWorkers));
 
   for (size_t i = 0; i < wsOps.size(); ++i) {
     WarpSpecializeOp op = wsOps[i];
@@ -655,32 +706,34 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
                          caseValues, partitionBlocks,
                          SmallVector<ValueRange>(partitionBlocks.size()));
 
-  // Now add synchronization around the default regions.
+  // The state allocation is four-byte aligned. Use the same access widths
+  // for every dispatch, including exit, without writing past the last worker.
+  auto storeStates = [&](TritonLLVMIRRewriter &b, ArrayRef<uint8_t> states) {
+    Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
+    for (unsigned i = 0; i < states.size();) {
+      unsigned width = llvm::bit_floor(std::min(4u, numWorkers - i));
+      uint32_t word = 0;
+      for (unsigned j = 0; j < width; ++j)
+        word |= uint32_t(states[i + j]) << (8 * j);
+      storeDispatch(b, b.gep(ptrTy, int8Type, base, LLVM::GEPArg(i)),
+                    b.int_val(8 * width, word), targetInfo);
+      i += width;
+    }
+  };
+
   for (size_t i = 0; i < wsOps.size(); ++i) {
     WarpSpecializeOp ws = wsOps[i];
-    auto &stateMap = warpToState[i];
     TritonLLVMIRRewriter b(ws.getLoc(), ws);
-    Type int8Type = b.getIntegerType(8);
-    Value statePtrWs =
-        LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
-    for (auto [j, state] : llvm::enumerate(stateMap)) {
-      Value stateVal = b.i8_val(state);
-      b.store(stateVal, b.gep(ptrTy, int8Type, statePtrWs, LLVM::GEPArg(j)));
-    }
-
+    storeStates(b, warpToState[i]);
     rewriteDefaultRegion(ws, targetInfo, callbacks, switchLoopBarrierIdx,
                          /*direct=*/false);
   }
 
   // Signal all warp groups to exit.
+  SmallVector<uint8_t> exitStates(numWorkers, exitState);
   func.walk([&](LLVM::ReturnOp op) {
     TritonLLVMIRRewriter b(op.getLoc(), op);
-    Type int8Type = b.getIntegerType(8);
-    Value statePtrExit =
-        LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
-    Value cst = b.i8_val(exitState);
-    for (int32_t i : llvm::seq(numWorkers))
-      b.store(cst, b.gep(ptrTy, int8Type, statePtrExit, LLVM::GEPArg(i)));
+    storeStates(b, exitStates);
     callbacks.createAllBarrier(b, switchLoopBarrierIdx);
   });
   b.setInsertionPointToStart(switchExit);
