@@ -3833,6 +3833,45 @@ def test_amd_wmma_k_warp_bases_layout():
     assert k_swap != plain and k_swap.mangle() != plain.mangle()
     with pytest.raises(AssertionError, match="one entry per warp basis"):
         ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 64], k_warp_bases=[4])
+    for ver in (1, 2):
+        with pytest.raises(AssertionError, match="only supported for WMMA v3"):
+            ttgl.amd.AMDWMMALayout(ver, True, [[1, 0], [2, 0]], [], [16, 16, 16], k_warp_bases=[1, 0])
+
+
+def test_amd_wmma_k_warp_bases_exceeds_k():
+
+    @gluon.jit
+    def kernel():
+        k_swap: ttgl.constexpr = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 32],
+                                                        k_warp_bases=[4, 0])
+        _ = ttgl.to_linear_layout(ttgl.DotOperandLayout(0, k_swap, 8), [64, 64])
+
+    with pytest.raises(CompilationError) as e:
+        run_parser(kernel, *make_args(num_warps=4), target=HIP_TARGET_CDNA5)
+    err = str(e.value.__cause__ or e.value)
+    assert "kWarp entry 4 with instrShape K = 32 produces XOR delta 128 which must be less than tensor K = 64" in err
+
+
+@pytest.mark.parametrize("kw_on_operands,kw_on_acc", [(True, False), (False, True)])
+def test_amd_wmma_scaled_rejects_k_warp_bases(kw_on_operands, kw_on_acc):
+
+    @gluon.jit
+    def kernel(KW_ON_OPERANDS: ttgl.constexpr, KW_ON_ACC: ttgl.constexpr):
+        acc_layout: ttgl.constexpr = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 128],
+                                                            k_warp_bases=[1, 0] if KW_ON_ACC else None)
+        op_parent: ttgl.constexpr = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 64],
+                                                           k_warp_bases=[1, 0] if KW_ON_OPERANDS else None)
+        a_layout: ttgl.constexpr = ttgl.DotOperandLayout(0, op_parent, 16)
+        b_layout: ttgl.constexpr = ttgl.DotOperandLayout(1, op_parent, 16)
+        a = ttgl.full([64, 128], 0x11, ttgl.uint8, a_layout)
+        b = ttgl.full([128, 32], 0x22, ttgl.uint8, b_layout)
+        acc = ttgl.full([64, 32], 0, ttgl.float32, acc_layout)
+        ttgl.amd.cdna5.wmma_scaled(a, 0x02, 'e2m1', b, 0x01, 'e2m1', acc)
+
+    with pytest.raises(CompilationError) as e:
+        run_parser(kernel, *make_args(kw_on_operands, kw_on_acc, num_warps=4), target=HIP_TARGET_CDNA5)
+    err = str(e.value.__cause__ or e.value)
+    assert "wmma_scaled does not support k_warp_bases" in err
 
 
 @gluon.jit

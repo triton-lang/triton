@@ -520,17 +520,13 @@ void init_gluon_ir(py::module_ &m) {
                throw py::value_error(
                    "padded shared layouts have no linear layout "
                    "representation");
+             if (auto err = ttg::verifyDotOperandKWarpShape(layout, shape))
+               throw py::value_error(err->c_str());
              auto linearLayout = ttg::toLinearLayout(shape, layout);
 
              if (isa<ttg::DistributedEncodingTrait>(layout)) {
-               // Swizzled warp bases (e.g. a WMMA dot operand with kWarp) are
-               // only representable as GenericLinearEncodingAttr.
-               Attribute attr =
-                   ttg::isPermutationMatrixLayout(linearLayout)
-                       ? Attribute(ttg::LinearEncodingAttr::get(
-                             ctx, std::move(linearLayout)))
-                       : Attribute(ttg::GenericLinearEncodingAttr::get(
-                             ctx, std::move(linearLayout)));
+               Attribute attr = ttg::inferEncodingFromLinearLayout(
+                   ctx, std::move(linearLayout), layout);
                return layoutToGluon(attr, self.isRubin());
              }
              if (isa<ttg::SharedEncodingTrait>(layout)) {

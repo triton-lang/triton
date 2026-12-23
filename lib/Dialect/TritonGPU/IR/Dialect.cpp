@@ -119,6 +119,43 @@ Attribute inferEncodingFromLinearLayout(MLIRContext *ctx, LinearLayout ll,
   return LinearEncodingAttr::get(ctx, std::move(ll));
 }
 
+std::optional<std::string> verifyDotOperandKWarpShape(Attribute layout,
+                                                      ArrayRef<int64_t> shape) {
+  SmallVector<int64_t> curShape(shape);
+  while (auto slice = dyn_cast<SliceEncodingAttr>(layout)) {
+    unsigned dim = slice.getDim();
+    if (dim > curShape.size())
+      return std::nullopt;
+    curShape.insert(curShape.begin() + dim, 1);
+    layout = slice.getParent();
+  }
+  auto dotOp = dyn_cast<DotOperandEncodingAttr>(layout);
+  if (!dotOp)
+    return std::nullopt;
+  auto wmma = dyn_cast<AMDWmmaEncodingAttr>(dotOp.getParent());
+  if (!wmma || !wmma.hasKWarp())
+    return std::nullopt;
+
+  size_t rank = curShape.size();
+  if (rank < 2)
+    return std::nullopt;
+  int kOut = dotOp.getOpIdx() == 0 ? rank - 1 : rank - 2;
+  int64_t kDim = wmma.getInstrShape()[2];
+  int64_t kSize = curShape[kOut];
+  for (unsigned kx : wmma.getKWarp()) {
+    int64_t delta = static_cast<int64_t>(kx) * kDim;
+    if (delta >= kSize) {
+      std::string msg;
+      llvm::raw_string_ostream os(msg);
+      os << "kWarp entry " << kx << " with instrShape K = " << kDim
+         << " produces XOR delta " << delta
+         << " which must be less than tensor K = " << kSize;
+      return msg;
+    }
+  }
+  return std::nullopt;
+}
+
 GenericLinearEncodingAttr
 toGenericLinearEncoding(DistributedEncodingTrait layout,
                         ArrayRef<int64_t> shape) {
@@ -1821,6 +1858,8 @@ LogicalResult AMDWmmaEncodingAttr::verify(
   if (!(version >= 1 && version <= 3))
     return emitError() << "WMMA version must be in the [1, 3] range";
   if (!kWarp.empty()) {
+    if (version != 3)
+      return emitError() << "kWarp is only supported for WMMA v3";
     auto kWarpDim = StringAttr::get(cgaLayout.getContext(), "warp");
     unsigned numWarpBits =
         ctaLayout.hasInDim(kWarpDim) ? ctaLayout.getInDimSizeLog2(kWarpDim) : 0;
@@ -4110,6 +4149,8 @@ struct TritonGPUVerifyTensorLayoutInterface
                        << rankedTy.getShape()
                        << " which is not a power of two.";
     }
+    if (auto err = verifyDotOperandKWarpShape(layout, rankedTy.getShape()))
+      return makeErr() << *err;
     auto ll = toLinearLayout(rankedTy);
     ModuleOp module = op->getParentOfType<ModuleOp>();
 

@@ -860,9 +860,9 @@ AMDWmmaEncodingAttr::dotOperandToLinearLayout(Attribute dotOp,
   auto kWarp = wmmaLayout.getKWarp();
   assert(kWarp.size() == warpBases.size() && "kWarp size must match warps");
   for (auto [i, kx] : llvm::enumerate(kWarp)) {
-    int32_t delta = kx * kDim;
+    int64_t delta = static_cast<int64_t>(kx) * kDim;
     assert(delta < shape[kOut] && "kWarp XOR must stay inside K");
-    warpBases[i][kOut] ^= delta;
+    warpBases[i][kOut] ^= static_cast<int32_t>(delta);
   }
   return LinearLayout(std::move(bases), llvm::to_vector(result.getOutDims()),
                       /*requireSurjective=*/false);

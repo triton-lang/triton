@@ -187,7 +187,9 @@ class AMDWMMALayout(DistributedLayout):
             assert len(self.warp_bases[0]) == self.rank, "warp_bases basis rank mismatch"
         assert all(len(vec) == self.rank for vec in self.cga_layout), "cga_layout basis rank mismatch"
         if self.k_warp_bases:
+            assert self.version == 3, "k_warp_bases is only supported for WMMA v3"
             assert len(self.k_warp_bases) == len(self.warp_bases), "k_warp_bases needs one entry per warp basis"
+            assert all(x >= 0 for x in self.k_warp_bases), "k_warp_bases entries must be non-negative"
 
     def __hash__(self):
         return hash((

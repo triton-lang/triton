@@ -1781,3 +1781,23 @@ module {
     tt.return
   }
 }
+
+// -----
+
+#mma_kw = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0]]}, instrShape = [16, 16, 32], kWarp = [4, 0]}>
+module attributes {"ttg.target" = "hip:gfx1250", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @wmma_k_warp_exceeds_k_operand_0(%a: tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma_kw, kWidth = 8}>>) -> tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma_kw, kWidth = 8}>> {
+    // expected-error @+1 {{kWarp entry 4 with instrShape K = 32 produces XOR delta 128 which must be less than tensor K = 64}}
+    tt.return %a : tensor<64x64xf16, #ttg.dot_op<{opIdx = 0, parent = #mma_kw, kWidth = 8}>>
+  }
+}
+
+// -----
+
+#mma_kw = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[1, 0], [2, 0]]}, instrShape = [16, 16, 32], kWarp = [4, 0]}>
+module attributes {"ttg.target" = "hip:gfx1250", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @wmma_k_warp_exceeds_k_operand_1(%b: tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #mma_kw, kWidth = 8}>>) -> tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #mma_kw, kWidth = 8}>> {
+    // expected-error @+1 {{kWarp entry 4 with instrShape K = 32 produces XOR delta 128 which must be less than tensor K = 64}}
+    tt.return %b : tensor<64x64xf16, #ttg.dot_op<{opIdx = 1, parent = #mma_kw, kWidth = 8}>>
+  }
+}

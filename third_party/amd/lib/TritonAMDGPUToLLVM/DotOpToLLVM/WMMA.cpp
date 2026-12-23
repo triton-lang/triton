@@ -202,18 +202,17 @@ Value getOperandVals(ConversionPatternRewriter &rewriter,
 
   // The caller asks for coordinates as seen by warp 0. With a kWarp parent a
   // warp basis also moves K, so the same K coordinate is reachable from a
-  // register bit and from a warp bit; drop the warp K component before
-  // inverting so the answer is always this wave's own register.
+  // register bit and from a warp bit; rebuild the operand layout without kWarp
+  // before inverting so the answer is always this wave's own register.
   LinearLayout invLayout = dotLayout;
   if (wmmaLayout.hasKWarp()) {
-    auto bases = dotLayout.getBases();
-    auto kWarpDim = StringAttr::get(ctx, "warp");
-    int kOut = (opIdx == 0) ? rank - 1 : rank - 2;
-    for (auto &basis : bases[kWarpDim])
-      basis[kOut] = 0;
-    invLayout =
-        LinearLayout(std::move(bases), llvm::to_vector(dotLayout.getOutDims()),
-                     /*requireSurjective=*/false);
+    auto plainParent = AMDWmmaEncodingAttr::get(
+        ctx, wmmaLayout.getVersion(), wmmaLayout.getCtaLayout(),
+        wmmaLayout.getIsTransposed(), wmmaLayout.getCGALayout(),
+        wmmaLayout.getInstrShape());
+    auto plainDotEnc = DotOperandEncodingAttr::get(
+        ctx, dotEnc.getOpIdx(), plainParent, dotEnc.getKWidth());
+    invLayout = triton::gpu::toLinearLayout(tensorType.getShape(), plainDotEnc);
   }
   auto inDims = invLayout.pseudoinvert().apply(outCoords);
 

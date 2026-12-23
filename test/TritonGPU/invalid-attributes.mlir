@@ -93,3 +93,13 @@
 
 // expected-error@+1 {{kWarp must have one entry per warp basis}}
 #wmma = #ttg.amd_wmma<{version = 3, ctaLayout = {warp = [[1, 0], [2, 0]]}, instrShape = [16, 16, 64], kWarp = [4]}>
+
+// -----
+
+// expected-error@+1 {{kWarp is only supported for WMMA v3}}
+#wmma = #ttg.amd_wmma<{version = 1, ctaLayout = {warp = [[1, 0], [2, 0]]}, instrShape = [16, 16, 16], kWarp = [1, 0]}>
+
+// -----
+
+// expected-error@+1 {{kWarp is only supported for WMMA v3}}
+#wmma = #ttg.amd_wmma<{version = 2, ctaLayout = {warp = [[1, 0], [2, 0]]}, instrShape = [16, 16, 16], kWarp = [1, 0]}>
