@@ -59,6 +59,36 @@ def test_reduce_mxfp_scale_boundaries(dtype, k, scale, scale_dtype, device):
     torch.testing.assert_close(x.grad.float(), expected_grad.float(), rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("dim", [0, 1])
+@pytest.mark.parametrize("mask_mode", ["full", "broadcast_n"])
+def test_reduce_mxfp_masked_nan_scale(dtype, dim, mask_mode, device):
+    if dtype == torch.float8_e4m3fn and is_cuda() and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("E4M3 conversion requires CUDA capability 8.9 or newer")
+
+    torch.manual_seed(0)
+    B, M, N = 5, 7, 96
+    x = torch.randint(-4, 5, (B, M, N), device=device).to(dtype)
+    block_mask = init_mask(mask_mode, B, M, N // 32, device).clone()
+    # For both dims, exclude entry 0 of row 0 and keep all of row 1. The row index
+    # path pads shorter rows with entry 0.
+    block_mask[0, 0] = 0
+    block_mask[1, :] = 1
+    block_mask[:, 1] = 1
+    if mask_mode == "broadcast_n":
+        mask = block_mask[:, :, :1].expand(B, M, N)
+    else:
+        mask = block_mask.repeat_interleave(32, dim=2)
+    # 255 is NaN in E8M0. Only the blocks that the mask excludes have it.
+    scales = torch.randint(125, 130, block_mask.shape, dtype=torch.uint8, device=device)
+    scales.masked_fill_(block_mask == 0, 255)
+
+    y, _ = reduce(x, dim=dim, mask=mask, x_mxscale=scales, y_has_mx=False, y_dtype=torch.float32)
+    decoded = x.float() * torch.exp2(scales.float() - 127).repeat_interleave(32, dim=2)
+    expected = torch.where(mask != 0, decoded, 0).sum(dim=dim)
+    torch.testing.assert_close(y, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("B, M, N, postprocess_fn", [
     (311, 384, 384, None),
     (384, 311, 384, None),
