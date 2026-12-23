@@ -4,6 +4,8 @@
 #include "TargetInfo.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Conversion/TritonInstrumentToLLVM/GSanTargetHooks.h"
+#include <memory>
 
 namespace mlir {
 namespace triton {
@@ -15,8 +17,8 @@ void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                      PatternBenefit benefit,
                                      NVIDIA::TargetInfo &info);
 
-void createFenceMBarrierInitReleaseCluster(OpBuilder &builder, Location loc,
-                                           Value pred);
+void createMBarrierInit(OpBuilder &builder, Location loc, Value barrierPtr,
+                        int count, Value pred, const TargetInfo &targetInfo);
 
 void populateClusterOpsToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                       RewritePatternSet &patterns,
@@ -37,6 +39,10 @@ void populateMemoryOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
 void populateConvertLayoutOpToLLVMOptimizedPatterns(
     LLVMTypeConverter &typeConverter, const TargetInfo &targetInfo,
     RewritePatternSet &patterns, PatternBenefit benefit);
+
+void populateFPSanDotToLLVMPatterns(LLVMTypeConverter &typeConverter,
+                                    RewritePatternSet &patterns,
+                                    PatternBenefit benefit);
 
 void populateDotOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                  RewritePatternSet &patterns,
@@ -61,6 +67,7 @@ void populateLoadStoreOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
 
 void populateTMAToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                const TargetInfo &targetInfo,
+                               ModuleAxisInfoAnalysis &axisInfo,
                                RewritePatternSet &patterns,
                                PatternBenefit benefit);
 
@@ -86,6 +93,9 @@ void populateTensorMemoryOpToLLVMPattern(LLVMTypeConverter &typeConverter,
 void populateTensorMemorySubviewOpToLLVMPattern(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     PatternBenefit benefit);
+
+std::unique_ptr<GSanTargetHooks>
+createGSanTargetHooks(const TargetInfo &targetInfo);
 } // namespace NVIDIA
 } // namespace triton
 } // namespace mlir

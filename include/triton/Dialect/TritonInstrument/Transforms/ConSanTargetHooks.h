@@ -30,8 +30,10 @@ struct MemEffectsOpInfo {
   // `mbarrier::complete_tx`.
   enum class BarrierTrackingMode {
     Frontier,
+    TensorMemory, // An explicit tcgen05 release only publishes TMEM.
     EffectWrites,
     AsyncCopies,
+    PhaseOnly, // Count relaxed arrivals without publishing memory accesses.
   };
   struct Effects {
     struct StaticSharedBuffer {
@@ -50,20 +52,20 @@ struct MemEffectsOpInfo {
     };
 
     RW rw;
+    bool isTensorCoreARead = false;
     std::optional<gpu::SharedKind> sharedKind;
     std::variant<Value, StaticSharedBuffer> buffer;
     std::string operandName = "";
-    uint32_t length = 0;
 
     Effects(RW rw, Value buf, std::string operandName = "",
             std::optional<gpu::SharedKind> sharedKind = std::nullopt)
-        : rw(rw), sharedKind(sharedKind), buffer(buf), operandName(operandName),
-          length(getMemDescLength(buf)) {}
+        : rw(rw), sharedKind(sharedKind), buffer(buf),
+          operandName(operandName) {}
 
     Effects(RW rw, StaticSharedBuffer buffer,
             std::string operandName = "Scratch")
         : rw(rw), sharedKind(gpu::SharedKind::Generic), buffer(buffer),
-          operandName(operandName), length(buffer.length) {}
+          operandName(operandName) {}
   };
   struct BarrierInfo {
     Value barrier;
@@ -96,6 +98,9 @@ struct BarrierWaitInfo {
   Value alloc;
   Value phase;
   Value pred;
+  Value done{}; // Null for blocking waits.
+  bool acquireShared = true;
+  bool acquireTensor = true;
 };
 
 struct BarrierInvalidateInfo {
@@ -128,6 +133,12 @@ public:
 
   virtual bool isCLCOp(Operation *op) const { return false; }
 
+  // Whether this operation uses the async-copy mbarrier arrival peer thread
+  // class.
+  virtual bool usesAsyncCopyMbarrierArriveThread(Operation *op) const {
+    return false;
+  }
+
   virtual std::optional<BarrierInitInfo>
   getBarrierInitInfo(Operation *op) const = 0;
 
@@ -157,6 +168,13 @@ public:
   // cluster rendezvous, which may consist of multiple operations.
   virtual SmallVector<Operation *>
   createInitClusterBarrier(ImplicitLocOpBuilder &b) const = 0;
+
+  // Whether shared-memory accesses may target another CTA of the cluster.
+  virtual bool supportsCrossCTASharedMemory() const { return true; }
+
+  virtual BarrierStages getClusterBarrierStages(Operation *op) const {
+    return {};
+  }
 
   // A call-frame summary cannot represent target-specific synchronization or
   // compiler scratch that crosses CTA boundaries.

@@ -43,6 +43,14 @@ def InferMemDescTypeOpWithLayoutEquivalence : InferTypeOpAdaptorBase<[{
   }
 }]>;
 
+def MemWaitOpInterface : OpInterface<"MemWaitOpInterface"> {
+  let cppNamespace = "::mlir::triton::gpu";
+  let methods = [
+    InterfaceMethod<"Whether this wait may complete writes to global memory.",
+                    "bool", "getMayCompleteGlobalWrites">
+  ];
+}
+
 def MBarrierOpInterface : OpInterface<"MBarrierOpInterface"> {
   let description = [{
     Interface for operations that use mbarrier synchronization primitives.

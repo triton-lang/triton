@@ -1,21 +1,133 @@
 // RUN: triton-opt %s --allocate-shared-memory --convert-triton-gpu-to-llvm --convert-nv-gpu-to-llvm | mlir-translate -mlir-to-llvmir | opt -S -O1 | FileCheck %s
-// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=88' -cse | FileCheck %s --check-prefixes=TERNARY,REDUX,FASTMINMAX
-// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=80 ptx-version=80' -cse | FileCheck %s --check-prefixes=PRE100,REDUX,SLOWMINMAX
-// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=80' -cse | FileCheck %s --check-prefixes=PRE100,REDUX,SLOWMINMAX,PACKEDSHFL
-// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=120 ptx-version=88' -cse | FileCheck %s --check-prefixes=REDUX,FASTMINMAX
+// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=100 ptx-version=88' -cse | FileCheck %s --check-prefixes=TERNARY,REDUX,FASTMINMAX,PRED-CHAINS,INTHREAD
+// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=103 ptx-version=90' -cse | FileCheck %s --check-prefix=PRED-CHAINS
+// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=80 ptx-version=80' -cse | FileCheck %s --check-prefixes=PRE100,REDUX,SLOWMINMAX,PRED-CHAINS
+// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=80' -cse | FileCheck %s --check-prefixes=PRE100,REDUX,SLOWMINMAX,PACKEDSHFL,PRED-CHAINS
+// RUN: triton-opt %s --convert-triton-gpu-to-llvm='compute-capability=120 ptx-version=88' -cse | FileCheck %s --check-prefixes=REDUX,FASTMINMAX,PRED-CHAINS
 
 #linear = #ttg.linear<{register = [[0, 2], [2, 0]], lane = [[0, 8], [8, 0], [1, 0], [4, 0], [16, 0]], warp = [[0, 1], [0, 4]], block = []}>
 #blocked_reduce = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#predicate_row = #ttg.slice<{dim = 1, parent = #blocked_reduce}>
+!predicate_result = tensor<128xi1, #predicate_row>
 #blocked_packed_reduce = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked_nonaxis_packed_reduce = #ttg.blocked<{sizePerThread = [2, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>
 #blocked_warp_reduce = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#warp_rows = #ttg.slice<{dim = 1, parent = #blocked_warp_reduce}>
 
 #packed_shuffle = #ttg.blocked<{sizePerThread = [2, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
 
 #even_odd = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [0, 1]}>
 #halves = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 
+#blocked_mixed_reduce = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked_independent_mixed_reduce = #ttg.blocked<{sizePerThread = [8, 2], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked_seq_tuple = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [1, 0]}>
+
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+
+// REDUX-LABEL: @reduce_warp_predicates
+// REDUX: %[[MASK:.*]] = llvm.mlir.constant(-1 : i32)
+// REDUX: nvvm.vote.sync any %[[MASK]], {{.*}} -> i1
+// REDUX: nvvm.vote.sync all %[[MASK]], {{.*}} -> i1
+tt.func private @reduce_warp_predicates(%in: tensor<4x32xi1, #blocked_warp_reduce>)
+    -> (tensor<4xi1, #warp_rows>, tensor<4xi1, #warp_rows>) {
+  %any = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.ori %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<4x32xi1, #blocked_warp_reduce>) -> tensor<4xi1, #warp_rows>
+  %all = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.minui %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<4x32xi1, #blocked_warp_reduce>) -> tensor<4xi1, #warp_rows>
+  tt.return %any, %all : tensor<4xi1, #warp_rows>, tensor<4xi1, #warp_rows>
+}
+
+// Each warp holds eight copies of its four predicates. XOR counts each once.
+// REDUX-LABEL: @reduce_replicated_predicates
+// REDUX: %[[MASK:.*]] = llvm.mlir.constant(-1 : i32)
+// REDUX: nvvm.vote.sync all %[[MASK]], %[[P:.*]] -> i1
+// REDUX: nvvm.vote.sync any %[[MASK]], %[[P]] -> i1
+// REDUX: %[[UNIQUE:.*]] = llvm.select
+// REDUX: nvvm.redux.sync xor %[[UNIQUE]], %[[MASK]]
+tt.func private @reduce_replicated_predicates(%in: tensor<4x4xi1, #blocked_warp_reduce>)
+    -> (tensor<4xi1, #warp_rows>, tensor<4xi1, #warp_rows>, tensor<4xi1, #warp_rows>) {
+  %all = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.andi %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<4x4xi1, #blocked_warp_reduce>) -> tensor<4xi1, #warp_rows>
+  %any = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.maxui %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<4x4xi1, #blocked_warp_reduce>) -> tensor<4xi1, #warp_rows>
+  %xor = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.xori %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<4x4xi1, #blocked_warp_reduce>) -> tensor<4xi1, #warp_rows>
+  tt.return %all, %any, %xor : tensor<4xi1, #warp_rows>, tensor<4xi1, #warp_rows>, tensor<4xi1, #warp_rows>
+}
+
+// REDUX-LABEL: @reduce_predicate_with_print
+// REDUX: nvvm.shfl.sync bfly
+// REDUX: llvm.call @vprintf
+tt.func private @reduce_predicate_with_print(%in: tensor<4x4xi1, #blocked_warp_reduce>) -> tensor<4xi1, #warp_rows> {
+  %r = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    tt.print "combine" {hex = false, isSigned = array<i32: 0>} : %a : i1
+    %c = arith.ori %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<4x4xi1, #blocked_warp_reduce>) -> tensor<4xi1, #warp_rows>
+  tt.return %r : tensor<4xi1, #warp_rows>
+}
+
+// Each half warp holds eight copies of its two predicates. All tests for
+// the absence of a false predicate in the selected half.
+// REDUX-LABEL: @reduce_halves_all
+// REDUX-DAG: %[[FULL:.*]] = llvm.mlir.constant(-1 : i32)
+// REDUX-DAG: %[[BIT:.*]] = llvm.mlir.constant(16 : i32)
+// REDUX-DAG: %[[LOW:.*]] = llvm.mlir.constant(65535 : i32)
+// REDUX-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+// REDUX-DAG: %[[LEADER:.*]] = llvm.and %{{.*}}, %[[BIT]]
+// REDUX-DAG: %[[MEMBERS:.*]] = llvm.shl %[[LOW]], %[[LEADER]]
+// REDUX-DAG: %[[NEG:.*]] = llvm.xor
+// REDUX-DAG: %[[BALLOT:.*]] = nvvm.vote.sync ballot %[[FULL]], %[[NEG]] -> i32
+// REDUX-DAG: %[[HIT:.*]] = llvm.and %[[BALLOT]], %[[MEMBERS]]
+// REDUX: llvm.icmp "eq" %[[HIT]], %[[ZERO]]
+tt.func private @reduce_halves_all(%in: tensor<8x2xi1, #halves>)
+    -> tensor<8xi1, #ttg.slice<{dim = 1, parent = #halves}>> {
+  %all = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.minui %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<8x2xi1, #halves>) -> tensor<8xi1, #ttg.slice<{dim = 1, parent = #halves}>>
+  tt.return %all : tensor<8xi1, #ttg.slice<{dim = 1, parent = #halves}>>
+}
+
+// Alternating lanes hold independent rows. Any tests for a set bit in
+// the even or odd positions of the full-warp ballot.
+// REDUX-LABEL: @reduce_even_odd_any
+// REDUX-DAG: %[[FULL:.*]] = llvm.mlir.constant(-1 : i32)
+// REDUX-DAG: %[[BIT:.*]] = llvm.mlir.constant(1 : i32)
+// REDUX-DAG: %[[EVEN:.*]] = llvm.mlir.constant(1431655765 : i32)
+// REDUX-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+// REDUX-DAG: %[[LEADER:.*]] = llvm.and %{{.*}}, %[[BIT]]
+// REDUX-DAG: %[[MEMBERS:.*]] = llvm.shl %[[EVEN]], %[[LEADER]]
+// REDUX-DAG: %[[BALLOT:.*]] = nvvm.vote.sync ballot %[[FULL]], %{{.*}} -> i32
+// REDUX-DAG: %[[HIT:.*]] = llvm.and %[[BALLOT]], %[[MEMBERS]]
+// REDUX: llvm.icmp "ne" %[[HIT]], %[[ZERO]]
+tt.func private @reduce_even_odd_any(%in: tensor<8x2xi1, #even_odd>)
+    -> tensor<8xi1, #ttg.slice<{dim = 1, parent = #even_odd}>> {
+  %any = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.maxui %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<8x2xi1, #even_odd>) -> tensor<8xi1, #ttg.slice<{dim = 1, parent = #even_odd}>>
+  tt.return %any : tensor<8xi1, #ttg.slice<{dim = 1, parent = #even_odd}>>
+}
 
 // CHECK-LABEL: @reduce_linear_layout
 tt.func private @reduce_linear_layout(%arg0: tensor<32x16xi32, #linear>) -> tensor<16xi32, #ttg.slice<{dim = 0, parent = #linear}>> {
@@ -176,6 +288,92 @@ tt.func private @reduce_minui_i16(%arg0: tensor<128x8xi16, #blocked_packed_reduc
     tt.reduce.return %minimum : i16
   }) : (tensor<128x8xi16, #blocked_packed_reduce>) -> tensor<128xi16, #ttg.slice<{dim = 1, parent = #blocked_packed_reduce}>>
   tt.return %0 : tensor<128xi16, #ttg.slice<{dim = 1, parent = #blocked_packed_reduce}>>
+}
+
+// Each lane owns 32 flags. The first chain combines registers 0, 3 and 6.
+// PRED-CHAINS-LABEL: @reduce_register_predicates
+// PRED-CHAINS-DAG: %[[X0:.*]] = llvm.extractvalue %arg0[0]
+// PRED-CHAINS-DAG: %[[X3:.*]] = llvm.extractvalue %arg0[3]
+// PRED-CHAINS-DAG: %[[X6:.*]] = llvm.extractvalue %arg0[6]
+// PRED-CHAINS: %[[ALL:.*]] = llvm.intr.umin(%[[X0]], %[[X3]])
+// PRED-CHAINS: llvm.intr.umin(%[[ALL]], %[[X6]])
+// PRED-CHAINS: %[[ANY:.*]] = llvm.intr.umax(%[[X0]], %[[X3]])
+// PRED-CHAINS: llvm.intr.umax(%[[ANY]], %[[X6]])
+// PRED-CHAINS: %[[PARITY:.*]] = llvm.xor %[[X0]], %[[X3]] : i1
+// PRED-CHAINS: llvm.xor %[[PARITY]], %[[X6]] : i1
+// PRED-CHAINS: llvm.intr.smin(%[[X0]], %[[X3]])
+// PRED-CHAINS: llvm.intr.smax(%[[X0]], %[[X3]])
+tt.func private @reduce_register_predicates(%in: tensor<128x32xi1, #blocked_reduce>)
+    -> (!predicate_result, !predicate_result, !predicate_result, !predicate_result, !predicate_result) {
+  %all = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.minui %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x32xi1, #blocked_reduce>) -> !predicate_result
+  %any = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.maxui %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x32xi1, #blocked_reduce>) -> !predicate_result
+  %parity = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.xori %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x32xi1, #blocked_reduce>) -> !predicate_result
+  %signed_min = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.minsi %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x32xi1, #blocked_reduce>) -> !predicate_result
+  %signed_max = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.maxsi %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x32xi1, #blocked_reduce>) -> !predicate_result
+  tt.return %all, %any, %parity, %signed_min, %signed_max :
+    !predicate_result, !predicate_result, !predicate_result, !predicate_result, !predicate_result
+}
+
+// An extra effect in the combiner makes the call order observable.
+// PRED-CHAINS-LABEL: @reduce_register_any_with_effect
+// PRED-CHAINS-DAG: %[[X0:.*]] = llvm.extractvalue %arg0[0]
+// PRED-CHAINS-DAG: %[[X1:.*]] = llvm.extractvalue %arg0[1]
+// PRED-CHAINS: llvm.call @vprintf
+// PRED-CHAINS: llvm.or %[[X0]], %[[X1]] : i1
+tt.func private @reduce_register_any_with_effect(%in: tensor<128x32xi1, #blocked_reduce>) -> tensor<128xi1, #predicate_row> {
+  %any = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    tt.print "combine" {hex = false, isSigned = array<i32: 0>} : %a : i1
+    %c = arith.ori %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x32xi1, #blocked_reduce>) -> tensor<128xi1, #predicate_row>
+  tt.return %any : tensor<128xi1, #predicate_row>
+}
+
+// PRED-CHAINS-LABEL: @reduce_register_all_16
+// PRED-CHAINS-DAG: %[[X0:.*]] = llvm.extractvalue %arg0[0]
+// PRED-CHAINS-DAG: %[[X3:.*]] = llvm.extractvalue %arg0[3]
+// PRED-CHAINS: llvm.and %[[X0]], %[[X3]] : i1
+tt.func private @reduce_register_all_16(%in: tensor<128x16xi1, #blocked_reduce>) -> tensor<128xi1, #predicate_row> {
+  %all = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.andi %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x16xi1, #blocked_reduce>) -> tensor<128xi1, #predicate_row>
+  tt.return %all : tensor<128xi1, #predicate_row>
+}
+
+// PRED-CHAINS-LABEL: @reduce_register_all_512
+// PRED-CHAINS-DAG: %[[X0:.*]] = llvm.extractvalue %arg0[0]
+// PRED-CHAINS-DAG: %[[X3:.*]] = llvm.extractvalue %arg0[3]
+// PRED-CHAINS: llvm.and %[[X0]], %[[X3]] : i1
+tt.func private @reduce_register_all_512(%in: tensor<128x512xi1, #blocked_reduce>) -> tensor<128xi1, #predicate_row> {
+  %all = "tt.reduce"(%in) <{axis = 1 : i32}> ({
+  ^bb0(%a: i1, %b: i1):
+    %c = arith.andi %a, %b : i1
+    tt.reduce.return %c : i1
+  }) : (tensor<128x512xi1, #blocked_reduce>) -> tensor<128xi1, #predicate_row>
+  tt.return %all : tensor<128xi1, #predicate_row>
 }
 
 // A supported opcode need not combine the block arguments.
@@ -836,6 +1034,163 @@ tt.func private @reduce_broadcast_halves_minui_small(%arg0: tensor<8x4xi32, #hal
     tt.reduce.return %c : i32
   }) : (tensor<8x4xi32, #halves>) -> tensor<8xi32, #ttg.slice<{dim = 1, parent = #halves}>>
   tt.return %0 : tensor<8xi32, #ttg.slice<{dim = 1, parent = #halves}>>
+}
+
+// INTHREAD-LABEL: @reduce_f16_to_f32
+// INTHREAD-COUNT-16: llvm.fpext {{.*}} : f16 to f32
+// INTHREAD: %[[F16_V0_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V0:.*]] = llvm.insertelement {{.*}}, %[[F16_V0_LO]]
+// INTHREAD: %[[F16_V1_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V1:.*]] = llvm.insertelement {{.*}}, %[[F16_V1_LO]]
+// INTHREAD: %[[F16_V2_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V2:.*]] = llvm.insertelement {{.*}}, %[[F16_V2_LO]]
+// INTHREAD: %[[F16_V3_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V3:.*]] = llvm.insertelement {{.*}}, %[[F16_V3_LO]]
+// INTHREAD: %[[F16_V4_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V4:.*]] = llvm.insertelement {{.*}}, %[[F16_V4_LO]]
+// INTHREAD: %[[F16_V5_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V5:.*]] = llvm.insertelement {{.*}}, %[[F16_V5_LO]]
+// INTHREAD: %[[F16_V6_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V6:.*]] = llvm.insertelement {{.*}}, %[[F16_V6_LO]]
+// INTHREAD: %[[F16_V7_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F16_V7:.*]] = llvm.insertelement {{.*}}, %[[F16_V7_LO]]
+// INTHREAD: %[[F16_A1:.*]] = llvm.fadd %[[F16_V1]], %[[F16_V0]] : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_A2:.*]] = llvm.fadd %[[F16_V2]], %[[F16_A1]] : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_A3:.*]] = llvm.fadd %[[F16_V3]], %[[F16_A2]] : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_A4:.*]] = llvm.fadd %[[F16_V4]], %[[F16_A3]] : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_A5:.*]] = llvm.fadd %[[F16_V5]], %[[F16_A4]] : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_A6:.*]] = llvm.fadd %[[F16_V6]], %[[F16_A5]] : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_RESULT:.*]] = llvm.fadd %[[F16_V7]], %[[F16_A6]] : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_LO:.*]] = llvm.extractelement %[[F16_RESULT]]{{.*}} : vector<2xf32>
+// INTHREAD-NEXT: %[[F16_HI:.*]] = llvm.extractelement %[[F16_RESULT]]{{.*}} : vector<2xf32>
+// INTHREAD-NEXT: llvm.fadd %[[F16_LO]], %[[F16_HI]] : f32
+// INTHREAD-NOT: llvm.fadd
+// INTHREAD: llvm.return
+tt.func private @reduce_f16_to_f32(%arg0: tensor<1x16xf16, #blocked_mixed_reduce>) -> tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>> {
+  %wide = arith.extf %arg0 : tensor<1x16xf16, #blocked_mixed_reduce> to tensor<1x16xf32, #blocked_mixed_reduce>
+  %sum = "tt.reduce"(%wide) <{axis = 1 : i32, in_thread_reduction = 1 : i32}> ({
+  ^bb0(%lhs: f32, %rhs: f32):
+    %add = arith.addf %lhs, %rhs : f32
+    tt.reduce.return %add : f32
+  }) : (tensor<1x16xf32, #blocked_mixed_reduce>) -> tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>>
+  tt.return %sum : tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>>
+}
+
+// The vector lanes are independent results when packing is not along the
+// reduction axis. The vector reduction still uses one accumulator chain.
+// INTHREAD-LABEL: @reduce_f16_to_f32_independent_lanes
+// INTHREAD: %[[IND_V0_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V0:.*]] = llvm.insertelement {{.*}}, %[[IND_V0_LO]]
+// INTHREAD: %[[IND_V1_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V1:.*]] = llvm.insertelement {{.*}}, %[[IND_V1_LO]]
+// INTHREAD: %[[IND_V2_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V2:.*]] = llvm.insertelement {{.*}}, %[[IND_V2_LO]]
+// INTHREAD: %[[IND_V3_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V3:.*]] = llvm.insertelement {{.*}}, %[[IND_V3_LO]]
+// INTHREAD: %[[IND_V4_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V4:.*]] = llvm.insertelement {{.*}}, %[[IND_V4_LO]]
+// INTHREAD: %[[IND_V5_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V5:.*]] = llvm.insertelement {{.*}}, %[[IND_V5_LO]]
+// INTHREAD: %[[IND_V6_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V6:.*]] = llvm.insertelement {{.*}}, %[[IND_V6_LO]]
+// INTHREAD: %[[IND_V7_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[IND_V7:.*]] = llvm.insertelement {{.*}}, %[[IND_V7_LO]]
+// INTHREAD: %[[IND_A1:.*]] = llvm.fadd %[[IND_V1]], %[[IND_V0]] : vector<2xf32>
+// INTHREAD-NEXT: %[[IND_A2:.*]] = llvm.fadd %[[IND_V2]], %[[IND_A1]] : vector<2xf32>
+// INTHREAD-NEXT: %[[IND_A3:.*]] = llvm.fadd %[[IND_V3]], %[[IND_A2]] : vector<2xf32>
+// INTHREAD-NEXT: %[[IND_A4:.*]] = llvm.fadd %[[IND_V4]], %[[IND_A3]] : vector<2xf32>
+// INTHREAD-NEXT: %[[IND_A5:.*]] = llvm.fadd %[[IND_V5]], %[[IND_A4]] : vector<2xf32>
+// INTHREAD-NEXT: %[[IND_A6:.*]] = llvm.fadd %[[IND_V6]], %[[IND_A5]] : vector<2xf32>
+// INTHREAD-NEXT: %[[IND_RESULT:.*]] = llvm.fadd %[[IND_V7]], %[[IND_A6]] : vector<2xf32>
+// INTHREAD-NEXT: llvm.extractelement %[[IND_RESULT]]{{.*}} : vector<2xf32>
+// INTHREAD-NEXT: llvm.extractelement %[[IND_RESULT]]{{.*}} : vector<2xf32>
+tt.func private @reduce_f16_to_f32_independent_lanes(
+    %arg0: tensor<8x64xf16, #blocked_independent_mixed_reduce>) -> tensor<64xf32, #ttg.slice<{dim = 0, parent = #blocked_independent_mixed_reduce}>> {
+  %wide = arith.extf %arg0 : tensor<8x64xf16, #blocked_independent_mixed_reduce> to tensor<8x64xf32, #blocked_independent_mixed_reduce>
+  %sum = "tt.reduce"(%wide) <{axis = 0 : i32, in_thread_reduction = 1 : i32}> ({
+  ^bb0(%lhs: f32, %rhs: f32):
+    %add = arith.addf %lhs, %rhs : f32
+    tt.reduce.return %add : f32
+  }) : (tensor<8x64xf32, #blocked_independent_mixed_reduce>) -> tensor<64xf32, #ttg.slice<{dim = 0, parent = #blocked_independent_mixed_reduce}>>
+  tt.return %sum : tensor<64xf32, #ttg.slice<{dim = 0, parent = #blocked_independent_mixed_reduce}>>
+}
+
+// The default remains a tree on the same target.
+// INTHREAD-LABEL: @reduce_f32_tree_fallback
+// INTHREAD: %[[F32_V0_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F32_V0:.*]] = llvm.insertelement {{.*}}, %[[F32_V0_LO]]
+// INTHREAD: %[[F32_V1_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[F32_V1:.*]] = llvm.insertelement {{.*}}, %[[F32_V1_LO]]
+// INTHREAD: llvm.fadd %[[F32_V0]], %[[F32_V1]] : vector<2xf32>
+tt.func private @reduce_f32_tree_fallback(%arg0: tensor<1x16xf32, #blocked_mixed_reduce>) -> tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>> {
+  %sum = "tt.reduce"(%arg0) <{axis = 1 : i32}> ({
+  ^bb0(%lhs: f32, %rhs: f32):
+    %add = arith.addf %lhs, %rhs : f32
+    tt.reduce.return %add : f32
+  }) : (tensor<1x16xf32, #blocked_mixed_reduce>) -> tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>>
+  tt.return %sum : tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>>
+}
+
+// INTHREAD-LABEL: @reduce_f16_to_f32_default
+// INTHREAD-COUNT-16: llvm.fpext {{.*}} : f16 to f32
+// INTHREAD: %[[FB_V0_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V0:.*]] = llvm.insertelement {{.*}}, %[[FB_V0_LO]]
+// INTHREAD: %[[FB_V1_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V1:.*]] = llvm.insertelement {{.*}}, %[[FB_V1_LO]]
+// INTHREAD: %[[FB_V2_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V2:.*]] = llvm.insertelement {{.*}}, %[[FB_V2_LO]]
+// INTHREAD: %[[FB_V3_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V3:.*]] = llvm.insertelement {{.*}}, %[[FB_V3_LO]]
+// INTHREAD: %[[FB_V4_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V4:.*]] = llvm.insertelement {{.*}}, %[[FB_V4_LO]]
+// INTHREAD: %[[FB_V5_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V5:.*]] = llvm.insertelement {{.*}}, %[[FB_V5_LO]]
+// INTHREAD: %[[FB_V6_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V6:.*]] = llvm.insertelement {{.*}}, %[[FB_V6_LO]]
+// INTHREAD: %[[FB_V7_LO:.*]] = llvm.insertelement
+// INTHREAD: %[[FB_V7:.*]] = llvm.insertelement {{.*}}, %[[FB_V7_LO]]
+// INTHREAD: %[[FB_L0:.*]] = llvm.fadd %[[FB_V0]], %[[FB_V1]] : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_L1:.*]] = llvm.fadd %[[FB_V2]], %[[FB_V3]] : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_L2:.*]] = llvm.fadd %[[FB_V4]], %[[FB_V5]] : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_L3:.*]] = llvm.fadd %[[FB_V6]], %[[FB_V7]] : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_T0:.*]] = llvm.fadd %[[FB_L0]], %[[FB_L1]] : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_T1:.*]] = llvm.fadd %[[FB_L2]], %[[FB_L3]] : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_RESULT:.*]] = llvm.fadd %[[FB_T0]], %[[FB_T1]] : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_LO:.*]] = llvm.extractelement %[[FB_RESULT]]{{.*}} : vector<2xf32>
+// INTHREAD-NEXT: %[[FB_HI:.*]] = llvm.extractelement %[[FB_RESULT]]{{.*}} : vector<2xf32>
+// INTHREAD-NEXT: llvm.fadd %[[FB_LO]], %[[FB_HI]] : f32
+// INTHREAD-NOT: llvm.fadd
+// INTHREAD: llvm.return
+tt.func private @reduce_f16_to_f32_default(%arg0: tensor<1x16xf16, #blocked_mixed_reduce>) -> tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>> {
+  %wide = arith.extf %arg0 : tensor<1x16xf16, #blocked_mixed_reduce> to tensor<1x16xf32, #blocked_mixed_reduce>
+  %sum = "tt.reduce"(%wide) <{axis = 1 : i32}> ({
+  ^bb0(%lhs: f32, %rhs: f32):
+    %add = arith.addf %lhs, %rhs : f32
+    tt.reduce.return %add : f32
+  }) : (tensor<1x16xf32, #blocked_mixed_reduce>) -> tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>>
+  tt.return %sum : tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_mixed_reduce}>>
+}
+
+// A tuple combiner uses scalar chains. Taking the first element makes the
+// combiner noncommutative: preserve operand order while chaining the sum.
+// INTHREAD-LABEL: @sequential_tuple_noncommutative
+// INTHREAD: %[[FIRST:.*]] = llvm.extractvalue %arg0[0]
+// INTHREAD: %[[V0:.*]] = llvm.extractvalue %arg1[0]
+// INTHREAD: %[[V1:.*]] = llvm.extractvalue %arg1[1]
+// INTHREAD: %[[V2:.*]] = llvm.extractvalue %arg1[2]
+// INTHREAD: %[[V3:.*]] = llvm.extractvalue %arg1[3]
+// INTHREAD: %[[A1:.*]] = llvm.fadd %[[V0]], %[[V1]] : f32
+// INTHREAD-NEXT: %[[A2:.*]] = llvm.fadd %[[A1]], %[[V2]] : f32
+// INTHREAD-NEXT: %[[A3:.*]] = llvm.fadd %[[A2]], %[[V3]] : f32
+// INTHREAD: llvm.insertvalue %[[FIRST]],
+// INTHREAD: llvm.insertvalue %[[A3]],
+tt.func private @sequential_tuple_noncommutative(%first: tensor<1x4xf32, #blocked_seq_tuple>, %values: tensor<1x4xf32, #blocked_seq_tuple>) -> (tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_seq_tuple}>>, tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_seq_tuple}>>) {
+  %r:2 = "tt.reduce"(%first, %values) <{axis = 1 : i32, in_thread_reduction = 1 : i32}> ({
+  ^bb0(%a: f32, %b: f32, %c: f32, %d: f32):
+    %sum = arith.addf %b, %d : f32
+    tt.reduce.return %a, %sum : f32, f32
+  }) : (tensor<1x4xf32, #blocked_seq_tuple>, tensor<1x4xf32, #blocked_seq_tuple>) -> (tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_seq_tuple}>>, tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_seq_tuple}>>)
+  tt.return %r#0, %r#1 : tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_seq_tuple}>>, tensor<1xf32, #ttg.slice<{dim = 1, parent = #blocked_seq_tuple}>>
 }
 
 }

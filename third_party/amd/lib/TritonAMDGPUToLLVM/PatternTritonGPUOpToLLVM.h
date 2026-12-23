@@ -4,6 +4,8 @@
 #include "TargetInfo.h"
 #include "mlir/Conversion/LLVMCommon/TypeConverter.h"
 #include "triton/Analysis/AxisInfo.h"
+#include "triton/Conversion/TritonInstrumentToLLVM/GSanTargetHooks.h"
+#include <memory>
 
 namespace mlir::triton::AMD {
 void populateConvertLayoutOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
@@ -68,6 +70,7 @@ void populateHistogramOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                        PatternBenefit benefit);
 
 void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
+                                     const TargetInfo &targetInfo,
                                      RewritePatternSet &patterns,
                                      PatternBenefit benefit);
 void populateWarpIdOpToLLVMPattern(LLVMTypeConverter &typeConverter,
@@ -78,6 +81,9 @@ void populateFuncOpConversionPattern(LLVMTypeConverter &typeConverter,
                                      RewritePatternSet &patterns,
                                      const TargetInfoBase &targetInfo,
                                      PatternBenefit benefit);
+
+std::unique_ptr<GSanTargetHooks>
+createGSanTargetHooks(const TargetInfo &targetInfo);
 
 } // namespace mlir::triton::AMD
 

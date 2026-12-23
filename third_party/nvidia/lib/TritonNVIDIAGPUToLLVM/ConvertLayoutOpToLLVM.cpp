@@ -150,6 +150,7 @@ struct ConvertLayoutOpSwizzlingConversion
     assert(loadCvt.isTrivialOver({kBlock}) || idxDst == 0);
 
     auto tileSize = storeCvt.getInDimSize(kReg);
+    bool mayBeRedundant = mayHaveRedundantWriters(storeCvt);
 
     assert(permutedInVals.size() == tileSize * nReps);
     SmallVector<Value> outVals;
@@ -180,12 +181,13 @@ struct ConvertLayoutOpSwizzlingConversion
       // Store
       // idxSrc 0: st.shared, idxSrc 1: stmatrix, idxSrc 2: stmatrix.trans
       if (idxSrc == 0) {
-        lowerLdSt(loc, ctx, storeCvt, tileInVals, llvmElemTy, smemBase,
-                  /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
-                  /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0,
-                  laneId, warpId, rewriter, targetInfo,
-                  /*maybeMaxVecElems=*/{},
-                  makeSharedStoreEmitter(targetInfo, b.true_val()));
+        lowerLdSt(
+            loc, ctx, storeCvt, tileInVals, llvmElemTy, smemBase,
+            /*paddingShifts=*/{}, affineOffset, maskSpanAffineOffset,
+            /*affineBlockOffset=*/Value(), /*maskSpanAffineBlock=*/0, laneId,
+            warpId, rewriter, targetInfo,
+            /*maybeMaxVecElems=*/{},
+            makeSharedStoreEmitter(targetInfo, b.true_val(), mayBeRedundant));
       } else {
         assert(idxSrc == 1 || idxSrc == 2);
         bool transpose = idxSrc == 2;

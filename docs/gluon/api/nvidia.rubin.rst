@@ -9,8 +9,10 @@ NVIDIA Rubin
     :template: autosummary/gluon-module.rst
 
     async_copy
+    bulk
     clc
     cluster
+    gdc
     mbarrier
     tma
 
@@ -23,7 +25,9 @@ NVIDIA Rubin
     add4
     allocate_tensor_memory
     async_store
+    fence_async_global
     fence_async_shared
+    fence_sync_restrict
     fma2
     fma4
     max2
@@ -37,6 +41,7 @@ NVIDIA Rubin
     tensor_memory_descriptor_type
     tcgen05_commit
     tcgen05_copy
+    tcgen05_fence
     tcgen05_mma
     tcgen05_mma_barrier_count
     tcgen05_mma_scaled

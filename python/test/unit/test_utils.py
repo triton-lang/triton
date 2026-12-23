@@ -98,3 +98,20 @@ def test_perf_report_creates_save_path(tmp_path):
     assert (save_path / "report.png").exists()
     assert (save_path / "report.csv").exists()
     assert (save_path / "results.html").exists()
+
+
+@pytest.mark.parametrize("providers", [["a"], ["a", "b"]])
+@pytest.mark.parametrize("x_names", [["size"], ["size", "stride"]])
+def test_perf_report_provider_diff(providers, x_names):
+    config = Benchmark(x_names=x_names, x_vals=[1024], line_arg="provider", line_vals=providers, line_names=providers,
+                       ylabel="value", plot_name="", args={})
+
+    @perf_report(config)
+    def benchmark(provider, **kwargs):
+        return {"a": 3.0, "b": 8.0}[provider]
+
+    df = benchmark.run(return_df=True, diff_col=True)
+    if len(providers) == 2:
+        assert df["Diff"].tolist() == [5.0]
+    else:
+        assert "Diff" not in df

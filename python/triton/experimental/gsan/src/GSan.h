@@ -14,16 +14,15 @@ struct LaunchState {
   uint32_t *completionClock;
 };
 
+// Allocate 8 TiB per pool
+static constexpr size_t kPoolReserveSize = 1ull << 43;
 // A normal/write-once pair for each power-of-two granularity from 1 to 16.
 // The low pool-index bit selects the mode; the remaining bits encode log2
-// granularity. Six unused slots keep the reservation a power of two.
-static constexpr size_t kPoolReserveSize = 1ull << 40;
+// granularity. Pool offsets are relative to the reservation base.
 static constexpr int kNumPools = 10;
-static constexpr size_t kReserveSize = 16 * kPoolReserveSize;
+static constexpr size_t kReserveSize = kNumPools * kPoolReserveSize;
 // Default normal granularity. Write-once allocations default to one byte.
 static constexpr int kShadowMemGranularityBytes = 4;
-static_assert((kReserveSize & (kReserveSize - 1)) == 0,
-              "kReserveSize must be a power of 2");
 
 using thread_id_t = uint16_t;
 
@@ -44,6 +43,7 @@ struct alignas(4) ScalarClock {
   // For a release write, the epoch is actually an index into the thread's
   // circular clock buffer where the full vector clock is stored.
   bool isRelease : 1;
+  bool isTma : 1;
 };
 static constexpr int kMaxThreads = 1 << 12;
 static_assert(sizeof(ScalarClock) == 4);
@@ -81,6 +81,8 @@ struct GlobalState {
 
   uint32_t rngSeed;
 
+  // On AMD, the number of slots per device (see SlotEntry); SM ids in the
+  // runtime are slot indices.
   thread_id_t numSms;
   thread_id_t numDevices;
   // numThreads = numSms * numDevices
@@ -98,23 +100,55 @@ struct ThreadState {
 
   uint32_t gdcWaitCalled : 1;
 
-  // Index to head of the circular clock buffer, plus a bit to mark if the
-  // vector clock has changed since the last clock buffer write (to allow reuse)
+  // Whether the vector clock changed since the last snapshot (to allow reuse).
   uint32_t clockBufferDirty : 1;
-  uint32_t clockBufferHead : 30;
 
-  // Reader-writer lock controlling access to the vector clock and clock buffer
+  // Keep the head separate from flags modified without the clock-buffer lock.
+  uint32_t clockBufferHead;
+
+  // Per-SM lock serializing vector-clock changes and snapshot publication.
+  // Remote snapshot readers use clockBufferLock instead.
   uint32_t lock;
+
+  // System-scope reader-writer lock. Readers pin snapshots while importing
+  // without a shadow lock; writers hold it only while publishing a snapshot.
+  uint32_t clockBufferLock;
 
   thread_id_t threadId;
 
-  // Local vector clock, shape [numThreads]
-  // Followed by the clock buffer, shape [clockBufferSize, numThreads]
+  static constexpr unsigned kNumLocalClocks = 2;
+
+  // Generic and async proxy vector clocks, each [numThreads].
+  // Followed by generic release snapshots, [clockBufferSize, numThreads].
   epoch_t vectorClock[];
 };
 
 // The widest supported scalar atomic is eight bytes, including in byte pools.
 static constexpr int kMaxAtomicShadowCells = 8;
+
+// AMD only: explicit execution-identity slots.
+//
+// AMD hardware placement IDs do not give a block exclusive ownership of its
+// state, since compute-wave save/restore can migrate a live block to another
+// CU. Instead, each block acquires a free slot at kernel entry and releases it
+// at kernel exit; the slot index is the block's identity (ThreadState index).
+//
+// The device runtime keeps the acquired slot index in a 4-byte static LDS
+// variable (padded to 16 bytes next to Triton's dynamic LDS) for the rest of
+// the block. Probing starts at a hash of the block's
+// dispatch and workgroup ID to spread blocks over the table.
+struct alignas(8) SlotEntry {
+  // kSlotFree or kSlotTaken; only this field synchronizes ownership.
+  uint32_t state;
+  // Last owner, for debugging only: written after acquisition, never read by
+  // the runtime.
+  uint32_t workgroupId[3];
+  uint64_t dispatchPtr;
+  uint64_t dispatchId;
+};
+static_assert(sizeof(SlotEntry) == 32);
+static constexpr uint32_t kSlotFree = 0;
+static constexpr uint32_t kSlotTaken = 1;
 
 struct AtomicEventState {
   ThreadState *threadState;
@@ -200,13 +234,55 @@ inline GSAN_HOST_DEVICE int getPoolIndexForGranularity(int granularity,
   return 2 * log2Granularity + writeOnce;
 }
 
-inline GSAN_HOST_DEVICE int getPoolIndex(uintptr_t address) {
-  return (address & (kReserveSize - 1)) / kPoolReserveSize;
+inline GSAN_HOST_DEVICE int getPoolIndex(uintptr_t address,
+                                         uintptr_t reserveBase) {
+  return (address - reserveBase) / kPoolReserveSize;
 }
 
-inline GSAN_HOST_DEVICE int getShadowGranularity(uintptr_t address) {
-  int pool = getPoolIndex(address);
+// Assumes address is in this process's GSan reservation.
+inline GSAN_HOST_DEVICE int getShadowGranularity(uintptr_t address,
+                                                 uintptr_t reserveBase) {
+  int pool = getPoolIndex(address, reserveBase);
   return 1 << (pool >> 1);
+}
+
+inline GSAN_HOST_DEVICE uintptr_t roundUpTo(uintptr_t value, uintptr_t align) {
+  return value % align == 0 ? value : value + align - (value % align);
+}
+
+// Per-device state layout: GlobalState, numSms ThreadStates (each followed by
+// its vector clock and clock buffer), then (AMD) numSms SlotEntries.
+inline GSAN_HOST_DEVICE uintptr_t
+getThreadStateBaseAddress(uintptr_t globalsAddr) {
+  return roundUpTo(globalsAddr + sizeof(GlobalState), alignof(ThreadState));
+}
+
+inline GSAN_HOST_DEVICE uintptr_t
+getThreadStateStrideBytes(uint32_t numThreads, uint32_t clockBufferSize) {
+  auto clocksPerThread = ThreadState::kNumLocalClocks + clockBufferSize;
+  return roundUpTo(sizeof(ThreadState) +
+                       sizeof(epoch_t) * numThreads * clocksPerThread,
+                   alignof(ThreadState));
+}
+
+inline GSAN_HOST_DEVICE uintptr_t
+getThreadStateStrideBytes(const GlobalState *globals) {
+  return getThreadStateStrideBytes(globals->numThreads,
+                                   globals->clockBufferSize);
+}
+
+inline GSAN_HOST_DEVICE uintptr_t
+getSlotTableAddress(uintptr_t globalsAddr, uint32_t numSlots,
+                    uint32_t numThreads, uint32_t clockBufferSize) {
+  auto end = getThreadStateBaseAddress(globalsAddr) +
+             numSlots * getThreadStateStrideBytes(numThreads, clockBufferSize);
+  return roundUpTo(end, alignof(SlotEntry));
+}
+
+inline GSAN_HOST_DEVICE SlotEntry *getSlotTable(GlobalState *globals) {
+  return reinterpret_cast<SlotEntry *>(
+      getSlotTableAddress(reinterpret_cast<uintptr_t>(globals), globals->numSms,
+                          globals->numThreads, globals->clockBufferSize));
 }
 
 inline GSAN_HOST_DEVICE uintptr_t getRealBaseAddress(
@@ -217,33 +293,34 @@ inline GSAN_HOST_DEVICE uintptr_t getRealBaseAddress(
          kPoolReserveSize / 2;
 }
 
-inline GSAN_HOST_DEVICE uintptr_t getReserveBaseFromAddress(uintptr_t addr) {
-  return addr & ~(kReserveSize - 1);
-}
-
 // Assumes address is in this process's GSan reservation.
-inline GSAN_HOST_DEVICE bool isWriteOnceAddress(uintptr_t addr) {
-  return (getPoolIndex(addr) & 1) != 0;
+inline GSAN_HOST_DEVICE bool isWriteOnceAddress(uintptr_t addr,
+                                                uintptr_t reserveBase) {
+  return (getPoolIndex(addr, reserveBase) & 1) != 0;
 }
 
-inline GSAN_HOST_DEVICE size_t getShadowCellSize(uintptr_t addr) {
-  return getShadowCellSize(isWriteOnceAddress(addr));
+inline GSAN_HOST_DEVICE size_t getShadowCellSize(uintptr_t addr,
+                                                 uintptr_t reserveBase) {
+  return getShadowCellSize(isWriteOnceAddress(addr, reserveBase));
 }
 
 // Assumes address is in gsan-managed memory
-inline GSAN_HOST_DEVICE uintptr_t getShadowAddress(uintptr_t virtualAddress) {
-  auto poolBase = virtualAddress & ~(kPoolReserveSize - 1);
+inline GSAN_HOST_DEVICE uintptr_t getShadowAddress(uintptr_t virtualAddress,
+                                                   uintptr_t reserveBase) {
+  auto offset = virtualAddress - reserveBase;
+  auto poolBase = reserveBase + (offset & ~(kPoolReserveSize - 1));
   auto realBase = poolBase + kPoolReserveSize / 2;
   auto byteOffset = virtualAddress - realBase;
-  auto cellOffset = byteOffset / getShadowGranularity(virtualAddress);
-  return poolBase + getShadowCellSize(virtualAddress) * cellOffset;
+  auto cellOffset =
+      byteOffset / getShadowGranularity(virtualAddress, reserveBase);
+  return poolBase + getShadowCellSize(virtualAddress, reserveBase) * cellOffset;
 }
 
 inline GSAN_HOST_DEVICE bool isGsanManaged(uintptr_t addr,
                                            uintptr_t reserveBase) {
-  return getReserveBaseFromAddress(addr) == reserveBase &&
-         getPoolIndex(addr) < kNumPools &&
-         (addr & (kPoolReserveSize - 1)) >= kPoolReserveSize / 2;
+  auto offset = addr - reserveBase;
+  return offset < kReserveSize &&
+         (offset & (kPoolReserveSize - 1)) >= kPoolReserveSize / 2;
 }
 
 enum class AddressCategory { Unmanaged, Normal, WriteOnce };
@@ -252,8 +329,8 @@ inline GSAN_HOST_DEVICE AddressCategory categorize(uintptr_t addr,
                                                    uintptr_t reserveBase) {
   if (!isGsanManaged(addr, reserveBase))
     return AddressCategory::Unmanaged;
-  return isWriteOnceAddress(addr) ? AddressCategory::WriteOnce
-                                  : AddressCategory::Normal;
+  return isWriteOnceAddress(addr, reserveBase) ? AddressCategory::WriteOnce
+                                               : AddressCategory::Normal;
 }
 
 inline GSAN_HOST_DEVICE bool isAtomicScope(AtomicScope scope) {

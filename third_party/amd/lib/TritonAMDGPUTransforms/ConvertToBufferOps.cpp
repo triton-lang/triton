@@ -22,6 +22,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "llvm/Support/MathExtras.h"
 
 #undef DEBUG_TYPE
 #define DEBUG_TYPE "tritonamdgpu-convert-buffer-ops"
@@ -41,23 +42,8 @@ namespace mlir {
 
 namespace {
 
-// Return true iff the given value v is a tensor splatting from 1 (int).
-// The usefulness of this func stems from the fact than if a buffer-op's mask
-// operand is a all-1-tensor, it does not need to take this operand.
-bool isSplatOneConstTensor(const Value v) {
-  auto constantOp = v.getDefiningOp<arith::ConstantOp>();
-  if (!constantOp)
-    return false;
-
-  if (auto denseAttr =
-          dyn_cast<DenseIntElementsAttr>(constantOp.getValueAttr()))
-    return denseAttr.isSplat() && denseAttr.getSplatValue<APInt>().isOne();
-
-  return false;
-}
-
-bool isByteOffsetSmallerThan2GB(triton::AddPtrOp addPtrOp,
-                                std::shared_ptr<DataFlowSolver> solver) {
+bool isOffsetInBufferRange(triton::AddPtrOp addPtrOp,
+                           std::shared_ptr<DataFlowSolver> solver) {
   Value elemIdx = addPtrOp.getOffset();
   LDBG("Determining value-range of element-index: " << elemIdx);
 
@@ -98,20 +84,21 @@ bool isByteOffsetSmallerThan2GB(triton::AddPtrOp addPtrOp,
     return false;
   }
 
-  // step 3: check of byte-offset is within 2G
-  int64_t elemBitSz = getIntOrFloatOrPtrBitWidth(elemTy);
-  int64_t elemMaxIdx = smax.getSExtValue();
-  int64_t byteOfst = (elemBitSz * elemMaxIdx + elemBitSz + 7) / 8;
-  int64_t szLimit2GB = (1LL << 31) - 1;
-
-  LDBG("element bit sz:" << elemBitSz << ", max byte offset:" << byteOfst
-                         << ((szLimit2GB > byteOfst) ? ", out of range"
-                                                     : ", in range"));
-
-  return byteOfst <= szLimit2GB;
+  // Compare the inclusive upper bound to the number of whole elements that
+  // fit. Computing (smax + 1) * elemBytes can overflow for i64 offsets.
+  int64_t elemBytes = llvm::divideCeil(getIntOrFloatOrPtrBitWidth(elemTy), 8);
+  int64_t numElems = triton::amdgpu::kDefaultBufferSizeBytes / elemBytes;
+  bool inRange = smax.getSExtValue() < numElems;
+  LDBG("buffer capacity in elements: "
+       << numElems << (inRange ? ", in range" : ", out of range"));
+  return inRange;
 }
 
 bool isFuncArgWith32bitPtrRange(mlir::Value value) {
+  // Hints on a function argument (e.g. tl.multiple_of) are carried by a
+  // tt.annotate of the argument.
+  while (auto annotateOp = value.getDefiningOp<tt::AnnotateOp>())
+    value = annotateOp.getSrc();
   if (value.getDefiningOp())
     return false;
 
@@ -168,7 +155,7 @@ bool canUseBufferOps(Value ptr,
     LDBG("base-ptr has tt.pointer_range=32 attribute");
     isSafe = true;
   } else {
-    isSafe = isByteOffsetSmallerThan2GB(addPtrOp, std::move(solver));
+    isSafe = isOffsetInBufferRange(addPtrOp, std::move(solver));
   }
 
   return isSafe;
@@ -321,7 +308,7 @@ struct ConvertTritonAtomicCASOpToBufferAtomicCAS
         op->getLoc(), op);
     rewriter.replaceOpWithNewOp<triton::amdgpu::BufferAtomicCASOp>(
         op, op.getVal().getType(), basePtr, tensorOffset, op.getCmp(),
-        op.getVal(), blockStride, sem, scope);
+        op.getVal(), blockStride, sem, scope, /*soffset=*/Value());
     return success();
   }
 
@@ -479,15 +466,13 @@ struct ConvertTritonAtomicRMWOpToBufferAtomicRMW
     auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
     Value basePtr = splatOp.getSrc();
 
-    Value maybeMask{};
-    if (op.getMask() && !isSplatOneConstTensor(op.getMask()))
-      maybeMask = op.getMask();
     Value blockStride = maybeTruncateStrideToI32(
         getBlockStride(op->getLoc(), tensorOffset, rewriter), rewriter,
         op->getLoc(), op);
     rewriter.replaceOpWithNewOp<triton::amdgpu::BufferAtomicRMWOp>(
         op, op.getVal().getType(), atomicRmwOp, basePtr, tensorOffset,
-        op.getVal(), blockStride, sem, scope, maybeMask);
+        op.getVal(), blockStride, sem, scope, op.getMask(),
+        /*soffset=*/Value());
 
     return success();
   }
@@ -535,9 +520,7 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
       Value maybeOther{};
       if (op.getOther() && !isZeroFillConst(op.getOther()))
         maybeOther = op.getOther();
-      Value maybeMask{};
-      if (op.getMask() && !isSplatOneConstTensor(op.getMask()))
-        maybeMask = op.getMask();
+      Value mask = op.getMask();
       Value blockStride = maybeTruncateStrideToI32(
           getBlockStride(op->getLoc(), tensorOffset, rewriter), rewriter,
           op->getLoc(), op);
@@ -545,18 +528,18 @@ struct ConvertTritonLoadToBufferLoad : public mlir::OpRewritePattern<SourceOp> {
       auto bufferLoadOp = [&]() {
         if constexpr (std::is_same_v<SourceOp, triton::LoadOp>) {
           unsigned contig = getVectorSize(ptr, axisAnalysisPass);
-          if (maybeMask)
+          if (mask)
             contig = std::min<unsigned>(
-                contig, axisAnalysisPass.getMaskAlignment(maybeMask));
+                contig, axisAnalysisPass.getMaskAlignment(mask));
           return triton::amdgpu::BufferLoadOp::create(
               rewriter, op->getLoc(), op.getType(), basePtr, tensorOffset,
-              blockStride, op.getCachePolicyAttr(), maybeMask, maybeOther,
-              contig, /*soffset=*/Value(),
+              blockStride, op.getCachePolicyAttr(), mask, maybeOther, contig,
+              /*soffset=*/Value(),
               /*scope=*/triton::MemSyncScopeAttr());
         } else {
           return triton::amdgpu::BufferLoadToLocalOp::create(
               rewriter, op->getLoc(), op.getType(), op.getResult(), basePtr,
-              tensorOffset, maybeMask, maybeOther, blockStride,
+              tensorOffset, mask, maybeOther, blockStride,
               op.getCachePolicyAttr(), op.getContiguity(),
               /*soffset=*/Value(), /*scope=*/triton::MemSyncScopeAttr());
         }
@@ -608,20 +591,18 @@ struct ConvertTritonStoreToBufferStore
           truncateOffsetToI32(offset, rewriter, op->getLoc(), op);
       auto splatOp = tensorPtr.getDefiningOp<triton::SplatOp>();
       Value basePtr = splatOp.getSrc();
-      Value maybeMask{};
+      Value mask = op.getMask();
       unsigned contig = getVectorSize(ptr, axisAnalysisPass);
-      if (op.getMask() && !isSplatOneConstTensor(op.getMask())) {
-        maybeMask = op.getMask();
-        contig = std::min<unsigned>(
-            contig, axisAnalysisPass.getMaskAlignment(maybeMask));
-      }
+      if (mask)
+        contig =
+            std::min<unsigned>(contig, axisAnalysisPass.getMaskAlignment(mask));
       Value blockStride = maybeTruncateStrideToI32(
           getBlockStride(op->getLoc(), tensorOffset, rewriter), rewriter,
           op->getLoc(), op);
 
       rewriter.replaceOpWithNewOp<triton::amdgpu::BufferStoreOp>(
           op, op.getValue(), basePtr, tensorOffset, blockStride,
-          op.getCachePolicyAttr(), maybeMask, contig, /*soffset=*/Value(),
+          op.getCachePolicyAttr(), mask, contig, /*soffset=*/Value(),
           /*scope=*/triton::MemSyncScopeAttr());
       return success();
     }

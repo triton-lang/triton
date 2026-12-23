@@ -1,10 +1,13 @@
-// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv --triton-nvidia-gpu-membar --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="ptx-version=88" -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefixes=CHECK,OLD-PTX --dump-input-context 20
-// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv --triton-nvidia-gpu-membar --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="ptx-version=93" -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefixes=CHECK,OLD-PTX --dump-input-context 20
-// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv --triton-nvidia-gpu-membar --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="ptx-version=94" -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefixes=CHECK,PTX94 --dump-input-context 20
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv --triton-nvidia-gpu-membar --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="ptx-version=88" -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefixes=CHECK,OLD-PTX --dump-input-context 20
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv --triton-nvidia-gpu-membar --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="ptx-version=93" -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefixes=CHECK,OLD-PTX --dump-input-context 20
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv --triton-nvidia-gpu-membar --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm="ptx-version=94" -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefixes=CHECK,PTX94 --dump-input-context 20
 // RUN: split-file %s %t
-// RUN: triton-opt %t/masked-store-barrier.mlir --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=83' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals -tritoninstrument-concurrency-sanitizer -gluon-canonicalize -cse --triton-nvidia-gpu-cluster-barrier-mbar-allocator --tritongpu-global-scratch-memory-allocation --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' -reconcile-unrealized-casts | FileCheck %t/masked-store-barrier.mlir --check-prefix=CONSAN
-// RUN: triton-opt %t/masked-store-barrier.mlir --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=83' --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --tritongpu-global-scratch-memory-allocation --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' -reconcile-unrealized-casts | FileCheck %t/masked-store-barrier.mlir --check-prefix=NO-CONSAN
-// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv='compute-capability=89 ptx-version=81' --triton-nvidia-gpu-membar --triton-nvidia-gpu-tmem-barrier-insertion --triton-nvidia-gpu-optimize-mbarrier-arrivals --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=89 ptx-version=81' -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefix=SM89
+// RUN: triton-opt %t/scalar-atomics.mlir --allocate-shared-memory-nv='compute-capability=90 ptx-version=83' --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' --convert-nv-gpu-to-llvm | FileCheck %t/scalar-atomics.mlir --implicit-check-not=llvm.cond_br
+// RUN: triton-opt %t/scalar-atomics.mlir --allocate-shared-memory-nv='compute-capability=90 ptx-version=83' --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_90 -mattr=+ptx83 | FileCheck %t/scalar-atomics.mlir --check-prefix=PTX
+// RUN: triton-opt %t/async-copy-intrinsics.mlir --allocate-shared-memory-nv='compute-capability=80 ptx-version=83' --convert-triton-gpu-to-llvm='compute-capability=80 ptx-version=83' --convert-nv-gpu-to-llvm | mlir-translate --mlir-to-llvmir | opt -O3 -S | llc -mtriple nvptx64-nvidia-cuda -mcpu=sm_80 -mattr=+ptx83 | FileCheck %t/async-copy-intrinsics.mlir --check-prefix=PTX
+// RUN: triton-opt %t/masked-store-barrier.mlir --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=83' -tritoninstrument-concurrency-sanitizer -gluon-canonicalize -cse --triton-nvidia-gpu-cluster-barrier-mbar-allocator --tritongpu-global-scratch-memory-allocation --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' -reconcile-unrealized-casts | FileCheck %t/masked-store-barrier.mlir --check-prefix=CONSAN
+// RUN: triton-opt %t/masked-store-barrier.mlir --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=83' --triton-nvidia-gpu-cluster-barrier-mbar-allocator --tritongpu-global-scratch-memory-allocation --convert-triton-gpu-to-llvm='compute-capability=90 ptx-version=83' -reconcile-unrealized-casts | FileCheck %t/masked-store-barrier.mlir --check-prefix=NO-CONSAN
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory-nv='compute-capability=89 ptx-version=81' --triton-nvidia-gpu-membar --triton-nvidia-gpu-cluster-barrier-mbar-allocator --convert-triton-gpu-to-llvm='compute-capability=89 ptx-version=81' -reconcile-unrealized-casts 2>/dev/null | FileCheck %s --check-prefix=SM89
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK: llvm.func @test_empty_kernel(%arg0: i32, %arg1: !llvm.ptr<1> {tt.pointee_type = f16}, %arg2: !llvm.ptr<1>, %arg3: !llvm.ptr<1>)
@@ -32,6 +35,22 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
+  // CHECK-LABEL: llvm.func @clmul_i32
+  tt.func @clmul_i32(%x: i32, %y: i32, %out: !tt.ptr<i32>) {
+    // CHECK: llvm.intr.clmul(%arg0, %arg1) : (i32, i32) -> i32
+    %product = tt.clmul %x, %y : i32
+    tt.store %out, %product : !tt.ptr<i32>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func @clmul_i64
+  tt.func @clmul_i64(%x: i64, %y: i64, %out: !tt.ptr<i64>) {
+    // CHECK: llvm.intr.clmul(%arg0, %arg1) : (i64, i64) -> i64
+    %product = tt.clmul %x, %y : i64
+    tt.store %out, %product : !tt.ptr<i64>
+    tt.return
+  }
+
   // CHECK-LABEL: llvm.func @umulhi_truncated_input
   tt.func @umulhi_truncated_input(%seed: i64, %out: !tt.ptr<i32>) {
     // CHECK: %[[X:.*]] = llvm.trunc %arg0 : i64 to i32
@@ -76,6 +95,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK: llvm.inline_asm
     // CHECK-SAME: mov.u32 $0, 0x0;\0A\09@$2 ld.global.b32 { $0 }, [ $1 + 0 ];", "=r,l,b"
     %literal = tt.load %ptr, %mask, %zero : !tt.ptr<i32>
+    // CHECK-NOT: nvvm.shfl
     // CHECK: llvm.inline_asm
     // CHECK-SAME: mov.u32 $0, 0xff;\0A\09@$2 ld.global.b32 { $0 }, [ $1 + 0 ];", "=r,l,b"
     %casted = tt.load %ptr, %mask, %extended : !tt.ptr<i32>
@@ -133,9 +153,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %mask = arith.cmpi slt, %offsets, %bounds : tensor<256xi32, #float_load>
     %fallback = tt.splat %other : f32 -> tensor<256xf32, #float_load>
     // CHECK-NOT: llvm.bitcast
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: ld.global.v2.b32
-    // CHECK-SAME: : (!llvm.ptr<1>) -> !llvm.struct<(f32, f32)>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
     %unmasked = tt.load %ptrs : tensor<256x!tt.ptr<f32>, #float_load>
     // CHECK-NOT: llvm.bitcast
     // CHECK: llvm.inline_asm
@@ -175,9 +193,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %mask = arith.cmpi slt, %offsets, %bounds : tensor<256xi32, #float_load>
     %fallback = tt.splat %other : f16 -> tensor<256xf16, #float_load>
     // CHECK-NOT: llvm.bitcast
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: ld.global.b32
-    // CHECK-SAME: : (!llvm.ptr<1>) -> vector<2xf16>
+    // CHECK: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<1> -> vector<2xf16>
     %unmasked = tt.load %ptrs : tensor<256x!tt.ptr<f16>, #float_load>
     // CHECK-NOT: llvm.bitcast
     // CHECK: llvm.inline_asm
@@ -217,9 +233,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %mask = arith.cmpi slt, %offsets, %bounds : tensor<256xi32, #float_load>
     %fallback = tt.splat %other : bf16 -> tensor<256xbf16, #float_load>
     // CHECK-NOT: llvm.bitcast
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: ld.global.b32
-    // CHECK-SAME: : (!llvm.ptr<1>) -> vector<2xbf16>
+    // CHECK: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<1> -> vector<2xbf16>
     %unmasked = tt.load %ptrs : tensor<256x!tt.ptr<bf16>, #float_load>
     // CHECK-NOT: llvm.bitcast
     // CHECK: llvm.inline_asm
@@ -247,9 +261,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %mask = arith.cmpi slt, %offsets, %bounds : tensor<512xi32, #packed_i16>
     %fallback = tt.splat %other : i16 -> tensor<512xi16, #packed_i16>
     // CHECK-NOT: llvm.bitcast
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: ld.global.v2.b32
-    // CHECK-SAME: : (!llvm.ptr<1>) -> !llvm.struct<(vector<2xi16>, vector<2xi16>)>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<4xi16>
     %unmasked = tt.load %ptrs : tensor<512x!tt.ptr<i16>, #packed_i16>
     // CHECK-NOT: llvm.bitcast
     // CHECK: llvm.inline_asm
@@ -276,9 +288,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %mask = arith.cmpi slt, %offsets, %bounds : tensor<512xi32, #packed_i8>
     %fallback = tt.splat %other : i8 -> tensor<512xi8, #packed_i8>
     // CHECK-NOT: llvm.bitcast
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: ld.global.b32
-    // CHECK-SAME: : (!llvm.ptr<1>) -> vector<4xi8>
+    // CHECK: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<1> -> vector<4xi8>
     %unmasked = tt.load %ptrs : tensor<512x!tt.ptr<i8>, #packed_i8>
     // CHECK-NOT: llvm.bitcast
     // CHECK: llvm.inline_asm
@@ -304,10 +314,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %bounds = tt.splat %bound : i32 -> tensor<256xi32, #two_byte_i8>
     %mask = arith.cmpi slt, %offsets, %bounds : tensor<256xi32, #two_byte_i8>
     %fallback = tt.splat %other : i8 -> tensor<256xi8, #two_byte_i8>
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: ld.global.b16
-    // CHECK-SAME: : (!llvm.ptr<1>) -> i16
-    // CHECK-NEXT: llvm.bitcast {{.*}} : i16 to vector<2xi8>
+    // CHECK: llvm.load {{.*}} <alignment = 2> : !llvm.ptr<1> -> i16
+    // CHECK: llvm.trunc {{.*}} : i16 to i8
+    // CHECK: llvm.lshr {{.*}} : i16
+    // CHECK: llvm.trunc {{.*}} : i16 to i8
     %unmasked = tt.load %ptrs : tensor<256x!tt.ptr<i8>, #two_byte_i8>
     // CHECK: llvm.bitcast {{.*}} : vector<2xi8> to i16
     // CHECK: llvm.inline_asm
@@ -489,24 +499,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     %8 = tt.addptr %7, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Load 4 elements from vector0
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK-COUNT-4: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<1> -> f32
 
     // Load 4 elements from vector1
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK-COUNT-4: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<1> -> f32
     %9 = tt.load %6 : tensor<256x!tt.ptr<f32>, #blocked0>
     %10 = tt.load %8 : tensor<256x!tt.ptr<f32>, #blocked0>
     %11 = arith.addf %9, %10 : tensor<256xf32, #blocked0>
@@ -514,10 +510,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     %13 = tt.addptr %12, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Store 4 elements to global
-    // CHECK: st.global.b32 [ ${{.*}} + 0 ], { ${{.*}} };
-    // CHECK: st.global.b32 [ ${{.*}} + 0 ], { ${{.*}} };
-    // CHECK: st.global.b32 [ ${{.*}} + 0 ], { ${{.*}} };
-    // CHECK: st.global.b32 [ ${{.*}} + 0 ], { ${{.*}} };
+    // CHECK: llvm.store {{.*}} <alignment = 4> : f32, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 4> : f32, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 4> : f32, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 4> : f32, !llvm.ptr<1>
     tt.store %13, %11 : tensor<256x!tt.ptr<f32>, #blocked0>
     tt.return
   }
@@ -667,10 +663,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     %8 = tt.addptr %7, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Load 4 elements from A with single one vectorized load instruction
-    // CHECK: ld.global.v4.b32 { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xf32>
 
     // Load 4 elements from B with single one vectorized load instruction
-    // CHECK: ld.global.v4.b32 { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xf32>
 
     %9 = tt.load %6 : tensor<256x!tt.ptr<f32>, #blocked0>
     %10 = tt.load %8 : tensor<256x!tt.ptr<f32>, #blocked0>
@@ -679,7 +675,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     %13 = tt.addptr %12, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Store 4 elements to global with single one vectorized store instruction
-    // CHECK: st.global.v4.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} };
+    // CHECK: llvm.store {{.*}} <alignment = 16> : vector<4xf32>, !llvm.ptr<1>
     tt.store %13, %11 : tensor<256x!tt.ptr<f32>, #blocked0>
     tt.return
   }
@@ -704,7 +700,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %ptrs = arith.select %cond, %pa, %pb : tensor<128xi1, #select_layout>, tensor<128x!tt.ptr<f32>, #select_layout>
     %value = arith.constant dense<1.0> : tensor<128xf32, #select_layout>
     // The selection boundary cannot split a sixteen-byte store.
-    // CHECK: st.global.v4.b32
+    // CHECK: llvm.store {{.*}} <alignment = 16> : vector<4xf32>, !llvm.ptr<1>
     tt.store %ptrs, %value : tensor<128x!tt.ptr<f32>, #select_layout>
     tt.return
   }
@@ -759,16 +755,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %8 = tt.addptr %7, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Load 8 elements from A with four vectorized load instruction
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
 
     // Load 8 elements from B with four vectorized load instruction
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
 
     %9 = tt.load %6 : tensor<256x!tt.ptr<f32>, #blocked0>
     %10 = tt.load %8 : tensor<256x!tt.ptr<f32>, #blocked0>
@@ -777,10 +773,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %13 = tt.addptr %12, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Store 8 elements to global with four vectorized store instruction
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
     tt.store %13, %11 : tensor<256x!tt.ptr<f32>, #blocked0>
     tt.return
   }
@@ -804,16 +800,16 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %8 = tt.addptr %7, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Load 8 elements from A with four vectorized load instruction
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
 
     // Load 8 elements from B with four vectorized load instruction
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v2.b32 { ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<1> -> vector<2xf32>
 
     %9 = tt.load %6 : tensor<256x!tt.ptr<f32>, #blocked0>
     %10 = tt.load %8 : tensor<256x!tt.ptr<f32>, #blocked0>
@@ -822,10 +818,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %13 = tt.addptr %12, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Store 8 elements to global with four vectorized store instruction
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
-    // CHECK: st.global.v2.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}} };
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 8> : vector<2xf32>, !llvm.ptr<1>
     tt.store %13, %11 : tensor<256x!tt.ptr<f32>, #blocked0>
     tt.return
   }
@@ -849,12 +845,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %8 = tt.addptr %7, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Load 8 elements from A with two vectorized load instruction
-    // CHECK: ld.global.v4.b32 { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v4.b32 { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xf32>
 
     // Load 8 elements from B with two vectorized load instruction
-    // CHECK: ld.global.v4.b32 { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
-    // CHECK: ld.global.v4.b32 { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xf32>
+    // CHECK: llvm.load {{.*}} <alignment = 16> : !llvm.ptr<1> -> vector<4xf32>
 
     %9 = tt.load %6 : tensor<256x!tt.ptr<f32>, #blocked0>
     %10 = tt.load %8 : tensor<256x!tt.ptr<f32>, #blocked0>
@@ -863,8 +859,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %13 = tt.addptr %12, %4 : tensor<256x!tt.ptr<f32>, #blocked0>, tensor<256xi32, #blocked0>
 
     // Store 8 elements to global with two vectorized store instruction
-    // CHECK: st.global.v4.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} };
-    // CHECK: st.global.v4.b32 [ ${{.*}} + 0 ], { ${{.*}}, ${{.*}}, ${{.*}}, ${{.*}} };
+    // CHECK: llvm.store {{.*}} <alignment = 16> : vector<4xf32>, !llvm.ptr<1>
+    // CHECK: llvm.store {{.*}} <alignment = 16> : vector<4xf32>, !llvm.ptr<1>
     tt.store %13, %11 : tensor<256x!tt.ptr<f32>, #blocked0>
     tt.return
   }
@@ -891,14 +887,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     %8 = tt.addptr %7, %4 : tensor<128x!tt.ptr<f32>, #slice>, tensor<128xi32, #slice>
 
     // Load 2 element from vector0 without predicate
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK-NOT: @{{.*}} ld.global
-    // CHECK-COUNT-2: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK-NOT: llvm.cond_br
+    // CHECK-COUNT-2: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<1> -> f32
 
     // Load 2 elements from vector1 without predicate
-    // CHECK: mov.u32 $0, 0x0
-    // CHECK-NOT: @{{.*}} ld.global
-    // CHECK-COUNT-2: ld.global.b32 { ${{.*}} }, [ ${{.*}} + 0 ];
+    // CHECK-NOT: llvm.cond_br
+    // CHECK-COUNT-2: llvm.load {{.*}} <alignment = 4> : !llvm.ptr<1> -> f32
     %9 = tt.load %6 : tensor<128x!tt.ptr<f32>, #slice>
     %10 = tt.load %8 : tensor<128x!tt.ptr<f32>, #slice>
     %11 = arith.addf %9, %10 : tensor<128xf32, #slice>
@@ -906,8 +900,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
     %13 = tt.addptr %12, %4 : tensor<128x!tt.ptr<f32>, #slice>, tensor<128xi32, #slice>
 
     // Store 2 element to global without predicate
-    // CHECK-NOT: @{{.*}} st.global
-    // CHECK-COUNT-2: st.global.b32 [ ${{.*}} + 0 ], { ${{.*}} };
+    // CHECK-NOT: llvm.cond_br
+    // CHECK-COUNT-2: llvm.store {{.*}} <alignment = 4> : f32, !llvm.ptr<1>
     tt.store %13, %11 : tensor<128x!tt.ptr<f32>, #slice>
     tt.return
   }
@@ -1239,8 +1233,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %tensor = ttg.local_alloc : () -> !ttg.memdesc<16x64xf32, #A, #smem, mutable>
     %index = arith.constant 1 : i32
 
-    // CHECK: llvm.inline_asm has_side_effects asm_dialect = att operand_attrs = [] "cp.async.cg.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x10, 0x10;"
-    // CHECK: llvm.inline_asm has_side_effects asm_dialect = att operand_attrs = [] "cp.async.cg.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x10, 0x10;"
+    // CHECK-COUNT-2: nvvm.cp.async.shared.global {{.*}}, 16, cache = cg
     // CHECK: nvvm.cp.async.commit.group
     %a = ttg.async_copy_global_to_local %a_ptr, %tensor : tensor<16x64x!tt.ptr<f32>, #AL> -> !ttg.memdesc<16x64xf32, #A, #smem, mutable>
     ttg.async_commit_group
@@ -1279,14 +1272,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %tensor = ttg.local_alloc : () -> !ttg.memdesc<16x32xf32, #A, #smem, mutable>
     %index = arith.constant 1 : i32
 
-    // CHECK: llvm.inline_asm
-    // CHECK: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
+    // CHECK-COUNT-4: nvvm.cp.async.shared.global {{.*}}, 4, cache = ca
     // CHECK: nvvm.cp.async.commit.group
     %a = ttg.async_copy_global_to_local %a_ptr, %tensor : tensor<16x32x!tt.ptr<f32>, #AL> -> !ttg.memdesc<16x32xf32, #A, #smem, mutable>
     ttg.async_commit_group
@@ -1324,21 +1310,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %tensor = ttg.local_alloc : () -> !ttg.memdesc<32x32xf32, #A, #smem, mutable>
     %index = arith.constant 1 : i32
 
-    // CHECK: llvm.inline_asm has_side_effects asm_dialect = att operand_attrs = [] "cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4;"
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: cp.async.ca.shared.global [ ${{.*}} + 0 ], [ ${{.*}} + 0 ], 0x4, 0x4
+    // CHECK-COUNT-8: nvvm.cp.async.shared.global {{.*}}, 4, cache = ca
     // CHECK: nvvm.cp.async.commit.group
     %a = ttg.async_copy_global_to_local %a_ptr, %tensor : tensor<32x32x!tt.ptr<f32>, #AL> -> !ttg.memdesc<32x32xf32, #A, #smem, mutable>
     ttg.async_commit_group
@@ -1636,9 +1608,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %BB_DOT = ttg.local_load %BB : !ttg.memdesc<16x16xf16, #shared0, #smem> -> tensor<16x16xf16, #dot_operand_b>
     %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf32, #mma0>
 
-    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 16>{{.*}}layout_a = row{{.*}}layout_b = col : (vector<2xf16>, vector<2xf16>, f32)
+    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 16>{{.*}}layout_a = row{{.*}}layout_b = col : (vector<2xf16>, vector<2xf16>, f32) -> !llvm.struct<(f32, f32, f32, f32)>
     %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<16x16xf16, #dot_operand_a> * tensor<16x16xf16, #dot_operand_b> -> tensor<16x16xf32, #mma0>
 
+    tt.return
+  }
+}
+
+// -----
+
+#src = #ttg.linear<{register=[[1], [2], [4], [32]], lane=[[0], [8], [16], [64], [128]], warp=[[256]], block=[]}>
+#dst = #ttg.linear<{register=[[1], [128], [256], [32]], lane=[[2], [4], [0], [8], [16]], warp=[[64]], block=[]}>
+// Common register basis 32 lets both rounds reuse the same 512 bytes.
+// CHECK: ttg.shared = 512 : i32
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32} {
+  // CHECK-LABEL: convert_ldmatrix_broadcast_lane
+  tt.func @convert_ldmatrix_broadcast_lane(%arg: tensor<512xf16, #src>) {
+    // The store offset uses consecutive thread bits 1 through 5.
+    // CHECK: %[[MASK:.*]] = llvm.mlir.constant(62 : i32)
+    // CHECK: %[[BITS:.*]] = llvm.and %{{.*}}, %[[MASK]] : i32
+    // CHECK: llvm.shl %[[BITS]],
+    // CHECK: st.relaxed.cta.shared::cta.v4.b32
+    // CHECK-COUNT-2: nvvm.ldmatrix {{.*}}num = 4
+    %0 = ttg.convert_layout %arg : tensor<512xf16, #src> -> tensor<512xf16, #dst>
     tt.return
   }
 }
@@ -1729,17 +1721,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // CHECK-LABEL: convert_dot_fp8
-  tt.func @convert_dot_fp8(%A: tensor<16x16xf8E5M2, #blocked0>, %B: tensor<16x16xf8E5M2, #blocked0>) {
-    %AA = ttg.local_alloc %A : (tensor<16x16xf8E5M2, #blocked0>) -> !ttg.memdesc<16x16xf8E5M2, #shared0, #smem>
-    %BB = ttg.local_alloc %B : (tensor<16x16xf8E5M2, #blocked0>) -> !ttg.memdesc<16x16xf8E5M2, #shared0, #smem>
+  tt.func @convert_dot_fp8(%A: tensor<8x32xf8E5M2, #blocked0>, %B: tensor<32x16xf8E5M2, #blocked0>) {
+    %AA = ttg.local_alloc %A : (tensor<8x32xf8E5M2, #blocked0>) -> !ttg.memdesc<8x32xf8E5M2, #shared0, #smem>
+    %BB = ttg.local_alloc %B : (tensor<32x16xf8E5M2, #blocked0>) -> !ttg.memdesc<32x16xf8E5M2, #shared0, #smem>
     // CHECK: nvvm.ldmatrix %{{.*}}, num = 2, layout = <row>, shape = <m = 8, n = 8>, element_type = <b16> : (!llvm.ptr<3>) -> !llvm.struct<(i32, i32)>
     // CHECK-NOT: nvvm.ldmatrix
-    %AA_DOT = ttg.local_load %AA : !ttg.memdesc<16x16xf8E5M2, #shared0, #smem> -> tensor<16x16xf8E5M2, #dot_operand_a>
-    %BB_DOT = ttg.local_load %BB : !ttg.memdesc<16x16xf8E5M2, #shared0, #smem> -> tensor<16x16xf8E5M2, #dot_operand_b>
-    %cst0 = arith.constant dense<0.000000e+00> : tensor<16x16xf32, #mma0>
+    %AA_DOT = ttg.local_load %AA : !ttg.memdesc<8x32xf8E5M2, #shared0, #smem> -> tensor<8x32xf8E5M2, #dot_operand_a>
+    %BB_DOT = ttg.local_load %BB : !ttg.memdesc<32x16xf8E5M2, #shared0, #smem> -> tensor<32x16xf8E5M2, #dot_operand_b>
+    %cst0 = arith.constant dense<0.000000e+00> : tensor<8x16xf32, #mma0>
 
     // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = e5m2{{.*}}multiplicand_b_ptx_type = e5m2 : (i32, i32, f32)
-    %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<16x16xf8E5M2, #dot_operand_a> * tensor<16x16xf8E5M2, #dot_operand_b> -> tensor<16x16xf32, #mma0>
+    %D = tt.dot %AA_DOT, %BB_DOT, %cst0 : tensor<8x32xf8E5M2, #dot_operand_a> * tensor<32x16xf8E5M2, #dot_operand_b> -> tensor<8x16xf32, #mma0>
 
     tt.return
   }
@@ -2079,7 +2071,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
   // CHECK-LABEL: linear_layout_with_multiple_iterations
   tt.func @linear_layout_with_multiple_iterations(%src: tensor<8x4xbf16, #linear>) {
     %cvt = ttg.convert_layout %src : tensor<8x4xbf16, #linear> -> tensor<8x4xbf16, #linear1>
-    // CHECK-COUNT-1: llvm.store {{.*}} : vector<4xi16>
+    // CHECK: %[[PACKED_HALVES:.*]] = llvm.shufflevector {{.*}} [0, 1, 2, 3] : vector<2xi16>
+    // CHECK: %[[WORD:.*]] = llvm.bitcast %[[PACKED_HALVES]] : vector<4xi16> to i64
+    // CHECK-COUNT-1: llvm.store %[[WORD]], {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
     // CHECK: nvvm.barrier
     // CHECK-COUNT: llvm.load{{.*}}->vector<2xi16>
     tt.return
@@ -2202,7 +2196,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   tt.func @matmul_signed_i8dot(%a: tensor<16x32xi8, #dot_operand_a>,
                                %b: tensor<32x8xi8, #dot_operand_b>,
                                %c: tensor<16x8xi32, #mma>) {
-    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}int_overflow = satfinite{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8 : (i32, i32, i32)
+    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}int_overflow = wrapped{{.*}}layout_a = row{{.*}}layout_b = col{{.*}}multiplicand_a_ptx_type = s8{{.*}}multiplicand_b_ptx_type = s8 : (i32, i32, i32) -> !llvm.struct<(i32, i32, i32, i32)>
     %d = tt.dot %a, %b, %c : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     tt.return
   }
@@ -2230,6 +2224,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
     %d3 = tti.dot_i8 %a, %b, %d2, aSigned = false, bSigned = false : tensor<16x32xi8, #dot_operand_a> * tensor<32x8xi8, #dot_operand_b> -> tensor<16x8xi32, #mma>
     tt.return
   }
+
+  // CHECK-LABEL: matmul_i8_k16_tiles
+  tt.func @matmul_i8_k16_tiles(%a: tensor<32x16xi8, #dot_operand_a>,
+                               %b: tensor<16x16xi8, #dot_operand_b>,
+                               %c: tensor<32x16xi32, #mma>) {
+    // CHECK: %[[A0:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A1:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A2:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[A3:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[B0:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: %[[B1:[0-9]+]] = llvm.bitcast {{.*}} : vector<4xi8> to i32
+    // CHECK: nvvm.mma.sync A[%[[A0]], %[[A1]]] B[%[[B0]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A0]], %[[A1]]] B[%[[B1]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A2]], %[[A3]]] B[%[[B0]]] {{.*}}k = 16>
+    // CHECK: nvvm.mma.sync A[%[[A2]], %[[A3]]] B[%[[B1]]] {{.*}}k = 16>
+    %d = tti.dot_i8 %a, %b, %c, aSigned = true, bSigned = true : tensor<32x16xi8, #dot_operand_a> * tensor<16x16xi8, #dot_operand_b> -> tensor<32x16xi32, #mma>
+    tt.return
+  }
 }
 
 // -----
@@ -2254,8 +2266,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tar
   // CHECK-LABEL: atomic_add_f32_scalar
   tt.func @atomic_add_f32_scalar(%arg0 : !tt.ptr<f32>, %arg1 : i1, %arg2 : f32) {
     // CHECK: llvm.icmp "eq"
+    // CHECK-NOT: llvm.cond_br
     // CHECK: llvm.inline_asm
     // CHECK-SAME: @$3 atom.global.gpu.relaxed.add.f32
+    // CHECK-NOT: llvm.cond_br
+    // CHECK: llvm.return
     %0 = tt.atomic_rmw fadd, relaxed, gpu, %arg0, %arg2, %arg1 : (!tt.ptr<f32>, f32, i1) -> f32
     tt.store %arg0, %0 : !tt.ptr<f32>
     tt.return
@@ -2308,12 +2323,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.tar
   // CHECK-LABEL: @atomic_rmw_bf16_single_warp
   tt.func private @atomic_rmw_bf16_single_warp(%ptr: !tt.ptr<bf16>, %val: bf16, %mask: i1) -> bf16 {
     // CHECK-NOT: {{llvm.store|llvm.load|nvvm.barrier}}
-    // CHECK: llvm.atomicrmw fadd
+    // CHECK: llvm.atomicrmw fadd {{.*}} syncscope("block") monotonic
     // CHECK-NOT: {{llvm.store|llvm.load|nvvm.barrier}}
     // CHECK: nvvm.shfl.sync idx
     // CHECK-NOT: {{llvm.store|llvm.load|nvvm.barrier}}
     // CHECK: llvm.return
-    %old = tt.atomic_rmw fadd, relaxed, gpu, %ptr, %val, %mask : (!tt.ptr<bf16>, bf16, i1) -> bf16
+    %old = tt.atomic_rmw fadd, relaxed, cta, %ptr, %val, %mask : (!tt.ptr<bf16>, bf16, i1) -> bf16
     tt.return %old : bf16
   }
 }
@@ -2534,10 +2549,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: store_f32
   tt.func @store_f32(%arg0 : tensor<256x!tt.ptr<f32>, #blocked0>, %arg1 : tensor<256xf32, #blocked0>) {
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: st.global.b32
-    // CHECK: llvm.inline_asm
-    // CHECK-SAME: st.global.b32
+    // CHECK-COUNT-2: llvm.store {{.*}} <alignment = 4> : f32, !llvm.ptr<1>
     tt.store %arg0, %arg1 : tensor<256x!tt.ptr<f32>, #blocked0>
     tt.return
   }
@@ -2752,13 +2764,69 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 }
 
 // -----
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
+  // CHECK-LABEL: @signed_i1_to_f16(
+  // CHECK-SAME: %[[INPUT:[^:]+]]: i1
+  // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(-1.000000e+00 : f16) : f16
+  // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0.000000e+00 : f16) : f16
+  // CHECK: %[[RESULT:.*]] = llvm.select %[[INPUT]], %[[ONE]], %[[ZERO]] : i1, f16
+  // CHECK: llvm.return %[[RESULT]] : f16
+  tt.func private @signed_i1_to_f16(%input: i1) -> f16 {
+    %result = arith.sitofp %input : i1 to f16
+    tt.return %result : f16
+  }
+
+  // CHECK-LABEL: @unsigned_i1_to_f16(
+  // CHECK-SAME: %[[INPUT:[^:]+]]: i1
+  // CHECK-DAG: %[[ONE:.*]] = llvm.mlir.constant(1.000000e+00 : f16) : f16
+  // CHECK-DAG: %[[ZERO:.*]] = llvm.mlir.constant(0.000000e+00 : f16) : f16
+  // CHECK: %[[RESULT:.*]] = llvm.select %[[INPUT]], %[[ONE]], %[[ZERO]] : i1, f16
+  // CHECK: llvm.return %[[RESULT]] : f16
+  tt.func private @unsigned_i1_to_f16(%input: i1) -> f16 {
+    %result = arith.uitofp %input : i1 to f16
+    tt.return %result : f16
+  }
+
+  // CHECK-LABEL: @signed_i1_to_bf16(
+  // CHECK-SAME: %[[INPUT:[^:]+]]: i1
+  // CHECK: %[[RESULT:.*]] = llvm.sitofp %[[INPUT]] : i1 to bf16
+  // CHECK: llvm.return %[[RESULT]] : bf16
+  tt.func private @signed_i1_to_bf16(%input: i1) -> bf16 {
+    %result = arith.sitofp %input : i1 to bf16
+    tt.return %result : bf16
+  }
+
+  // CHECK-LABEL: @unsigned_i1_to_bf16(
+  // CHECK-SAME: %[[INPUT:[^:]+]]: i1
+  // CHECK: %[[RESULT:.*]] = llvm.uitofp %[[INPUT]] : i1 to bf16
+  // CHECK: llvm.return %[[RESULT]] : bf16
+  tt.func private @unsigned_i1_to_bf16(%input: i1) -> bf16 {
+    %result = arith.uitofp %input : i1 to bf16
+    tt.return %result : bf16
+  }
+
+  // CHECK-LABEL: @i32_to_f16_bf16(
+  // CHECK-DAG: llvm.sitofp {{.*}} : i32 to f16
+  // CHECK-DAG: llvm.uitofp nneg {{.*}} : i32 to f16
+  // CHECK-DAG: llvm.sitofp {{.*}} : i32 to bf16
+  // CHECK-DAG: llvm.uitofp {{.*}} : i32 to bf16
+  tt.func private @i32_to_f16_bf16(%input: i32) -> (f16, f16, bf16, bf16) {
+    %signed_f16 = arith.sitofp %input : i32 to f16
+    %unsigned_f16 = arith.uitofp %input nneg : i32 to f16
+    %signed_bf16 = arith.sitofp %input : i32 to bf16
+    %unsigned_bf16 = arith.uitofp %input : i32 to bf16
+    tt.return %signed_f16, %unsigned_f16, %signed_bf16, %unsigned_bf16 : f16, f16, bf16, bf16
+  }
+}
+
+// -----
 #blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // CHECK-LABEL: test_s8_to_bf16_conversion
   tt.func private @test_s8_to_bf16_conversion(%in: tensor<32xi8, #blocked>) -> tensor<32xbf16, #blocked> {
-    // We can't vectorize if we only process
+    // Keep the scalar cast on SM80 to avoid extra register use.
     // CHECK-NOT: llvm.inline_asm
-    // CHECK: llvm.sitofp
+    // CHECK: llvm.sitofp {{.*}} : i8 to bf16
     // CHECK-NOT: llvm.sitofp
     %out = arith.sitofp %in : tensor<32xi8, #blocked> to tensor<32xbf16, #blocked>
     tt.return %out : tensor<32xbf16, #blocked>
@@ -2771,10 +2839,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
   // CHECK-LABEL: test_s8_to_bf16_vectorized_conversion
   tt.func private @test_s8_to_bf16_vectorized_conversion(%in: tensor<16x16xi8, #mma>) -> tensor<16x16xbf16, #mma> {
-    // CHECK-NOT: llvm.sitofp
-    // 8 elements per thread => we should process 2 vectors of 4
-    // CHECK: llvm.inline_asm
-    // CHECK: llvm.inline_asm
+    // Eight elements per thread are converted in two vectors of four.
+    // CHECK-NOT: llvm.inline_asm
+    // CHECK: llvm.sitofp {{.*}} : vector<4xi8> to vector<4xf32>
+    // CHECK: llvm.shufflevector {{.*}} [1, 3, 5, 7] : vector<8xi16>
+    // CHECK: llvm.sitofp {{.*}} : vector<4xi8> to vector<4xf32>
+    // CHECK: llvm.shufflevector {{.*}} [1, 3, 5, 7] : vector<8xi16>
     // CHECK-NOT: llvm.inline_asm
     %out = arith.sitofp %in : tensor<16x16xi8, #mma> to tensor<16x16xbf16, #mma>
     tt.return %out : tensor<16x16xbf16, #mma>
@@ -2798,6 +2868,77 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
       tt.reduce.return %15 : i32
     }) : (tensor<1x1024xi32, #blocked>) -> tensor<1xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
     tt.return %11 : tensor<1xi32, #ttg.slice<{dim = 1, parent = #blocked}>>
+  }
+}
+
+// -----
+
+// Four 64-bit records come before the validity bytes to keep the records aligned.
+// CHECK-LABEL: @reduce_interwarp_tuple
+// CHECK: llvm.getelementptr {{.*}}[32]
+// CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic <alignment = 8> : i64, !llvm.ptr<3>
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic <alignment = 1> : i8, !llvm.ptr<3>
+// CHECK: nvvm.barrier
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.load {{.*}} <alignment = 8> : !llvm.ptr<3> -> vector<4xi16>
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.load {{.*}} !llvm.ptr<3> -> i8
+// CHECK-NOT: nvvm.barrier
+// CHECK: llvm.return
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+!mask = tensor<128xi1, #blocked>
+!coord = tensor<128xi16, #blocked>
+!value = tensor<128xi32, #blocked>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func private @reduce_interwarp_tuple(%valid: !mask, %row: !coord, %value: !value, %col: !coord) -> (i1, i16, i32, i16) {
+    %result:4 = "tt.reduce"(%valid, %row, %value, %col) <{axis = 0 : i32}> ({
+    ^bb0(%a: i1, %ra: i16, %x: i32, %ca: i16, %b: i1, %rb: i16, %y: i32, %cb: i16):
+      %any = arith.ori %a, %b : i1
+      %r = arith.select %a, %ra, %rb : i16
+      %first = arith.select %a, %x, %y : i32
+      %c = arith.select %a, %ca, %cb : i16
+      tt.reduce.return %any, %r, %first, %c : i1, i16, i32, i16
+    }) : (!mask, !coord, !value, !coord) -> (i1, i16, i32, i16)
+    tt.return %result#0, %result#1, %result#2, %result#3 : i1, i16, i32, i16
+  }
+
+  // CHECK-LABEL: @reduce_three_i64
+  // CHECK: st.relaxed.cta.shared::cta.v2.b64
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic <alignment = 8> : i64, !llvm.ptr<3>
+  // CHECK: nvvm.barrier
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> vector<2xi64>
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> i64
+  // CHECK-NOT: nvvm.barrier
+  // CHECK: llvm.return
+  tt.func private @reduce_three_i64(%x: tensor<128xi64, #blocked>, %y: tensor<128xi64, #blocked>, %z: tensor<128xi64, #blocked>) -> (i64, i64, i64) {
+    %result:3 = "tt.reduce"(%x, %y, %z) <{axis = 0 : i32}> ({
+    ^bb0(%x0: i64, %y0: i64, %z0: i64, %x1: i64, %y1: i64, %z1: i64):
+      %sx = arith.addi %x0, %x1 : i64
+      %sy = arith.addi %y0, %y1 : i64
+      %sz = arith.addi %z0, %z1 : i64
+      tt.reduce.return %sx, %sy, %sz : i64, i64, i64
+    }) : (tensor<128xi64, #blocked>, tensor<128xi64, #blocked>, tensor<128xi64, #blocked>) -> (i64, i64, i64)
+    tt.return %result#0, %result#1, %result#2 : i64, i64, i64
+  }
+
+  // With no common register bits, all 128 bits are available for tuple fields.
+  // CHECK-LABEL: @reduce_eight_i16
+  // CHECK: st.relaxed.cta.shared::cta.v4.b32
+  // CHECK: nvvm.barrier
+  // CHECK: llvm.load {{.*}} !llvm.ptr<3> -> vector<4xi32>
+  tt.func private @reduce_eight_i16(%a: !coord, %b: !coord, %c: !coord, %d: !coord,
+                                    %e: !coord, %f: !coord, %g: !coord, %h: !coord)
+      -> (i16, i16, i16, i16, i16, i16, i16, i16) {
+    %r:8 = "tt.reduce"(%a, %b, %c, %d, %e, %f, %g, %h) <{axis = 0 : i32}> ({
+    ^bb0(%a0: i16, %b0: i16, %c0: i16, %d0: i16, %e0: i16, %f0: i16, %g0: i16, %h0: i16,
+         %a1: i16, %b1: i16, %c1: i16, %d1: i16, %e1: i16, %f1: i16, %g1: i16, %h1: i16):
+      tt.reduce.return %a0, %b0, %c0, %d0, %e0, %f0, %g0, %h0 : i16, i16, i16, i16, i16, i16, i16, i16
+    }) : (!coord, !coord, !coord, !coord, !coord, !coord, !coord, !coord) -> (i16, i16, i16, i16, i16, i16, i16, i16)
+    tt.return %r#0, %r#1, %r#2, %r#3, %r#4, %r#5, %r#6, %r#7 : i16, i16, i16, i16, i16, i16, i16, i16
   }
 }
 
@@ -2931,7 +3072,7 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 // -----
 
 //  CHECK-LABEL: reduce_md_slice
-//  CHECK: llvm.store {{.*}} vector<2xi32>
+//  CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
 //  CHECK: llvm.load {{.*}} vector<2xi32>
 #blocked = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 32], warpsPerCTA = [1, 2, 2], order = [2, 1, 0]}>
 #sliced = #ttg.slice<{dim = 2, parent = #blocked}>
@@ -2998,7 +3139,7 @@ module attributes {ttg.global_scratch_memory_alignment = 1 : i32, ttg.global_scr
 
     %3 = ttg.local_load %1 : !ttg.memdesc<16x16xf64, #shared1, #smem, mutable> -> tensor<16x16xf64, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>>
 
-    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 8, n = 8, k = 4>{{.*}}layout_a = row{{.*}}layout_b = col : (f64, f64, f64)
+    // CHECK-COUNT-2: nvvm.mma.sync {{.*}}shape = <m = 8, n = 8, k = 4>{{.*}}layout_a = row{{.*}}layout_b = col : (f64, f64, f64) -> !llvm.struct<(f64, f64)>
 
     %out = tt.dot %2, %3, %cst, inputPrecision = tf32 : tensor<16x16xf64, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 1}>> * tensor<16x16xf64, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 1}>> -> tensor<16x16xf64, #mma>
 
@@ -3142,7 +3283,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
   // CHECK: nvg.cluster_id
   // CHECK: llvm.store
   // CHECK: %[[PEER:.*]] = nvvm.mapa
-  // CHECK: llvm.store {{.*}}, %[[PEER]]{{.*}} : vector<1xi32>, !llvm.ptr<7>
+  // CHECK: llvm.store {{.*}}, %[[PEER]] atomic syncscope("cluster") monotonic {{.*}} : i32, !llvm.ptr<7>
   tt.func public @local_store_populates_both_ctas(%arg0: tensor<2xf32, #reg>, %arg1: !ttg.memdesc<2xf32, #shared, #smem, mutable>) {
     ttg.local_store %arg0, %arg1 : tensor<2xf32, #reg> -> !ttg.memdesc<2xf32, #shared, #smem, mutable>
     tt.return
@@ -3192,6 +3333,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: test_local_atomic_inc_masked
+  // CHECK-NOT: llvm.cond_br
   // CHECK: llvm.inline_asm has_side_effects asm_dialect = att
   // CHECK-SAME: atom.shared.cta.relaxed.inc.u32
   // CHECK-SAME: "=r,r,b"
@@ -3212,6 +3354,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: test_local_atomic_scatter_add_i32_masked
+  // CHECK-NOT: llvm.cond_br
   // CHECK: llvm.inline_asm has_side_effects asm_dialect = att
   // CHECK-SAME: atom.shared.cta.relaxed.add.u32
   // CHECK-SAME: "=r,r,r,b"
@@ -3427,6 +3570,21 @@ tt.func private @gather_thread_local(%idx: tensor<32x1xi32, #gather_thread_local
 
 // -----
 
+#gather_warp_local_1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+
+tt.func private @gather_warp_local_indices_across_warps(%idx: tensor<128xi32, #gather_warp_local_1d>, %src: tensor<32xf32, #gather_warp_local_1d>) -> tensor<128xf32, #gather_warp_local_1d> {
+  // CHECK-LABEL: gather_warp_local_indices_across_warps
+  // CHECK: nvvm.shfl.sync idx
+  %0 = tt.gather %src[%idx] {axis = 0 : i32} : (tensor<32xf32, #gather_warp_local_1d>, tensor<128xi32, #gather_warp_local_1d>) -> tensor<128xf32, #gather_warp_local_1d>
+  tt.return %0 : tensor<128xf32, #gather_warp_local_1d>
+}
+
+}
+
+// -----
+
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
 
@@ -3520,7 +3678,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 module attributes {"ttg.num-warps" = 8 : i32, ttg.target = "cuda:120"} {
   // CHECK-LABEL: mmav2_e5m2_e5m2_fp16
   tt.func public @mmav2_e5m2_e5m2_fp16(%arg0: tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>>, %arg1: tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>, %arg2: tensor<32x32xf16, #mma>) {
-    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}multiplicand_a_ptx_type = e5m2{{.*}}multiplicand_b_ptx_type = e5m2 : (i32, i32, vector<2xf16>)
+    // CHECK: nvvm.mma.sync {{.*}}shape = <m = 16, n = 8, k = 32>{{.*}}multiplicand_a_ptx_type = e5m2{{.*}}multiplicand_b_ptx_type = e5m2 : (i32, i32, vector<2xf16>) -> !llvm.struct<(vector<2xf16>, vector<2xf16>)>
     %0 = tt.dot %arg0, %arg1, %arg2 {maxNumImpreciseAcc = 1073741824 : i32} : tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 4}>> * tensor<32x32xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>> -> tensor<32x32xf16, #mma>
     tt.return
   }
@@ -3757,13 +3915,13 @@ tt.func private @memdesc_reinterpret(%arg0: !ttg.memdesc<4x1024xi64, #shared0, #
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: load_br
-  tt.func @load_br(%arg0: tensor<16x4x!tt.ptr<i8>, #blocked>) {
+  tt.func private @load_br(%arg0: tensor<16x4x!tt.ptr<i8>, #blocked>) -> tensor<16x4xi8, #blocked> {
     // CHECK: llvm.br
     cf.br ^bb1(%arg0 : tensor<16x4x!tt.ptr<i8>, #blocked>)
     ^bb1(%arg1: tensor<16x4x!tt.ptr<i8>, #blocked>):
-    // CHECK: ld.global.b8
+    // CHECK: llvm.load {{.*}} <alignment = 1> : !llvm.ptr<1> -> i8
       %0 = tt.load %arg1 : tensor<16x4x!tt.ptr<i8>, #blocked>
-      tt.return
+      tt.return %0 : tensor<16x4xi8, #blocked>
   }
 }
 
@@ -3808,7 +3966,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   tt.func private @precise_math(%arg0 : tensor<256xf32, #blocked>, %arg1 : tensor<256xf32, #blocked>) -> (tensor<256xf32, #blocked>, tensor<256xf32, #blocked>) {
     // CHECK: llvm.fdiv {{.*}} : f32
     %0 = tt.precise_divf %arg0, %arg1 : tensor<256xf32, #blocked>
-    // CHECK: llvm.intr.sqrt
+    // CHECK: llvm.intr.sqrt(%{{.*}}) : (f32) -> f32
     %1 = tt.precise_sqrt %arg0 : tensor<256xf32, #blocked>
     tt.return %0, %1 : tensor<256xf32, #blocked>, tensor<256xf32, #blocked>
   }
@@ -3818,6 +3976,24 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     // CHECK: llvm.fdiv %{{.*}}, %{{.*}} fastmath<afn> : f32
     %0 = tt.approx_divf %arg0, %arg1 : tensor<256xf32, #blocked>
     tt.return %0 : tensor<256xf32, #blocked>
+  }
+
+  // CHECK-LABEL: approx_sqrt_f32
+  tt.func private @approx_sqrt_f32(%arg0 : tensor<256xf32, #blocked>) -> (tensor<256xf32, #blocked>, tensor<256xf32, #blocked>) {
+    // CHECK: llvm.intr.sqrt(%{{.*}}) fastmath<afn> : (f32) -> f32
+    %0 = math.sqrt %arg0 : tensor<256xf32, #blocked>
+    // CHECK: nvvm.rsqrt %{{.*}} : f32
+    %1 = math.rsqrt %arg0 : tensor<256xf32, #blocked>
+    tt.return %0, %1 : tensor<256xf32, #blocked>, tensor<256xf32, #blocked>
+  }
+
+  // CHECK-LABEL: approx_sqrt_f64
+  tt.func private @approx_sqrt_f64(%arg0 : tensor<256xf64, #blocked>) -> (tensor<256xf64, #blocked>, tensor<256xf64, #blocked>) {
+    // CHECK: llvm.intr.sqrt(%{{.*}}) fastmath<afn> : (f64) -> f64
+    %0 = math.sqrt %arg0 : tensor<256xf64, #blocked>
+    // CHECK: nvvm.rsqrt %{{.*}} : f64
+    %1 = math.rsqrt %arg0 : tensor<256xf64, #blocked>
+    tt.return %0, %1 : tensor<256xf64, #blocked>, tensor<256xf64, #blocked>
   }
 }
 
@@ -3989,6 +4165,7 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
   // A split input requires all four partial counts even when result bins have
   // distinct CTA owners. Atomic updates remain in CTA-local shared memory.
   // CHECK-LABEL: @histogram_split_input_split_result
+  // CHECK: llvm.store {{.*}} : vector<4xi32>, !llvm.ptr<3>
   // CHECK: llvm.atomicrmw add {{.*}} : !llvm.ptr<3>, i32
   // CHECK: nvvm.cluster.arrive
   // CHECK-NEXT: nvvm.cluster.wait
@@ -4169,15 +4346,17 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
   // CHECK-LABEL: @fp32_to_fp8e5_rtne
   // CHECK-NOT: llvm.fpext
   // CHECK-NOT: llvm.fcmp
-  // CHECK: llvm.inline_asm
-  // CHECK-SAME: add.u32 x0, $1, 0xffff;
-  // CHECK-SAME: lop3.b32 x0, $1, x0, 0x10000, 0xf8;
-  // CHECK-SAME: cvt.rz.f16x2.f32 h0, x1, x0;
-  // CHECK-SAME: cvt.rz.f16x2.f32 h1, x3, x2;
-  // CHECK-SAME: min.f16x2
-  // CHECK-SAME: prmt.b32 $0, a0, a1, 0x7531;
-  // CHECK-SAME: "=r,r,r,r,r"
-  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.add
+  // CHECK: llvm.and
+  // CHECK: llvm.or
+  // CHECK: nvvm.convert.f32x2.to.f16x2 {{.*}} rnd = <rz> : vector<2xf16>
+  // CHECK: llvm.inline_asm {{.*}}"set.nan.f16x2.f16x2 $0, $1, $1;", "=r,r"
+  // CHECK: llvm.call_intrinsic "llvm.minimumnum"
+  // CHECK: llvm.lshr
+  // CHECK: llvm.add
+  // CHECK: llvm.intr.copysign
+  // CHECK: nvvm.convert.f32x2.to.f16x2 {{.*}} rnd = <rz> : vector<2xf16>
+  // CHECK: llvm.shufflevector {{.*}} [1, 3, 5, 7] : vector<8xi8>
   // CHECK-NOT: llvm.fpext
   // CHECK-NOT: llvm.fcmp
   // CHECK: llvm.return
@@ -4188,39 +4367,52 @@ module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-
 
   // CHECK-LABEL: @fp16_to_fp8e5_rtne
   // CHECK-NOT: llvm.fpext
-  // CHECK: llvm.inline_asm
-  // CHECK-SAME: set.nan.f16x2.f16x2 n0, a0, a0;
-  // CHECK-SAME: mov.b32 maxval, 0x7b007b00;
-  // CHECK-SAME: min.f16x2 a0, a0, maxval;
-  // CHECK-SAME: and.b32 t0, t0, 0x00010001;
-  // CHECK-SAME: add.u32 a0, a0, 0x007f007f;
-  // CHECK-SAME: add.u32 a0, a0, t0;
-  // CHECK-SAME: prmt.b32 $0, a0, a1, 0x7531;
-  // CHECK-SAME: "=r,r,r"
+  // CHECK: llvm.inline_asm {{.*}}"set.nan.f16x2.f16x2 $0, $1, $1;", "=r,r"
+  // CHECK: llvm.call_intrinsic "llvm.minimumnum"
+  // CHECK: llvm.lshr
+  // CHECK: llvm.and
+  // CHECK: llvm.add
+  // CHECK: llvm.add
+  // CHECK: llvm.intr.copysign
+  // CHECK: llvm.shufflevector {{.*}} [1, 3, 5, 7] : vector<8xi8>
   // CHECK: llvm.return
   tt.func private @fp16_to_fp8e5_rtne(%in: tensor<128xf16, #blocked>) -> tensor<128xf8E5M2, #blocked> {
     %out = tt.fp_to_fp %in, rounding = rtne : tensor<128xf16, #blocked> -> tensor<128xf8E5M2, #blocked>
     tt.return %out : tensor<128xf8E5M2, #blocked>
   }
 
+  // CHECK-LABEL: @fp32_to_fp8e5_rtz
+  // CHECK: llvm.call_intrinsic "llvm.fptrunc.round"{{.*}} -> f16
+  // CHECK: llvm.shufflevector {{.*}} [1, 3, 5, 7] : vector<8xi8>
+  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.return
+  tt.func private @fp32_to_fp8e5_rtz(%in: tensor<128xf32, #blocked>) -> tensor<128xf8E5M2, #blocked> {
+    %out = tt.fp_to_fp %in, rounding = rtz : tensor<128xf32, #blocked> -> tensor<128xf8E5M2, #blocked>
+    tt.return %out : tensor<128xf8E5M2, #blocked>
+  }
+
+  // CHECK-LABEL: @fp8e5_to_fp16
+  // CHECK: llvm.shufflevector {{.*}} [4, 0, 4, 1, 4, 2, 4, 3] : vector<4xi8>
+  // CHECK: llvm.bitcast {{.*}} : vector<8xi8> to vector<4xf16>
+  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.return
+  tt.func private @fp8e5_to_fp16(%in: tensor<128xf8E5M2, #blocked>) -> tensor<128xf16, #blocked> {
+    %out = tt.fp_to_fp %in : tensor<128xf8E5M2, #blocked> -> tensor<128xf16, #blocked>
+    tt.return %out : tensor<128xf16, #blocked>
+  }
+
   // SM89-LABEL: @fp8e5_to_bf16
-  // SM89-NOT: cvt.bf16.f16
-  // SM89: cvt.rn.f16x2.e5m2x2 a, $1;
-  // SM89-SAME: cvt.f32.f16
-  // SM89-SAME: cvt.rn.bf16.f32
-  // SM89-SAME: "=r,h"
+  // SM89-NOT: llvm.inline_asm
+  // SM89: nvvm.convert.f8x2.to.f16x2 {{.*}} : vector<2xi8>(f8E5M2) -> vector<2xf16>
+  // SM89: llvm.fpext {{.*}} : f16 to f32
+  // SM89: llvm.call_intrinsic "llvm.fptrunc.round"{{.*}} -> bf16
+  // SM89-NOT: llvm.inline_asm
+  // SM89: llvm.return
   // CHECK-LABEL: @fp8e5_to_bf16
-  // CHECK-NOT: cvt.bf16.f16
-  // CHECK: llvm.inline_asm
-  // CHECK-SAME: prmt.b32 a0, 0, $2, 0x5140;
-  // CHECK-SAME: prmt.b32 a1, 0, $2, 0x7362;
-  // CHECK-SAME: cvt.f32.f16 f0,
-  // CHECK-SAME: cvt.f32.f16 f1,
-  // CHECK-SAME: cvt.f32.f16 f2,
-  // CHECK-SAME: cvt.f32.f16 f3,
-  // CHECK-SAME: prmt.b32 $0, f0, f1, 0x7632;
-  // CHECK-SAME: prmt.b32 $1, f2, f3, 0x7632;
-  // CHECK-SAME: "=r,=r,r"
+  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.shufflevector {{.*}} [4, 0, 4, 1, 4, 2, 4, 3] : vector<4xi8>
+  // CHECK: llvm.fpext {{.*}} : vector<4xf16> to vector<4xf32>
+  // CHECK: llvm.shufflevector {{.*}} [1, 3, 5, 7] : vector<8xi16>
   // CHECK-NOT: llvm.inline_asm
   // CHECK: llvm.return
   tt.func private @fp8e5_to_bf16(%in: tensor<128xf8E5M2, #blocked>) -> tensor<128xbf16, #blocked> {
@@ -4279,7 +4471,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %gathered = ttg.local_gather %alloc[%indices] {axis = 0 : i32} : !ttg.memdesc<256x!tt.ptr<i32>, #shared, #smem, mutable>, tensor<256xi32, #blocked> -> tensor<256x!tt.ptr<i32>, #blocked>
     %other = tt.load %gathered : tensor<256x!tt.ptr<i32>, #blocked>
     // CHECK: llvm.ptrtoint {{.*}} : !llvm.ptr<1> to i64
-    // CHECK: llvm.store {{.*}} : vector<1xi64>, !llvm.ptr<3>
+    // CHECK: llvm.store {{.*}} atomic syncscope("block") monotonic {{.*}} : i64, !llvm.ptr<3>
     ttg.local_scatter %alloc[%indices], %gathered {axis = 0 : i32} : !ttg.memdesc<256x!tt.ptr<i32>, #shared, #smem, mutable>, tensor<256xi32, #blocked>, tensor<256x!tt.ptr<i32>, #blocked>
     %sum = arith.addi %values, %other : tensor<256xi32, #blocked>
     tt.store %out, %sum : tensor<256x!tt.ptr<i32>, #blocked>
@@ -4352,6 +4544,64 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.thr
     // CHECK: llvm.trunc %{{.*}} overflow<nuw> : i16 to i8
     %0 = ttg.convert_layout %arg : tensor<128xi8, #src> -> tensor<128xi8, #dst>
     tt.return %0 : tensor<128xi8, #dst>
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @memory_ops_in_warp_scope
+  // CHECK: %[[WARP:.*]] = ttg.warp_id{{$}}
+  // CHECK: %[[MASKED:.*]] = llvm.and %[[WARP]],
+  // CHECK: %[[OWNER:.*]] = llvm.icmp "eq" %[[MASKED]],
+  // CHECK: llvm.cond_br %[[OWNER]],
+  // CHECK: %[[PLAIN:.*]] = llvm.inline_asm {{.*}}@$2 ld.global.b32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[PLAIN]],
+  // CHECK: %[[LOAD:.*]] = llvm.inline_asm {{.*}}@$2 ld.relaxed.gpu.global.b32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[LOAD]],
+  // CHECK: %[[ADD:.*]] = llvm.inline_asm {{.*}}@$3 atom.global.gpu.relaxed.add.u32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[ADD]],
+  // CHECK: %[[CAS:.*]] = llvm.inline_asm {{.*}}@$4 atom.global.acq_rel.gpu.cas.b32
+  // CHECK: nvvm.shfl.sync idx %{{.*}}, %[[CAS]],
+  // CHECK: llvm.inline_asm {{.*}}@$2 st.relaxed.gpu.global.b32
+  // CHECK: llvm.inline_asm {{.*}}@$2 st.global.b32
+  tt.func public @memory_ops_in_warp_scope(%ptr: !tt.ptr<i32>, %out: !tt.ptr<i32>, %src: !tt.ptr<i32>) {
+    %owner = ttg.thread_predicate <3>
+    cf.cond_br %owner, ^owner, ^done
+  ^owner:
+    ttg.warp_scope {
+      %v = tt.load %src : !tt.ptr<i32>
+      %addend = tt.atomic_load relaxed, gpu, %out : (!tt.ptr<i32>) -> i32
+      %old = tt.atomic_rmw add, relaxed, gpu, %ptr, %addend : (!tt.ptr<i32>, i32) -> i32
+      %prev = tt.atomic_cas acq_rel, gpu, %ptr, %old, %v : (!tt.ptr<i32>, i32, i32) -> i32
+      tt.atomic_store relaxed, gpu, %ptr, %prev : !tt.ptr<i32>
+      tt.store %out, %prev : !tt.ptr<i32>
+      ttg.warp_scope_yield
+    }
+    cf.br ^done
+  ^done:
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @store_in_warp_scope_two_ctas
+  // CHECK: llvm.cond_br
+  // CHECK: nvg.cluster_id
+  // CHECK: llvm.inline_asm {{.*}}@$2 st.global.b32
+  tt.func public @store_in_warp_scope_two_ctas(%out: !tt.ptr<i32>, %v: i32) {
+    %owner = ttg.thread_predicate <3>
+    cf.cond_br %owner, ^owner, ^done
+  ^owner:
+    ttg.warp_scope {
+      tt.store %out, %v : !tt.ptr<i32>
+      ttg.warp_scope_yield
+    }
+    cf.br ^done
+  ^done:
+    tt.return
   }
 }
 
@@ -4461,6 +4711,195 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // NO-CONSAN-NOT: nvvm.barrier
     // NO-CONSAN: llvm.return
     tt.store %unmasked, %value : !tt.ptr<i32>
+    tt.return
+  }
+}
+
+// -----
+
+//--- async-copy-intrinsics.mlir
+
+#async_blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#async_shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 8, order = [0]}>
+#async_smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @async_copy_ca_4
+  // CHECK: nvvm.cp.async.shared.global {{.*}}, 4, cache = ca
+  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.return
+  // PTX-LABEL: .visible .entry async_copy_ca_4(
+  // PTX: cp.async.ca.shared.global [{{.*}}], [{{.*}}], 4;
+  tt.func public @async_copy_ca_4(%src: tensor<512x!tt.ptr<f32>, #async_blocked>, %dst: !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>) {
+    %token = ttg.async_copy_global_to_local %src, %dst {contiguity = 1 : i32} : tensor<512x!tt.ptr<f32>, #async_blocked> -> !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>
+    ttg.async_commit_group tokens %token
+    ttg.async_wait {num = 0 : i32}
+    tt.return
+  }
+
+  // CHECK-LABEL: @async_copy_ca_8
+  // CHECK: nvvm.cp.async.shared.global {{.*}}, 8, cache = ca
+  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.return
+  // PTX-LABEL: .visible .entry async_copy_ca_8(
+  // PTX: cp.async.ca.shared.global [{{.*}}], [{{.*}}], 8;
+  tt.func public @async_copy_ca_8(%src: tensor<512x!tt.ptr<f32>, #async_blocked>, %dst: !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>) {
+    %token = ttg.async_copy_global_to_local %src, %dst {contiguity = 2 : i32} : tensor<512x!tt.ptr<f32>, #async_blocked> -> !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>
+    ttg.async_commit_group tokens %token
+    ttg.async_wait {num = 0 : i32}
+    tt.return
+  }
+
+  // CHECK-LABEL: @async_copy_cg_16
+  // CHECK: nvvm.cp.async.shared.global {{.*}}, 16, cache = cg
+  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.return
+  // PTX-LABEL: .visible .entry async_copy_cg_16(
+  // PTX: cp.async.cg.shared.global [{{.*}}], [{{.*}}], 16;
+  tt.func public @async_copy_cg_16(%src: tensor<512x!tt.ptr<f32>, #async_blocked>, %dst: !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>) {
+    %token = ttg.async_copy_global_to_local %src, %dst {contiguity = 4 : i32} : tensor<512x!tt.ptr<f32>, #async_blocked> -> !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>
+    ttg.async_commit_group tokens %token
+    ttg.async_wait {num = 0 : i32}
+    tt.return
+  }
+
+  // CHECK-LABEL: @async_copy_ca_16
+  // CHECK: nvvm.cp.async.shared.global {{.*}}, 16, cache = ca
+  // CHECK-NOT: llvm.inline_asm
+  // CHECK: llvm.return
+  // PTX-LABEL: .visible .entry async_copy_ca_16(
+  // PTX: cp.async.ca.shared.global [{{.*}}], [{{.*}}], 16;
+  tt.func public @async_copy_ca_16(%src: tensor<512x!tt.ptr<f32>, #async_blocked>, %dst: !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>) {
+    %token = ttg.async_copy_global_to_local %src, %dst {contiguity = 4 : i32, cachePolicy = #tt.cache_policy<cache_modifier = ca, eviction_policy = evict_normal>} : tensor<512x!tt.ptr<f32>, #async_blocked> -> !ttg.memdesc<512xf32, #async_shared, #async_smem, mutable>
+    ttg.async_commit_group tokens %token
+    ttg.async_wait {num = 0 : i32}
+    tt.return
+  }
+
+}
+
+// -----
+//--- scalar-atomics.mlir
+#atomic_blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [1], order = [0]}>
+#atomic_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.target" = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @scalar_atomic_integer_ops
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: llvm.atomicrmw _and {{.*}} syncscope("block") monotonic
+  // CHECK: llvm.atomicrmw _or {{.*}} syncscope("device") acquire
+  // CHECK: llvm.atomicrmw _xor {{.*}} release
+  // CHECK: llvm.atomicrmw add {{.*}} syncscope("block") acq_rel
+  // CHECK: llvm.atomicrmw max {{.*}} syncscope("device") monotonic
+  // CHECK: llvm.atomicrmw min {{.*}} syncscope("device") monotonic
+  // CHECK: llvm.atomicrmw umax {{.*}} syncscope("device") monotonic
+  // CHECK: llvm.atomicrmw umin {{.*}} syncscope("device") monotonic
+  // CHECK: llvm.atomicrmw xchg {{.*}} syncscope("device") monotonic
+  // PTX-LABEL: .visible .entry scalar_atomic_integer_ops(
+  // PTX: atom.relaxed.cta.global.and.b32
+  // PTX: atom.acquire.gpu.global.or.b32
+  // PTX: atom.release.sys.global.xor.b32
+  // PTX: atom.acq_rel.cta.global.add.u32
+  // PTX: atom.relaxed.gpu.global.max.s32
+  // PTX: atom.relaxed.gpu.global.min.s32
+  // PTX: atom.relaxed.gpu.global.max.u32
+  // PTX: atom.relaxed.gpu.global.min.u32
+  // PTX: atom.relaxed.gpu.global.exch.b32
+  tt.func public @scalar_atomic_integer_ops(%ptr: tensor<32x!tt.ptr<i32>, #atomic_blocked>, %out: tensor<32x!tt.ptr<i32>, #atomic_blocked>, %val: tensor<32xi32, #atomic_blocked>) {
+    %a = tt.atomic_rmw and, relaxed, cta, %ptr, %val : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %b = tt.atomic_rmw or, acquire, gpu, %ptr, %a : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %c = tt.atomic_rmw xor, release, sys, %ptr, %b : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %d = tt.atomic_rmw add, acq_rel, cta, %ptr, %c : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %e = tt.atomic_rmw max, relaxed, gpu, %ptr, %d : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %f = tt.atomic_rmw min, relaxed, gpu, %ptr, %e : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %g = tt.atomic_rmw umax, relaxed, gpu, %ptr, %f : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %h = tt.atomic_rmw umin, relaxed, gpu, %ptr, %g : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    %i = tt.atomic_rmw exch, relaxed, gpu, %ptr, %h : (tensor<32x!tt.ptr<i32>, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xi32, #atomic_blocked>
+    tt.store %out, %i : tensor<32x!tt.ptr<i32>, #atomic_blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: @scalar_atomic_cas_semantics
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: llvm.cmpxchg {{.*}} syncscope("block") monotonic monotonic
+  // CHECK: llvm.cmpxchg {{.*}} syncscope("device") acquire acquire
+  // CHECK: llvm.cmpxchg {{.*}} release monotonic
+  // CHECK: llvm.cmpxchg {{.*}} syncscope("device") acq_rel acquire
+  // PTX-LABEL: .visible .entry scalar_atomic_cas_semantics(
+  // PTX: atom.relaxed.cta.global.cas.b64
+  // PTX: atom.acquire.gpu.global.cas.b64
+  // PTX: atom.release.sys.global.cas.b64
+  // PTX: atom.acq_rel.gpu.global.cas.b64
+  tt.func public @scalar_atomic_cas_semantics(%ptr: tensor<32x!tt.ptr<i64>, #atomic_blocked>, %out: tensor<32x!tt.ptr<i64>, #atomic_blocked>, %cmp: tensor<32xi64, #atomic_blocked>, %val: tensor<32xi64, #atomic_blocked>) {
+    %a = tt.atomic_cas relaxed, cta, %ptr, %cmp, %val : (tensor<32x!tt.ptr<i64>, #atomic_blocked>, tensor<32xi64, #atomic_blocked>, tensor<32xi64, #atomic_blocked>) -> tensor<32xi64, #atomic_blocked>
+    %b = tt.atomic_cas acquire, gpu, %ptr, %a, %val : (tensor<32x!tt.ptr<i64>, #atomic_blocked>, tensor<32xi64, #atomic_blocked>, tensor<32xi64, #atomic_blocked>) -> tensor<32xi64, #atomic_blocked>
+    %c = tt.atomic_cas release, sys, %ptr, %b, %val : (tensor<32x!tt.ptr<i64>, #atomic_blocked>, tensor<32xi64, #atomic_blocked>, tensor<32xi64, #atomic_blocked>) -> tensor<32xi64, #atomic_blocked>
+    %d = tt.atomic_cas acq_rel, gpu, %ptr, %c, %val : (tensor<32x!tt.ptr<i64>, #atomic_blocked>, tensor<32xi64, #atomic_blocked>, tensor<32xi64, #atomic_blocked>) -> tensor<32xi64, #atomic_blocked>
+    tt.store %out, %d : tensor<32x!tt.ptr<i64>, #atomic_blocked>
+    tt.return
+  }
+
+  // LLVM widens an i16 cmpxchg; keep the access limited to two bytes.
+  // CHECK-LABEL: @scalar_atomic_cas_i16
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: atom.global.acquire.gpu.cas.b16
+  // CHECK-NOT: llvm.cmpxchg
+  // PTX-LABEL: .visible .entry scalar_atomic_cas_i16(
+  // PTX: atom.global.acquire.gpu.cas.b16
+  tt.func public @scalar_atomic_cas_i16(%ptr: tensor<32x!tt.ptr<i16>, #atomic_blocked>, %out: tensor<32x!tt.ptr<i16>, #atomic_blocked>, %cmp: tensor<32xi16, #atomic_blocked>, %val: tensor<32xi16, #atomic_blocked>) {
+    %old = tt.atomic_cas acquire, gpu, %ptr, %cmp, %val : (tensor<32x!tt.ptr<i16>, #atomic_blocked>, tensor<32xi16, #atomic_blocked>, tensor<32xi16, #atomic_blocked>) -> tensor<32xi16, #atomic_blocked>
+    tt.store %out, %old : tensor<32x!tt.ptr<i16>, #atomic_blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: @scalar_atomic_float_ops
+  // CHECK-NOT: llvm.cond_br
+  // CHECK: atom.global.gpu.relaxed.add.noftz.f16
+  // CHECK: llvm.atomicrmw fadd {{.*}} syncscope("device") monotonic{{.*}} : !llvm.ptr<1>, f32
+  // CHECK: llvm.atomicrmw xchg {{.*}} syncscope("device") monotonic{{.*}} : !llvm.ptr<1>, f32
+  // CHECK: llvm.atomicrmw fadd {{.*}} syncscope("device") monotonic{{.*}} : !llvm.ptr<1>, f64
+  // CHECK: llvm.atomicrmw xchg {{.*}} syncscope("device") monotonic{{.*}} : !llvm.ptr<1>, f64
+  // PTX-LABEL: .visible .entry scalar_atomic_float_ops(
+  // PTX: atom.global.gpu.relaxed.add.noftz.f16
+  // PTX: atom.global.gpu.relaxed.add.noftz.bf16
+  // PTX: atom.relaxed.gpu.global.add.f32
+  // PTX: atom.relaxed.gpu.global.exch.b32
+  // PTX: atom.relaxed.gpu.global.add.f64
+  // PTX: atom.relaxed.gpu.global.exch.b64
+  tt.func public @scalar_atomic_float_ops(%p16: tensor<32x!tt.ptr<f16>, #atomic_blocked>, %pb16: tensor<32x!tt.ptr<bf16>, #atomic_blocked>, %p32: tensor<32x!tt.ptr<f32>, #atomic_blocked>, %p64: tensor<32x!tt.ptr<f64>, #atomic_blocked>, %v32: tensor<32xf32, #atomic_blocked>, %v64: tensor<32xf64, #atomic_blocked>) {
+    %v16 = arith.constant dense<0x7E00> : tensor<32xf16, #atomic_blocked>
+    %vb16 = arith.constant dense<0x7FC0> : tensor<32xbf16, #atomic_blocked>
+    %a = tt.atomic_rmw fadd, relaxed, gpu, %p16, %v16 : (tensor<32x!tt.ptr<f16>, #atomic_blocked>, tensor<32xf16, #atomic_blocked>) -> tensor<32xf16, #atomic_blocked>
+    tt.store %p16, %a : tensor<32x!tt.ptr<f16>, #atomic_blocked>
+    %b = tt.atomic_rmw fadd, relaxed, gpu, %pb16, %vb16 : (tensor<32x!tt.ptr<bf16>, #atomic_blocked>, tensor<32xbf16, #atomic_blocked>) -> tensor<32xbf16, #atomic_blocked>
+    tt.store %pb16, %b : tensor<32x!tt.ptr<bf16>, #atomic_blocked>
+    %c = tt.atomic_rmw fadd, relaxed, gpu, %p32, %v32 : (tensor<32x!tt.ptr<f32>, #atomic_blocked>, tensor<32xf32, #atomic_blocked>) -> tensor<32xf32, #atomic_blocked>
+    %d = tt.atomic_rmw exch, relaxed, gpu, %p32, %c : (tensor<32x!tt.ptr<f32>, #atomic_blocked>, tensor<32xf32, #atomic_blocked>) -> tensor<32xf32, #atomic_blocked>
+    tt.store %p32, %d : tensor<32x!tt.ptr<f32>, #atomic_blocked>
+    %e = tt.atomic_rmw fadd, relaxed, gpu, %p64, %v64 : (tensor<32x!tt.ptr<f64>, #atomic_blocked>, tensor<32xf64, #atomic_blocked>) -> tensor<32xf64, #atomic_blocked>
+    %f = tt.atomic_rmw exch, relaxed, gpu, %p64, %e : (tensor<32x!tt.ptr<f64>, #atomic_blocked>, tensor<32xf64, #atomic_blocked>) -> tensor<32xf64, #atomic_blocked>
+    tt.store %p64, %f : tensor<32x!tt.ptr<f64>, #atomic_blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: @shared_atomic_fadd_nan
+  // CHECK: atom.shared.cta.relaxed.add.noftz.f16
+  // PTX-LABEL: .visible .entry shared_atomic_fadd_nan(
+  // PTX: atom.shared.cta.relaxed.add.noftz.f16
+  tt.func public @shared_atomic_fadd_nan(%out: tensor<32x!tt.ptr<f16>, #atomic_blocked>) {
+    %init = arith.constant dense<0.0> : tensor<1xf16, #atomic_blocked>
+    %smem = ttg.local_alloc %init : (tensor<1xf16, #atomic_blocked>) -> !ttg.memdesc<1xf16, #atomic_shared, #ttg.shared_memory, mutable>
+    %idx = arith.constant dense<0> : tensor<32xi32, #atomic_blocked>
+    %nan = arith.constant dense<0x7E00> : tensor<32xf16, #atomic_blocked>
+    %old = ttg.local_atomic_scatter_rmw fadd, %smem[%idx], %nan {axis = 0 : i32} : (!ttg.memdesc<1xf16, #atomic_shared, #ttg.shared_memory, mutable>, tensor<32xf16, #atomic_blocked>, tensor<32xi32, #atomic_blocked>) -> tensor<32xf16, #atomic_blocked>
+    tt.store %out, %old : tensor<32x!tt.ptr<f16>, #atomic_blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: @global_load_volatile_scalar
+  // CHECK: llvm.inline_asm has_side_effects {{.*}}ld.volatile.global.b32
+  // PTX-LABEL: .visible .entry global_load_volatile_scalar(
+  // PTX: ld.volatile.global.b32
+  tt.func public @global_load_volatile_scalar(%src: !tt.ptr<i32>) {
+    %value = tt.load %src {isVolatile = true} : !tt.ptr<i32>
     tt.return
   }
 }

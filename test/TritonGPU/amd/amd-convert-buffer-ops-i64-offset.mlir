@@ -177,3 +177,71 @@ module attributes {"ttg.num-warps" = 8 : i32, ttg.target = "hip:gfx942", "ttg.th
     tt.return %v : tensor<256x64xf16, #blocked6>
   }
 }
+
+// -----
+
+// With a dynamic trip count, the upper bound on block * 1024 + lane is
+// close to INT64_MAX. Converting that bound to bits would overflow.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: tt.func public @copy_large_index
+  // CHECK: scf.for
+  // CHECK-NOT: arith.trunci
+  // CHECK-NOT: amdg.buffer_store
+  // CHECK: tt.load
+  // CHECK-NOT: arith.trunci
+  // CHECK-NOT: amdg.buffer_store
+  // CHECK: tt.store
+  // CHECK-NOT: amdg.buffer_store
+  // CHECK: tt.return
+  tt.func public @copy_large_index(%src: !tt.ptr<i8>, %dst: !tt.ptr<i8>, %n: i64) {
+    %block = arith.constant 1024 : i64
+    %pad = arith.constant 1023 : i64
+    %padded = arith.addi %n, %pad : i64
+    %blocks = arith.divsi %padded, %block : i64
+    %start = arith.constant 0 : i64
+    %step = arith.constant 1 : i64
+    %lane = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32, #blocked>
+    %off = arith.extsi %lane : tensor<1024xi32, #blocked> to tensor<1024xi64, #blocked>
+    %limit = tt.splat %n : i64 -> tensor<1024xi64, #blocked>
+    %in = tt.splat %src : !tt.ptr<i8> -> tensor<1024x!tt.ptr<i8>, #blocked>
+    %out = tt.splat %dst : !tt.ptr<i8> -> tensor<1024x!tt.ptr<i8>, #blocked>
+    scf.for %i = %start to %blocks step %step : i64 {
+      %first = arith.muli %i, %block : i64
+      %base = tt.splat %first : i64 -> tensor<1024xi64, #blocked>
+      %idx = arith.addi %base, %off : tensor<1024xi64, #blocked>
+      %mask = arith.cmpi slt, %idx, %limit : tensor<1024xi64, #blocked>
+      %a = tt.addptr %in, %idx : tensor<1024x!tt.ptr<i8>, #blocked>, tensor<1024xi64, #blocked>
+      %v = tt.load %a, %mask : tensor<1024x!tt.ptr<i8>, #blocked>
+      %b = tt.addptr %out, %idx : tensor<1024x!tt.ptr<i8>, #blocked>, tensor<1024xi64, #blocked>
+      tt.store %b, %v, %mask : tensor<1024x!tt.ptr<i8>, #blocked>
+    }
+    tt.return
+  }
+}
+
+// -----
+
+// The last byte in the default descriptor is at 2^31 - 3. Only the
+// source range fits when the destination range is shifted by one byte.
+#blocked = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [1], order = [0]}>
+module attributes {"ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx942", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: tt.func public @copy_at_buffer_limit
+  // CHECK: amdg.buffer_load
+  // CHECK: tt.store
+  tt.func public @copy_at_buffer_limit(%src: !tt.ptr<i8>, %dst: !tt.ptr<i8>) {
+    %lane = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #blocked>
+    %off = arith.extsi %lane : tensor<64xi32, #blocked> to tensor<64xi64, #blocked>
+    %start = arith.constant dense<2147483582> : tensor<64xi64, #blocked>
+    %one = arith.constant dense<1> : tensor<64xi64, #blocked>
+    %src_idx = arith.addi %off, %start : tensor<64xi64, #blocked>
+    %dst_idx = arith.addi %src_idx, %one : tensor<64xi64, #blocked>
+    %in = tt.splat %src : !tt.ptr<i8> -> tensor<64x!tt.ptr<i8>, #blocked>
+    %out = tt.splat %dst : !tt.ptr<i8> -> tensor<64x!tt.ptr<i8>, #blocked>
+    %a = tt.addptr %in, %src_idx : tensor<64x!tt.ptr<i8>, #blocked>, tensor<64xi64, #blocked>
+    %v = tt.load %a : tensor<64x!tt.ptr<i8>, #blocked>
+    %b = tt.addptr %out, %dst_idx : tensor<64x!tt.ptr<i8>, #blocked>, tensor<64xi64, #blocked>
+    tt.store %b, %v : tensor<64x!tt.ptr<i8>, #blocked>
+    tt.return
+  }
+}

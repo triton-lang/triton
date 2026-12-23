@@ -271,7 +271,9 @@ static const char *hipLibSearchPaths[] = {"/*py_libhip_search_path*/"};
                   unsigned int sharedMemBytes, hipStream_t stream,             \
                   void **kernelParams, void **extra)                           \
   FOR_EACH_ERR_FN(hipPointerGetAttribute, true, void *data,                    \
-                  hipPointer_attribute attribute, hipDeviceptr_t ptr)
+                  hipPointer_attribute attribute, hipDeviceptr_t ptr)          \
+  FOR_EACH_ERR_FN(hipStreamIsCapturing, false, hipStream_t stream,             \
+                  hipStreamCaptureStatus *pCaptureStatus)
 
 // HIP driver version format: HIP_VERSION_MAJOR * 10000000 + HIP_VERSION_MINOR *
 // 100000 + HIP_VERSION_PATCH.
@@ -462,6 +464,22 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
       "cooperativeLaunch", props.cooperativeLaunch);
 }
 
+static PyObject *isStreamCapturing(PyObject *self, PyObject *args) {
+  uint64_t stream;
+  if (!PyArg_ParseTuple(args, "K", &stream))
+    return NULL;
+  if (hipSymbolTable.hipStreamIsCapturing == NULL) {
+    PyErr_SetString(PyExc_RuntimeError,
+                    "hipStreamIsCapturing is not available in libamdhip64.so");
+    return NULL;
+  }
+
+  hipStreamCaptureStatus status;
+  HIP_CHECK_AND_RETURN_NULL(
+      hipSymbolTable.hipStreamIsCapturing((hipStream_t)stream, &status));
+  return PyBool_FromLong(status != hipStreamCaptureStatusNone);
+}
+
 static PyObject *loadBinary(PyObject *self, PyObject *args) {
   const char *name;
   const char *data;
@@ -638,10 +656,11 @@ cleanup:
   return NULL;
 }
 
+// On AMD, Triton allocates all shared memory (LDS) statically in the kernel
+// binary, so every launch below requests 0 bytes of dynamic shared memory.
 static void _launch(int gridX, int gridY, int gridZ, int num_warps,
-                    int num_ctas, int launch_cooperative_grid,
-                    int shared_memory, int warp_size, hipStream_t stream,
-                    hipFunction_t function, void **params) {
+                    int num_ctas, int launch_cooperative_grid, int warp_size,
+                    hipStream_t stream, hipFunction_t function, void **params) {
   if (gridX * gridY * gridZ == 0)
     return;
   if (num_ctas > 1) {
@@ -666,7 +685,7 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
     HIP_LAUNCH_CONFIG config = {
         gridX * num_ctas,      gridY,  gridZ,        // Grid size
         warp_size * num_warps, 1,      1,            // Block size
-        shared_memory,         stream, attributes, 2 // Number of attributes
+        /*sharedMemBytes=*/0,  stream, attributes, 2 // Number of attributes
     };
     HIP_CHECK(
         hipSymbolTable.hipDrvLaunchKernelEx(&config, function, params, 0));
@@ -674,12 +693,12 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
   } else if (launch_cooperative_grid) {
     HIP_CHECK(hipSymbolTable.hipModuleLaunchCooperativeKernel(
         function, gridX, gridY, gridZ, warp_size * num_warps, 1, 1,
-        shared_memory, stream, params, 0));
+        /*sharedMemBytes=*/0, stream, params, 0));
     return;
   } else {
     HIP_CHECK(hipSymbolTable.hipModuleLaunchKernel(
         function, gridX, gridY, gridZ, warp_size * num_warps, 1, 1,
-        shared_memory, stream, params, 0));
+        /*sharedMemBytes=*/0, stream, params, 0));
   }
 }
 
@@ -1108,9 +1127,10 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
     goto cleanup;
   }
 
+  // `shared_memory` is not forwarded: on AMD all shared memory is allocated
+  // statically, so it is not requested as dynamic shared memory at launch.
   _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid,
-          shared_memory, warp_size, (hipStream_t)_stream,
-          (hipFunction_t)_function, params);
+          warp_size, (hipStream_t)_stream, (hipFunction_t)_function, params);
 
   if (!launchHook(launch_exit_hook, launch_metadata)) {
     goto cleanup;
@@ -1134,6 +1154,8 @@ static PyMethodDef ModuleMethods[] = {
      "unload provided module to free memory"},
     {"get_device_properties", getDeviceProperties, METH_VARARGS,
      "Get the properties for a given device"},
+    {"is_stream_capturing", isStreamCapturing, METH_VARARGS,
+     "Return whether a stream is capturing a HIP graph"},
     {"create_tdm_descriptor", createTDMDescriptor, METH_VARARGS,
      "create a host-side TDM descriptor"},
     {"build_signature_metadata", buildSignatureMetadata, METH_VARARGS,

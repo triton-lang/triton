@@ -98,8 +98,16 @@ module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 
 #shared_a = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
 #shared_b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = false, elementBitWidth = 16}>
+#fp6 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 8, padding = "b6x16_p32"}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @memdesc_reinterpret_fp6
+  tt.func @memdesc_reinterpret_fp6(%arg: !ttg.memdesc<8x128xi8, #fp6, #smem>) {
+    // CHECK: ttg.memdesc_reinterpret
+    %0 = ttg.memdesc_reinterpret %arg : !ttg.memdesc<8x128xi8, #fp6, #smem> -> !ttg.memdesc<8x64xi16, #shared_a, #smem>
+    tt.return
+  }
+
   // CHECK-LABEL: @memdesc_reinterpret_multibuffer_prefix_subview
   tt.func @memdesc_reinterpret_multibuffer_prefix_subview(%arg0: !ttg.memdesc<3x8x32xf16, #shared_a, #smem, 8x8x32>) {
     // CHECK: ttg.memdesc_reinterpret
@@ -244,6 +252,35 @@ module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-w
 
 // -----
 
+#rows128 = #ttg.swizzled_shared<{vec = 16, perPhase = 2, maxPhase = 16, order = [1, 0]}>
+#rows256 = #ttg.swizzled_shared<{vec = 16, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#src = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #rows128}>
+#dst = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #rows256}>
+#regrouped = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #rows256}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @partitioned_reinterpret_rows
+  tt.func @partitioned_reinterpret_rows(%arg: !ttg.memdesc<512x128xi8, #src, #smem, mutable>) {
+    // The ticket's two views address the same bytes without moving them.
+    // CHECK: ttg.memdesc_reinterpret
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<256x256xi8, #dst, #smem, mutable>
+    // Capacity, not mapping equality, governs regrouping and dtype changes.
+    // CHECK: ttg.memdesc_reinterpret
+    %smaller = ttg.memdesc_reinterpret %arg : !ttg.memdesc<512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<128x128xi16, #regrouped, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: @partitioned_reinterpret_pipeline_slice
+  tt.func @partitioned_reinterpret_pipeline_slice(%arg: !ttg.memdesc<4x512x128xi8, #src, #smem, mutable>) {
+    %slice = ttg.memdesc_subslice %arg [1, 0, 0] : !ttg.memdesc<4x512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<2x512x128xi8, #src, #smem, mutable, 4x512x128>
+    // CHECK: ttg.memdesc_reinterpret
+    %view = ttg.memdesc_reinterpret %slice : !ttg.memdesc<2x512x128xi8, #src, #smem, mutable, 4x512x128> -> !ttg.memdesc<4x128x256xi8, #dst, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 #tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   // CHECK-LABEL: memdesc_reinterpret_smaller_tmem
@@ -359,22 +396,12 @@ tt.func @warp_specialize_nothing() {
   default {
     // CHECK-NEXT: ttg.warp_yield
     ttg.warp_yield
-  // CHECK-NEXT: } : () -> ()
+  }
+  partition0() num_warps(1) {
+    ttg.warp_return
+  // CHECK: } : () -> ()
   } : () -> ()
   tt.return
-}
-
-// CHECK-LABEL: @warp_specialize_no_partitions
-tt.func @warp_specialize_no_partitions(%arg0: i32, %arg1: i64) -> i64 {
-  // CHECK-NEXT: %0 = ttg.warp_specialize(%arg0)
-  %0 = ttg.warp_specialize(%arg0)
-  // CHECK-NEXT: default {
-  default {
-    // CHECK-NEXT: ttg.warp_yield %arg1 : i64
-    ttg.warp_yield %arg1 : i64
-  // CHECK-NEXT: } : (i32) -> i64
-  } : (i32) -> i64
-  tt.return %0 : i64
 }
 
 // CHECK-LABEL: @warp_specialize_partitions
@@ -537,5 +564,41 @@ module attributes {"ttg.target" = "hip:gfx1260", "ttg.num-ctas" = 1 : i32, "ttg.
     // CHECK: tt.assert
     tt.assert %cond, "assert generic wmma slice layout" : tensor<64xi1, #ttg.slice<{dim = 1, parent = #mma_assert}>>
     tt.return
+  }
+}
+
+// -----
+
+#reg = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [2, 0]], block = [[1, 0]]}, alignment = 16>
+!parent = !ttg.memdesc<4x32xi32, #shared, #ttg.shared_memory, mutable>
+!tile = !ttg.memdesc<2x32xi32, #shared, #ttg.shared_memory, mutable, 4x32>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
+  // CHECK-LABEL: @async_copy_local_origin
+  tt.func @async_copy_local_origin(%ptrs: tensor<2x32x!tt.ptr<i32>, #reg>, %dst: !parent) {
+    // Row 2 changes the offset within each CTA.
+    %tile = ttg.memdesc_subslice %dst [2, 0] : !parent -> !tile
+    // CHECK: ttg.async_copy_global_to_local
+    %token = ttg.async_copy_global_to_local %ptrs, %tile : tensor<2x32x!tt.ptr<i32>, #reg> -> !tile
+    tt.return
+  }
+}
+
+// -----
+
+#parent = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [3, 0], [6, 0]], block = [[2, 0]]}, alignment = 16>
+#child = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32], [0, 64], [3, 0]], block = [[2, 0]]}, alignment = 16>
+!parent = !ttg.memdesc<8x128xi32, #parent, #ttg.shared_memory, mutable>
+!slice = !ttg.memdesc<4x128xi32, #parent, #ttg.shared_memory, mutable, 8x128>
+!child = !ttg.memdesc<4x128xi32, #child, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @reinterpret_resets_cta_offset
+  tt.func @reinterpret_resets_cta_offset(%buf: !parent) -> !child {
+    %view = ttg.memdesc_subslice %buf [4, 0] : !parent -> !slice
+    // Row 4 = 6 ^ 2 selects word 256 and flips the CTA bit. Reinterpret
+    // starts the child layout at word 256 in each CTA.
+    // CHECK: ttg.memdesc_reinterpret
+    %child = ttg.memdesc_reinterpret %view : !slice -> !child
+    tt.return %child : !child
   }
 }

@@ -1,6 +1,7 @@
 #include "TritonAMDGPUTransforms/MfmaGroup.h"
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "TritonAMDGPUTransforms/WmmaGroup.h"
+#include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -271,8 +272,18 @@ chooseWmmaInstruction(tt::DotOp dot, int wmmaVersion,
         {fp8e5, fp8e5, f32},
     });
   }
-  if (wmmaVersion == 3)
-    candidates.push_back({f32, f32, f32});
+  if (wmmaVersion == 3) {
+    Type fp8e4nv = b.getType<Float8E4M3FNType>();
+    Type fp8e5 = b.getType<Float8E5M2Type>();
+    candidates.append({
+        {f32, f32, f32},
+        {f16, f16, f16},
+        {fp8e4nv, fp8e4nv, f16},
+        {fp8e4nv, fp8e5, f16},
+        {fp8e5, fp8e4nv, f16},
+        {fp8e5, fp8e5, f16},
+    });
+  }
 
   // Use simple costmodel to define optimal set of the dot operands.
   // Most expensive - accuracy loss conversions:
@@ -818,6 +829,17 @@ public:
     auto loc = dotOp.getLoc();
     bool isFp4 = (elemType == ScaleDotElemType::E2M1);
 
+    // 3) `amdgpu.scaled_upcast_fp4` uses a single `axis` for both the fp4
+    // unpacking and the scale grouping, so it can only express operands whose
+    // fp4 pairs are packed along K. When they are packed along M/N instead,
+    // reuse the common fp4_to_fp + multiply path, which keeps the two axes
+    // separate.
+    bool kPack = opIdx == 0 ? dotOp.getLhsKPack() : dotOp.getRhsKPack();
+    if (isFp4 && !kPack) {
+      return ttg::DecomposeScaledBlocked::scaleArg(rewriter, dotOp, opIdx,
+                                                   computeType);
+    }
+
     unsigned groupSize =
         isFp4 ? 8 : (targetFeatures.supportsCvtPkScalePk8() ? 8 : 4);
 
@@ -847,7 +869,7 @@ public:
       reshapeScale = broadcastScale(rewriter, dotOp, scale, kDim,
                                     newScaleType.getEncoding());
     } else {
-      // This is an exponent carrier; restore NaNs after the native upcast.
+      // This is an exponent carrier; the upcast itself turns 0xFF into NaN.
       FloatType bf16Type = rewriter.getBF16Type();
       reshapeScale = extendAndBroadcastScale(rewriter, dotOp, scale, bf16Type,
                                              resultType.clone(bf16Type), opIdx,
@@ -864,8 +886,9 @@ public:
           rewriter, loc, resultType, v, reshapeScale);
     }
 
-    // If the scale is NaN, return NaN, else return the scaled value.
-    return maskNan(rewriter, dotOp, result, scale, kDim);
+    // Every scaled-upcast lowering returns NaN for an E8M0 NaN scale
+    // (0xFF), so no per-element select is needed here.
+    return result;
   }
 
 private:
@@ -1085,11 +1108,16 @@ public:
 class ScaledBlockedToScaledWMMAF8F6F4 final
     : public OpRewritePattern<triton::DotScaledOp> {
   int wmmaVersion;
+  int nonKDim;
+  SmallVector<StringRef> unsupportedFeatures;
 
 public:
   ScaledBlockedToScaledWMMAF8F6F4(MLIRContext *context, int wmmaVersion,
+                                  int nonKDim,
+                                  ArrayRef<StringRef> unsupportedFeatures,
                                   PatternBenefit benefit = 1)
-      : OpRewritePattern(context, benefit), wmmaVersion(wmmaVersion) {}
+      : OpRewritePattern(context, benefit), wmmaVersion(wmmaVersion),
+        nonKDim(nonKDim), unsupportedFeatures(unsupportedFeatures) {}
 
   LogicalResult matchAndRewrite(triton::DotScaledOp dotOp,
                                 PatternRewriter &rewriter) const override {
@@ -1128,6 +1156,8 @@ public:
       return rewriter.notifyMatchFailure(dotOp, "Not supported yet mxfp type");
     }
 
+    bool isFp4xFp4 = aElemType == ScaleDotElemType::E2M1 &&
+                     bElemType == ScaleDotElemType::E2M1;
     unsigned scaleFactor = dotOp.deduceScaleFactor();
 
     MLIRContext *ctx = dotOp.getContext();
@@ -1138,21 +1168,57 @@ public:
     auto oldShapePerCTA =
         ttg::getShapePerCTA(cgaLayout.getCTASplitNum(), oldShape);
 
-    constexpr unsigned mDim = 16;
+    unsigned mDim = 16;
     constexpr unsigned nDim = 16;
     constexpr unsigned kDim = 128;
+    constexpr bool isTransposed = true;
+    // Result tile {M, N} covered by one instruction. Asymmetric transposed
+    // WMMA swaps the operands, so this is not simply {instrM, instrN}.
+    auto resultTile = [&](unsigned instrM) {
+      return std::pair<int64_t, int64_t>(
+          ttg::AMDWmmaEncodingAttr::getOperandNonKDim(instrM, nDim,
+                                                      isTransposed, 0),
+          ttg::AMDWmmaEncodingAttr::getOperandNonKDim(instrM, nDim,
+                                                      isTransposed, 1));
+    };
+    SmallVector<unsigned, 3> warpsPerTile;
 
-    auto warpsPerTile =
-        planWarps(dotOp, oldShapePerCTA, numWarps, {mDim, nDim});
+    // FP4 x FP4 uses the 32x16x128 f4 WMMA when the target has it and every
+    // warp gets its own instruction tile; smaller tiles keep the 16x16 WMMA.
+    // matrix_instr_nonkdim=16 requests the 16x16 WMMA.
+    if (isFp4xFp4 && nonKDim != 16) {
+      constexpr unsigned f4InstrM32 = 32;
+      FailureOr<WmmaScaleIntrinsic> f4Wmma = WmmaScaleIntrinsic::get(
+          wmmaVersion, f4InstrM32, nDim, Float4E2M1FNType::get(ctx),
+          Float4E2M1FNType::get(ctx), oldRetType.getElementType(),
+          scaleFactor == 16, isTransposed);
+      if (succeeded(f4Wmma) &&
+          !llvm::is_contained(unsupportedFeatures, f4Wmma->requiredFeature)) {
+        auto [tileM, tileN] = resultTile(f4InstrM32);
+        auto f4Warps =
+            planWarps(dotOp, oldShapePerCTA, numWarps, {tileM, tileN});
+        if (f4Warps[0] * tileM <= oldShapePerCTA[0] &&
+            f4Warps[1] * tileN <= oldShapePerCTA[1]) {
+          mDim = f4InstrM32;
+          warpsPerTile = f4Warps;
+        }
+      }
+    }
+    if (warpsPerTile.empty())
+      warpsPerTile =
+          planWarps(dotOp, oldShapePerCTA, numWarps, resultTile(mDim));
+
     // TODO: Select tilesPerWarp in Triton
     SmallVector<unsigned> tilesPerWarp(rank, 1u);
 
     auto ctaLayout =
         ttg::chooseWmmaCTALinearLayout(ctx, rank, warpsPerTile, tilesPerWarp);
-    auto wmmaEnc = ttg::AMDWmmaEncodingAttr::get(
-        ctx, wmmaVersion, ctaLayout, true, cgaLayout, {mDim, nDim, kDim});
-    auto wmmaPackedEnc = ttg::AMDWmmaEncodingAttr::get(
-        ctx, wmmaVersion, ctaLayout, true, cgaLayout, {mDim, nDim, kDim / 2});
+    auto wmmaEnc =
+        ttg::AMDWmmaEncodingAttr::get(ctx, wmmaVersion, ctaLayout, isTransposed,
+                                      cgaLayout, {mDim, nDim, kDim});
+    auto wmmaPackedEnc =
+        ttg::AMDWmmaEncodingAttr::get(ctx, wmmaVersion, ctaLayout, isTransposed,
+                                      cgaLayout, {mDim, nDim, kDim / 2});
 
     auto newRetType =
         RankedTensorType::get(oldShape, oldRetType.getElementType(), wmmaEnc);
@@ -1193,8 +1259,7 @@ public:
         return {i8_ty, rewriter.getIntegerAttr(i8_ty, 0x7F)};
       }
 
-      if (aElemType == ScaleDotElemType::E2M1 &&
-          bElemType == ScaleDotElemType::E2M1) {
+      if (isFp4xFp4) {
         // Fp4 x Fp4 requires to use the same scale dtype for both operands.
         TensorValue otherScale = idx == 0 ? bScale : aScale;
         Type scaleTy = otherScale.getType().getElementType();
@@ -1327,6 +1392,47 @@ static void decomposeMixedModeDotOp(ModuleOp mod) {
   });
 }
 
+// Check whether large-K fp8 dot can fall back to the scaled WMMA with unit
+// scales. Used in gfx1250-strict.
+// Only checks for eligibility, does not rewrite to fallback instruction.
+static bool shouldUseUnitScaledWmma(tt::DotOp dotOp, int wmmaVersion,
+                                    ArrayRef<StringRef> unsupportedFeatures) {
+  constexpr unsigned kScaledKDim = 128;
+  if (wmmaVersion != 3 || unsupportedFeatures.empty())
+    return false;
+
+  RankedTensorType aType = dotOp.getA().getType();
+  if (aType.getRank() != 2)
+    return false;
+  Type aElemType = aType.getElementType();
+  Type bElemType = dotOp.getB().getType().getElementType();
+  Type cElemType = dotOp.getC().getType().getElementType();
+  Type dElemType = dotOp.getD().getType().getElementType();
+  auto isOcpFp8 = [](Type t) {
+    return isa<Float8E4M3FNType, Float8E5M2Type>(t);
+  };
+  if (!isOcpFp8(aElemType) || !isOcpFp8(bElemType) || !cElemType.isF32() ||
+      !dElemType.isF32())
+    return false;
+
+  int64_t kSize = aType.getShape().back();
+  if (kSize % kScaledKDim != 0)
+    return false;
+
+  FailureOr<WmmaIntrinsic> unrestricted =
+      WmmaIntrinsic::selectFor(wmmaVersion, /*mDim=*/16, /*nDim=*/16, kSize,
+                               aElemType, bElemType, dElemType);
+  if (failed(unrestricted) || unrestricted->kDim != kScaledKDim ||
+      !llvm::is_contained(unsupportedFeatures, unrestricted->requiredFeature))
+    return false;
+
+  FailureOr<WmmaScaleIntrinsic> scaled = WmmaScaleIntrinsic::get(
+      wmmaVersion, /*mDim=*/16, /*nDim=*/16, aElemType, bElemType, dElemType,
+      /*isScale16=*/false, /*isTransposed=*/true);
+  return succeeded(scaled) && scaled->kDim == kScaledKDim &&
+         !llvm::is_contained(unsupportedFeatures, scaled->requiredFeature);
+}
+
 class BlockedToWMMA : public OpRewritePattern<tt::DotOp> {
   int wmmaVersion;
   SmallVector<StringRef> unsupportedFeatures;
@@ -1355,6 +1461,16 @@ public:
     if (dotOp.getA().getType().getShape().back() == 1) {
       return rewriter.notifyMatchFailure(dotOp,
                                          "Skipping WMMA for dot op with K=1");
+    }
+
+    if (shouldUseUnitScaledWmma(dotOp, wmmaVersion, unsupportedFeatures)) {
+      rewriter.replaceOpWithNewOp<tt::DotScaledOp>(
+          dotOp, oldRetType, dotOp.getA(), dotOp.getB(), dotOp.getC(), Value(),
+          Value(),
+          mlirTypeToScaledElemType(dotOp.getA().getType().getElementType()),
+          mlirTypeToScaledElemType(dotOp.getB().getType().getElementType()),
+          /*fastMath=*/false);
+      return success();
     }
 
     FailureOr<WmmaIntrinsic> wmmaInstr =
@@ -1640,8 +1756,9 @@ struct TritonAMDGPUAccelerateMatmulPass
         targetFeatures.getUnsupportedWmmaFeatures();
     switch (isaFamily) {
     case ISAFamily::CDNA5:
-      mfmaPatterns.add<ScaledBlockedToScaledWMMAF8F6F4>(context, wmmaVersion,
-                                                        /*benefit=*/4);
+      mfmaPatterns.add<ScaledBlockedToScaledWMMAF8F6F4>(
+          context, wmmaVersion, matrixInstructionSize, unsupportedWmmaFeatures,
+          /*benefit=*/4);
       mfmaPatterns.add<DecomposeAMDScaledBlocked>(context, targetFeatures,
                                                   /*benefit=*/3);
       mfmaPatterns.add<BlockedToWMMA>(context, wmmaVersion,

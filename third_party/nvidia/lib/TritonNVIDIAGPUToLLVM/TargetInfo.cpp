@@ -2,12 +2,16 @@
 #include "Dialect/NVGPU/IR/Dialect.h"
 #include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "Utility.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/IR/DialectRegistry.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/ClusterBarrierMbarAllocator.h"
+#include "triton/Tools/LayoutUtils.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/MathExtras.h"
 #include <limits>
 
@@ -88,6 +92,10 @@ LLVM::LLVMFuncOp getAssertfailDeclaration(RewriterBase &rewriter) {
 
 namespace mlir::triton::NVIDIA {
 
+void registerNVVMDialect(DialectRegistry &registry) {
+  registry.insert<NVVM::NVVMDialect>();
+}
+
 void registerTargetInfo() {
   TargetInfoBase::registerFactory("cuda", [](ModuleOp moduleOp) {
     return std::make_unique<TargetInfo>(getNVIDIAComputeCapability(moduleOp));
@@ -102,7 +110,9 @@ matchReduxKind(triton::ReduceOp op, int computeCapability,
   if (computeCapability < 80)
     return std::nullopt;
   Operation *reduceOp = op.getSingleCombiner();
-  if (!reduceOp)
+  // A warp instruction replaces the whole combine region.
+  if (!reduceOp ||
+      !llvm::hasSingleElement(op.getCombineOp().front().without_terminator()))
     return std::nullopt;
   if (computeCapability / 10 == 10 && reduceOp->getResultTypes()[0].isF32()) {
     if (isa<arith::MinimumFOp, arith::MaximumFOp>(reduceOp))
@@ -348,7 +358,8 @@ void TargetInfo::storeRelaxed(RewriterBase &rewriter, Location loc, Value ptr,
 }
 
 void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                              Value ctaId, Value val, Value pred) const {
+                              Value ctaId, Value val, Value pred,
+                              bool mayBeRedundant) const {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   MLIRContext *ctx = rewriter.getContext();
   auto ptrTy = cast<LLVM::LLVMPointerType>(ptr.getType());
@@ -356,7 +367,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
   if (!isa<VectorType>(val.getType())) {
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, {val}, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -374,7 +385,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       v = b.zext(int_ty(8), b.bitcast(v, int_ty(elemBitwidth)));
     }
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, vals, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -388,7 +399,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       }
     }
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, vals, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -409,7 +420,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       newVals.push_back(b.bitcast(v, i32_ty));
     }
     storeDShared(rewriter, loc, ptr, ctaId,
-                 packLLVector(loc, newVals, rewriter), pred);
+                 packLLVector(loc, newVals, rewriter), pred, mayBeRedundant);
     return;
   }
 
@@ -425,7 +436,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       storeDShared(
           rewriter, loc, newPtr, ctaId,
           packLLVector(loc, ArrayRef(vals).slice(i * maxVec, maxVec), rewriter),
-          pred);
+          pred, mayBeRedundant);
     }
     return;
   }
@@ -441,30 +452,38 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
     ptr = mapa(rewriter, loc, ptr, ctaId);
   }
 
-  PTXBuilder builder;
-  auto st = builder.create("st")
-                ->o(ctaId ? "shared::cluster" : "shared::cta")
-                .v(vec, /*predicate=*/vec > 1)
-                .b(elemBitwidth);
-  auto *ptrOpr = builder.newAddrOperand(ptr, "r");
-
-  if (isConstantTruePred(pred)) {
-    b.store(val, ptr, /*align=*/vec * elemBitwidth / 8);
-  } else {
-    PTXBuilder::Operand *valOpr;
-    std::string constraint = getConstraintForBitwidth(elemBitwidth);
-    if (vec > 1) {
-      SmallVector<std::pair<Value, std::string>> vecVals;
-      for (int i = 0; i < vec; i++) {
-        vecVals.push_back({b.extract_element(val, b.i32_val(i)), constraint});
-      }
-      valOpr = builder.newListOperand(vecVals);
-    } else {
-      valOpr = builder.newOperand(val, constraint);
-    }
-    st(ptrOpr, valOpr).predicate(pred, "b");
-    builder.launch(rewriter, loc, void_ty(ctx));
+  bool relaxed = mayBeRedundant && getComputeCapability() >= 70;
+  bool unconditional = isConstantTruePred(pred);
+  unsigned width = vec * elemBitwidth;
+  if (unconditional && !relaxed) {
+    b.store(val, ptr, /*align=*/width / 8);
+    return;
   }
+  if (unconditional && width <= 64) {
+    b.store(b.bitcast(val, int_ty(width)), ptr, /*align=*/width / 8,
+            /*isVolatile=*/false, /*isNonTemporal=*/false,
+            /*isInvariantGroup=*/false, LLVM::AtomicOrdering::monotonic,
+            ctaId ? "cluster" : "block");
+    return;
+  }
+
+  // LLVM lowers a 128-bit atomic store to an exchange. Use a single
+  // vector PTX store to retain per-element atomicity and the access width.
+  PTXBuilder builder;
+  auto &st = builder.create("st")
+                 ->o("relaxed", relaxed)
+                 .o(ctaId ? "cluster" : "cta", relaxed)
+                 .o(ctaId ? "shared::cluster" : "shared::cta")
+                 .v(vec, /*predicate=*/vec > 1)
+                 .b(elemBitwidth);
+  auto *ptrOpr = builder.newAddrOperand(ptr, "r");
+  auto *inputs = builder.newListOperand();
+  std::string constraint = getConstraintForBitwidth(elemBitwidth);
+  for (Value element : unpackLLVector(loc, val, rewriter))
+    inputs->listAppend(builder.newOperand(element, constraint));
+  st(ptrOpr, vec == 1 ? inputs->listGet(0) : inputs)
+      .maybePredicate(unconditional ? Value() : pred);
+  builder.launch(rewriter, loc, void_ty(ctx));
 }
 
 Value TargetInfo::loadDShared(RewriterBase &rewriter, Location loc, Value ptr,
@@ -602,9 +621,16 @@ Value TargetInfo::shuffleXor(RewriterBase &rewriter, Location loc, Value val,
   return LLVM::NVIDIA::shuffleXor(loc, rewriter, val, i);
 }
 
-Value TargetInfo::shuffleUp(RewriterBase &rewriter, Location loc, Value val,
-                            int i) const {
-  return LLVM::NVIDIA::shuffleUp(loc, rewriter, val, i);
+std::pair<Value, Value> TargetInfo::shuffleUp(RewriterBase &rewriter,
+                                              Location loc, Value val,
+                                              int delta) const {
+  return LLVM::NVIDIA::shuffleUp(loc, rewriter, val, delta);
+}
+
+std::pair<Value, Value> TargetInfo::shuffleDown(RewriterBase &rewriter,
+                                                Location loc, Value val,
+                                                int delta) const {
+  return LLVM::NVIDIA::shuffleDown(loc, rewriter, val, delta);
 }
 
 Value TargetInfo::shuffleIdx(RewriterBase &rewriter, Location loc, Value val,
@@ -706,6 +732,30 @@ bool TargetInfo::warpReduce(RewriterBase &rewriter, Location loc,
                         getComputeCapability());
   };
   Value value = acc[0];
+  bool all =
+      *kind == NVVM::ReductionKind::AND || *kind == NVVM::ReductionKind::UMIN;
+  bool any =
+      *kind == NVVM::ReductionKind::OR || *kind == NVVM::ReductionKind::UMAX;
+  if (value.getType().isInteger(1) && (all || any)) {
+    // Repeating predicates preserves AND/OR, so replicas share a group.
+    unsigned varyingBits = reduceLaneIdMask | broadcastLaneIdMask;
+    unsigned groupBits = 31 & ~varyingBits;
+    if (!groupBits) {
+      auto vote = all ? NVVM::VoteSyncKind::all : NVVM::VoteSyncKind::any;
+      acc[0] = NVVM::VoteSyncOp::create(rewriter, loc, value.getType(),
+                                        b.i32_val(-1), value, vote);
+    } else {
+      // The low five thread-ID bits select the lane. Shift the group-zero
+      // bitset to this lane's group and test its bits in a converged ballot.
+      Value leader = b.and_(getThreadId(rewriter, loc), b.i32_val(groupBits));
+      Value members = b.shl(b.i32_val(getGroupZeroMask(varyingBits)), leader);
+      Value hit = all ? b.xor_(value, b.true_val()) : value;
+      Value groupHit = b.and_(ballot(rewriter, loc, i32_ty, hit), members);
+      acc[0] = all ? b.icmp_eq(groupHit, b.i32_val(0))
+                   : b.icmp_ne(groupHit, b.i32_val(0));
+    }
+    return true;
+  }
   if (value.getType().isInteger(64)) {
     // The i64 tree uses two shuffles per stage for all groups, while REDUX
     // needs one instruction per piece and group. Require at least two

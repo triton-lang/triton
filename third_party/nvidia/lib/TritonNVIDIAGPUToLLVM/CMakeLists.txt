@@ -2,6 +2,7 @@ add_triton_library(TritonNVIDIAGPUToLLVM
     ConvertLayoutOpToLLVM.cpp
     ConvertWarpSpecializeToLLVM.cpp
     MemoryOpToLLVM.cpp
+    Instrumentation/FPSanDot.cpp
     DotOpToLLVM/MMAv2.cpp
     DotOpToLLVM/MMAv5.cpp
     DotOpToLLVM/WGMMA.cpp
@@ -18,6 +19,7 @@ add_triton_library(TritonNVIDIAGPUToLLVM
     PTXAsmFormat.cpp
     Utility.cpp
     Fp4ToFpOpToLLVM.cpp
+    GSanTargetHooks.cpp
     TargetInfo.cpp
     Allocation.cpp
 

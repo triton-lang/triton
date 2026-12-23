@@ -24,8 +24,6 @@
 #ifndef TRITON_DIALECT_TRITONNVIDIAGPU_IR_DIALECT_H_
 #define TRITON_DIALECT_TRITONNVIDIAGPU_IR_DIALECT_H_
 
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -59,6 +57,15 @@ LogicalResult verifyMMAv5Op(Operation *op);
 
 namespace mlir::triton::nvidia_gpu {
 
+// Physical ranges of a linear bulk copy, derived from the canonical layout.
+// Source ranges are packed by increasing CTA id, omitting broadcast bits.
+struct BulkCopyLayout {
+  unsigned bytesPerCTA;
+  unsigned splitMask;
+  unsigned broadcastMask;
+};
+BulkCopyLayout getBulkCopyLayout(gpu::MemDescType type);
+
 struct PackedArithTypeInfo {
   llvm::StringLiteral suffix;
   unsigned lanes, registerBits;
@@ -88,6 +95,11 @@ inline bool getModuleTwoCTAs(ModuleOp mod) {
 inline bool getModuleTwoCTAs(Operation *op) {
   return getModuleTwoCTAs(op->getParentOfType<ModuleOp>());
 }
+
+// Module attribute holding the offset of the shared memory slot that
+// tcgen05.alloc writes the tensor memory base address to.
+inline constexpr llvm::StringLiteral kTensorMemoryBaseSmemOffsetAttrName =
+    "ttg.tensor_memory_base_smem_offset";
 
 // Return the declared MMA N, restricted to a true N subview.
 unsigned getMMAv5InstructionN(gpu::MemDescType type);
@@ -147,6 +159,11 @@ LinearLayout getTileLayout(MLIRContext *ctx, TMemAccessAtom atom, bool unpacked,
                            bool withWarp);
 
 TMemAllocation getTmemAllocSizes(gpu::MemDescType memDescType);
+
+constexpr unsigned kMaxTMemBlockN = 512;
+
+// Check the relative TMEM rows of A and D across MMA tiles.
+bool areTMemRowsAligned(gpu::MemDescType lhs, gpu::MemDescType acc);
 
 uint32_t getTMemSubSliceOffset(gpu::MemDescType memDescType, int32_t offset,
                                int32_t dim);

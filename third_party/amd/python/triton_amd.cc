@@ -3,7 +3,8 @@
 #include "TritonAMDGPUTransforms/Passes.h"
 #include "amd/include/hipblas_instance.h"
 #include "amd/include/hipblas_types.h"
-#include "amd/lib/Target/MFMASchedule/MFMASchedule.h"
+#include "amd/lib/Target/MFMASchedule/MFMAMemSchedule.h"
+#include "amd/lib/Target/MFMASchedule/MFMAVALUSchedule.h"
 #include "dylib_utils.h"
 #include "lib/TritonAMDGPUToLLVM/TargetInfo.h"
 #include "lld/Common/Driver.h"
@@ -109,10 +110,6 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonAMDGPUCanonicalizePointers());
   });
-  m.def("add_move_up_prologue_loads", [](mlir::PassManager &pm) {
-    pm.addNestedPass<mlir::triton::FuncOp>(
-        mlir::createTritonAMDGPUMoveUpPrologueLoads());
-  });
   ADD_PASS_OPTION_WRAPPER_3("add_convert_to_buffer_ops",
                             mlir::createTritonAMDGPUConvertToBufferOps,
                             const std::string &, bool, bool);
@@ -120,6 +117,8 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
                           mlir::createTritonAMDGPUOptimizeBufferOpPtr);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonAMDFoldTrueCmpI);
   ADD_PASS_WRAPPER_0("add_fp_sanitizer", mlir::createTritonAMDGPUFpSanitizer);
+  ADD_PASS_WRAPPER_0("add_gsan_instrument",
+                     mlir::createTritonAMDGPUGSanInstrument);
 
   ADD_PASS_OPTION_WRAPPER_1("add_block_pingpong",
                             mlir::createTritonAMDGPUBlockPingpong, int32_t);
@@ -137,6 +136,10 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
                      mlir::createTritonAMDGPUOptimizeDescriptorEncoding);
   ADD_PASS_WRAPPER_0("add_convert_to_tensor_ops",
                      mlir::createTritonAMDGPUConvertToTensorOps);
+  ADD_PASS_WRAPPER_0("add_expand_tdm_reduce",
+                     mlir::createTritonAMDGPUExpandTDMReduce);
+  ADD_PASS_WRAPPER_0("add_lower_global_reduce",
+                     mlir::createTritonAMDGPULowerGlobalReduce);
   mlir::registerConSanAMDHooks();
   m.def("add_in_thread_transpose", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
@@ -368,6 +371,8 @@ void init_triton_amd(py::module_ &m) {
   auto ttgpuir_m = passes.def_submodule("ttgpuir");
   init_triton_amd_passes_ttgpuir(ttgpuir_m);
 
+  m.attr("DEFAULT_BUFFER_SIZE_BYTES") =
+      mlir::triton::amdgpu::kDefaultBufferSizeBytes;
   m.attr("CALLING_CONV_AMDGPU_KERNEL") =
       (unsigned)llvm::CallingConv::AMDGPU_KERNEL;
 
@@ -574,10 +579,13 @@ void init_triton_amd(py::module_ &m) {
       // hold the GIL meanwhile.
       py::call_guard<py::gil_scoped_release>());
 
-  m.def("add_mfma_schedule_pass",
+  m.def("add_mfma_mem_schedule_pass",
         [](llvm::Function *fn, const std::string &arch) -> bool {
-          return mlir::triton::AMD::runMFMASchedulePass(*fn, arch);
+          return mlir::triton::AMD::runMFMAMemSchedulePass(*fn, arch);
         });
+  m.def("add_mfma_valu_schedule_pass", [](llvm::Function *fn) -> bool {
+    return mlir::triton::AMD::runMFMAVALUSchedulePass(*fn);
+  });
 
   auto hipBlas = m.def_submodule("hipblas");
   py::class_<HipblasLtInstance>(hipBlas, "HipblasLt")

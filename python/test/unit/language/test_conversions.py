@@ -32,6 +32,7 @@ def type_convert_triton(src, dst, rounding : tl.constexpr, BLOCK_SIZE : tl.const
 
     x = tl.load(src + idxs)
     y = x.to(dst.dtype.element_ty, fp_downcast_rounding=rounding)
+    tl.static_assert(y.dtype == dst.dtype.element_ty)
     tl.store(dst + idxs, y)
 
 
@@ -260,8 +261,9 @@ def upcast_test(src_dtype, dst_dtype, exponent_bits, mantissa_bits, exponent_bia
     ('float8e5', 'float32'),
 
     ('float8e4b15', 'float16'),
-    # ('float8e4b15', 'bfloat16'), # Unsupported conversion from f8E4M3B11FNUZ to bf16
+    ('float8e4b15', 'bfloat16'),
     ('float8e4b15', 'float32'),
+    ('float8e4b15', 'float64'),
 
     ('float8e4nv', 'float16'),
     ('float8e4nv', 'bfloat16'),
@@ -311,6 +313,20 @@ def test_typeconvert_upcast(src_dtype, dst_dtype, device):
     }[src_dtype]
 
     upcast_test(getattr(tl, src_dtype), getattr(tl, dst_dtype), *stuff, device=device)
+
+
+@pytest.mark.parametrize("dst_type, dst_dtype", [(tl.float8e5, torch.float8_e5m2), (tl.float8e4nv, torch.float8_e4m3fn)])
+def test_typeconvert_e4b15_to_fp8(dst_type, dst_dtype, device):
+    if not is_cuda():
+        pytest.skip("float8e4b15 is only supported on CUDA")
+    if dst_type == tl.float8e4nv and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("E4M3 conversion requires SM89")
+
+    src = launch_exhaustive_populate(tl.float8e4b15, 0, 4096, False, 8, 0x7e, device)
+    values = launch_upcast_emulated(src, 4, 3, 15, device).view(torch.float32)
+    expected = values.to(dst_dtype).view(torch.int8)
+    actual = launch_type_convert_triton(src, tl.float8e4b15, dst_type, device)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("BLOCK_SIZE", [128, 1024])

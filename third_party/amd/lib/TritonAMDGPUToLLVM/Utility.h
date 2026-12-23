@@ -4,10 +4,8 @@
 #include "TargetInfo.h"
 
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
-#include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "triton/Analysis/AxisInfo.h"
 #include "triton/Analysis/Utility.h"
-#include "triton/Conversion/MLIRTypes.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include <cstdint>
 
@@ -16,6 +14,12 @@ namespace mlir::LLVM::AMD {
 // Decode the target-independent compatibility payload accepted by Triton
 // memory operations. Target-specific cache policy attributes are rejected.
 FailureOr<triton::CacheModifier> getCacheModifier(Attribute cachePolicy);
+
+// Map a Triton atomic RMW kind to an LLVM atomic binop for operands of
+// elemTy. MAX/MIN normally denote signed integer atomics, but float-typed
+// Triton IR uses the same RMW kinds, so those map to fmax/fmin.
+std::optional<AtomicBinOp> matchAtomicOpForElemType(triton::RMWOp atomicOp,
+                                                    Type elemTy);
 
 // Here is a partial definition of DppCtrl enums. For the complete definition,
 // please check:
@@ -37,9 +41,6 @@ enum class MemoryOp { Load, Store };
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
                      mlir::triton::amdgpu::ISAFamily::Unknown);
-Value shuffleUp(Location loc, RewriterBase &rewriter, Value val, int i,
-                mlir::triton::amdgpu::ISAFamily isaFamily =
-                    mlir::triton::amdgpu::ISAFamily::Unknown);
 Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, int i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
                      mlir::triton::amdgpu::ISAFamily::Unknown);
@@ -47,8 +48,16 @@ Value shuffleIdx(Location loc, RewriterBase &rewriter, Value val, Value i,
                  mlir::triton::amdgpu::ISAFamily isaFamily =
                      mlir::triton::amdgpu::ISAFamily::Unknown);
 
+// Selects 4 of the 8 bytes of {a, b} with v_perm_b32: byte indices 0-3 select
+// the bytes of `b`, 4-7 those of `a`. The two functions only differ in where
+// `selector` holds the index for result byte i:
+//  - permute: in nibble i, i.e. bits [4i+3:4i] (e.g. 0x7632).
+//  - permuteBytes: in byte i, i.e. bits [8i+7:8i], as v_perm_b32 takes it
+//    (e.g. 0x07060302, the same selection).
 Value permute(Location loc, RewriterBase &rewriter, Value a, Value b,
               Value selector);
+Value permuteBytes(Location loc, RewriterBase &rewriter, Value a, Value b,
+                   Value selector);
 
 Value llGetPid(Location loc, RewriterBase &rewriter, ModuleOp moduleOp,
                ProgramIDDim axis);
@@ -154,7 +163,7 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
 // to a wider type: BF16 or FP16 for target before CDNA4.
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
                                     bool toFp16, Value packedVec,
-                                    mlir::triton::amdgpu::ISAFamily isaFamily);
+                                    const triton::AMD::TargetInfo &targetInfo);
 
 } // namespace mlir::LLVM::AMD
 

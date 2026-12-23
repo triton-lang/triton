@@ -160,18 +160,6 @@ def TritonAMDGPUCanonicalizePointers : Pass<"tritonamdgpu-canonicalize-pointers"
   ];
 }
 
-def TritonAMDGPUMoveUpPrologueLoads
-    : Pass<"tritonamdgpu-move-up-prologue-loads", "mlir::triton::FuncOp"> {
-  let summary = "Move up global loads in prologue for better GEMM performance";
-
-  let description =
-      "This pass moves global load ops early to prefetch in the prologue. "
-      "This may increase register pressure but it enables issuing global loads "
-      "early.";
-
-  let dependentDialects = [];
-}
-
 def TritonAMDGPUConvertToBufferOps : Pass<"tritonamdgpu-convert-buffer-ops", "mlir::ModuleOp"> {
   let summary = "Convert memory operations to buffer operations";
 
@@ -298,12 +286,18 @@ def TritonAMDGPUCoalesceAsyncCopy: Pass<"tritonamdgpu-coalesce-async-copy", "mli
 }
 
 def TritonAMDGPUUpdateAsyncWaitCount: Pass<"tritonamdgpu-update-async-wait-count", "mlir::ModuleOp"> {
-  let summary = "Adjust async wait count to allow prefetching over multiple loop iterations";
+  let summary = "Lower async wait counts and infer completion scope";
 
   let description = [{
-    GFX9:
-      LLVM cannot see the dependency across loop iterations between AsyncCopy and local_reads. So we
-      compute the number of interleaving global memory instructions to emit the correct waitcnt during lowering.
+    Lower ordinary and TDM async waits to hardware instruction counts using
+    token dependencies or outstanding operation counts. On asyncmark targets,
+    preserve ordinary commit-group counts for LLVM lowering.
+
+    Set may_complete_global_writes on each wait for Membar. On targets with
+    async stores, track pending global writes separately for ordinary and TDM
+    queues through control flow. Full waits clear their queue's state after
+    classification. Partial waits retain it. Unknown producers and unsupported
+    control flow may have pending global writes.
   }];
 
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
@@ -354,6 +348,21 @@ def TritonAMDGPUOptimizeDescriptorEncoding
                            "mlir::triton::TritonDialect"];
 }
 
+def TritonAMDGPUExpandTDMReduce : Pass<"tritonamdgpu-expand-tdm-reduce", "mlir::ModuleOp"> {
+  let constructor = "mlir::createTritonAMDGPUExpandTDMReduce()";
+  let summary = "Expand CDNA5 descriptor reductions into global reductions";
+  let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect",
+                           "mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::arith::ArithDialect"];
+}
+
+def TritonAMDGPULowerGlobalReduce : Pass<"tritonamdgpu-lower-global-reduce", "mlir::ModuleOp"> {
+  let constructor = "mlir::createTritonAMDGPULowerGlobalReduce()";
+  let summary = "Lower global reductions to ordered atomics";
+  let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect",
+                           "mlir::triton::gpu::TritonGPUDialect"];
+}
+
 def TritonAMDGPUConvertToTensorOps : Pass<"tritonamdgpu-convert-tensor-ops", "mlir::ModuleOp"> {
   let summary = "Lower descriptor load/store to TDM load/stores";
 
@@ -386,6 +395,45 @@ def TritonAMDGPUFpSanitizer : Pass<"tritonamdgpu-fp-sanitizer", "mlir::ModuleOp"
     Extends the main FP sanitizer with patterns for AMD-specific ops.
   }];
   let dependentDialects = ["mlir::triton::amdgpu::TritonAMDGPUDialect"];
+}
+
+def TritonAMDGPUGSanInstrument : Pass<"tritonamdgpu-gsan-instrument", "mlir::ModuleOp"> {
+  let summary = "Instrument AMD memory operations for the global sanitizer (GSan)";
+  let description = [{
+    First rejects operations that GSan cannot check, then instruments AMD
+    buffer ops and direct async copies.
+    If any operation is rejected, nothing is instrumented.
+
+    Rejection: GSan instruments `tt.load`, `tt.store`, the `tt.atomic_*`
+    operations (in the shared GSan pass), and the AMD operations below.
+    Any other operation that reads or writes global memory (such as TDM
+    copies or `tt.descriptor_load`) would silently escape race checking, so
+    it is an error.
+    Warp specialization, explicit warp pipelining, and local named,
+    completion, conditional, and cluster barriers are not supported yet, so
+    they are errors too.
+    Operations with unspecified memory effects (non-pure inline assembly or
+    external calls) get a warning, since their accesses are not checked.
+
+    Buffer ops (`amdg.buffer_load`, `amdg.buffer_store`, and
+    `amdg.buffer_atomic_*`) are checked on the addresses of the in-bounds,
+    unmasked elements they access (see GSanInstrument.cpp).
+    Loads and stores keep the original op and get a GSan check before it;
+    atomics are replaced by GSan atomics, which perform the user atomic.
+    A descriptor must come from an `amdg.make_buffer_desc` in the same
+    function; otherwise its base and bound are unknown and this pass fails.
+
+    Other copies: `amdg.async_copy_local_to_global` gets a global write check.
+    Pointer global-to-local copies are checked by the shared GSan pass.
+
+    The ops created here get the GSan function arguments when lowered, so
+    this pass may run before the shared GSan pass, which ignores them.
+    Like NVIDIA async instrumentation, copies are checked with the issue epoch;
+    the interval through completion and synchronization at waits are not
+    modeled.
+  }];
+  let dependentDialects = ["mlir::triton::instrument::TritonInstrumentDialect",
+                           "mlir::arith::ArithDialect"];
 }
 
 #endif

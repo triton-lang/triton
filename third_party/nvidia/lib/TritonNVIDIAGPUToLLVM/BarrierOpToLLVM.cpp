@@ -21,15 +21,18 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include "Dialect/NVGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
+#include "mlir/Dialect/NVGPU/IR/NVGPUDialect.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/MathExtras.h"
 
 #include "Utility.h"
@@ -40,15 +43,43 @@ using namespace mlir::triton;
 
 namespace ttg = mlir::triton::gpu;
 
-void mlir::triton::NVIDIA::createFenceMBarrierInitReleaseCluster(
-    OpBuilder &builder, Location loc, Value pred) {
-  PTXBuilder ptxBuilder;
-  auto &fence = *ptxBuilder.create("fence.mbarrier_init.release.cluster");
-  fence().predicate(pred);
-  ptxBuilder.launch(builder, loc, void_ty(builder.getContext()));
+namespace {
+constexpr int kMaxMbarV1InitCount = (1 << 9) - 1;
+
+bool supportsMbarV1Layout(const NVIDIA::TargetInfo &targetInfo) {
+  return targetInfo.getTargetFeatures().supportsMbarV1Layout() &&
+         targetInfo.getPtxVersion() >= 93;
 }
 
-namespace {
+Value reduceMbarrierTestCompletion(Operation *op, Value complete,
+                                   ConversionPatternRewriter &rewriter) {
+  auto loc = op->getLoc();
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  unsigned numWarps = ttg::lookupNumWarps(op);
+  if (numWarps == 1)
+    return NVVM::VoteSyncOp::create(rewriter, loc, rewriter.getI1Type(),
+                                    b.i32_val(-1), complete,
+                                    NVVM::VoteSyncKind::all);
+
+  // Warp-specialization lowering assigns this handle to the calling partition,
+  // including when this query is in an outlined helper. Use an explicit count
+  // and the non-aligned form: the other partitions need not reach this query.
+  Value barrierId = triton::nvgpu::WarpGroupBarrierIdOp::create(rewriter, loc);
+  unsigned numThreads = numWarps * ttg::lookupThreadsPerWarp(rewriter);
+  // Model convergence and memory ordering just like a barrier intrinsic.
+  // NVVM's barrier reduction intrinsic does not accept a participant count.
+  auto reduce = LLVM::InlineAsmOp::create(
+      rewriter, loc, rewriter.getI1Type(), ValueRange{barrierId, complete},
+      "barrier.cta.red.and.pred $0, $1, " + std::to_string(numThreads) +
+          ", $2;",
+      "=b,r,b,~{memory}", /*has_side_effects=*/true, /*is_align_stack=*/false,
+      LLVM::TailCallKind::None, /*convergent=*/true,
+      LLVM::AsmDialectAttr::get(rewriter.getContext(),
+                                LLVM::AsmDialect::AD_ATT),
+      ArrayAttr{});
+  return reduce.getRes();
+}
+
 template <typename OpTy>
 struct GridDependencyOpConversion : public ConvertOpToLLVMPattern<OpTy> {
   using ConvertOpToLLVMPattern<OpTy>::ConvertOpToLLVMPattern;
@@ -98,9 +129,9 @@ FromCTALowering getFromCTALowering(Location loc,
   pred = b.and_(pred, b.icmp_eq(sourceCTA, b.i32_val(0)));
 
   if (supportsMBarrierMulticast)
-    return {pred, barrierPtr,
-            LLVM::NVIDIA::createTMAMulticastMask(loc, rewriter, broadcastMask,
-                                                 ctaId)};
+    return {
+        pred, barrierPtr,
+        LLVM::NVIDIA::createMulticastMask(loc, rewriter, broadcastMask, ctaId)};
 
   Value peerOffset = b.i32_val(0);
   unsigned srcBit = 0;
@@ -114,6 +145,20 @@ FromCTALowering getFromCTALowering(Location loc,
   Value peerBarrierPtr = b.inttoptr(barrierPtr.getType(), peerBarrierInt);
   return {pred, peerBarrierPtr, {}};
 }
+
+struct FenceAsyncGlobalOpConversion
+    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceAsyncGlobalOp> {
+  using ConvertOpToLLVMPattern<
+      triton::nvidia_gpu::FenceAsyncGlobalOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::FenceAsyncGlobalOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    rewriter.replaceOpWithNewOp<NVVM::FenceProxyOp>(
+        op, NVVM::ProxyKind::async_global, NVVM::SharedSpaceAttr{});
+    return success();
+  }
+};
 
 struct FenceAsyncSharedOpConversion
     : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceAsyncSharedOp> {
@@ -133,6 +178,52 @@ struct FenceAsyncSharedOpConversion
   }
 };
 
+struct FenceSyncRestrictOpConversion
+    : public ConvertOpToLLVMPattern<triton::nvidia_gpu::FenceSyncRestrictOp> {
+  const NVIDIA::TargetInfo &targetInfo;
+  FenceSyncRestrictOpConversion(LLVMTypeConverter &typeConverter,
+                                PatternBenefit benefit,
+                                const NVIDIA::TargetInfo &targetInfo)
+      : ConvertOpToLLVMPattern(typeConverter, benefit), targetInfo(targetInfo) {
+  }
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::FenceSyncRestrictOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    using Kind = triton::nvidia_gpu::FenceSyncRestrictKind;
+    Kind kind = op.getKind();
+    if (targetInfo.getComputeCapability() < 90)
+      return op.emitOpError("requires SM90 or newer");
+    if (targetInfo.getPtxVersion() < 86)
+      return op.emitOpError("requires PTX 8.6 or newer");
+    if (kind == Kind::ASYNC_RELEASE_READ && targetInfo.getPtxVersion() < 94)
+      return op.emitOpError("async_release_read requires PTX 9.4 or newer");
+
+    PTXBuilder ptxBuilder;
+    auto &fence = *ptxBuilder.create("fence");
+    fence.o("proxy.async::generic", kind == Kind::ASYNC_ACQUIRE ||
+                                        kind == Kind::ASYNC_RELEASE ||
+                                        kind == Kind::ASYNC_RELEASE_READ);
+    switch (kind) {
+    case Kind::ACQUIRE:
+    case Kind::ASYNC_ACQUIRE:
+      fence.o("acquire.sync_restrict::shared::cluster");
+      break;
+    case Kind::RELEASE:
+    case Kind::ASYNC_RELEASE:
+      fence.o("release.sync_restrict::shared::cta");
+      break;
+    case Kind::ASYNC_RELEASE_READ:
+      fence.o("release.sync_restrict::shared::cluster::read");
+      break;
+    }
+    fence.o("cluster")();
+    ptxBuilder.launch(rewriter, op.getLoc(), void_ty(rewriter.getContext()));
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct FenceMBarrierInitReleaseClusterOpConversion
     : public ConvertOpToLLVMPattern<
           triton::nvidia_gpu::FenceMBarrierInitReleaseClusterOp> {
@@ -144,14 +235,9 @@ struct FenceMBarrierInitReleaseClusterOpConversion
   matchAndRewrite(triton::nvidia_gpu::FenceMBarrierInitReleaseClusterOp op,
                   OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
-    Location loc = op.getLoc();
-
     // The fence only orders initializations issued by the same thread.
-    Value pred = LLVM::NVIDIA::createElectPredicateWarp0(loc, rewriter);
-
-    NVIDIA::createFenceMBarrierInitReleaseCluster(rewriter, loc, pred);
-
-    rewriter.eraseOp(op);
+    // Cover the initializer without a second election.
+    rewriter.replaceOpWithNewOp<NVVM::FenceMbarrierInitOp>(op);
     return success();
   }
 };
@@ -190,15 +276,8 @@ struct InitBarrierOpConversion
     // the same barrier.
     initCount *= numCTAs / barrierTy.getNumElements();
 
-    ::mlir::triton::PTXBuilder ptxBuilder;
-    const std::string ptx = "@$0 mbarrier.init.shared::cta.b64 [$1], " +
-                            std::to_string(initCount) + ";";
-    auto &barSyncOp = *ptxBuilder.create(ptx);
-    barSyncOp({ptxBuilder.newOperand(pred, "b"),
-               ptxBuilder.newOperand(smemObj.getBase(), "r")},
-              /*onlyAttachMLIRArgs=*/true);
-    auto voidTy = void_ty(op->getContext());
-    ptxBuilder.launch(rewriter, loc, voidTy);
+    NVIDIA::createMBarrierInit(rewriter, loc, smemObj.getBase(), initCount,
+                               pred, *targetInfo);
     rewriter.eraseOp(op);
     return success();
   }
@@ -309,6 +388,28 @@ struct BarrierExpectConversion
   }
 };
 
+// Synchronization scope and the address space of the barrier are independent.
+template <typename Op>
+FailureOr<std::string> getMBarrierOrdering(Op op,
+                                           const NVIDIA::TargetInfo &target,
+                                           MemSemantic defaultSem) {
+  if (!op.getSem() && !op.getScope())
+    return std::string();
+  auto sem = op.getSem().value_or(defaultSem);
+  auto scope = op.getScope().value_or(nvidia_gpu::MBarrierScope::CTA);
+  if ((scope == nvidia_gpu::MBarrierScope::CLUSTER ||
+       sem == MemSemantic::RELAXED) &&
+      target.getComputeCapability() < 90)
+    return op.emitOpError(
+        "cluster scope and relaxed ordering require SM90 or newer");
+  if (sem == MemSemantic::RELAXED && target.getPtxVersion() < 86)
+    return op.emitOpError("relaxed ordering requires PTX 8.6 or newer");
+  if (target.getPtxVersion() < 80)
+    return op.emitOpError("explicit ordering requires PTX 8.0 or newer");
+  return "." + stringifyMemSemantic(sem).str() + "." +
+         stringifyMBarrierScope(scope).str();
+}
+
 struct WaitBarrierOpConversion
     : public ConvertOpToLLVMPattern<triton::nvidia_gpu::WaitBarrierOp> {
   const NVIDIA::TargetInfo *targetInfo;
@@ -333,6 +434,9 @@ struct WaitBarrierOpConversion
             LLVM::NVIDIA::getLeaderCTAPredicate(loc, rewriter, barrierTy))
       pred = pred ? b.and_(pred, *leaderPred) : *leaderPred;
 
+    auto ordering = getMBarrierOrdering(op, *targetInfo, MemSemantic::ACQUIRE);
+    if (failed(ordering))
+      return failure();
     bool predicated = pred && !matchPattern(pred, m_NonZero());
     std::string ptx;
     if (targetInfo->getComputeCapability() < 90) {
@@ -341,7 +445,8 @@ struct WaitBarrierOpConversion
 {
 	.reg .pred complete;
 	waitLoop:
-	mbarrier.test_wait.parity.shared::cta.b64 complete, [$0], $1;
+	mbarrier.test_wait.parity)" +
+              *ordering + R"(.shared::cta.b64 complete, [$0], $1;
 	@!complete nanosleep.u32 20;
 	@!complete bra.uni waitLoop;
 }
@@ -352,7 +457,8 @@ struct WaitBarrierOpConversion
 	@!$2 bra.uni skipWait;
 	.reg .pred complete;
 	waitLoop:
-	mbarrier.test_wait.parity.shared::cta.b64 complete, [$0], $1;
+	mbarrier.test_wait.parity)" +
+              *ordering + R"(.shared::cta.b64 complete, [$0], $1;
 	@!complete nanosleep.u32 20;
 	@!complete bra.uni waitLoop;
 	skipWait:
@@ -360,12 +466,20 @@ struct WaitBarrierOpConversion
 )";
       }
     } else {
+      std::string qualifiers;
+      if (supportsMbarV1Layout(*targetInfo) &&
+          op.getPhaseType() ==
+              triton::nvidia_gpu::MBarrierPhaseType::CONDITIONAL)
+        qualifiers = ".phase_type::conditional";
+      qualifiers += *ordering;
+
       if (!predicated) {
         ptx = R"(
 {
 	.reg .pred complete;
 	waitLoop:
-	mbarrier.try_wait.parity.shared::cta.b64 complete, [$0], $1;
+	mbarrier.try_wait.parity)" +
+              qualifiers + R"(.shared::cta.b64 complete, [$0], $1;
 	@!complete bra.uni waitLoop;
 }
 )";
@@ -375,7 +489,8 @@ struct WaitBarrierOpConversion
 	@!$2 bra.uni skipWait;
 	.reg .pred complete;
 	waitLoop:
-	mbarrier.try_wait.parity.shared::cta.b64 complete, [$0], $1;
+	mbarrier.try_wait.parity)" +
+              qualifiers + R"(.shared::cta.b64 complete, [$0], $1;
 	@!complete bra.uni waitLoop;
 	skipWait:
 }
@@ -397,18 +512,95 @@ struct WaitBarrierOpConversion
   }
 };
 
+struct BarrierTestWaitReportOpConversion
+    : public ConvertOpToLLVMPattern<
+          triton::nvidia_gpu::BarrierTestWaitReportOp> {
+  const NVIDIA::TargetInfo *targetInfo;
+  BarrierTestWaitReportOpConversion(LLVMTypeConverter &typeConverter,
+                                    PatternBenefit benefit,
+                                    NVIDIA::TargetInfo &targetInfo)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        targetInfo(&targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(triton::nvidia_gpu::BarrierTestWaitReportOp op,
+                  OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!supportsMbarV1Layout(*targetInfo))
+      return op.emitError(
+          "primary mbarrier report requires mbarrier v1 layout support");
+
+    auto barrierTy = op.getAlloc().getType();
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(
+        op.getLoc(), adaptor.getAlloc(),
+        typeConverter->convertType(barrierTy.getElementType()), rewriter);
+    auto ctx = op.getContext();
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto pred = adaptor.getPred();
+    if (auto leaderPred =
+            LLVM::NVIDIA::getLeaderCTAPredicate(loc, rewriter, barrierTy))
+      pred = pred ? b.and_(pred, *leaderPred) : *leaderPred;
+    bool predicated = pred && !matchPattern(pred, m_NonZero());
+
+    ::mlir::triton::PTXBuilder ptxBuilder;
+    SmallVector<::mlir::triton::PTXBuilder::Operand *, 5> operands = {
+        ptxBuilder.newOperand("=b"), ptxBuilder.newOperand("=b"),
+        ptxBuilder.newOperand(smemObj.getBase(), "r"),
+        ptxBuilder.newOperand(adaptor.getPhase(), "r")};
+
+    std::string ptx;
+    if (predicated) {
+      ptx = R"(
+{
+	mov.pred $0, 0;
+	mov.pred $1, 0;
+	@$4 mbarrier.test_wait.parity.phase_type::primary.shared::cta.b64 $0|$1, [$2], $3;
+}
+)";
+      operands.push_back(ptxBuilder.newOperand(pred, "b"));
+    } else {
+      ptx = R"(
+{
+	mbarrier.test_wait.parity.phase_type::primary.shared::cta.b64 $0|$1, [$2], $3;
+}
+)";
+    }
+
+    auto &test = *ptxBuilder.create(ptx);
+    test(operands, /*onlyAttachMLIRArgs=*/true);
+    SmallVector<Type> resultTypes(2, rewriter.getI1Type());
+    Value packed = ptxBuilder.launch(rewriter, loc, struct_ty(resultTypes));
+    SmallVector<Value> results = {
+        b.extract_val(rewriter.getI1Type(), packed, 0),
+        b.extract_val(rewriter.getI1Type(), packed, 1)};
+    results[0] = reduceMbarrierTestCompletion(op, results[0], rewriter);
+    // Force the report to false until all threads observe completion,
+    // since PTX leaves it undefined for incomplete queries.
+    results[1] = b.and_(results[0], results[1]);
+    rewriter.replaceOp(op, results);
+    return success();
+  }
+};
+
 struct ArriveBarrierOpConversion
     : public ConvertOpToLLVMPattern<triton::nvidia_gpu::ArriveBarrierOp> {
   bool supportsMBarrierMulticast;
+  const NVIDIA::TargetInfo &targetInfo;
   ArriveBarrierOpConversion(LLVMTypeConverter &typeConverter,
                             PatternBenefit benefit,
-                            bool supportsMBarrierMulticast)
+                            const NVIDIA::TargetInfo &targetInfo)
       : ConvertOpToLLVMPattern(typeConverter, benefit),
-        supportsMBarrierMulticast(supportsMBarrierMulticast) {}
+        supportsMBarrierMulticast(
+            targetInfo.getTargetFeatures().supportsMbarMulticast()),
+        targetInfo(targetInfo) {}
 
   LogicalResult
   matchAndRewrite(triton::nvidia_gpu::ArriveBarrierOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    auto ordering = getMBarrierOrdering(op, targetInfo, MemSemantic::RELEASE);
+    if (failed(ordering))
+      return failure();
     unsigned count = op.getCount();
     if (op.getPerWarp()) {
       unsigned numWarps = ttg::lookupNumWarps(op);
@@ -449,11 +641,11 @@ struct ArriveBarrierOpConversion
     if (op.getPred())
       pred = b.and_(pred, adaptor.getPred());
     if (op.isMulticast())
-      multicastMask = LLVM::NVIDIA::createTMAMulticastMask(
+      multicastMask = LLVM::NVIDIA::createMulticastMask(
           loc, rewriter, static_cast<uint16_t>(op.getMulticastCTA()));
     // TODO: Add phase result as needed.
     std::stringstream ptxAsm;
-    ptxAsm << "@$0 mbarrier.arrive."
+    ptxAsm << "@$0 mbarrier.arrive" << *ordering << "."
            << (isCrossClusterBarrier ? "shared::cluster" : "shared::cta");
     if (multicastMask)
       ptxAsm << ".multicast::cluster::32b";
@@ -603,23 +795,28 @@ struct CLCGetProgramIdOpConversion
 
     auto loc = op.getLoc();
 
-    auto queryType = [&] {
-      switch (op.getDim()) {
-      case ProgramIDDim::X:
-        return NVVM::ClusterLaunchControlQueryType::GET_FIRST_CTA_ID_X;
-      case ProgramIDDim::Y:
-        return NVVM::ClusterLaunchControlQueryType::GET_FIRST_CTA_ID_Y;
-      case ProgramIDDim::Z:
-        return NVVM::ClusterLaunchControlQueryType::GET_FIRST_CTA_ID_Z;
-      }
-      llvm::llvm_unreachable_internal("Invalid program id dim");
-    }();
+    using namespace llvm::Intrinsic;
+    constexpr std::pair<ID, int> queries[] = {
+        {nvvm_clusterlaunchcontrol_query_cancel_get_first_ctaid_x,
+         kMaxGriddimx},
+        {nvvm_clusterlaunchcontrol_query_cancel_get_first_ctaid_y,
+         kMaxGriddimy},
+        {nvvm_clusterlaunchcontrol_query_cancel_get_first_ctaid_z,
+         kMaxGriddimz}};
+    auto [intrinsic, maxGridDim] = queries[static_cast<unsigned>(op.getDim())];
+    auto call = LLVM::createLLVMIntrinsicCallOp(
+        rewriter, loc, llvm::Intrinsic::getName(intrinsic), op.getType(),
+        adaptor.getClcResult());
+    // A successful cancellation returns a raw CTA coordinate in [0,
+    // maxGridDim).
+    auto range =
+        LLVM::ConstantRangeAttr::get(rewriter.getContext(), 32, 0, maxGridDim);
+    auto resultAttrs = rewriter.getDictionaryAttr(
+        rewriter.getNamedAttr(LLVM::LLVMDialect::getRangeAttrName(), range));
+    call.setResAttrsAttr(rewriter.getArrayAttr(resultAttrs));
+    Value result = call.getResult(0);
 
-    Value result = NVVM::ClusterLaunchControlQueryCancelOp::create(
-        rewriter, loc, queryType, adaptor.getClcResult());
-
-    // Convert ctaid to clusterid, which is the real program id
-    // Note that all cluster CTAs are distributed in the X dim
+    // Cluster CTAs are distributed along X.
     if (op.getDim() == ProgramIDDim::X) {
       auto numCTAs = ttg::lookupNumCTAs(op);
       if (numCTAs > 1) {
@@ -634,24 +831,38 @@ struct CLCGetProgramIdOpConversion
 };
 } // namespace
 
+void mlir::triton::NVIDIA::createMBarrierInit(OpBuilder &builder, Location loc,
+                                              Value barrierPtr, int count,
+                                              Value pred,
+                                              const TargetInfo &targetInfo) {
+  // The expected arrival count has only 9 bits in the v1 layout.
+  bool useV1 = supportsMbarV1Layout(targetInfo) && count <= kMaxMbarV1InitCount;
+  auto b = TritonLLVMOpBuilder(loc, builder);
+  NVVM::MBarrierInitOp::create(builder, loc, barrierPtr, b.i32_val(count),
+                               useV1, pred);
+}
+
 void mlir::triton::NVIDIA::populateBarrierOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
     PatternBenefit benefit, NVIDIA::TargetInfo &targetInfo) {
-  bool supportsMBarrierMulticast = targetInfo.getComputeCapability() == 107;
-  patterns.add<FenceAsyncSharedOpConversion>(typeConverter, benefit);
+  bool supportsMBarrierMulticast =
+      targetInfo.getTargetFeatures().supportsMbarMulticast();
+  patterns.add<FenceAsyncGlobalOpConversion, FenceAsyncSharedOpConversion>(
+      typeConverter, benefit);
   patterns.add<
       GridDependencyOpConversion<triton::GridDependencyWaitOp>,
       GridDependencyOpConversion<triton::GridDependencyLaunchDependentsOp>>(
       typeConverter, benefit);
   patterns.add<FenceMBarrierInitReleaseClusterOpConversion>(typeConverter,
                                                             benefit);
-  patterns.add<InitBarrierOpConversion, InvalBarrierOpConversion>(
-      typeConverter, benefit, targetInfo);
+  patterns.add<FenceSyncRestrictOpConversion, InitBarrierOpConversion,
+               InvalBarrierOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<WaitBarrierOpConversion>(typeConverter, benefit, targetInfo);
+  patterns.add<BarrierTestWaitReportOpConversion>(typeConverter, benefit,
+                                                  targetInfo);
   patterns.add<BarrierExpectConversion>(typeConverter, benefit,
                                         supportsMBarrierMulticast);
-  patterns.add<ArriveBarrierOpConversion>(typeConverter, benefit,
-                                          supportsMBarrierMulticast);
+  patterns.add<ArriveBarrierOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<CLCTryCancelOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<CLCLoadResultOpConversion>(typeConverter, benefit, targetInfo);
   patterns.add<CLCIsCanceledOpConversion>(typeConverter, benefit, targetInfo);

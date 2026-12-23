@@ -1,19 +1,19 @@
-#include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
-#include "triton/Dialect/Triton/IR/Utility.h"
+#include "MMAv2.h"
 
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Support/LLVM.h"
+#include "triton/Conversion/MLIRTypes.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Attributes.h"
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
-#include "triton/Dialect/TritonInstrument/IR/Dialect.h"
-#include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Intrinsics.h"
 
 using namespace mlir;
 using namespace mlir::triton;
+using namespace mlir::triton::NVIDIA::mmaV2;
 
 using ::mlir::triton::gpu::DotOperandEncodingAttr;
 using ::mlir::triton::gpu::getOrderForDotOperand;
@@ -21,67 +21,32 @@ using ::mlir::triton::gpu::NvidiaMmaEncodingAttr;
 
 namespace {
 
-using ValueTableV2 = std::map<std::array<int, 3>, Value>;
-
 SmallVector<Value> loadC(Value tensor, Value llTensor, Location loc,
                          ConversionPatternRewriter &rewriter) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto tensorTy = cast<RankedTensorType>(tensor.getType());
-  size_t fcSize = triton::gpu::getTotalElemsPerThread(tensor.getType());
-
   assert(isa<NvidiaMmaEncodingAttr>(tensorTy.getEncoding()) &&
          "Currently, we only support $c with a mma layout.");
   auto elems = unpackTensorElements(loc, llTensor, rewriter, tensorTy);
-  assert(elems.size() == fcSize);
+  assert(elems.size() == triton::gpu::getTotalElemsPerThread(tensorTy));
 
-  auto numMmaRets = tensorTy.getElementType().getIntOrFloatBitWidth() / 8;
-  assert(numMmaRets == 8 || numMmaRets == 4 || numMmaRets == 2);
-  if (numMmaRets == 8 || numMmaRets == 4) {
+  if (!tensorTy.getElementType().isF16())
     return elems;
-  } else if (numMmaRets == 2) {
-    auto cPack = SmallVector<Value>();
-    auto cElemTy = tensorTy.getElementType();
-    int numCPackedElem = 4 / numMmaRets;
-    Type cPackTy = vec_ty(cElemTy, numCPackedElem);
-    for (int i = 0; i < fcSize; i += numCPackedElem) {
-      Value pack = LLVM::UndefOp::create(rewriter, loc, cPackTy);
-      for (int j = 0; j < numCPackedElem; ++j) {
-        pack = b.insert_element(cPackTy, pack, elems[i + j], b.i32_val(j));
-      }
-      cPack.push_back(pack);
-    }
 
-    return cPack;
-  }
-
-  return elems;
+  SmallVector<Value> packed;
+  for (size_t i = 0; i < elems.size(); i += 2)
+    packed.push_back(packLLVector(loc, ArrayRef(elems).slice(i, 2), rewriter));
+  return packed;
 }
 
-// Per-thread MMA operand register counts along m, n, k. Registers hold 32 bits,
-// or 64 bits for fp64. For m16n8k32 with i8 inputs, the counts are {2, 1, 2},
-// with four i8 elements per register.
-struct NumRegisters {
-  int m;
-  int n;
-  int k;
-};
+} // namespace
 
-// Base indices into the per-thread A/B tiles for one MMA.
-// BaseOffset::m = NumRegisters.m * m where 0 <= m < repM.
-// (Similarly for n and k.)
-struct BaseOffset {
-  int m;
-  int n;
-  int k;
-};
-
-ValueTableV2 getValuesFromDotOperandLayoutStruct(
+ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
     const LLVMTypeConverter *typeConverter, Location loc,
-    ConversionPatternRewriter &rewriter, Value value, int batch, int repOuter,
-    int repK, RankedTensorType type, const NumRegisters &numRegisters) {
+    ConversionPatternRewriter &rewriter, ArrayRef<Value> uniqueElems, int batch,
+    int repOuter, int repK, RankedTensorType type,
+    const NumRegisters &numRegisters) {
   auto ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto elems = unpackTensorElements(loc, value, rewriter, type);
   auto eltTy = typeConverter->convertType(type.getElementType());
   auto bitwidth = eltTy.getIntOrFloatBitWidth();
   int numElemsPerVec = std::max(32 / bitwidth, 1u);
@@ -92,11 +57,8 @@ ValueTableV2 getValuesFromDotOperandLayoutStruct(
 
   auto reg = str_attr("register");
   auto srcLayout = triton::gpu::toLinearLayout(type);
-  auto removeBroadcast = actionRemoveBroadcastedRegs(srcLayout);
-  srcLayout = removeBroadcast.apply(srcLayout);
-  elems = removeBroadcast.apply(elems);
 
-  // Size the source groups using only the registers that remain.
+  // Size the source groups using only unique registers.
   auto elemsPerThread = triton::gpu::LinearEncodingTrait::basesPerDim(
       srcLayout, reg, /*skipBroadcast=*/true);
   auto order =
@@ -105,7 +67,7 @@ ValueTableV2 getValuesFromDotOperandLayoutStruct(
   int kTileSize =
       std::min<int>(numRegisters.k, elemsPerThread[order[0]] / kWidth);
 
-  int size = elems.size();
+  int size = uniqueElems.size();
   // Reorder scalar entries in elems into MMA operand registers:
   //   element: scalar within a packed operand (32 bits, or 64 bits for fp64).
   //   k: packed operand position within a contiguous kWidth group.
@@ -140,36 +102,33 @@ ValueTableV2 getValuesFromDotOperandLayoutStruct(
                          str_attr("kTiles"), str_attr("k"), str_attr("tile")})
           .reshapeIns({{reg, size}});
 
-  SmallVector<Value> mmaElems;
-  for (int i = 0; i < size; ++i)
-    mmaElems.push_back(elems[mapping.apply({{reg, i}})[0].second]);
+  SmallVector<Value> packed;
+  for (int i = 0; i < size; i += numElemsPerVec) {
+    SmallVector<Value> group;
+    for (int j = 0; j < numElemsPerVec; ++j)
+      group.push_back(uniqueElems[mapping.apply({{reg, i + j}})[0].second]);
+    Value vec = packLLVector(loc, group, rewriter);
+    packed.push_back(bitwidth == 64 ? vec : b.bitcast(vec, i32_ty));
+  }
 
-  // Restore only the repeated slots required by the native MMA operands.
-  dot = DotOperandEncodingAttr::get(ctx, dot.getOpIdx(), dot.getParent(),
-                                    numElemsPerVec);
-  elems =
-      broadcastAs(mmaElems, triton::gpu::toLinearLayout(type.getShape(), dot));
-
+  assert(packed.size() == batch * repOuter * repK * numRegisters.k * outerSize);
   ValueTableV2 vals;
   int offset = 0;
-  auto packVec = [&](std::array<int, 3> dstIdx) {
-    Value vec = b.undef(vec_ty(eltTy, numElemsPerVec));
-    for (int i = 0; i < numElemsPerVec; ++i)
-      vec = b.insert_element(vec, b.bitcast(elems[offset + i], eltTy),
-                             b.i32_val(i));
-    vals[dstIdx] = bitwidth == 64 ? vec : b.bitcast(vec, i32_ty);
-    offset += numElemsPerVec;
-  };
-
   for (int batchIdx = 0; batchIdx < batch; ++batchIdx)
     for (int outer = 0; outer < repOuter; ++outer)
       for (int k = 0; k < repK; ++k)
-        for (int vk = 0; vk < numRegisters.k; ++vk)
+        for (int vk = 0; vk < numRegisters.k; ++vk) {
+          // For M=8, m16n8 needs two A row registers but only one is unique.
+          // The modulo supplies that register to both slots in this K group.
           for (int vo = 0; vo < outerRegs; ++vo)
-            packVec(
-                {batchIdx, outer * outerRegs + vo, k * numRegisters.k + vk});
+            vals[{batchIdx, outer * outerRegs + vo, k * numRegisters.k + vk}] =
+                packed[offset + vo % outerSize];
+          offset += outerSize;
+        }
   return vals;
 }
+
+namespace {
 
 enum class TensorCoreType : uint8_t {
   // floating-point tensor core instr
@@ -188,9 +147,7 @@ enum class TensorCoreType : uint8_t {
   FP16_FP8E4M3FN_FP8E5M2_FP16,
   FP16_FP8E4M3FN_FP8E4M3FN_FP16,
   // integer tensor core instr
-  INT32_INT1_INT1_INT32, // Not implemented
-  INT32_INT4_INT4_INT32, // Not implemented
-  INT32_INT8_INT8_INT32, // Not implemented
+  INT32_INT8_INT8_INT32,
   // double precision tensor core instr
   FP64_FP64_FP64_FP64,
   // scaled mxfp8 x mxfp8 matmul
@@ -204,56 +161,6 @@ enum class TensorCoreType : uint8_t {
   //
   NOT_APPLICABLE,
 };
-
-static Type getMmaRetType(TensorCoreType mmaType, MLIRContext *ctx) {
-  Type fp64Ty = type::f64Ty(ctx);
-  Type fp32Ty = type::f32Ty(ctx);
-  Type fp16Ty = type::f16Ty(ctx);
-  Type i32Ty = type::i32Ty(ctx);
-  Type fp64x2Ty =
-      LLVM::LLVMStructType::getLiteral(ctx, SmallVector<Type>(2, fp64Ty));
-  Type fp32x4Ty =
-      LLVM::LLVMStructType::getLiteral(ctx, SmallVector<Type>(4, fp32Ty));
-  Type i32x4Ty =
-      LLVM::LLVMStructType::getLiteral(ctx, SmallVector<Type>(4, i32Ty));
-  Type fp16x2Pack2Ty = LLVM::LLVMStructType::getLiteral(
-      ctx, SmallVector<Type>(2, vec_ty(fp16Ty, 2)));
-  switch (mmaType) {
-  case TensorCoreType::FP32_FP16_FP16_FP32:
-    return fp32x4Ty;
-  case TensorCoreType::FP32_BF16_BF16_FP32:
-    return fp32x4Ty;
-  case TensorCoreType::FP32_TF32_TF32_FP32:
-    return fp32x4Ty;
-  case TensorCoreType::FP16_FP16_FP16_FP16:
-    return fp16x2Pack2Ty;
-  case TensorCoreType::FP32_FP8E5M2_FP8E5M2_FP32:
-  case TensorCoreType::FP32_FP8E5M2_FP8E4M3FN_FP32:
-  case TensorCoreType::FP32_FP8E4M3FN_FP8E5M2_FP32:
-  case TensorCoreType::FP32_FP8E4M3FN_FP8E4M3FN_FP32:
-    return fp32x4Ty;
-  case TensorCoreType::FP16_FP8E5M2_FP8E5M2_FP16:
-  case TensorCoreType::FP16_FP8E5M2_FP8E4M3FN_FP16:
-  case TensorCoreType::FP16_FP8E4M3FN_FP8E5M2_FP16:
-  case TensorCoreType::FP16_FP8E4M3FN_FP8E4M3FN_FP16:
-    return fp16x2Pack2Ty;
-  case TensorCoreType::INT32_INT8_INT8_INT32:
-    return i32x4Ty;
-  case TensorCoreType::FP64_FP64_FP64_FP64:
-    return fp64x2Ty;
-  case TensorCoreType::FP32_FP8E5M2_FP8E5M2_FP32_SCALE_VEC_1X:
-  case TensorCoreType::FP32_FP8E5M2_FP8E4M3FN_FP32_SCALE_VEC_1X:
-  case TensorCoreType::FP32_FP8E4M3FN_FP8E5M2_FP32_SCALE_VEC_1X:
-  case TensorCoreType::FP32_FP8E4M3FN_FP8E4M3FN_FP32_SCALE_VEC_1X:
-  case TensorCoreType::FP32_FP4E2M1_FP4E2M1_FP32_SCALE_VEC_2X:
-  case TensorCoreType::FP32_NVFP4_NVFP4_FP32_SCALE_VEC_4X:
-    return fp32x4Ty;
-  default:
-    llvm::report_fatal_error("Unsupported mma type found");
-  }
-
-  return Type{};
-}
 
 static TensorCoreType getMmaTypeDotScaled(DotScaledOp op, RankedTensorType aTy,
                                           RankedTensorType bTy,
@@ -337,17 +244,6 @@ static TensorCoreType getMmaTypeDot(DotOp op, RankedTensorType aTy,
   return TensorCoreType::NOT_APPLICABLE;
 }
 
-inline static const std::map<TensorCoreType, std::string> mmaInstrPtxTuring = {
-    {TensorCoreType::FP32_FP16_FP16_FP32,
-     "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32"},
-
-    {TensorCoreType::INT32_INT8_INT8_INT32,
-     "mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32"},
-
-    {TensorCoreType::FP16_FP16_FP16_FP16,
-     "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16"},
-};
-
 static NVVM::MMATypes getMmaPtxType(Type type) {
   if (type.isF16())
     return NVVM::MMATypes::f16;
@@ -366,104 +262,41 @@ static NVVM::MMATypes getMmaPtxType(Type type) {
   llvm_unreachable("unsupported MMA operand type");
 }
 
-static void callMmaTuringInt8(PTXBuilder &builder, int b,
-                              const BaseOffset &base,
-                              mlir::triton::PTXInstr &mma, unsigned numMmaRets,
-                              unsigned colsPerThread, int numCPackedElem,
-                              ValueTableV2 &ha, ValueTableV2 &hb,
-                              ArrayRef<Value> fc) {
-  auto retArgs1 = builder.newListOperand(numMmaRets / 2, "=r");
-  auto retArgs2 = builder.newListOperand(numMmaRets / 2, "=r");
-  auto cArgs1 = builder.newListOperand();
-  for (int i = 0; i < numMmaRets / 2; ++i) {
-    cArgs1->listAppend(builder.newOperand(
-        fc[(base.m * colsPerThread + 4 * base.n) / numCPackedElem + i],
-        std::to_string(i)));
-    // reuse the output registers
-  }
-  auto cArgs2 = builder.newListOperand();
-  for (int i = numMmaRets / 2; i < numMmaRets; ++i) {
-    cArgs2->listAppend(builder.newOperand(
-        fc[(base.m * colsPerThread + 4 * base.n) / numCPackedElem + i],
-        std::to_string(i)));
-    // reuse the output registers
-  }
-  auto aArgs1 = builder.newListOperand({
-      {ha[{b, base.m, base.k}], "r"},
-  });
-  auto bArgs1 = builder.newListOperand({
-      {hb[{b, base.n, base.k}], "r"},
-  });
-  auto aArgs2 = builder.newListOperand({
-      {ha[{b, base.m, base.k + 1}], "r"},
-  });
-  auto bArgs2 = builder.newListOperand({{hb[{b, base.n, base.k + 1}], "r"}});
-  auto aArgs3 = builder.newListOperand({
-      {ha[{b, base.m + 1, base.k}], "r"},
-  });
-  auto bArgs3 = builder.newListOperand({
-      {hb[{b, base.n, base.k}], "r"},
-  });
-  auto aArgs4 = builder.newListOperand({
-      {ha[{b, base.m + 1, base.k + 1}], "r"},
-  });
-  auto bArgs4 = builder.newListOperand({{hb[{b, base.n, base.k + 1}], "r"}});
-  mma(retArgs1, aArgs1, bArgs1, cArgs1);
-  mma(retArgs1, aArgs2, bArgs2, cArgs1);
-  mma(retArgs2, aArgs3, bArgs3, cArgs2);
-  mma(retArgs2, aArgs4, bArgs4, cArgs2);
+} // namespace
+
+std::array<SmallVector<Value>, 2> mlir::triton::NVIDIA::mmaV2::getMmaInputs(
+    Location loc, ConversionPatternRewriter &rewriter, int batch,
+    const BaseOffset &base, const NumRegisters &numRegisters, Type operandTy,
+    const ValueTableV2 &ha, const ValueTableV2 &hb) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  std::array<SmallVector<Value>, 2> operands;
+  for (int k = 0; k < numRegisters.k; ++k)
+    for (int m = 0; m < numRegisters.m; ++m)
+      operands[0].push_back(
+          b.bitcast(ha.at({batch, base.m + m, base.k + k}), operandTy));
+  for (int k = 0; k < numRegisters.k; ++k)
+    operands[1].push_back(
+        b.bitcast(hb.at({batch, base.n, base.k + k}), operandTy));
+
+  return operands;
 }
 
-static void callMmaTuringFp16(PTXBuilder &builder, int b,
-                              const BaseOffset &base,
-                              mlir::triton::PTXInstr &mma, unsigned numMmaRets,
-                              unsigned colsPerThread, int numCPackedElem,
-                              ValueTableV2 &ha, ValueTableV2 &hb,
-                              ArrayRef<Value> fc, bool isAccF16) {
-  auto retArgs = builder.newListOperand(numMmaRets, isAccF16 ? "=r" : "=f");
-  auto cArgs = builder.newListOperand();
-  for (int i = 0; i < numMmaRets; ++i) {
-    cArgs->listAppend(builder.newOperand(
-        fc[(base.m * colsPerThread + 4 * base.n) / numCPackedElem + i],
-        std::to_string(i)));
-    // reuse the output registers
-  }
-  auto aArgs1 = builder.newListOperand({
-      {ha[{b, base.m, base.k}], "r"},
-      {ha[{b, base.m + 1, base.k}], "r"},
-  });
-  auto bArgs1 = builder.newListOperand({{hb[{b, base.n, base.k}], "r"}});
-  auto aArgs2 = builder.newListOperand({
-      {ha[{b, base.m, base.k + 1}], "r"},
-      {ha[{b, base.m + 1, base.k + 1}], "r"},
-  });
-  auto bArgs2 = builder.newListOperand({{hb[{b, base.n, base.k + 1}], "r"}});
-  mma(retArgs, aArgs1, bArgs1, cArgs);
-  mma(retArgs, aArgs2, bArgs2, cArgs);
-}
+namespace {
 
 static std::array<SmallVector<Value>, 3>
 getMmaOperands(Location loc, ConversionPatternRewriter &rewriter, int batch,
                const BaseOffset &base, const NumRegisters &numRegisters,
                unsigned numMmaRets, unsigned colsPerThread,
-               unsigned batchOffset, Type operandTy, ValueTableV2 &ha,
-               ValueTableV2 &hb, ArrayRef<Value> accumulators) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  std::array<SmallVector<Value>, 3> operands;
-  for (int k = 0; k < numRegisters.k; ++k)
-    for (int m = 0; m < numRegisters.m; ++m)
-      operands[0].push_back(
-          b.bitcast(ha[{batch, base.m + m, base.k + k}], operandTy));
-  for (int k = 0; k < numRegisters.k; ++k)
-    operands[1].push_back(
-        b.bitcast(hb[{batch, base.n, base.k + k}], operandTy));
-
+               unsigned batchOffset, Type operandTy, const ValueTableV2 &ha,
+               const ValueTableV2 &hb, ArrayRef<Value> accumulators) {
+  auto [a, b] =
+      getMmaInputs(loc, rewriter, batch, base, numRegisters, operandTy, ha, hb);
   int numCPackedElem = operandTy.isF64() ? 1 : 4 / numMmaRets;
   int offset = (base.m * colsPerThread + numMmaRets * numCPackedElem * base.n) /
                    numCPackedElem +
                batchOffset * batch;
-  llvm::append_range(operands[2], accumulators.slice(offset, numMmaRets));
-  return operands;
+  return {std::move(a), std::move(b),
+          llvm::to_vector(accumulators.slice(offset, numMmaRets))};
 }
 
 static void declareConvergentMma(Operation *mma, llvm::Intrinsic::ID intrinsic,
@@ -477,38 +310,41 @@ static void declareConvergentMma(Operation *mma, llvm::Intrinsic::ID intrinsic,
   func.setConvergent(true);
 }
 
+static void declareConvergentMma(NVVM::MmaOp mma, ArrayRef<int64_t> shape,
+                                 ConversionPatternRewriter &rewriter) {
+  auto intrinsic = NVVM::MmaOp::getIntrinsicID(
+      shape[0], shape[1], shape[2], mma.getB1Op(), mma.getIntOverflowBehavior(),
+      mma.getLayoutA(), mma.getLayoutB(), *mma.getMultiplicandAPtxType(),
+      *mma.getMultiplicandBPtxType(), mma.accumPtxType(), mma.resultPtxType());
+  declareConvergentMma(mma.getOperation(), intrinsic, rewriter);
+}
+
 using EmitMmaCallback = std::function<Value(
     int b, int m, int n, int k, unsigned numMmaRets, unsigned colsPerThread,
-    unsigned batchOffset, ValueTableV2 &ha, ValueTableV2 &hb,
+    unsigned batchOffset, const ValueTableV2 &ha, const ValueTableV2 &hb,
     ArrayRef<Value> fc, Type resultTy, int repK)>;
 
 LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
                              Value llvmC,
                              const LLVMTypeConverter *typeConverter,
                              ConversionPatternRewriter &rewriter,
-                             TensorCoreType mmaType,
                              const NumRegisters &numRegisters,
                              const EmitMmaCallback &emitMma) {
   auto loc = op.getLoc();
-  auto aType = cast<RankedTensorType>(op.getA().getType());
-  auto bType = cast<RankedTensorType>(op.getB().getType());
-  assert(mlir::isa<DotOperandEncodingAttr>(aType.getEncoding()) &&
-         mlir::isa<DotOperandEncodingAttr>(bType.getEncoding()) &&
-         "Both $a and %b should be DotOperand layout.");
-
-  Value cOperand = op->getOperand(2);
-  auto fc = loadC(cOperand, llvmC, loc, rewriter);
-
-  auto tb = TritonLLVMOpBuilder(loc, rewriter);
   auto aTensorTy = cast<RankedTensorType>(op.getA().getType());
   auto bTensorTy = cast<RankedTensorType>(op.getB().getType());
   auto dTensorTy = cast<RankedTensorType>(op.getD().getType());
+  auto fc = loadC(op->getOperand(2), llvmC, loc, rewriter);
 
+  auto tb = TritonLLVMOpBuilder(loc, rewriter);
   auto aShapePerCTA = triton::gpu::getShapePerCTA(aTensorTy);
   auto bShapePerCTA = triton::gpu::getShapePerCTA(bTensorTy);
-  auto dShapePerCTA = triton::gpu::getShapePerCTA(dTensorTy);
 
   int bitwidth = getIntOrFloatOrPtrBitWidth(aTensorTy.getElementType());
+  int kPerInstr = 4 * numRegisters.k * std::max(32 / bitwidth, 1);
+  if (aShapePerCTA.back() < kPerInstr)
+    return op.emitOpError(
+        "K tile is too small for the selected MMA instruction");
   auto dotOpA = cast<DotOperandEncodingAttr>(aTensorTy.getEncoding());
   int kWidth = dotOpA.getKWidth();
   auto repA =
@@ -525,41 +361,42 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
   int repBatch = repA[0];
 
   // We can reuse the same iteration order in
-  // getValuesFromDotOperandLayoutStruct as both a and b are K-major
+  // getMmaOperandTable as both a and b are K-major
   assert(dotOpA.getRepOrder() == getOrderForDotOperand(dotOpA.getOpIdx(),
                                                        aShapePerCTA.size(),
                                                        /*kContig=*/true));
-  auto ha = getValuesFromDotOperandLayoutStruct(typeConverter, loc, rewriter,
-                                                llvmA, repBatch, repM, repK,
-                                                aTensorTy, numRegisters);
+  auto ha = getMmaOperandTable(typeConverter, loc, rewriter,
+                               unpackUniqueTensorElements(loc, llvmA, rewriter),
+                               repBatch, repM, repK, aTensorTy, numRegisters);
 
   assert(dotOpB.getRepOrder() == getOrderForDotOperand(dotOpB.getOpIdx(),
                                                        bShapePerCTA.size(),
                                                        /*kContig=*/true));
-  auto hb = getValuesFromDotOperandLayoutStruct(typeConverter, loc, rewriter,
-                                                llvmB, repBatch, repN, repK,
-                                                bTensorTy, numRegisters);
+  auto hb = getMmaOperandTable(typeConverter, loc, rewriter,
+                               unpackUniqueTensorElements(loc, llvmB, rewriter),
+                               repBatch, repN, repK, bTensorTy, numRegisters);
 
-  int bitwidthRet = dTensorTy.getElementType().getIntOrFloatBitWidth();
-  auto numMmaRets = bitwidthRet == 64 ? 2 : bitwidthRet / 8;
-  int numCPackedElem = bitwidthRet == 64 ? 1 : 4 / numMmaRets;
+  Type resElemTy = dTensorTy.getElementType();
+  unsigned numMmaRets = resElemTy.isF16() || resElemTy.isF64() ? 2 : 4;
+  int numCPackedElem = resElemTy.isF16() ? 2 : 1;
+  Type regTy = fc.front().getType();
+  auto resultTy = LLVM::LLVMStructType::getLiteral(
+      op->getContext(), SmallVector<Type>(numMmaRets, regTy));
 
   // Include replicated accumulator registers for small M/N dimensions and any
   // packing performed by loadC.
   unsigned batchOffset = fc.size() / repBatch;
-  Type resultTy = getMmaRetType(mmaType, op->getContext());
   auto callMma = [&](unsigned b, unsigned m, unsigned n, unsigned k) {
     unsigned colsPerThread = repN * 2;
     Value mmaOut = emitMma(b, static_cast<int>(m), static_cast<int>(n),
                            static_cast<int>(k), numMmaRets, colsPerThread,
                            batchOffset, ha, hb, fc, resultTy, repK);
 
-    Type elemTy = cast<LLVM::LLVMStructType>(mmaOut.getType()).getBody()[0];
     for (int i = 0; i < numMmaRets; ++i) {
       fc[(numRegisters.m * static_cast<int>(m) * colsPerThread +
           numMmaRets * numCPackedElem * numRegisters.n * static_cast<int>(n)) /
              numCPackedElem +
-         i + batchOffset * b] = tb.extract_val(elemTy, mmaOut, i);
+         i + batchOffset * b] = tb.extract_val(regTy, mmaOut, i);
     }
   };
 
@@ -569,8 +406,6 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
         for (int n = 0; n < repN; ++n) {
           callMma(b, m, n, k);
         }
-
-  Type resElemTy = dTensorTy.getElementType();
 
   // replace with new packed result
   SmallVector<Value> results(fc.size() * numCPackedElem);
@@ -590,112 +425,98 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
   return success();
 }
 
-LogicalResult convertMMAWithType(DotOpInterface op, Value llvmA, Value llvmB,
-                                 Value llvmC,
-                                 const LLVMTypeConverter *typeConverter,
-                                 ConversionPatternRewriter &rewriter,
-                                 TensorCoreType mmaType, bool isTuring) {
-  auto aElemTy = cast<RankedTensorType>(op.getA().getType()).getElementType();
-  auto bElemTy = cast<RankedTensorType>(op.getB().getType()).getElementType();
+LogicalResult convertMMAWithType(
+    DotOpInterface op, Value llvmA, Value llvmB, Value llvmC,
+    const LLVMTypeConverter *typeConverter, ConversionPatternRewriter &rewriter,
+    std::optional<std::array<bool, 2>> signedBytes = std::nullopt) {
+  auto aTy = cast<RankedTensorType>(op.getA().getType());
+  auto bTy = cast<RankedTensorType>(op.getB().getType());
+  auto aElemTy = aTy.getElementType();
+  auto bElemTy = bTy.getElementType();
+  int bitwidth = aElemTy.getIntOrFloatBitWidth();
+  int instrM = aElemTy.isF64() ? 8 : 16;
+  int64_t k = aTy.getShape().back();
+  int instrK = 256 / bitwidth;
+  // Some cases use smaller size tiles:
+  // 1. FPSan can produce K=16 i8 dots
+  // 2. bf16x3 FP32 dot can product K=8 bf16 dots
+  if ((signedBytes && k == 16) || (aElemTy.isBF16() && k == 8))
+    instrK = k;
+  std::array<int64_t, 3> shape{instrM, 8, instrK};
+  // In each 8-row slice of A or 8-column slice of B, laneId / 4 selects
+  // the row or column. Its four lanes each cover instrK / 4 distinct K indices.
+  int elemsPerRegister = std::max(32 / bitwidth, 1);
+  NumRegisters numRegisters{instrM / 8, 1, instrK / (4 * elemsPerRegister)};
+
   std::array<NVVM::MMATypes, 2> ptxTypes = {getMmaPtxType(aElemTy),
                                             getMmaPtxType(bElemTy)};
   std::optional<NVVM::MMAIntOverflow> intOverflow;
   if (aElemTy.isInteger(8))
-    intOverflow = NVVM::MMAIntOverflow::satfinite;
-  std::string mmaInstruction;
-  if (isTuring)
-    mmaInstruction = mmaInstrPtxTuring.at(mmaType);
-  if (auto dotI8 = dyn_cast<triton::instrument::DotI8Op>(op.getOperation())) {
-    ptxTypes = {dotI8.getASigned() ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8,
-                dotI8.getBSigned() ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8};
     intOverflow = NVVM::MMAIntOverflow::wrapped;
-    if (isTuring) {
-      mmaInstruction = "mma.sync.aligned.m8n8k16.row.col.s32.";
-      mmaInstruction += dotI8.getASigned() ? "s8." : "u8.";
-      mmaInstruction += dotI8.getBSigned() ? "s8.s32" : "u8.s32";
-    }
-  }
-  std::array<int64_t, 3> shape = {aElemTy.isF64() ? 8 : 16, 8,
-                                  256 / aElemTy.getIntOrFloatBitWidth()};
-  NumRegisters numRegisters = (mmaType == TensorCoreType::FP64_FP64_FP64_FP64)
-                                  ? NumRegisters{1, 1, 1}
-                                  : NumRegisters{2, 1, 2};
+  if (signedBytes)
+    for (unsigned i = 0; i < 2; ++i)
+      ptxTypes[i] = (*signedBytes)[i] ? NVVM::MMATypes::s8 : NVVM::MMATypes::u8;
+  Type operandTy = rewriter.getI32Type();
+  if (aElemTy.isF64())
+    operandTy = rewriter.getF64Type();
+  else if (aElemTy.isF16())
+    operandTy = vec_ty(rewriter.getF16Type(), 2);
 
   EmitMmaCallback emit = [&](int b, int m, int n, int k, unsigned numMmaRets,
                              unsigned colsPerThread, unsigned batchOffset,
-                             ValueTableV2 &ha, ValueTableV2 &hb,
+                             const ValueTableV2 &ha, const ValueTableV2 &hb,
                              ArrayRef<Value> fc, Type resultTy, int /*repK*/) {
-    auto dTy = cast<RankedTensorType>(op.getD().getType());
-    bool isIntMMA = dTy.getElementType().isInteger(32);
-    bool isAccF16 = dTy.getElementType().isF16();
-    bool isFp64MMA = dTy.getElementType().isF64();
-    const unsigned numCPackedElem = isFp64MMA ? 1u : 4u / numMmaRets;
     BaseOffset base{numRegisters.m * m, numRegisters.n * n, numRegisters.k * k};
-    if (isTuring) {
-      PTXBuilder builder;
-      auto &mma = *builder.create(mmaInstruction);
-      assert(b == 0 && "Turing only supports batch size 1");
-      if (isIntMMA)
-        callMmaTuringInt8(builder, b, base, mma, numMmaRets, colsPerThread,
-                          numCPackedElem, ha, hb, fc);
-      else
-        callMmaTuringFp16(builder, b, base, mma, numMmaRets, colsPerThread,
-                          numCPackedElem, ha, hb, fc, isAccF16);
-      return builder.launch(rewriter, op.getLoc(), resultTy);
-    }
-
-    Type operandTy = rewriter.getI32Type();
-    if (isFp64MMA)
-      operandTy = rewriter.getF64Type();
-    else if (mmaType == TensorCoreType::FP32_FP16_FP16_FP32 ||
-             mmaType == TensorCoreType::FP16_FP16_FP16_FP16)
-      operandTy = vec_ty(rewriter.getF16Type(), 2);
     auto [aOperands, bOperands, cOperands] =
         getMmaOperands(op.getLoc(), rewriter, b, base, numRegisters, numMmaRets,
                        colsPerThread, batchOffset, operandTy, ha, hb, fc);
-    auto mma = NVVM::MmaOp::create(rewriter, op.getLoc(), resultTy, aOperands,
-                                   bOperands, cOperands, shape, std::nullopt,
-                                   intOverflow, ptxTypes, std::nullopt);
-    auto intrinsic = NVVM::MmaOp::getIntrinsicID(
-        shape[0], shape[1], shape[2], mma.getB1Op(),
-        mma.getIntOverflowBehavior(), mma.getLayoutA(), mma.getLayoutB(),
-        *mma.getMultiplicandAPtxType(), *mma.getMultiplicandBPtxType(),
-        mma.accumPtxType(), mma.resultPtxType());
-    declareConvergentMma(mma, intrinsic, rewriter);
-    return mma.getResult();
+    return emitMma(op.getLoc(), rewriter, resultTy, aOperands, bOperands,
+                   cOperands, shape, intOverflow, ptxTypes);
   };
 
   return convertMMAImpl(op, llvmA, llvmB, llvmC, typeConverter, rewriter,
-                        mmaType, numRegisters, emit);
+                        numRegisters, emit);
 }
 
 } // namespace
 
 LogicalResult convertMMA(triton::DotOp op, triton::DotOp::Adaptor adaptor,
                          const LLVMTypeConverter *typeConverter,
-                         ConversionPatternRewriter &rewriter, bool isTuring) {
+                         ConversionPatternRewriter &rewriter) {
   auto aTensorTy = op.getA().getType();
   auto bTensorTy = op.getB().getType();
   auto dTensorTy = op.getD().getType();
 
   TensorCoreType mmaType = getMmaTypeDot(op, aTensorTy, bTensorTy, dTensorTy);
-  if (mmaType == TensorCoreType::NOT_APPLICABLE ||
-      (isTuring && !mmaInstrPtxTuring.contains(mmaType)))
+  if (mmaType == TensorCoreType::NOT_APPLICABLE)
     return op.emitError(
         "unsupported MMA instruction for the given operand/result types");
 
   return convertMMAWithType(op, adaptor.getA(), adaptor.getB(), adaptor.getC(),
-                            typeConverter, rewriter, mmaType, isTuring);
+                            typeConverter, rewriter);
 }
 
-LogicalResult convertMMA(triton::instrument::DotI8Op op,
-                         triton::instrument::DotI8Op::Adaptor adaptor,
-                         const LLVMTypeConverter *typeConverter,
-                         ConversionPatternRewriter &rewriter, bool isTuring) {
-  return convertMMAWithType(op, adaptor.getA(), adaptor.getB(), adaptor.getC(),
-                            typeConverter, rewriter,
-                            TensorCoreType::INT32_INT8_INT8_INT32, isTuring);
+namespace mlir::triton::NVIDIA::mmaV2 {
+
+Value emitMma(Location loc, ConversionPatternRewriter &rewriter, Type resultTy,
+              ValueRange a, ValueRange b, ValueRange c, ArrayRef<int64_t> shape,
+              std::optional<NVVM::MMAIntOverflow> overflow,
+              std::array<NVVM::MMATypes, 2> types) {
+  auto mma = NVVM::MmaOp::create(rewriter, loc, resultTy, a, b, c, shape,
+                                 std::nullopt, overflow, types, std::nullopt);
+  declareConvergentMma(mma, shape, rewriter);
+  return mma.getResult();
 }
+
+LogicalResult convertByteDot(DotOpInterface op, Value a, Value b, Value c,
+                             bool aSigned, bool bSigned,
+                             const LLVMTypeConverter *typeConverter,
+                             ConversionPatternRewriter &rewriter) {
+  return convertMMAWithType(op, a, b, c, typeConverter, rewriter,
+                            std::array<bool, 2>{aSigned, bSigned});
+}
+
+} // namespace mlir::triton::NVIDIA::mmaV2
 
 LogicalResult convertMMADotScaled(triton::DotScaledOp op,
                                   triton::DotScaledOp::Adaptor adaptor,
@@ -737,7 +558,8 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
   NumRegisters numRegisters = {2, 1, 2};
   EmitMmaCallback emit = [&](int b, int m, int n, int k, unsigned numMmaRets,
                              unsigned colsPerThread, unsigned batchOffset,
-                             ValueTableV2 &aTable, ValueTableV2 &bTable,
+                             const ValueTableV2 &aTable,
+                             const ValueTableV2 &bTable,
                              ArrayRef<Value> cValues, Type resultTy, int repK) {
     auto tb = TritonLLVMOpBuilder(op.getLoc(), rewriter);
     auto i32 = IntegerType::get(op->getContext(), 32);
@@ -778,5 +600,5 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
   };
 
   return convertMMAImpl(op, adaptor.getA(), adaptor.getB(), adaptor.getC(),
-                        typeConverter, rewriter, mmaType, numRegisters, emit);
+                        typeConverter, rewriter, numRegisters, emit);
 }

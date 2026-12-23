@@ -16,6 +16,13 @@ namespace instrument {
 namespace tt = mlir::triton;
 namespace ttg = mlir::triton::gpu;
 
+LogicalResult ExperimentalFPSanProbabilityCastOp::verify() {
+  if (getSrc().getType().getElementType().isF32() ==
+      getType().getElementType().isF32())
+    return emitOpError("expected conversion between FP32 and FP8");
+  return success();
+}
+
 LogicalResult DotI8Op::verify() {
   auto aEnc =
       dyn_cast<ttg::DotOperandEncodingAttr>(getA().getType().getEncoding());
@@ -40,37 +47,26 @@ LogicalResult DotI8Op::verify() {
                                                            bEnc);
 }
 
-LogicalResult ExperimentalLocalGatherOp::verify() {
-  auto srcTy = getSrc().getType();
-  auto indicesTy = cast<RankedTensorType>(getIndices().getType());
-  auto dstTy = cast<RankedTensorType>(getType());
-  unsigned axis = getAxis();
-
-  if (!isa<ttg::SharedEncodingTrait>(srcTy.getEncoding()))
-    return emitError("source must have shared memory encoding");
-
-  if (!indicesTy.getElementType().isInteger())
-    return emitError("indices must have integer element type");
-
-  if (dstTy.getShape() != indicesTy.getShape())
-    return emitError("result shape must match indices shape");
-
-  if (srcTy.getRank() != indicesTy.getRank())
-    return emitError("source and indices must have the same rank");
-
-  if (axis >= srcTy.getRank())
-    return emitError("axis ")
-           << axis << " is out of bounds for source rank " << srcTy.getRank();
-
-  if (srcTy.getElementType() != dstTy.getElementType())
-    return emitError("result element type must match source element type");
-
-  if (indicesTy.getEncoding() != dstTy.getEncoding())
-    return emitError("indices and result must have the same layout");
-
-  if (static_cast<int64_t>(getOffsets().size()) != srcTy.getRank())
-    return emitError("offset count must match source rank");
-
+LogicalResult ExperimentalLocalLoadTileOp::verify() {
+  auto src = getSrc().getType();
+  auto dst = getResult().getType();
+  if (!isa_and_nonnull<ttg::SharedEncodingTrait>(src.getEncoding()) ||
+      ttg::NVMMASharedEncodingAttr::isPackedFp6(src.getEncoding()))
+    return emitOpError(
+        "expected shared memory with individually addressable elements");
+  if (src.getRank() != 2 || dst.getRank() != 2 || getTiles().size() != 2)
+    return emitOpError(
+        "expected a rank-two source, result and two tile indices");
+  if (src.getElementType() != dst.getElementType())
+    return emitOpError("result element type must match source element type");
+  if (!isa_and_nonnull<ttg::DistributedEncodingTrait>(dst.getEncoding()))
+    return emitOpError("expected a distributed result layout");
+  if (ttg::getNumCTAs(src.getEncoding()) != ttg::getNumCTAs(dst.getEncoding()))
+    return emitOpError("source and result must have the same number of CTAs");
+  for (auto [extent, tile] : llvm::zip(src.getShape(), dst.getShape()))
+    if (!llvm::isPowerOf2_64(tile) || extent % tile != 0)
+      return emitOpError(
+          "tile dimensions must be powers of two dividing the source");
   return success();
 }
 
@@ -108,12 +104,35 @@ void addPushFPSanThroughViewPatterns(RewritePatternSet &patterns,
   patterns.add<PushFPSanThroughViewPattern<ttg::ConvertLayoutOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::TransOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::ReshapeOp, FPSanOp>,
-               PushFPSanThroughViewPattern<tt::BroadcastOp, FPSanOp>,
                PushFPSanThroughViewPattern<tt::ExpandDimsOp, FPSanOp>>(context);
 }
 
+// Keep the mixer on the compact side of a broadcast or splat. This also
+// exposes inverse embed/unembed pairs across reductions followed by a splat.
+template <typename ExpandOp>
+struct EmbedBeforeBroadcast : OpRewritePattern<ExperimentalFPSanEmbedOp> {
+  using OpRewritePattern::OpRewritePattern;
+  LogicalResult matchAndRewrite(ExperimentalFPSanEmbedOp op,
+                                PatternRewriter &rewriter) const override {
+    auto expand = op.getVal().getDefiningOp<ExpandOp>();
+    if (!expand)
+      return failure();
+    Value src = expand->getOperand(0);
+    auto dstTy = cast<RankedTensorType>(op.getType());
+    Type payloadTy = dstTy.getElementType();
+    if (auto srcTy = dyn_cast<RankedTensorType>(src.getType()))
+      payloadTy = srcTy.clone(payloadTy);
+    auto payload =
+        ExperimentalFPSanEmbedOp::create(rewriter, op.getLoc(), payloadTy, src);
+    rewriter.replaceOpWithNewOp<ExpandOp>(op, dstTy, payload);
+    return success();
+  }
+};
+
 void ExperimentalFPSanEmbedOp::getCanonicalizationPatterns(
     RewritePatternSet &patterns, MLIRContext *context) {
+  patterns.add<EmbedBeforeBroadcast<tt::BroadcastOp>,
+               EmbedBeforeBroadcast<tt::SplatOp>>(context);
   // view(embed(x)) -> embed(view(x))
   addPushFPSanThroughViewPatterns<ExperimentalFPSanEmbedOp>(patterns, context);
 }
@@ -127,6 +146,9 @@ OpFoldResult ExperimentalFPSanEmbedOp::fold(FoldAdaptor adaptor) {
 
 void ExperimentalFPSanUnembedOp::getCanonicalizationPatterns(
     RewritePatternSet &patterns, MLIRContext *context) {
+  patterns.add<
+      PushFPSanThroughViewPattern<tt::BroadcastOp, ExperimentalFPSanUnembedOp>>(
+      context);
   // view(unembed(x)) -> unembed(view(x))
   addPushFPSanThroughViewPatterns<ExperimentalFPSanUnembedOp>(patterns,
                                                               context);
