@@ -1666,6 +1666,29 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
     torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
 
 
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] != 12, reason="Requires SM120")
+@pytest.mark.parametrize("dtype, fmt", [(torch.float8_e4m3fn, "e4m3"), (torch.float8_e5m2, "e5m2")])
+@pytest.mark.parametrize("M, N, K, block_k, num_warps", [(16, 8, 32, 32, 1), (32, 64, 64, 64, 4),
+                                                         (64, 128, 256, 128, 4)])
+def test_mxfp8_mxfp4_sm120(dtype, fmt, M, N, K, block_k, num_warps, device):
+    torch.manual_seed(42)
+    a = torch.randn((M, K), device=device).to(dtype)
+    weights = MXFP4Tensor(size=(N, K), device=device).random()
+    b = weights.to_packed_tensor(dim=1).T
+    sa = torch.randint(124, 128, (M, K // 32), dtype=torch.uint8, device=device)
+    sb = torch.randint(124, 128, (N, K // 32), dtype=torch.uint8, device=device)
+    out = torch.empty((M, N), dtype=torch.float32, device=device)
+    kernel = mxfp8_mxfp4_matmul[(1, )](a, b, out, sa, sb, M, N, K, sa.stride(0), *a.stride(), *b.stride(),
+                                       *out.stride(), True, fmt, "e2m1", M, N, block_k, 1, num_warps=num_warps)
+    if is_compile_warmup():
+        return
+    a_ref = a.float() * fp8e8m0_to_float32(sa).repeat_interleave(32, dim=1)
+    b_ref = weights.to(torch.float32) * fp8e8m0_to_float32(sb).repeat_interleave(32, dim=1)
+    torch.testing.assert_close(out, a_ref @ b_ref.T, atol=1e-5, rtol=1e-5)
+    assert (f"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{fmt}.e2m1.f32.ue8m0"
+            in kernel.asm["ptx"])
+
+
 @triton.jit
 def batched_mxfp_matmul(  #
         a_ptr, b_ptr, output_ptr,  #

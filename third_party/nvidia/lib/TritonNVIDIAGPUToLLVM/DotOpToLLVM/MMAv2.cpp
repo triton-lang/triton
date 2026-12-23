@@ -1,4 +1,5 @@
 #include "MMAv2.h"
+#include "Utility.h"
 
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/Support/LLVM.h"
@@ -44,12 +45,12 @@ ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
     const LLVMTypeConverter *typeConverter, Location loc,
     ConversionPatternRewriter &rewriter, ArrayRef<Value> uniqueElems, int batch,
     int repOuter, int repK, RankedTensorType type,
-    const NumRegisters &numRegisters) {
+    const NumRegisters &numRegisters, bool padFP4) {
   auto ctx = rewriter.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto eltTy = typeConverter->convertType(type.getElementType());
   auto bitwidth = eltTy.getIntOrFloatBitWidth();
-  int numElemsPerVec = std::max(32 / bitwidth, 1u);
+  int numElemsPerVec = padFP4 ? 2 : std::max(32 / bitwidth, 1u);
 
   auto dot = cast<DotOperandEncodingAttr>(type.getEncoding());
   int kWidth = dot.getKWidth();
@@ -107,6 +108,17 @@ ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
     SmallVector<Value> group;
     for (int j = 0; j < numElemsPerVec; ++j)
       group.push_back(uniqueElems[mapping.apply({{reg, i + j}})[0].second]);
+    if (padFP4) {
+      // mxf8f6f4 expects E2M1 in bits [5:2] of each byte. Place the
+      // two packed bytes in separate halfwords and spread both pairs.
+      Value bytes = b.bitcast(packLLVector(loc, group, rewriter), i16_ty);
+      Value x = LLVM::NVIDIA::permute(loc, rewriter, b.zext(i32_ty, bytes),
+                                      b.i32_val(0), b.i32_val(0x4140));
+      Value lo = b.shl(x, b.i32_val(2));
+      Value hi = b.shl(x, b.i32_val(6));
+      packed.push_back(b.and_(b.or_(lo, hi), b.i32_val(0x3c3c3c3c)));
+      continue;
+    }
     Value vec = packLLVector(loc, group, rewriter);
     packed.push_back(bitwidth == 64 ? vec : b.bitcast(vec, i32_ty));
   }
@@ -150,11 +162,12 @@ enum class TensorCoreType : uint8_t {
   INT32_INT8_INT8_INT32,
   // double precision tensor core instr
   FP64_FP64_FP64_FP64,
-  // scaled mxfp8 x mxfp8 matmul
+  // scaled mxfp8 x (mxfp8 or mxfp4) matmul
   FP32_FP8E5M2_FP8E5M2_FP32_SCALE_VEC_1X,
   FP32_FP8E5M2_FP8E4M3FN_FP32_SCALE_VEC_1X,
   FP32_FP8E4M3FN_FP8E5M2_FP32_SCALE_VEC_1X,
   FP32_FP8E4M3FN_FP8E4M3FN_FP32_SCALE_VEC_1X,
+  FP32_FP8_FP4E2M1_FP32_SCALE_VEC_1X,
   //
   FP32_FP4E2M1_FP4E2M1_FP32_SCALE_VEC_2X,
   FP32_NVFP4_NVFP4_FP32_SCALE_VEC_4X,
@@ -182,6 +195,9 @@ static TensorCoreType getMmaTypeDotScaled(DotScaledOp op, RankedTensorType aTy,
         llvm::isa<Float8E4M3FNType>(bTy.getElementType())) {
       return TensorCoreType::FP32_FP8E4M3FN_FP8E4M3FN_FP32_SCALE_VEC_1X;
     }
+    if (isa<Float8E4M3FNType, Float8E5M2Type>(aTy.getElementType()) &&
+        op.getBElemType() == ScaleDotElemType::E2M1)
+      return TensorCoreType::FP32_FP8_FP4E2M1_FP32_SCALE_VEC_1X;
     if (op.getBElemType() == ScaleDotElemType::E2M1 &&
         op.getAElemType() == ScaleDotElemType::E2M1) {
       if (isa<mlir::Float8E4M3FNType>(
@@ -329,7 +345,8 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
                              const LLVMTypeConverter *typeConverter,
                              ConversionPatternRewriter &rewriter,
                              const NumRegisters &numRegisters,
-                             const EmitMmaCallback &emitMma) {
+                             const EmitMmaCallback &emitMma,
+                             bool padFP4B = false) {
   auto loc = op.getLoc();
   auto aTensorTy = cast<RankedTensorType>(op.getA().getType());
   auto bTensorTy = cast<RankedTensorType>(op.getB().getType());
@@ -339,6 +356,9 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
   auto tb = TritonLLVMOpBuilder(loc, rewriter);
   auto aShapePerCTA = triton::gpu::getShapePerCTA(aTensorTy);
   auto bShapePerCTA = triton::gpu::getShapePerCTA(bTensorTy);
+  // Count m16n8k32 repetitions in logical K elements, not packed bytes.
+  if (padFP4B)
+    bShapePerCTA[bShapePerCTA.size() - 2] *= 2;
 
   int bitwidth = getIntOrFloatOrPtrBitWidth(aTensorTy.getElementType());
   int kPerInstr = 4 * numRegisters.k * std::max(32 / bitwidth, 1);
@@ -374,7 +394,8 @@ LogicalResult convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB,
                                                        /*kContig=*/true));
   auto hb = getMmaOperandTable(typeConverter, loc, rewriter,
                                unpackUniqueTensorElements(loc, llvmB, rewriter),
-                               repBatch, repN, repK, bTensorTy, numRegisters);
+                               repBatch, repN, repK, bTensorTy, numRegisters,
+                               padFP4B);
 
   Type resElemTy = dTensorTy.getElementType();
   unsigned numMmaRets = resElemTy.isF16() || resElemTy.isF64() ? 2 : 4;
@@ -537,10 +558,13 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
   SmallVector<Value> unpackedBScale = unpackTensorElements(
       op.getLoc(), adaptor.getBScale(), rewriter, op.getBScale().getType());
 
-  bool isFp4 = op.getAElemType() == ScaleDotElemType::E2M1;
+  bool isFp4A = op.getAElemType() == ScaleDotElemType::E2M1;
+  bool isFp4B = op.getBElemType() == ScaleDotElemType::E2M1;
+  bool isFp4Pair = isFp4A && isFp4B;
   std::array<NVVM::MMATypes, 2> ptxTypes = {
-      isFp4 ? NVVM::MMATypes::e2m1 : getMmaPtxType(aTensorTy.getElementType()),
-      isFp4 ? NVVM::MMATypes::e2m1 : getMmaPtxType(bTensorTy.getElementType())};
+      isFp4A ? NVVM::MMATypes::e2m1 : getMmaPtxType(aTensorTy.getElementType()),
+      isFp4B ? NVVM::MMATypes::e2m1
+             : getMmaPtxType(bTensorTy.getElementType())};
   int scaleVecMode = 1;
   auto scaleVecSize = NVVM::ScaleVecSize::X1;
   auto scaleFormat = NVVM::BlockScaleFormat::UE8M0;
@@ -552,9 +576,9 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
     scaleVecSize = NVVM::ScaleVecSize::X4;
     scaleFormat = NVVM::BlockScaleFormat::UE4M3;
   }
-  auto kind = isFp4 ? NVVM::MMABlockScaleKind::MXF4NVF4
-                    : NVVM::MMABlockScaleKind::MXF8F6F4;
-  std::array<int64_t, 3> shape = {16, 8, isFp4 ? 64 : 32};
+  auto kind = isFp4Pair ? NVVM::MMABlockScaleKind::MXF4NVF4
+                        : NVVM::MMABlockScaleKind::MXF8F6F4;
+  std::array<int64_t, 3> shape = {16, 8, isFp4Pair ? 64 : 32};
   NumRegisters numRegisters = {2, 1, 2};
   EmitMmaCallback emit = [&](int b, int m, int n, int k, unsigned numMmaRets,
                              unsigned colsPerThread, unsigned batchOffset,
@@ -600,5 +624,6 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
   };
 
   return convertMMAImpl(op, adaptor.getA(), adaptor.getB(), adaptor.getC(),
-                        typeConverter, rewriter, numRegisters, emit);
+                        typeConverter, rewriter, numRegisters, emit,
+                        /*padFP4B=*/isFp4B && !isFp4A);
 }
