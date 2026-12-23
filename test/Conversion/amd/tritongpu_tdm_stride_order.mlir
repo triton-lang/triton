@@ -174,15 +174,41 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
-#shared = #ttg.padded_shared<[1024:+8] {order = [1, 0], shape = [32, 64]}>
+#shared = #ttg.padded_shared<[1024:+8] {order = [1, 0], shape = [128, 128]}>
+#smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @tdm_descriptor_padding_interval_too_large(%ptr: !tt.ptr<f16>) {
-    %shape = arith.constant 64 : i32
-    %stride = arith.constant 64 : i64
+  // CHECK-LABEL: tdm_load_iterated_padding
+  tt.func public @tdm_load_iterated_padding(%ptr: !tt.ptr<bf16>) {
+    %shape = arith.constant 128 : i32
+    %stride = arith.constant 160 : i64
     %one = arith.constant 1 : i64
-    // expected-error @+2 {{TDM padding must use a dword-aligned interval}}
-    // expected-error @+1 {{failed to legalize operation}}
-    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape], [%stride, %one] : <f16>, <32x64xf16, #shared>
+    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape], [%stride, %one] : <bf16>, <128x128xbf16, #shared>
+    %buf = ttg.local_alloc : () -> !ttg.memdesc<128x128xbf16, #shared, #smem, mutable>
+    // 32 rows per wave, four iterations of eight rows each.
+    // CHECK: llvm.mlir.constant(524288 : i32)
+    // CHECK: %[[ROWS:.*]] = llvm.mlir.constant(8 : i32)
+    // CHECK: %[[G1:.*]] = llvm.insertelement %[[ROWS]], {{.*}} : vector<8xi32>
+    // CHECK: %[[STEP:.*]] = llvm.mlir.constant(8 : i64)
+    // CHECK: %[[INC:.*]] = llvm.mul {{.*}}, %[[STEP]] : i64
+    // CHECK: llvm.mlir.constant(1032 : i32)
+    // CHECK: llvm.trunc %[[INC]] : i64 to i32
+    // CHECK: llvm.mlir.constant(196608 : i32)
+    // CHECK: %[[G2:.*]] = llvm.insertelement {{.*}} : vector<4xi32>
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"({{.*}}, %[[G1]], %[[G2]],
+    // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
+    amdg.async_tdm_copy_global_to_local %desc into %buf : !tt.tensordesc<128x128xbf16, #shared> -> !ttg.memdesc<128x128xbf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.padded_shared<[1024:+8] {order = [1, 0], shape = [32, 64]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tdm_load_partial_interval(%desc: !tt.tensordesc<32x64xf16, #shared>, %buf: !ttg.memdesc<32x64xf16, #shared, #smem, mutable>) {
+    // expected-error @+1 {{TDM iteration requires whole rows per padding interval and whole intervals per wave}}
+    amdg.async_tdm_copy_global_to_local %desc into %buf : !tt.tensordesc<32x64xf16, #shared> -> !ttg.memdesc<32x64xf16, #shared, #smem, mutable>
     tt.return
   }
 }

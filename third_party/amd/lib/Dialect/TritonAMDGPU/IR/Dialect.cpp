@@ -25,6 +25,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
+#include "third_party/amd/backend/include/TDMCommon.h"
 #include "third_party/amd/include/Utils/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Interfaces.h"
@@ -1840,8 +1841,10 @@ LogicalResult validateWarpUsedHint(Operation *op, uint32_t hint,
   return success();
 }
 
-LogicalResult verifyTDMSharedMemoryEncoding(Operation *op,
-                                            gpu::MemDescType smemTy) {
+LogicalResult
+verifyTDMSharedMemoryEncoding(Operation *op, gpu::MemDescType smemTy,
+                              triton::TensorDescType loadDesc = {},
+                              int activeWarps = 0) {
   auto enc = smemTy.getEncoding();
   auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc);
   auto swizzledEnc = llvm::dyn_cast<gpu::SwizzledSharedEncodingAttr>(enc);
@@ -1875,13 +1878,30 @@ LogicalResult verifyTDMSharedMemoryEncoding(Operation *op,
     unsigned dwordSize = 32;
     for (auto [interval, padding] :
          llvm::zip(paddedEnc.getIntervals(), paddedEnc.getPaddings())) {
-      auto intervalInDwords = interval * elementBitWidth / dwordSize;
+      auto intervalInDwords = uint64_t(interval) * elementBitWidth / dwordSize;
       if (interval * elementBitWidth % dwordSize != 0 ||
           padding * elementBitWidth % dwordSize != 0)
         return op->emitOpError("TDM padding must be aligned to dwords");
-      if (intervalInDwords > 256)
-        return op->emitOpError(
-            "TDM padding interval must be at most 256 dwords");
+      if (tdmNeedsIteration(interval, elementBitWidth)) {
+        // Only ordinary 2D loads can repurpose descriptor group 2 here.
+        // Each wave must start and end on a padding boundary.
+        if (!loadDesc || partitionedEnc || loadDesc.getShape().size() != 2 ||
+            !isa_and_nonnull<gpu::PaddedSharedEncodingAttr>(
+                loadDesc.getSharedLayout()) ||
+            !isCanonicalRowMajor(paddedEnc))
+          return op->emitOpError(
+              "TDM padding interval must be at most 256 dwords except for "
+              "2D row-major loads with iteration");
+        auto shape = gpu::getShapePerCTA(loadDesc.getSharedLayout(),
+                                         loadDesc.getShape());
+        int64_t tile[2];
+        tdmGetAdjustedBlockShape(shape.data(), 2, activeWarps, tile);
+        if (tile[1] != shape[1] || interval % tile[1] ||
+            tile[0] % (interval / tile[1]))
+          return op->emitOpError(
+              "TDM iteration requires whole rows per padding interval and "
+              "whole intervals per wave");
+      }
       if (intervalInDwords < 2)
         return op->emitOpError(
             "TDM padding interval must be at least 2 dwords");
@@ -1944,7 +1964,11 @@ LogicalResult AsyncTDMCopyGlobalToLocalOp::verify() {
           verifyTDMBlockFitsSharedMemory(getOperation(), tensorDescTy, smemTy)))
     return failure();
 
-  if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy)))
+  int activeWarps = gpu::lookupNumWarps(*this);
+  if (auto hint = getWarpUsedHintAttr())
+    activeWarps = llvm::popcount(static_cast<uint32_t>(hint.getInt()));
+  if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy, tensorDescTy,
+                                           activeWarps)))
     return failure();
 
   if (failed(verifyTDMAccessPolicy(getOperation(), getCache(),
@@ -2012,7 +2036,9 @@ LogicalResult AsyncTDMFusedCopyGlobalToLocalOp::verify() {
     if (failed(verifyTDMBlockFitsSharedMemory(getOperation(), tensorDescTy,
                                               smemTy)))
       return failure();
-    if (failed(verifyTDMSharedMemoryEncoding(getOperation(), smemTy)))
+    if (failed(verifyTDMSharedMemoryEncoding(
+            getOperation(), smemTy, tensorDescTy,
+            llvm::popcount(static_cast<uint32_t>(hint)))))
       return failure();
 
     if (tensorDescTy.getShape().size() != rank)

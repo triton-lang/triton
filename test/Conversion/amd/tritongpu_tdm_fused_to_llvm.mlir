@@ -164,3 +164,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.return
   }
 }
+
+// -----
+
+#native = #ttg.padded_shared<[512:+8] {order = [1, 0], shape = [64, 64]}>
+#iter = #ttg.padded_shared<[1024:+8] {order = [1, 0], shape = [64, 64]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // LLVM-LABEL: tdm_fused_mixed_padding
+  tt.func public @tdm_fused_mixed_padding(
+    %a: !tt.tensordesc<64x64xf16, #native>,
+    %b: !tt.tensordesc<64x64xf16, #iter>,
+    %dst0: !ttg.memdesc<64x64xf16, #native, #smem, mutable>,
+    %dst1: !ttg.memdesc<64x64xf16, #iter, #smem, mutable>
+  ) {
+    // Two active waves for B give two 16-row intervals per wave.
+    // LLVM: llvm.mlir.constant(1032 : i32)
+    // LLVM: %[[ZERO:.*]] = llvm.mlir.zero : vector<4xi32>
+    // LLVM: %[[G2:.*]] = llvm.select {{.*}}, %[[ZERO]], {{.*}} : i1, vector<4xi32>
+    // LLVM: "llvm.amdgcn.tensor.load.to.lds"({{.*}}, %[[G2]],
+    // LLVM-NOT: "llvm.amdgcn.tensor.load.to.lds"
+    amdg.async_tdm_fused_copy_global_to_local %a, %b into %dst0, %dst1 {warp_used_hints = array<i32: 3, 12>} : !tt.tensordesc<64x64xf16, #native>, !tt.tensordesc<64x64xf16, #iter> -> !ttg.memdesc<64x64xf16, #native, #smem, mutable>, !ttg.memdesc<64x64xf16, #iter, #smem, mutable>
+    tt.return
+  }
+}

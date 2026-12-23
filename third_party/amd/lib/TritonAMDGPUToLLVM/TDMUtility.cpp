@@ -650,7 +650,8 @@ SmallVector<Value> createTDMDescriptor(RewriterBase &rewriter, Location loc,
   auto padIntervalInDwords = padIntervalBits / dwordSize;
   auto padAmountInDwords = padAmount * elementBitWidth / dwordSize;
   Value g1_0 = b.i32_val(dataSize << 16);
-  if (padIntervalInDwords > 0 && padAmountInDwords > 0) {
+  if (!tdmNeedsIteration(padInterval, elementBitWidth) &&
+      padIntervalInDwords > 0 && padAmountInDwords > 0) {
     assert(llvm::isPowerOf2_32(padIntervalInDwords));
     int32_t log2PadIntervalDwords = log2(padIntervalInDwords);
     assert(log2PadIntervalDwords <= 8 && "padInterval too large");
@@ -821,9 +822,9 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        const LLVMTypeConverter *typeConverter, Type elementType,
                        SmallVector<int64_t> blockShape, int numWarps,
                        unsigned padInterval, unsigned padAmount,
-                       MutableArrayRef<Value> groups, SmallVector<Value> offset,
-                       ArrayRef<Value> dstPtrs, Value pred, Value multicastMask,
-                       Value barrierPtr,
+                       SmallVectorImpl<Value> &groups,
+                       SmallVector<Value> offset, ArrayRef<Value> dstPtrs,
+                       Value pred, Value multicastMask, Value barrierPtr,
                        const triton::LinearLayout &sharedLayout, Value ctaId,
                        bool isStore, ArrayRef<unsigned> warpsPerCTA,
                        ArrayRef<unsigned> instrsPerCTA, unsigned instrIdx,
@@ -1059,6 +1060,30 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
     Value g3_2 = b.and_(vecGet(b, groups[3], 2), b.i32_val(0xFFFF));
     g3_2 = b.or_(g3_2, b.i32_val(tileShape[numDims - 5] << 16));
     groups[3] = vecSet(b, groups[3], 2, g3_2);
+  }
+
+  // The 2D descriptor ABI carries only groups 0 and 1. Materialize the
+  // iteration fields here, after computing the wave's global and padded LDS
+  // origins from the full tile. Both increments are in elements.
+  if (!isStore &&
+      tdmNeedsIteration(padInterval, elementType.getIntOrFloatBitWidth())) {
+    assert(numDims == 2 && "expected a verified 2D iterated load");
+    int64_t rows = padInterval / tileShape[1];
+    int64_t repeats = tileShape[0] / rows;
+    if (repeats > 1) {
+      group1 =
+          vecSet(b, group1, 0, b.or_(vecGet(b, group1, 0), b.i32_val(1 << 19)));
+      group1 = vecSet(b, group1, 4, b.i32_val(rows));
+      Value increment = b.mul(tensorStride[0], b.i64_val(rows));
+      Value high = b.and_(b.trunc(i32_ty, b.lshr(increment, b.i64_val(32))),
+                          b.i32_val(0xffff));
+      Value group2 = LLVM::ZeroOp::create(rewriter, loc, group0.getType());
+      group2 = vecSet(b, group2, 1, b.i32_val(padInterval + padAmount));
+      group2 = vecSet(b, group2, 2, b.trunc(i32_ty, increment));
+      group2 =
+          vecSet(b, group2, 3, b.or_(high, b.i32_val((repeats - 1) << 16)));
+      groups.push_back(group2);
+    }
   }
 
   // Update group2/group3 for higher dimensions
@@ -1750,9 +1775,6 @@ void emitTDMLoadFused(RewriterBase &rewriter, Location loc,
          "fused TDM load invariants");
 
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  // The fused op verifier guarantees a uniform rank across members, so every
-  // member shares this descriptor group count (2 for rank <= 2, otherwise 4).
-  size_t numGroups = members.front().desc.size();
   ArrayRef<uint32_t> hintPerMember = memberHints;
 
   SmallVector<SmallVector<Value, 4>, 4> filledPerMember(N);
@@ -1760,6 +1782,16 @@ void emitTDMLoadFused(RewriterBase &rewriter, Location loc,
     filledPerMember[i] =
         fillFusedTDMDescriptorMember(rewriter, loc, typeConverter, members[i],
                                      numWarps, ctaId, hintPerMember[i]);
+
+  // A fused load can mix native padding and iteration. Supply a zero
+  // group 2 for members that do not need iteration.
+  size_t numGroups = 0;
+  for (auto &filled : filledPerMember)
+    numGroups = std::max(numGroups, filled.size());
+  for (auto &filled : filledPerMember)
+    if (filled.size() < numGroups)
+      filled.push_back(
+          LLVM::ZeroOp::create(rewriter, loc, filled[0].getType()));
 
   // Build predicates for all but the last member; the last is the default.
   SmallVector<Value, 4> memberActive(N - 1);
