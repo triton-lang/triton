@@ -54,6 +54,8 @@ ValueTableV2 mlir::triton::NVIDIA::mmaV2::getMmaOperandTable(
 
   auto dot = cast<DotOperandEncodingAttr>(type.getEncoding());
   int kWidth = dot.getKWidth();
+  assert((!padFP4 || (bitwidth == 8 && kWidth == 2)) &&
+         "mixed MMA packs two FP4 bytes per register");
   int outerRegs = dot.getOpIdx() == 0 ? numRegisters.m : numRegisters.n;
 
   auto reg = str_attr("register");
@@ -162,57 +164,23 @@ enum class TensorCoreType : uint8_t {
   INT32_INT8_INT8_INT32,
   // double precision tensor core instr
   FP64_FP64_FP64_FP64,
-  // scaled mxfp8 matmul, including mixed mxfp4 operands
-  FP32_FP8E5M2_FP8E5M2_FP32_SCALE_VEC_1X,
-  FP32_FP8E5M2_FP8E4M3FN_FP32_SCALE_VEC_1X,
-  FP32_FP8E4M3FN_FP8E5M2_FP32_SCALE_VEC_1X,
-  FP32_FP8E4M3FN_FP8E4M3FN_FP32_SCALE_VEC_1X,
-  FP32_FP8_FP4E2M1_FP32_SCALE_VEC_1X,
-  FP32_FP4E2M1_FP8_FP32_SCALE_VEC_1X,
-  //
-  FP32_FP4E2M1_FP4E2M1_FP32_SCALE_VEC_2X,
-  FP32_NVFP4_NVFP4_FP32_SCALE_VEC_4X,
-  //
   NOT_APPLICABLE,
 };
 
-static TensorCoreType getMmaTypeDotScaled(DotScaledOp op, RankedTensorType aTy,
-                                          RankedTensorType bTy,
-                                          RankedTensorType dTy) {
-  if (dTy.getElementType().isF32()) {
-    if (llvm::isa<Float8E5M2Type>(aTy.getElementType()) &&
-        llvm::isa<Float8E5M2Type>(bTy.getElementType())) {
-      return TensorCoreType::FP32_FP8E5M2_FP8E5M2_FP32_SCALE_VEC_1X;
-    }
-    if (llvm::isa<Float8E5M2Type>(aTy.getElementType()) &&
-        llvm::isa<Float8E4M3FNType>(bTy.getElementType())) {
-      return TensorCoreType::FP32_FP8E5M2_FP8E4M3FN_FP32_SCALE_VEC_1X;
-    }
-    if (llvm::isa<Float8E4M3FNType>(aTy.getElementType()) &&
-        llvm::isa<Float8E5M2Type>(bTy.getElementType())) {
-      return TensorCoreType::FP32_FP8E4M3FN_FP8E5M2_FP32_SCALE_VEC_1X;
-    }
-    if (llvm::isa<Float8E4M3FNType>(aTy.getElementType()) &&
-        llvm::isa<Float8E4M3FNType>(bTy.getElementType())) {
-      return TensorCoreType::FP32_FP8E4M3FN_FP8E4M3FN_FP32_SCALE_VEC_1X;
-    }
-    if (isa<Float8E4M3FNType, Float8E5M2Type>(aTy.getElementType()) &&
-        op.getBElemType() == ScaleDotElemType::E2M1)
-      return TensorCoreType::FP32_FP8_FP4E2M1_FP32_SCALE_VEC_1X;
-    if (op.getAElemType() == ScaleDotElemType::E2M1 &&
-        isa<Float8E4M3FNType, Float8E5M2Type>(bTy.getElementType()))
-      return TensorCoreType::FP32_FP4E2M1_FP8_FP32_SCALE_VEC_1X;
-    if (op.getBElemType() == ScaleDotElemType::E2M1 &&
-        op.getAElemType() == ScaleDotElemType::E2M1) {
-      if (isa<mlir::Float8E4M3FNType>(
-              op.getBScale().getType().getElementType())) {
-        return TensorCoreType::FP32_NVFP4_NVFP4_FP32_SCALE_VEC_4X;
-      } else {
-        return TensorCoreType::FP32_FP4E2M1_FP4E2M1_FP32_SCALE_VEC_2X;
-      }
-    }
+// The format on tt.dot_scaled defines how to interpret the operand bytes,
+// including FP8 values stored as i8.
+static std::optional<NVVM::MMATypes>
+getScaledMmaPtxType(ScaleDotElemType format) {
+  switch (format) {
+  case ScaleDotElemType::E4M3:
+    return NVVM::MMATypes::e4m3;
+  case ScaleDotElemType::E5M2:
+    return NVVM::MMATypes::e5m2;
+  case ScaleDotElemType::E2M1:
+    return NVVM::MMATypes::e2m1;
+  default:
+    return std::nullopt;
   }
-  return TensorCoreType::NOT_APPLICABLE;
 }
 
 static TensorCoreType getMmaTypeDot(DotOp op, RankedTensorType aTy,
@@ -371,11 +339,15 @@ convertMMAImpl(DotOpInterface op, Value llvmA, Value llvmB, Value llvmC,
     return op.emitOpError(
         "K tile is too small for the selected MMA instruction");
   auto dotOpA = cast<DotOperandEncodingAttr>(aTensorTy.getEncoding());
+  auto dotOpB = cast<DotOperandEncodingAttr>(bTensorTy.getEncoding());
   int kWidth = dotOpA.getKWidth() * (paddedOperand == 0 ? 2 : 1);
+  if (paddedOperand &&
+      (kWidth != 4 || dotOpB.getKWidth() * (paddedOperand == 1 ? 2 : 1) != 4))
+    return op.emitOpError("mixed FP8/FP4 MMA requires kWidth=4 for FP8 and "
+                          "kWidth=2 for packed FP4");
   auto repA =
       cast<NvidiaMmaEncodingAttr>(dotOpA.getParent())
           .getRepForOperand(aShapePerCTA, bitwidth, kWidth, dotOpA.getOpIdx());
-  auto dotOpB = cast<DotOperandEncodingAttr>(bTensorTy.getEncoding());
   auto repB =
       cast<NvidiaMmaEncodingAttr>(dotOpB.getParent())
           .getRepForOperand(bShapePerCTA, bitwidth, kWidth, dotOpB.getOpIdx());
@@ -549,13 +521,11 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
                                   triton::DotScaledOp::Adaptor adaptor,
                                   const LLVMTypeConverter *typeConverter,
                                   ConversionPatternRewriter &rewriter) {
-  auto aTensorTy = cast<RankedTensorType>(op.getA().getType());
-  auto bTensorTy = cast<RankedTensorType>(op.getB().getType());
-  auto dTensorTy = cast<RankedTensorType>(op.getD().getType());
-
-  TensorCoreType mmaType =
-      getMmaTypeDotScaled(op, aTensorTy, bTensorTy, dTensorTy);
-  if (mmaType == TensorCoreType::NOT_APPLICABLE)
+  auto aType = getScaledMmaPtxType(op.getAElemType());
+  auto bType = getScaledMmaPtxType(op.getBElemType());
+  if (!aType || !bType || !op.getD().getType().getElementType().isF32() ||
+      getIntOrFloatOrPtrBitWidth(op.getA().getType().getElementType()) != 8 ||
+      getIntOrFloatOrPtrBitWidth(op.getB().getType().getElementType()) != 8)
     return op.emitError(
         "unsupported MMA instruction for the given operand/result types");
 
@@ -564,23 +534,20 @@ LogicalResult convertMMADotScaled(triton::DotScaledOp op,
   SmallVector<Value> unpackedBScale = unpackTensorElements(
       op.getLoc(), adaptor.getBScale(), rewriter, op.getBScale().getType());
 
-  bool isFp4A = op.getAElemType() == ScaleDotElemType::E2M1;
-  bool isFp4B = op.getBElemType() == ScaleDotElemType::E2M1;
+  bool isFp4A = *aType == NVVM::MMATypes::e2m1;
+  bool isFp4B = *bType == NVVM::MMATypes::e2m1;
   bool isFp4Pair = isFp4A && isFp4B;
-  std::array<NVVM::MMATypes, 2> ptxTypes = {
-      isFp4A ? NVVM::MMATypes::e2m1 : getMmaPtxType(aTensorTy.getElementType()),
-      isFp4B ? NVVM::MMATypes::e2m1
-             : getMmaPtxType(bTensorTy.getElementType())};
+  std::array<NVVM::MMATypes, 2> ptxTypes = {*aType, *bType};
   int scaleVecMode = 1;
   auto scaleVecSize = NVVM::ScaleVecSize::X1;
   auto scaleFormat = NVVM::BlockScaleFormat::UE8M0;
-  if (mmaType == TensorCoreType::FP32_FP4E2M1_FP4E2M1_FP32_SCALE_VEC_2X) {
-    scaleVecMode = 2;
-    scaleVecSize = NVVM::ScaleVecSize::X2;
-  } else if (mmaType == TensorCoreType::FP32_NVFP4_NVFP4_FP32_SCALE_VEC_4X) {
-    scaleVecMode = 4;
-    scaleVecSize = NVVM::ScaleVecSize::X4;
-    scaleFormat = NVVM::BlockScaleFormat::UE4M3;
+  if (isFp4Pair) {
+    bool isNVFP4 =
+        isa<Float8E4M3FNType>(op.getBScale().getType().getElementType());
+    scaleVecMode = isNVFP4 ? 4 : 2;
+    scaleVecSize = isNVFP4 ? NVVM::ScaleVecSize::X4 : NVVM::ScaleVecSize::X2;
+    if (isNVFP4)
+      scaleFormat = NVVM::BlockScaleFormat::UE4M3;
   }
   auto kind = isFp4Pair ? NVVM::MMABlockScaleKind::MXF4NVF4
                         : NVVM::MMABlockScaleKind::MXF8F6F4;

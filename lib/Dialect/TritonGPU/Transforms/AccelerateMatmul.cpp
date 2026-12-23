@@ -896,8 +896,9 @@ public:
       if (dotOp.getA().getType().getRank() != 2)
         return rewriter.notifyMatchFailure(dotOp,
                                            "batched SM120 mixed FP8/FP4");
-      if (!aScaleType.getElementType().isInteger(8) ||
-          dotOp.deduceScaleFactor() != 32)
+      auto scaleTy = aScaleType.getElementType();
+      bool isE8M0 = scaleTy.isInteger(8) || isa<Float8E8M0FNUType>(scaleTy);
+      if (!isE8M0 || dotOp.deduceScaleFactor() != 32)
         return rewriter.notifyMatchFailure(
             dotOp, "SM120 mixed FP8/FP4 requires E8M0 scales in groups of 32");
     }
