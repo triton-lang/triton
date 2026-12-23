@@ -3154,7 +3154,7 @@ def _test_runtime_async_copy_layouts(M, N, vec_size, shared_layout, dtype, use_m
                                                               shared_layout)
 
     if vec_size * dtype.itemsize == 2:
-        # 16 byte loads are not supported
+        # 16 bit loads are not supported
         with pytest.raises(RuntimeError):
             run_kernel()
         return
