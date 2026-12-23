@@ -706,15 +706,17 @@ LogicalResult mlir::triton::lowerWarpSpecializeCommon(
                          caseValues, partitionBlocks,
                          SmallVector<ValueRange>(partitionBlocks.size()));
 
-  // The state allocation is four-byte aligned. Use the same access widths
-  // for every dispatch, including exit, without writing past the last worker.
+  // Pack aligned words without writing past the last worker. Dispatch and
+  // exit must use the same width at each address.
+  unsigned stateOffset = LLVM::getPartitionOffsets(func).front();
   auto storeStates = [&](TritonLLVMIRRewriter &b, ArrayRef<uint8_t> states) {
     Value base = LLVM::getSharedMemoryBase(b.getLoc(), b, targetInfo, func);
     for (unsigned i = 0; i < states.size();) {
-      unsigned width = llvm::bit_floor(std::min(4u, numWorkers - i));
-      uint32_t word = 0;
+      unsigned alignment = llvm::MinAlign(sizeof(uint64_t), stateOffset + i);
+      unsigned width = llvm::bit_floor(std::min(alignment, numWorkers - i));
+      uint64_t word = 0;
       for (unsigned j = 0; j < width; ++j)
-        word |= uint32_t(states[i + j]) << (8 * j);
+        word |= uint64_t(states[i + j]) << (8 * j);
       storeDispatch(b, b.gep(ptrTy, int8Type, base, LLVM::GEPArg(i)),
                     b.int_val(8 * width, word), targetInfo);
       i += width;

@@ -478,8 +478,8 @@ llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 :
 // COMMON-LABEL: @partition_warpid_order
 llvm.func @partition_warpid_order(%enabled: i1) attributes {allocation.offset = 32 : i32} {
   // COMMON-DAG: [[SMEM_ADDR:%.*]] = llvm.mlir.addressof @global_smem
-  // COMMON-DAG: [[ONES_ZEROS:%.*]] = llvm.mlir.constant([[#0x00000101]] : i32)
-  // COMMON-DAG: [[ZEROS_TWOS:%.*]] = llvm.mlir.constant([[#0x02020000]] : i32)
+  // COMMON-DAG: [[FIRST:%.*]] = llvm.mlir.constant([[#0x0202000000000101]] : i64)
+  // COMMON-DAG: [[EXIT_FIRST:%.*]] = llvm.mlir.constant([[#0x0303030303030303]] : i64)
   // COMMON-DAG: [[TWOS:%.*]] = llvm.mlir.constant([[#0x02020202]] : i32)
   // COMMON-DAG: [[TAIL:%.*]] = llvm.mlir.constant([[#0x0202]] : i16)
   // COMMON-DAG: [[EXIT_STATE:%.*]] = llvm.mlir.constant([[#0x03030303]] : i32)
@@ -500,9 +500,7 @@ llvm.func @partition_warpid_order(%enabled: i1) attributes {allocation.offset = 
 
   // COMMON: [[SMEM_BASE:%.*]] = llvm.getelementptr [[SMEM_ADDR]]
 
-  // COMMON-NEXT: llvm.store [[ONES_ZEROS]], [[SMEM_BASE]]
-  // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
-  // COMMON-NEXT: llvm.store [[ZEROS_TWOS]], [[PTR]]
+  // COMMON-NEXT: llvm.store [[FIRST]], [[SMEM_BASE]] atomic syncscope({{.*}}) monotonic <alignment = 8>
   // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][8]
   // COMMON-NEXT: llvm.store [[TWOS]], [[PTR]]
   // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][12]
@@ -528,7 +526,8 @@ llvm.func @partition_warpid_order(%enabled: i1) attributes {allocation.offset = 
   } : () -> ()
   llvm.br ^done
 ^done:
-  // COMMON-COUNT-3: llvm.store [[EXIT_STATE]],
+  // COMMON: llvm.store [[EXIT_FIRST]], {{.*}} atomic syncscope({{.*}}) monotonic <alignment = 8>
+  // COMMON: llvm.store [[EXIT_STATE]],
   // COMMON: llvm.store [[EXIT_TAIL]],
   // CHECK: nvvm.barrier
   // AMD: rocdl.barrier
@@ -602,7 +601,7 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.total-num-warps" = 12 : i32} 
 llvm.mlir.global external @global_smem() {addr_space = 3 : i32, alignment = 16 : i64} : !llvm.array<0 x i8>
 
 // COMMON-LABEL: @multiple_specialize
-llvm.func @multiple_specialize() attributes {allocation.offset = 32 : i32} {
+llvm.func @multiple_specialize() attributes {allocation.offset = 4 : i32} {
   // COMMON-DAG: llvm.mlir.addressof @global_smem
   // CHECK-DAG: [[C1:%.*]] = llvm.mlir.constant(1 : i32)
   // COMMON-DAG: [[ZEROS:%.*]] = llvm.mlir.constant(0 : i32)
@@ -656,7 +655,7 @@ llvm.func @multiple_specialize() attributes {allocation.offset = 32 : i32} {
   // AMD: [[WS3_PARTITION0]]:
   // AMD: "ws3_partition0"
 
-  // COMMON: [[SMEM_BASE:%.*]] = llvm.getelementptr {{.*}}[32]
+  // COMMON: [[SMEM_BASE:%.*]] = llvm.getelementptr {{.*}}[4]
   // COMMON-NEXT: llvm.store [[ZEROS]], [[SMEM_BASE]]
   // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
   // COMMON-NEXT: llvm.store [[ONES_TWOS]], [[PTR]]
@@ -682,7 +681,7 @@ llvm.func @multiple_specialize() attributes {allocation.offset = 32 : i32} {
     ttg.warp_return
   } : () -> ()
 
-  // COMMON: [[SMEM_BASE:%.*]] = llvm.getelementptr {{.*}}[32]
+  // COMMON: [[SMEM_BASE:%.*]] = llvm.getelementptr {{.*}}[4]
   // COMMON-NEXT: llvm.store [[FOURS]], [[SMEM_BASE]]
   // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
   // COMMON-NEXT: llvm.store [[THREES]], [[PTR]]
@@ -708,7 +707,7 @@ llvm.func @multiple_specialize() attributes {allocation.offset = 32 : i32} {
   // AMD: "ws2_default"
   "ws2_default"() : () -> ()
 
-  // COMMON: [[SMEM_BASE:%.*]] = llvm.getelementptr {{.*}}[32]
+  // COMMON: [[SMEM_BASE:%.*]] = llvm.getelementptr {{.*}}[4]
   // COMMON-NEXT: llvm.store [[FIVES]], [[SMEM_BASE]]
   // COMMON-NEXT: [[PTR:%.*]] = llvm.getelementptr [[SMEM_BASE]][4]
   // COMMON-NEXT: llvm.store [[FIVES]], [[PTR]]
