@@ -386,3 +386,27 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
     tt.return %res : tensor<64x16xf32, #acc>
   }
 }
+
+// -----
+
+#pre = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
+#rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#cols = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 2], warpsPerCTA = [1, 4], order = [0, 1], CGALayout = [[0, 1]]}>
+#acc = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
+#a = #ttg.dot_op<{opIdx = 0, parent = #acc}>
+#b = #ttg.dot_op<{opIdx = 1, parent = #acc}>
+// CHECK-DAG: #[[$ROWS:[a-zA-Z0-9_]+]] = #ttg.swizzled_shared<{{.*}}CGALayout = {{\[\[1, 0\]\]}}}>
+// CHECK-DAG: #[[$COLS:[a-zA-Z0-9_]+]] = #ttg.swizzled_shared<{{.*}}CGALayout = {{\[\[0, 1\]\]}}}>
+module attributes {"ttg.target" = "cuda:100", "ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
+  // CHECK-LABEL: @transpose_dot_rhs_inner_cga_convert_two_ctas
+  // CHECK: %[[ALLOC:.*]] = ttg.local_alloc {{.*}} -> !ttg.memdesc<16x16xf32, #[[$ROWS]],
+  // CHECK: %[[TRANS:.*]] = ttg.memdesc_trans %[[ALLOC]] {{.*}} -> !ttg.memdesc<16x16xf32, #[[$COLS]],
+  // CHECK: ttg.local_load %[[TRANS]] : !ttg.memdesc<16x16xf32, #[[$COLS]], #smem> -> tensor<16x16xf32, #ttg.dot_op<{opIdx = 1, parent = #{{.*}}}>>
+  tt.func @transpose_dot_rhs_inner_cga_convert_two_ctas(%q: tensor<64x16xf32, #a>, %k: tensor<16x16xf32, #pre>, %c: tensor<64x16xf32, #acc>) -> tensor<64x16xf32, #acc> {
+    %k_rows = ttg.convert_layout %k : tensor<16x16xf32, #pre> -> tensor<16x16xf32, #rows>
+    %kt = tt.trans %k_rows {order = array<i32: 1, 0>} : tensor<16x16xf32, #rows> -> tensor<16x16xf32, #cols>
+    %rhs = ttg.convert_layout %kt : tensor<16x16xf32, #cols> -> tensor<16x16xf32, #b>
+    %res = tt.dot %q, %rhs, %c : tensor<64x16xf32, #a> * tensor<16x16xf32, #b> -> tensor<64x16xf32, #acc>
+    tt.return %res : tensor<64x16xf32, #acc>
+  }
+}
