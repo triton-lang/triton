@@ -178,11 +178,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: tdm_load_iterated_padding
-  tt.func public @tdm_load_iterated_padding(%ptr: !tt.ptr<bf16>) {
+  tt.func public @tdm_load_iterated_padding(%ptr: !tt.ptr<bf16>, %height: i32) {
     %shape = arith.constant 128 : i32
     %stride = arith.constant 160 : i64
     %one = arith.constant 1 : i64
-    %desc = tt.make_tensor_descriptor %ptr, [%shape, %shape], [%stride, %one] : <bf16>, <128x128xbf16, #shared>
+    %desc = tt.make_tensor_descriptor %ptr, [%height, %shape], [%stride, %one] : <bf16>, <128x128xbf16, #shared>
     %buf = ttg.local_alloc : () -> !ttg.memdesc<128x128xbf16, #shared, #smem, mutable>
     // 32 rows per wave, four iterations of eight rows each.
     // CHECK: llvm.mlir.constant(524288 : i32)
@@ -194,7 +194,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: llvm.trunc %[[INC]] : i64 to i32
     // CHECK: llvm.mlir.constant(196608 : i32)
     // CHECK: %[[G2:.*]] = llvm.insertelement {{.*}} : vector<4xi32>
+    // Full and empty waves keep the original descriptor.
+    // CHECK: llvm.icmp "ult" %[[VALID:.*]], {{.*}} : i32
+    // CHECK: llvm.icmp "ne" %[[VALID]],
+    // CHECK: llvm.cond_br {{.*}}, ^[[TAIL:bb[0-9]+]]({{.*}}), ^[[FAST:bb[0-9]+]]
+    // CHECK: ^[[FAST]]:
     // CHECK: "llvm.amdgcn.tensor.load.to.lds"({{.*}}, %[[G1]], %[[G2]],
+    // CHECK: llvm.br ^[[DONE:bb[0-9]+]]
+    // A boundary wave groups complete intervals, a partial interval and
+    // the zero-fill suffix separately, re-encoding the count for each run.
+    // CHECK: ^[[TAIL]](%[[IDX:.*]]: i32):
+    // CHECK: %[[START:.*]] = llvm.mul %[[IDX]], %[[HEIGHT:.*]] : i32
+    // CHECK: %[[DIFF:.*]] = llvm.sub %[[VALID]], %[[START]] : i32
+    // CHECK: %[[LEFT:.*]] = llvm.intr.smax(%[[DIFF]],
+    // CHECK: %[[EMPTY:.*]] = llvm.icmp "eq" %[[LEFT]],
+    // CHECK: %[[FULL:.*]] = llvm.udiv %[[VALID]], %[[HEIGHT]]
+    // CHECK: %[[NEXT:.*]] = llvm.intr.umax(%[[FULL]],
+    // CHECK: %[[END:.*]] = llvm.select %[[EMPTY]], %[[TOTAL:.*]], %[[NEXT]]
+    // CHECK: %[[LAST:.*]] = llvm.icmp "eq" %[[END]], %[[TOTAL]]
+    // CHECK: %[[LEN:.*]] = llvm.sub %[[END]], %[[IDX]]
+    // CHECK: %[[COUNT:.*]] = llvm.sub %[[LEN]],
+    // CHECK: %[[BITS:.*]] = llvm.shl %[[COUNT]],
+    // CHECK: %[[PACKED:.*]] = llvm.or {{.*}}, %[[BITS]]
+    // CHECK: %[[RUN2:.*]] = llvm.insertelement %[[PACKED]], %[[G2]]
+    // CHECK: llvm.shl %[[LEFT]],
+    // CHECK: llvm.mlir.constant(-262145 : i32)
+    // CHECK: %[[FLAGS:.*]] = llvm.select %[[LAST]],
+    // CHECK: %[[RUN1:.*]] = llvm.insertelement %[[FLAGS]],
+    // CHECK: "llvm.amdgcn.tensor.load.to.lds"({{.*}}, %[[RUN1]], %[[RUN2]],
+    // CHECK: llvm.cond_br %[[LAST]], ^[[DONE]], ^[[TAIL]](%[[END]] : i32)
     // CHECK-NOT: "llvm.amdgcn.tensor.load.to.lds"
     amdg.async_tdm_copy_global_to_local %desc into %buf : !tt.tensordesc<128x128xbf16, #shared> -> !ttg.memdesc<128x128xbf16, #shared, #smem, mutable>
     tt.return

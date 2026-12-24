@@ -182,7 +182,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // LLVM: llvm.mlir.constant(1032 : i32)
     // LLVM: %[[ZERO:.*]] = llvm.mlir.zero : vector<4xi32>
     // LLVM: %[[G2:.*]] = llvm.select {{.*}}, %[[ZERO]], {{.*}} : i1, vector<4xi32>
+    // The selected member's count gates the tail loop. Native waves skip it.
+    // LLVM: %[[PACKED:.*]] = llvm.extractelement %[[G2]][{{.*}}] : vector<4xi32>
+    // LLVM: %[[COUNT:.*]] = llvm.lshr %[[PACKED]],
+    // LLVM: llvm.icmp "ne" %[[COUNT]],
+    // LLVM: llvm.cond_br
     // LLVM: "llvm.amdgcn.tensor.load.to.lds"({{.*}}, %[[G2]],
+    // LLVM: %[[TAIL_G2:.*]] = llvm.insertelement {{.*}}, %[[G2]][{{.*}}] : vector<4xi32>
+    // LLVM: "llvm.amdgcn.tensor.load.to.lds"({{.*}}, %[[TAIL_G2]],
     // LLVM-NOT: "llvm.amdgcn.tensor.load.to.lds"
     amdg.async_tdm_fused_copy_global_to_local %a, %b into %dst0, %dst1 {warp_used_hints = array<i32: 3, 12>} : !tt.tensordesc<64x64xf16, #native>, !tt.tensordesc<64x64xf16, #iter> -> !ttg.memdesc<64x64xf16, #native, #smem, mutable>, !ttg.memdesc<64x64xf16, #iter, #smem, mutable>
     tt.return

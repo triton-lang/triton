@@ -1868,14 +1868,16 @@ def test_runtime_tensor_copy(M, N, BLOCK_M, BLOCK_N, NUM_BUFFERS, ASYNC_LOAD_TYP
 
 
 @gluon.jit
-def _tdm_iterated_padding_kernel(x, y, rows, stride, desc, layout: ttgl.constexpr):
+def _tdm_iterated_padding_kernel(x, y, rows, stride, offset, desc, layout: ttgl.constexpr):
     if desc is None:
         desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=x, shape=(rows, 128), strides=(stride, 1),
                                                          block_shape=(128, 128), layout=layout)
-    buf = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
-    ttgl.amd.cdna5.tdm.async_load(desc, [0, 0], buf)
-    ttgl.amd.cdna5.tdm.async_wait(0)
     blocked: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
+    # Poison LDS so a shortened walk that skips the suffix cannot pass.
+    initial = ttgl.full([128, 128], -1, desc.dtype, layout=blocked)
+    buf = ttgl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout, initial)
+    ttgl.amd.cdna5.tdm.async_load(desc, [offset, 0], buf)
+    ttgl.amd.cdna5.tdm.async_wait(0)
     m = ttgl.arange(0, 128, layout=ttgl.SliceLayout(1, blocked))
     n = ttgl.arange(0, 128, layout=ttgl.SliceLayout(0, blocked))
     ttgl.store(y + m[:, None] * 128 + n[None, :], buf.load(blocked))
@@ -1884,17 +1886,19 @@ def _tdm_iterated_padding_kernel(x, y, rows, stride, desc, layout: ttgl.constexp
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("host", [False, True])
 @pytest.mark.parametrize("interval", [512, 1024, 2048])
-@pytest.mark.parametrize("rows", [128, 109])
-def test_tdm_load_iterated_padding(host, interval, rows):
-    # Keep a nonzero guard after the logical tensor to detect missing OOB zero fill.
-    x = torch.randn((128, 160), device="cuda", dtype=torch.bfloat16)[:rows, :128]
+@pytest.mark.parametrize("valid, offset", [(128, 0), (109, 0), (112, 0), (127, 0), (3, 16), (77, 32), (0, 16)])
+def test_tdm_load_iterated_padding(host, interval, valid, offset):
+    # Keep a nonzero guard after the logical tensor to catch out-of-bounds reads.
+    rows = offset + valid
+    storage = torch.randn((offset + 128, 160), device="cuda", dtype=torch.bfloat16)
+    storage[rows:].fill_(42)
+    x = storage[:rows, :128]
     y = torch.empty((128, 128), device="cuda", dtype=x.dtype)
     layout = ttgl.PaddedSharedLayout.with_identity_for([[interval, 8]], [128, 128], [1, 0])
     desc = gluon.amd.cdna5.TensorDescriptor.from_tensor(x, [128, 128], layout) if host else None
-    kernel = _tdm_iterated_padding_kernel[(1, )](x, y, rows, x.stride(0), desc, layout, num_warps=4)
-    assert torch.equal(y[:rows], x)
-    assert torch.count_nonzero(y[rows:]) == 0
-    assert kernel.asm["amdgcn"].count("tensor_load_to_lds") == 1
+    _tdm_iterated_padding_kernel[(1, )](x, y, rows, x.stride(0), offset, desc, layout, num_warps=4)
+    assert torch.equal(y[:valid], x[offset:])
+    assert torch.count_nonzero(y[valid:]) == 0
 
 
 # ---------------------------------------------------------------------------
