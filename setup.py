@@ -588,7 +588,7 @@ def get_triton_version_suffix():
 
 
 # keep it separate for easy substitution
-TRITON_VERSION = "3.9.0" + get_triton_version_suffix()
+TRITON_VERSION = "3.9.1" + get_triton_version_suffix()
 
 # Dynamically define supported Python versions and classifiers
 MIN_PYTHON = (3, 11)
