@@ -600,3 +600,81 @@ def test_wrap_tensordesc_is_noop_without_tensordesc():
 
     wrapped = wrap_handle_tensordesc_impl(launcher, {0: "i32", 1: ("i64", "constexpr")}, None, lambda *_: [])
     assert wrapped is launcher
+
+
+def test_hip_launcher_scratch_scales_with_num_ctas(monkeypatch):
+    amd_driver = pytest.importorskip("triton.backends.amd.driver")
+    allocation = triton.runtime._allocation
+
+    global_allocs = []
+    default_profile_allocs = []
+    custom_profile_allocs = []
+    launches = []
+
+    def alloc_default_profile(size, align, stream):
+        default_profile_allocs.append((size, align, stream))
+        return ("default_profile", size)
+
+    fake_utils = SimpleNamespace(
+        build_signature_metadata=lambda layout: layout,
+        launch=lambda *args: launches.append(args),
+    )
+    fake_driver = SimpleNamespace(
+        utils=fake_utils,
+        allocate_default_profile_scratch=alloc_default_profile,
+    )
+
+    monkeypatch.setattr(triton.runtime.driver, "_active", fake_driver)
+    monkeypatch.setattr(amd_driver, "annotate_arguments", lambda sig: [])
+    monkeypatch.setattr(allocation._profile_allocator, "_allocator", allocation._NULL_ALLOCATOR)
+
+    def alloc_global(size, align, stream):
+        global_allocs.append((size, align, stream))
+        return ("global", size)
+
+    def alloc_profile(size, align, stream):
+        custom_profile_allocs.append((size, align, stream))
+        return ("custom_profile", size)
+
+    src = SimpleNamespace(signature={0: "*fp32", 1: "i32"})
+    metadata = SimpleNamespace(
+        num_ctas=4,
+        launch_cooperative_grid=False,
+        warp_size=64,
+        global_scratch_size=128,
+        global_scratch_align=64,
+        profile_scratch_size=64,
+        profile_scratch_align=32,
+    )
+
+    token = allocation._allocator.set(alloc_global)
+    try:
+        launcher = amd_driver.HIPLauncher(src, metadata)
+        launcher(2, 3, 5, 7, "fn", (4, 4, 0), None, None, None)
+
+        assert global_allocs == [(2 * 3 * 5 * 4 * 128, 64, 7)]
+        assert default_profile_allocs == [(2 * 3 * 5 * 4 * 64, 32, 7)]
+        assert launches[-1][6] == ("global", 2 * 3 * 5 * 4 * 128)
+        assert launches[-1][7] == ("default_profile", 2 * 3 * 5 * 4 * 64)
+
+        monkeypatch.setattr(allocation._profile_allocator, "_allocator", alloc_profile)
+        launcher(2, 3, 5, 7, "fn", (4, 4, 0), None, None, None)
+        assert custom_profile_allocs == [(2 * 3 * 5 * 4 * 64, 32, 7)]
+        assert launches[-1][7] == ("custom_profile", 2 * 3 * 5 * 4 * 64)
+
+        # Metadata without `num_ctas` defaults to 1.
+        monkeypatch.setattr(allocation._profile_allocator, "_allocator", allocation._NULL_ALLOCATOR)
+        metadata_default = SimpleNamespace(
+            launch_cooperative_grid=False,
+            warp_size=64,
+            global_scratch_size=128,
+            global_scratch_align=64,
+            profile_scratch_size=64,
+            profile_scratch_align=32,
+        )
+        launcher_default = amd_driver.HIPLauncher(src, metadata_default)
+        launcher_default(2, 3, 5, 7, "fn", (4, 1, 0), None, None, None)
+        assert global_allocs[-1] == (2 * 3 * 5 * 128, 64, 7)
+        assert default_profile_allocs[-1] == (2 * 3 * 5 * 64, 32, 7)
+    finally:
+        allocation._allocator.reset(token)
