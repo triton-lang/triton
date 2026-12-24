@@ -667,6 +667,25 @@ def test_chained_right_shifts(bits, device):
 
 
 @pytest.mark.interpreter
+def test_widening_right_shift(device):
+
+    @triton.jit
+    def kernel(X, Y, Z):
+        off = tl.arange(0, 4)
+        x = tl.load(X + off)
+        y = tl.load(Y + off)
+        tl.store(Z + off, (x >> y) >> 1)
+
+    # Even a shift by zero promotes the result, so the next shift is logical.
+    x = np.array([-1, -128, -4, 127], dtype=np.int8)
+    y = np.array([0, 1, 63, 0], dtype=np.uint64)
+    z = to_triton(np.empty_like(y), device=device)
+    kernel[(1, )](to_triton(x, device=device), to_triton(y, device=device), z)
+    expected = np.array([(1 << 63) - 1, (1 << 63) - 32, (1 << 63) - 1, 63], dtype=np.uint64)
+    np.testing.assert_array_equal(to_numpy(z), expected)
+
+
+@pytest.mark.interpreter
 def test_interpreter_ashr_does_not_mutate_uint64_rhs(device):
 
     @triton.jit
