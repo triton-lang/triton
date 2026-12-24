@@ -705,14 +705,12 @@ class InterpreterBuilder:
         return TensorHandle((lhs.data - np.fmod(lhs.data, rhs.data)) // rhs.data, lhs.dtype.scalar)
 
     def create_ashr(self, lhs, rhs):
-        # Triton's rshift operator depends on the signedness of the left operand
-        lhs_dtype = _get_signed_np_dtype(lhs.data.dtype)
-        rhs_dtype = _get_signed_np_dtype(rhs.data.dtype)
-        lhs_data = lhs.data.astype(lhs_dtype)
-        rhs_data = rhs.data.astype(rhs_dtype)
-        lhs = TensorHandle(lhs_data, lhs.dtype)
-        rhs = TensorHandle(rhs_data, rhs.dtype)
-        return self.binary_op(lhs, rhs, np.right_shift)
+        # The original lhs selects an arithmetic shift, but promotion with an
+        # unsigned shift count can make the result unsigned.
+        dtype = lhs.data.dtype
+        signed = _get_signed_np_dtype(dtype)
+        result = np.right_shift(lhs.data.view(signed), rhs.data.view(signed))
+        return TensorHandle(result.view(dtype), lhs.dtype.scalar)
 
     def create_clmul(self, lhs, rhs):
         if lhs.dtype.scalar.is_int1():

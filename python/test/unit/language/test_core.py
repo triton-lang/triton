@@ -656,6 +656,17 @@ def test_shift_op(dtype_x, dtype_y, op, num_ctas, device):
 
 
 @pytest.mark.interpreter
+@pytest.mark.parametrize("bits", [8, 16, 32, 64])
+def test_chained_right_shifts(bits, device):
+    # The first shift is arithmetic, but promotion makes its result unsigned,
+    # so the second shift must shift in zeros.
+    expr = '(x >> y) >> y'
+    numpy_expr = f'(x >> y.astype(np.int{bits})).astype(np.uint{bits}) >> y'
+    _test_binary(f'int{bits}', f'uint{bits}', expr, numpy_expr, device=device, y_low=0, y_high=bits, test_scalar=False,
+                 check_exact=True)
+
+
+@pytest.mark.interpreter
 def test_interpreter_ashr_does_not_mutate_uint64_rhs(device):
 
     @triton.jit
