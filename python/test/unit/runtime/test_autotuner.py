@@ -377,6 +377,76 @@ def test_config_ir_override_changes_disk_cache_key():
     assert str(first) != str(second)
 
 
+def test_dtype_key_independent_of_kwarg_order(fresh_knobs):
+    # Tensor dtypes in the tuning key must follow parameter declaration order
+    # rather than call-site keyword order, so equivalent calls share a cache
+    # entry and calls with swapped dtypes do not collide.
+    launched = []
+    bench_calls = 0
+
+    class Kernel:
+
+        def __init__(self):
+            self.fn = lambda x, y, N, BLOCK_SIZE: None
+
+        def run(self, *args, **kwargs):
+            x = args[0] if args else kwargs["x"]
+            launched.append((x.dtype, kwargs["BLOCK_SIZE"]))
+
+    def do_bench(kernel_call, quantiles):
+        nonlocal bench_calls
+        bench_calls += 1
+        kernel_call()
+        x_dtype, block = launched[-1]
+        preferred = 32 if x_dtype == torch.float16 else 64
+        score = 1.0 if block == preferred else 2.0
+        return [score, score, score]
+
+    tuner = triton.runtime.Autotuner(
+        Kernel(),
+        arg_names=["x", "y", "N", "BLOCK_SIZE"],
+        configs=[
+            triton.Config(kwargs={"BLOCK_SIZE": 32}),
+            triton.Config(kwargs={"BLOCK_SIZE": 64}),
+        ],
+        key=["N"],
+        reset_to_zero=None,
+        restore_value=None,
+        do_bench=do_bench,
+    )
+
+    t_f16 = torch.empty(1, dtype=torch.float16)
+    t_f32 = torch.empty(1, dtype=torch.float32)
+
+    # First call passes keyword arguments in reverse parameter order.
+    tuner.run(y=t_f32, x=t_f16, N=1024)
+    assert bench_calls == 2
+    assert launched[-1] == (torch.float16, 32)
+
+    # Swapped dtypes must not collide with the reversed-kwarg entry above.
+    tuner.run(t_f32, t_f16, 1024)
+    assert bench_calls == 4
+    assert len(tuner.cache) == 2
+    assert launched[-1] == (torch.float32, 64)
+
+    # Equivalent positional and mixed calls must hit the first cache entry.
+    tuner.run(t_f16, t_f32, 1024)
+    tuner.run(t_f16, N=1024, y=t_f32)
+    assert bench_calls == 4
+    assert len(tuner.cache) == 2
+    assert launched[-2:] == [(torch.float16, 32), (torch.float16, 32)]
+
+    # Reversed-kwarg form of the swapped-dtype call must hit its cache entry.
+    tuner.run(y=t_f16, x=t_f32, N=1024)
+    assert bench_calls == 4
+    assert len(tuner.cache) == 2
+    assert launched[-1] == (torch.float32, 64)
+    assert list(tuner.cache.keys()) == [
+        (1024, "torch.float16", "torch.float32"),
+        (1024, "torch.float32", "torch.float16"),
+    ]
+
+
 @pytest.mark.parametrize("prune_kind", ["early_config_prune", "perf_model"])
 def test_pruned_single_config_skips_benchmark(prune_kind: str, device: str, fresh_knobs):
     N = 1024

@@ -234,7 +234,9 @@ class Autotuner(KernelInterface):
         used_cached_result = True
         if len(self.configs) > 1:
             all_args = {**self.nargs, **kwargs}
-            _args = {k: v for (k, v) in all_args.items() if k in self.arg_names}
+            # Preserve `self.arg_names` order so tensor dtypes in the cache key
+            # do not depend on call-site keyword argument order.
+            _args = {k: all_args[k] for k in self.arg_names if k in all_args}
             key = [_args[key] for key in self.keys if key in _args]
             for _, arg in _args.items():
                 if hasattr(arg, "dtype"):
