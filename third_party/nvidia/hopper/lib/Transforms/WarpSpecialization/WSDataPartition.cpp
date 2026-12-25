@@ -307,6 +307,14 @@ static bool getBackwardSliceToPartition(Value v,
       partitionScheme.dotPartitionOperand[dotOp] = currentDim == 0 ? 0 : 1;
     } else if (isa<ttng::ReinterpretTensorDescOp, MakeTensorDescOp>(op)) {
       return true;
+    } else if (auto scanOp = dyn_cast<ScanOp>(op)) {
+      // A scan has a prefix dependency along its axis and cannot be sliced
+      // along that axis. Other dimensions are independent across partitions.
+      if (scanOp.getAxis() == currentDim)
+        return false;
+      for (Value operand : op->getOperands())
+        if (!getBackwardSliceToPartition(operand, partitionScheme, currentDim))
+          return false;
     } else if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
       // track yield value
       // find result index of v
@@ -374,6 +382,11 @@ static bool getForwardSliceToPartition(Value v,
       currentDim = partitionScheme.flipPartitionDim(
           currentDim, memDescTransOp.getOrder(), true);
     }
+
+    // Reject a partition scheme that would split a scan's prefix axis.
+    if (auto scanOp = dyn_cast<ScanOp>(depOp))
+      if (scanOp.getAxis() == currentDim)
+        return false;
 
     // Check dim compatibility
     if (!partitionScheme.ops.insert(depOp)) {
@@ -1202,6 +1215,15 @@ static Operation *sliceOp(Operation *op, int offset, IRMapping &mappings,
   } else if (auto reduceOp = dyn_cast<ReduceOp>(op)) {
     assert(reduceOp.getAxis() != dim &&
            "reduce should not happen on the partitioned dimension");
+    for (Value operand : op->getOperands())
+      sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
+    newOp = cloneAndSetResultType(op);
+    // recursively set async task ids for child ops
+    newOp->walk(
+        [&](Operation *childOp) { setAsyncTaskIds(childOp, sliceTaskIds); });
+  } else if (auto scanOp = dyn_cast<ScanOp>(op)) {
+    if (scanOp.getAxis() == dim)
+      llvm_unreachable("scan should not happen on the partitioned dimension");
     for (Value operand : op->getOperands())
       sliceOp(operand, offset, mappings, reverseMappings, partitionScheme);
     newOp = cloneAndSetResultType(op);

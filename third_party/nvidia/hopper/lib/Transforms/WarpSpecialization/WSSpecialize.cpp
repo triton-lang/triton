@@ -354,7 +354,7 @@ Operation *SpecializeOp(Operation *op, IRMapping &mapping,
       return SpecializeIfOp(ifOp, mapping, builder, asyncTaskId);
     } else if (auto forOp = dyn_cast<scf::ForOp>(op)) {
       return SpecializeForOp(forOp, mapping, builder, asyncTaskId);
-    } else if (auto reduceOp = dyn_cast<triton::ReduceOp>(op)) {
+    } else if (isa<triton::ReduceOp, triton::ScanOp>(op)) {
       Operation *newOp = builder.clone(*op, mapping);
       // recursively set async task ids for child ops
       newOp->walk(
