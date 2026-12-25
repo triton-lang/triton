@@ -645,6 +645,56 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
     nvws.aref.put.exit %0, %3 [#nvws.async_op<none>] : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>, !ttg.async.token
     tt.return
   }
+
+  // The if only reads the accumulator buffer that partition 0 acquired before
+  // the loop iteration; neither branch enters the aref, so the stage/phase
+  // results pass through unchanged and belong to the put group's partition.
+  // CHECK-LABEL: @matmul_tma_acc_with_conditional_user_before_mma
+  tt.func @matmul_tma_acc_with_conditional_user_before_mma(%arg0: !tt.tensordesc<128x64xf16, #shared>, %arg1: !tt.tensordesc<64x128xf16, #shared>) {
+    %c32_i32 = arith.constant 32 : i32
+    %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %true = arith.constant true
+    %c1_i32 = arith.constant 1 : i32
+    %c0_i32 = arith.constant 0 : i32
+    %result = ttng.tmem_alloc : () -> !ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    %0 = nvws.aref.create %result : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>
+    %buffers, %token = nvws.aref.put.enter %0 : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>, !ttg.async.token
+    %1 = nvws.aref.buffer %0, %token : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>, !ttg.async.token -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>
+    %2 = ttng.tmem_store %cst_0, %1[], %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>
+    // CHECK: scf.for {{.*}} iter_args([[TOK:%[a-z0-9_]+]] = %{{[a-z0-9_]+}}, [[S:%[a-z0-9_]+]] = %{{[a-z0-9_]+}}, [[P:%[a-z0-9_]+]] =
+    %3 = scf.for %arg2 = %c0_i32 to %c32_i32 step %c1_i32 iter_args(%arg3 = %token) -> (!ttg.async.token)  : i32 {
+      %5:3 = "get_offsets"(%arg2) {ttg.partition = array<i32: 2>} : (i32) -> (i32, i32, i32)
+      %6 = tt.descriptor_load %arg0[%5#0, %5#2] {ttg.partition = array<i32: 2>} : !tt.tensordesc<128x64xf16, #shared> -> tensor<128x64xf16, #blocked1>
+      %7 = tt.descriptor_load %arg1[%5#1, %5#2] {ttg.partition = array<i32: 2>} : !tt.tensordesc<64x128xf16, #shared> -> tensor<64x128xf16, #blocked1>
+      %8 = ttg.local_alloc %6 {ttg.partition = array<i32: 2>} : (tensor<128x64xf16, #blocked1>) -> !ttg.memdesc<128x64xf16, #shared, #smem>
+      %9 = ttg.local_alloc %7 {ttg.partition = array<i32: 2>} : (tensor<64x128xf16, #blocked1>) -> !ttg.memdesc<64x128xf16, #shared, #smem>
+      %10 = arith.cmpi eq, %arg2, %c0_i32 {ttg.partition = array<i32: 0>} : i32
+      // CHECK: [[IF:%.*]]:3 = scf.if
+      // CHECK-NEXT: nvws.aref.buffer [[AREF:%[0-9]+]][[[S]]], [[TOK]] {ttg.partition = array<i32: 0>}
+      // CHECK: scf.yield {ttg.partition = array<i32: 0>} [[TOK]], [[S]], [[P]]
+      // CHECK-NEXT: } else {
+      // CHECK-NEXT: scf.yield {ttg.partition = array<i32: 0>} [[TOK]], [[S]], [[P]]
+      // CHECK-NEXT: } {{{.*}}ttg.partition = array<i32: 0>, ttg.partition.outputs = [array<i32: 0>, array<i32: 0>, array<i32: 0>]}
+      // CHECK-NEXT: nvws.aref.put.exit [[AREF]][[[IF]]#1], [[IF]]#0
+      %11 = scf.if %10 -> (!ttg.async.token) {
+        %14 = nvws.aref.buffer %0, %arg3 {ttg.partition = array<i32: 0>} : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>, !ttg.async.token -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>
+        %result_8, %token_9 = ttng.tmem_load %14[] {ttg.partition = array<i32: 0>} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128> -> tensor<128x128xf32, #blocked>
+        "acc_user"(%result_8) {ttg.partition = array<i32: 0>} : (tensor<128x128xf32, #blocked>) -> ()
+        scf.yield {ttg.partition = array<i32: 0>} %arg3 : !ttg.async.token
+      } else {
+        scf.yield {ttg.partition = array<i32: 0>} %arg3 : !ttg.async.token
+      } {ttg.partition = array<i32: 0>, ttg.partition.outputs = [array<i32: 0>]}
+      nvws.aref.put.exit %0, %11 [#nvws.async_op<none>] {ttg.partition = array<i32: 0>} : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>, !ttg.async.token
+      %buffers_4, %token_5 = nvws.aref.get.enter %0 {ttg.partition = array<i32: 1>} : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>, !ttg.async.token
+      %12 = nvws.aref.buffer %0, %token_5 {ttg.partition = array<i32: 1>} : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>, !ttg.async.token -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>
+      %13 = ttng.tc_gen5_mma %8, %9, %12[], %true, %true {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x64xf16, #shared, #smem>, !ttg.memdesc<64x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>
+      nvws.aref.get.exit %0, %token_5 [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>} : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>, !ttg.async.token
+      %buffers_6, %token_7 = nvws.aref.put.enter %0 {ttg.partition = array<i32: 0>} : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable, 2x128x128>, !ttg.async.token
+      scf.yield {ttg.partition = array<i32: 0, 1, 2>} %token_7 : !ttg.async.token
+    } {tt.num_stages = 2 : i32, tt.warp_specialize, ttg.partition = array<i32: 0, 1, 2>, ttg.partition.outputs = [array<i32: 0>], ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 5 : i32}
+    nvws.aref.put.exit %0, %3 [#nvws.async_op<none>] {ttg.partition = array<i32: 0>, ttg.warp_specialize.tag = 5 : i32} : <[!ttg.memdesc<2x128x128xf32, #tmem, #ttng.tensor_memory, mutable>]>, !ttg.async.token
+    tt.return
+  }
 }
 
 // -----
