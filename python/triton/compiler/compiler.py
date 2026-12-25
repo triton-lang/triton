@@ -469,9 +469,13 @@ class CompiledKernel:
 
     def _init_handles(self):
         if self._run is not None:
+            if isinstance(self._run, functools.partial) and self._run.func is _raise_error:
+                return self._run()
             return self._run
         with self._init_lock:
             if self._run is not None:
+                if isinstance(self._run, functools.partial) and self._run.func is _raise_error:
+                    return self._run()
                 return self._run
             # A load hook on the initializing thread can inspect the launcher.
             if self._launcher is not None:
