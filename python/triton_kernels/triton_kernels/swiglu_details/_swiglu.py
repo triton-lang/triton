@@ -6,9 +6,9 @@ import triton.language as tl
 @triton.jit
 def clip(x, limit, clip_lower: tl.constexpr):
     if clip_lower:
-        res = tl.clamp(x, -limit, limit)
+        res = tl.clamp(x, -limit, limit, propagate_nan=tl.PropagateNan.ALL)
     else:
-        res = tl.minimum(x, limit)
+        res = tl.minimum(x, limit, propagate_nan=tl.PropagateNan.ALL)
     return res
 
 

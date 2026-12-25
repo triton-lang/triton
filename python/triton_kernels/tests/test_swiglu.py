@@ -30,3 +30,11 @@ def test_op(M, N, limit, device, alpha=0.5):
     tri_y = swiglu(x, alpha, precision_config)
     ref_y = swiglu_torch(x, alpha, precision_config)
     assert_close(tri_y, ref_y)
+
+
+def test_clip_propagates_nan(device):
+    x = torch.tensor([[torch.nan, 1., 2., torch.nan, 8., -8., 2., 3.]], device=device, dtype=torch.bfloat16)
+    config = PrecisionConfig(limit=7.0)
+    actual = swiglu(x, 1.0, config)
+    expected = swiglu_torch(x, 1.0, config)
+    torch.testing.assert_close(actual, expected, equal_nan=True)
