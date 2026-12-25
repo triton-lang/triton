@@ -102,7 +102,20 @@ Value TritonInlinerInterface::handleResult(OpBuilder &builder, Operation *call,
 
   auto annotate = AnnotateOp::create(builder, result.getLoc(), result);
   annotate->setAttrs(builder.getDictionaryAttr(hints));
-  return annotate.getResult();
+
+  // Multi-block inlining uses a fresh continuation block argument for the
+  // call result. The annotation already dominates its uses.
+  if (auto arg = dyn_cast<BlockArgument>(result);
+      arg && arg.getOwner() == builder.getInsertionBlock())
+    return annotate.getResult();
+
+  // In the single-block case, handleTerminator forwards the return operand
+  // to the call's users. Annotate that operand without rewriting other uses
+  // of the underlying value, which may precede the annotation.
+  auto returnOp = cast<ReturnOp>(builder.getInsertionBlock()->getTerminator());
+  assert(returnOp.getNumOperands() == 1 && returnOp->getOperand(0) == result);
+  returnOp->setOperand(0, annotate.getResult());
+  return result;
 }
 
 void TritonDialect::initialize() {

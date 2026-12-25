@@ -146,3 +146,14 @@ tt.func public @identity_caller(%arg: tensor<128xi32>) -> tensor<128xi32> {
   %0 = tt.call @identity(%arg) {tt.contiguity = dense<16> : tensor<1xi32>} : (tensor<128xi32>) -> tensor<128xi32>
   tt.return %0 : tensor<128xi32>
 }
+
+// A hint on the call result must not change uses that precede the call.
+// CHECK-LABEL: @identity_use_before
+// CHECK-NEXT: %[[SUM:.*]] = arith.addi %arg0, %arg0
+// CHECK-NEXT: %[[HINT:.*]] = tt.annotate %arg0 {tt.contiguity = dense<16> : tensor<1xi32>}
+// CHECK-NEXT: tt.return %[[SUM]], %[[HINT]]
+tt.func public @identity_use_before(%arg: tensor<128xi32>) -> (tensor<128xi32>, tensor<128xi32>) {
+  %sum = arith.addi %arg, %arg : tensor<128xi32>
+  %res = tt.call @identity(%arg) {tt.contiguity = dense<16> : tensor<1xi32>} : (tensor<128xi32>) -> tensor<128xi32>
+  tt.return %sum, %res : tensor<128xi32>, tensor<128xi32>
+}
