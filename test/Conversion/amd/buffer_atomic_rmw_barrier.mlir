@@ -1,4 +1,5 @@
 // RUN: triton-opt %s --allocate-amdgpu-shared-memory --triton-amdgpu-membar="gfx-arch=gfx1250" --convert-triton-amdgpu-to-llvm="gfx-arch=gfx1250" | FileCheck %s
+// RUN: triton-opt %s --allocate-amdgpu-shared-memory --triton-amdgpu-membar="gfx-arch=gfx1251" --convert-triton-amdgpu-to-llvm="gfx-arch=gfx1251" | FileCheck %s
 
 // The atomic's release barrier orders reuse of the layout conversion's LDS scratch.
 

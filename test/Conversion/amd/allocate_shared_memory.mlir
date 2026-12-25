@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --allocate-amdgpu-shared-memory | FileCheck %s
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file --allocate-amdgpu-shared-memory | FileCheck %s
 
 
 #blocked1 = #ttg.blocked<{sizePerThread = [8, 4], threadsPerWarp = [8, 8], warpsPerCTA = [4, 1], order = [1, 0]}>

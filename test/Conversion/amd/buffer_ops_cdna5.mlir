@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 | FileCheck %s
+// RUN: triton-opt %s -split-input-file --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1251 | FileCheck %s
 
 // Test buffer atomic RMW fadd with f32 on CDNA5
 // Verifies correct cache policy with SCOPE_DEV and fence generation

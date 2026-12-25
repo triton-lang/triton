@@ -110,7 +110,7 @@ import torch
 
 import triton
 from triton.backends.compiler import GPUTarget
-from triton._internal_testing import is_hip_cdna5
+from triton._internal_testing import CDNA5_ARCHS, is_hip_cdna5
 from triton.experimental import gluon
 import triton.experimental.gluon.language as ttgl
 
@@ -212,13 +212,14 @@ def _param_id(p):
 _COMPILE_BLOCK_SHAPES = [(64, 64), (32, 128)]
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", _COMPILE_BLOCK_SHAPES)
 @pytest.mark.parametrize(
     "HINT_A,HINT_B",
     [_param_args(p) for p in _HINT_PARAMS],
     ids=[_param_id(p) for p in _HINT_PARAMS],
 )
-def test_compile_vector_add_tdm(BLOCK_M, BLOCK_N, HINT_A, HINT_B):
+def test_compile_vector_add_tdm(BLOCK_M, BLOCK_N, HINT_A, HINT_B, arch):
     """Compile-only: each `async_load` lowers to one `tensor_load_to_lds`.
 
     Regular copies are standalone by contract.  Explicit fused lowering is
@@ -250,7 +251,7 @@ def test_compile_vector_add_tdm(BLOCK_M, BLOCK_N, HINT_A, HINT_B):
                 signature=signature,
                 constexprs=constexprs,
             ),
-            target=GPUTarget("hip", "gfx1250", 32),
+            target=GPUTarget("hip", arch, 32),
             options={"num_warps": NUM_WARPS},
         )
 
@@ -276,7 +277,8 @@ def tdm_clamp_kernel(a_ptr, M, N, BLOCK_M: ttgl.constexpr, BLOCK_N: ttgl.constex
     buf.load(layout=BLOCKED_LAYOUT)
 
 
-def test_compile_tdm_clamp_no_readfirstlane():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_tdm_clamp_no_readfirstlane(arch):
     """The TDM tensor_dim clamp must stay uniform (SGPR).
 
     A non-uniform clamp is demoted to VALU and has to be read back into an SGPR
@@ -291,7 +293,7 @@ def test_compile_tdm_clamp_no_readfirstlane():
             signature=signature,
             constexprs={"BLOCK_M": 64, "BLOCK_N": 64},
         ),
-        target=GPUTarget("hip", "gfx1250", 32),
+        target=GPUTarget("hip", arch, 32),
         options={"num_warps": 4},
     )
     amdgcn = k.asm["amdgcn"]
@@ -382,7 +384,7 @@ def _tdm_load_llir_calls(llir: str) -> list[str]:
     return re.findall(r"(?:tail )?call void @llvm\.amdgcn\.tensor\.load\.to\.lds[^\n]+", llir)
 
 
-def _compile_cdna5(fn, ptr_names, constexprs, *, ptr_ty="*fp16", num_warps=8):
+def _compile_cdna5(fn, ptr_names, constexprs, *, ptr_ty="*fp16", num_warps=8, arch):
     """Compile `fn` for CDNA5.
 
     The signature is `{ptrs: ptr_ty, M/N: i32, <constexpr keys>: constexpr}`,
@@ -398,39 +400,44 @@ def _compile_cdna5(fn, ptr_names, constexprs, *, ptr_ty="*fp16", num_warps=8):
         triton.knobs.compilation.always_compile = True
         k = triton.compile(
             gluon._runtime.GluonASTSource(fn=fn, signature=signature, constexprs=constexprs),
-            target=GPUTarget("hip", "gfx1250", 32),
+            target=GPUTarget("hip", arch, 32),
             options={"num_warps": num_warps},
         )
     return k
 
 
-def _compile_amdgcn(fn, ptr_names, constexprs, *, ptr_ty="*fp16", num_warps=8) -> str:
+def _compile_amdgcn(fn, ptr_names, constexprs, *, ptr_ty="*fp16", num_warps=8, arch) -> str:
     """Compile `fn` for CDNA5 and return its AMDGCN asm."""
-    k = _compile_cdna5(fn, ptr_names, constexprs, ptr_ty=ptr_ty, num_warps=num_warps)
+    k = _compile_cdna5(fn, ptr_names, constexprs, ptr_ty=ptr_ty, num_warps=num_warps, arch=arch)
     return k.asm["amdgcn"]
 
 
-def test_compile_vector_add_tdm_explicit_fused():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_vector_add_tdm_explicit_fused(arch):
     """Compile-only: explicit fused Gluon API lowers to one TDM intrinsic."""
     amdgcn = _compile_amdgcn(
         vector_add_tdm_explicit_fused_kernel,
         ["a_ptr", "b_ptr", "c_ptr"],
         {"BLOCK_M": 64, "BLOCK_N": 64, "HINT_A": 0b00001111, "HINT_B": 0b11110000, "CACHE": ""},
+        arch=arch,
     )
     _assert_tensor_load_count(amdgcn, 1, "explicit async_load_fused")
 
 
-def test_compile_vector_add_tdm_explicit_fused_cache_modifier():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_vector_add_tdm_explicit_fused_cache_modifier(arch):
     """Compile-only: explicit fused Gluon API propagates cache modifiers."""
     default_kernel = _compile_cdna5(
         vector_add_tdm_explicit_fused_kernel,
         ["a_ptr", "b_ptr", "c_ptr"],
         {"BLOCK_M": 64, "BLOCK_N": 64, "HINT_A": 0b00001111, "HINT_B": 0b11110000, "CACHE": ""},
+        arch=arch,
     )
     cg_kernel = _compile_cdna5(
         vector_add_tdm_explicit_fused_kernel,
         ["a_ptr", "b_ptr", "c_ptr"],
         {"BLOCK_M": 64, "BLOCK_N": 64, "HINT_A": 0b00001111, "HINT_B": 0b11110000, "CACHE": ".cg"},
+        arch=arch,
     )
     _assert_tensor_load_count(cg_kernel.asm["amdgcn"], 1, "explicit async_load_fused cache modifier")
 
@@ -495,22 +502,23 @@ _HINT_PARAMS_3WAY = [
 ]
 
 
-def _compile_3way(num_warps, hints=(None, None, None), block=(64, 64)) -> str:
+def _compile_3way(num_warps, hints=(None, None, None), block=(64, 64), *, arch) -> str:
     a, b, c = hints
     return _compile_amdgcn(vector_add_tdm_kernel_3way, ["a_ptr", "b_ptr", "c_ptr", "out_ptr"],
                            {"BLOCK_M": block[0], "BLOCK_N": block[1], "HINT_A": a, "HINT_B": b, "HINT_C": c},
-                           num_warps=num_warps)
+                           num_warps=num_warps, arch=arch)
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", _COMPILE_BLOCK_SHAPES)
 @pytest.mark.parametrize(
     "NUM_WARPS,HINT_A,HINT_B,HINT_C",
     [_param_args(p) for p in _HINT_PARAMS_3WAY],
     ids=[_param_id(p) for p in _HINT_PARAMS_3WAY],
 )
-def test_compile_vector_add_tdm_3way(BLOCK_M, BLOCK_N, NUM_WARPS, HINT_A, HINT_B, HINT_C):
+def test_compile_vector_add_tdm_3way(BLOCK_M, BLOCK_N, NUM_WARPS, HINT_A, HINT_B, HINT_C, arch):
     """Compile-only: regular hinted 3-way loads stay separate."""
-    amdgcn = _compile_3way(NUM_WARPS, (HINT_A, HINT_B, HINT_C), (BLOCK_M, BLOCK_N))
+    amdgcn = _compile_3way(NUM_WARPS, (HINT_A, HINT_B, HINT_C), (BLOCK_M, BLOCK_N), arch=arch)
     context = f"NUM_WARPS={NUM_WARPS}, HINT_A=0b{HINT_A:08b}, HINT_B=0b{HINT_B:08b}, HINT_C=0b{HINT_C:08b}"
     _assert_tensor_load_count(amdgcn, 3, context)
 
@@ -571,17 +579,18 @@ _HINT_PARAMS_4WAY = [
 ]
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N", _COMPILE_BLOCK_SHAPES)
 @pytest.mark.parametrize(
     "HINT_A,HINT_B,HINT_C,HINT_D",
     [_param_args(p) for p in _HINT_PARAMS_4WAY],
     ids=[_param_id(p) for p in _HINT_PARAMS_4WAY],
 )
-def test_compile_vector_add_tdm_4way(BLOCK_M, BLOCK_N, HINT_A, HINT_B, HINT_C, HINT_D):
+def test_compile_vector_add_tdm_4way(BLOCK_M, BLOCK_N, HINT_A, HINT_B, HINT_C, HINT_D, arch):
     """Compile-only: regular hinted 4-way loads stay separate."""
     amdgcn = _compile_amdgcn(vector_add_tdm_kernel_4way, ["a_ptr", "b_ptr", "c_ptr", "d_ptr", "out_ptr"], {
         "BLOCK_M": BLOCK_M, "BLOCK_N": BLOCK_N, "HINT_A": HINT_A, "HINT_B": HINT_B, "HINT_C": HINT_C, "HINT_D": HINT_D
-    })
+    }, arch=arch)
     context = (f"HINT_A=0b{HINT_A:08b}, HINT_B=0b{HINT_B:08b}, "
                f"HINT_C=0b{HINT_C:08b}, HINT_D=0b{HINT_D:08b}")
     _assert_tensor_load_count(amdgcn, 4, context)
@@ -633,13 +642,14 @@ def heterogeneous_tdm_kernel(
     ttgl.amd.cdna5.tdm.async_wait(0)
 
 
-def test_compile_heterogeneous_tdm_hints_stay_separate():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_heterogeneous_tdm_hints_stay_separate(arch):
     """Compile-only: heterogeneous hinted loads stay separate."""
     amdgcn = _compile_amdgcn(
         heterogeneous_tdm_kernel, ["a_ptr", "b_ptr", "as_ptr", "bs_ptr"], {
             "BLOCK_M": 256, "BLOCK_N": 128, "BLOCK_N_B": 1024, "BLOCK_SCALE_M": 64, "BLOCK_SCALE_N": 32, "HINT_A":
             0b00010001, "HINT_B": 0b00100010, "HINT_AS": 0b01000100, "HINT_BS": 0b10001000
-        }, ptr_ty="*i8")
+        }, ptr_ty="*i8", arch=arch)
     _assert_tensor_load_count(amdgcn, 4, "heterogeneous hinted A/B/AS/BS loads")
 
 
@@ -668,7 +678,8 @@ def tdm_gather_loop_kernel(ptr, optr, M, N, K, BLOCK_N: ttgl.constexpr, NUM_INDI
     ttgl.store(optr + offs_m[:, None] * N + offs_n[None, :], acc.to(ttgl.float16))
 
 
-def test_compile_tdm_gather_shared_descriptor_sgprs():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_compile_tdm_gather_shared_descriptor_sgprs(arch):
     """The base-hoist makes a multi-chunk gather reuse one descriptor across chunks.
 
     The gather is placed in a loop with the descriptor advancing per iteration, so
@@ -690,7 +701,7 @@ def test_compile_tdm_gather_shared_descriptor_sgprs():
             signature=signature,
             constexprs={"BLOCK_N": 64, "NUM_INDICES": 32},
         ),
-        target=GPUTarget("hip", "gfx1250", 32),
+        target=GPUTarget("hip", arch, 32),
         options={"num_warps": 4},
     )
     amdgcn = k.asm["amdgcn"]

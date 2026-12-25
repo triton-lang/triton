@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file -mlir-disable-threading -test-buffer-region-alias -o /dev/null 2>&1 | FileCheck %s
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file -mlir-disable-threading -test-buffer-region-alias -o /dev/null 2>&1 | FileCheck %s
 
 #shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 4, order = [1, 0]}>
 #smem = #ttg.shared_memory
