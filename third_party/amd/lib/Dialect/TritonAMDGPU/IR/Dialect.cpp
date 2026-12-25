@@ -236,6 +236,19 @@ bool isCanonicalRowMajor(gpu::PaddedSharedEncodingAttr layout) {
               .transposeOuts(dims));
 }
 
+// Whether `enc` over `shape` is row-major per CTA. The TDM lowerings write each
+// warp's tile row-major from a layout-derived start (see getTDMWriteLayout), so
+// this is conservative for layouts that only permute whole warp tiles. `order`
+// lists the fastest dimension first; dimensions of size 1 per CTA are ignored.
+bool isTDMRowMajorLayout(Attribute enc, ArrayRef<int64_t> shape) {
+  if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc))
+    return isCanonicalRowMajor(padded);
+  auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
+  auto shapePerCTA = gpu::getShapePerCTA(enc, shape);
+  llvm::erase_if(order, [&](unsigned dim) { return shapePerCTA[dim] == 1; });
+  return llvm::is_sorted(order, std::greater<unsigned>{});
+}
+
 // Verify the descriptor and allocation carry a consistent TDM shared layout
 LogicalResult verifyTDMLayoutConsistency(Operation *op,
                                          triton::TensorDescType descTy,
@@ -459,31 +472,21 @@ static gpu::MemDescType getSinglePieceView(gpu::MemDescType smemTy) {
 }
 
 // Verify the TDM layout constraints common to all TDM ops
-LogicalResult verifyTDMCommonLayout(Operation *op,
-                                    triton::TensorDescType descTy,
-                                    gpu::MemDescType smemTy) {
+LogicalResult
+verifyTDMCommonLayout(Operation *op, triton::TensorDescType descTy,
+                      gpu::MemDescType smemTy,
+                      std::optional<int64_t> numRows = std::nullopt) {
   if (failed(verifyTDMDescriptor(op, descTy)))
     return failure();
+  Attribute originalEnc = smemTy.getEncoding();
 
   // Only the load lowerings handle one piece of a partitioned buffer.
   if (isa<AsyncTDMCopyGlobalToLocalOp, AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
     if (auto single = getSinglePieceView(smemTy)) {
       // The load lowering applies the layout only at each warp's start and
       // writes the rest of the warp's tile row-major, so it cannot place
-      // elements that the layout orders otherwise: a padded layout must be
-      // canonical row-major, any other layout must have row-major order over
-      // its non-unit dimensions.
-      auto enc = single.getEncoding();
-      bool rowMajor;
-      if (auto padded = dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
-        rowMajor = isCanonicalRowMajor(padded);
-      } else {
-        auto shape = single.getShape();
-        auto order = gpu::getOrder(cast<gpu::SharedEncodingTrait>(enc), shape);
-        llvm::erase_if(order, [&](unsigned dim) { return shape[dim] == 1; });
-        rowMajor = llvm::is_sorted(order, std::greater<unsigned>{});
-      }
-      if (!rowMajor)
+      // elements that the layout orders otherwise.
+      if (!isTDMRowMajorLayout(single.getEncoding(), single.getShape()))
         return op->emitOpError(
             "TDM load into one piece of a partitioned buffer requires a "
             "row-major layout");
@@ -509,7 +512,32 @@ LogicalResult verifyTDMCommonLayout(Operation *op,
   if (failed(verifyTDMLayoutConsistency(op, descTy, smemTy)))
     return failure();
 
-  return verifyTDMSharedMemorySubview(op, smemTy);
+  if (failed(verifyTDMSharedMemorySubview(op, smemTy)))
+    return failure();
+
+  // TDM transfers each tile in row-major order. When the transfer covers the
+  // entire non-partitioned buffer, check that the shared layout is row-major.
+  if (isa<gpu::SwizzledSharedEncodingAttr, gpu::PaddedSharedEncodingAttr>(
+          originalEnc)) {
+    Attribute enc = smemTy.getEncoding();
+    auto shape = gpu::dropPipeliningDim(smemTy.getShape(), enc);
+    auto allocShape = gpu::dropPipeliningDim(smemTy.getAllocShape(), enc);
+    auto dropLeadingUnitDims = [](ArrayRef<int64_t> dims) {
+      return dims.drop_while([](int64_t d) { return d == 1; });
+    };
+    auto blockShape = llvm::to_vector(descTy.getShape());
+    // Gather/scatter transfer one row per index, not the descriptor's rows.
+    if (numRows)
+      blockShape[0] = *numRows;
+    bool blockCoversBuffer =
+        dropLeadingUnitDims(blockShape) == dropLeadingUnitDims(shape);
+    if (shape == allocShape && blockCoversBuffer &&
+        !isTDMRowMajorLayout(enc, shape))
+      return op->emitOpError("TDM requires a row-major shared layout when the "
+                             "block covers the whole buffer");
+  }
+
+  return success();
 }
 
 LogicalResult verifyTDMGatherScatterLayout(Operation *op,
@@ -2142,7 +2170,8 @@ LogicalResult AsyncTDMScatterOp::verify() {
   if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy, numIndices)))
     return failure();
 
-  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy,
+                                   numIndices)))
     return failure();
 
   if (auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
@@ -2217,7 +2246,8 @@ LogicalResult AsyncTDMGatherOp::verify() {
   if (failed(verifyTDMBuffer(getOperation(), tensorDescTy, smemTy, numIndices)))
     return failure();
 
-  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy)))
+  if (failed(verifyTDMCommonLayout(getOperation(), tensorDescTy, smemTy,
+                                   numIndices)))
     return failure();
 
   if (auto paddedEnc = llvm::dyn_cast<gpu::PaddedSharedEncodingAttr>(enc)) {
