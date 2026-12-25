@@ -1596,6 +1596,8 @@ class _InterpreterComparison:
         # Python reuses the right operand for the next comparison. Carry the
         # accumulated results with it, delegating to the original operator.
         rhs.result = rhs.comparison(self.value, rhs.value)
+        if isinstance(rhs.result, tl.constexpr) and isinstance(rhs.result.value, tl.tensor):
+            rhs.result = rhs.result.value
         rhs.tensor_results = self.tensor_results
         if isinstance(rhs.result, tl.tensor):
             rhs.tensor_results.append(rhs.result)

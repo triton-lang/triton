@@ -8696,7 +8696,7 @@ def test_chained_comparison_values(device, scalar, mode):
         elif MODE == "mixed":
             result = 8 >= x != 2 == x % 3
         else:
-            result = -1 < 0 <= x <= 8 < 10
+            result = -1 < tl.constexpr(0) <= x <= 8 < 10
         tl.store(Y + offsets, result)
 
     x = torch.arange(-4, 12, device=device, dtype=torch.int32)
