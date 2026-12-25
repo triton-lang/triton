@@ -1153,6 +1153,132 @@ def test_mxfp8_act_scale_store_zeroes_partial_group(n, is_persistent, device):
         assert torch.all(unused_groups == 0xFF)
 
 
+@pytest.mark.parametrize("n", [576, 640])
+def test_mxfp8_out_scale_store_swiglu_partial_tile(n, device):
+    if is_cuda() and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("float8_e4m3fn requires CUDA compute capability 8.9 or newer")
+    if is_hip() and not (is_hip_cdna4() or is_hip_cdna5()):
+        pytest.skip("MXFP8 output requires CDNA4 or newer on AMD")
+
+    torch.manual_seed(0)
+    m, k = 64, 512
+    alpha, limit = 1.702, 7.0
+    sentinel = 0xA5
+    y_n = n // 2
+    n_scale = triton.cdiv(y_n, MXFP_BLOCK_SIZE.value)
+
+    a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
+    b = torch.randn((k, n), device=device, dtype=torch.bfloat16)
+    fused_activation = FusedActivation(FnSpecs("swiglu", swiglu_fn, ("alpha", "limit"), reduction_n=2), (alpha, limit))
+    epilogue = Epilogue(
+        FnSpecs(FnName.QUANTIZE_MXFP8.name, quantize_mxfp8_fn, (), ()),
+        tuple(),
+        tuple(),
+        effective_itemsize=6.0,
+    )
+
+    ref = swiglu(torch.matmul(a, b), alpha=alpha, precision_config=SwiGLUPrecisionConfig(limit))
+
+    # Contiguous [m, n_scale] scale buffer with trailing sentinel bytes to catch both
+    # cross-row scale overwrites and stores past the end of the scale tensor.
+    scale_buf = torch.full((m * n_scale + 64, ), sentinel, dtype=torch.uint8, device=device)
+    contiguous_scale = scale_buf[:m * n_scale].view(m, n_scale)
+    with opt_flags.scoped_opt_flags_constraints({"is_persistent": False, "split_k": 1}):
+        actual = matmul(
+            a,
+            b,
+            None,
+            precision_config=PrecisionConfig(
+                c_mx_scale=contiguous_scale,
+                c_microblock_size=MXFP_BLOCK_SIZE.value,
+                out_dtype=torch.float8_e4m3fn,
+            ),
+            epilogue=epilogue,
+            fused_activation=fused_activation,
+        )
+
+    assert torch.all(scale_buf[m * n_scale:] == sentinel)
+    dequant = upcast_from_mxfp(actual, contiguous_scale, target_dtype=torch.bfloat16, axis=-1)
+    assert_close(ref, dequant, maxtol=4e-1, rmstol=4e-2)
+
+    # Also verify with per-row spare columns that nothing writes past n_scale on any row.
+    padded_scales = torch.full((m, n_scale + 3), sentinel, dtype=torch.uint8, device=device)
+    with opt_flags.scoped_opt_flags_constraints({"is_persistent": False, "split_k": 1}):
+        matmul(
+            a,
+            b,
+            None,
+            precision_config=PrecisionConfig(
+                c_mx_scale=padded_scales[:, :n_scale],
+                c_microblock_size=MXFP_BLOCK_SIZE.value,
+                out_dtype=torch.float8_e4m3fn,
+            ),
+            epilogue=epilogue,
+            fused_activation=fused_activation,
+        )
+    assert torch.all(padded_scales[:, n_scale:] == sentinel)
+
+
+@pytest.mark.parametrize("n", [576, 640])
+def test_mxfp8_act_scale_store_swiglu_partial_group(n, device):
+    if not is_cuda() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("requires Blackwell or newer")
+
+    torch.manual_seed(0)
+    m, k = 128, 256
+    alpha, limit = 1.702, 7.0
+    scale_blocks = triton.cdiv(n // 2, MXFP_BLOCK_SIZE.value)
+
+    a = torch.randn((m, k), device=device, dtype=torch.bfloat16)
+    b = torch.randn((k, n), device=device, dtype=torch.bfloat16)
+    out_scale = convert_layout(
+        wrap_torch_tensor(torch.empty((m, scale_blocks), device=device, dtype=torch.uint8)),
+        layout.BlackwellActMXScaleLayout(None),
+    )
+    out_scale.storage.data.fill_(0xFF)
+    fused_activation = FusedActivation(FnSpecs("swiglu", swiglu_fn, ("alpha", "limit"), reduction_n=2), (alpha, limit))
+    epilogue = Epilogue(
+        FnSpecs(FnName.QUANTIZE_MXFP8.name, quantize_mxfp8_fn, (), ()),
+        tuple(),
+        tuple(),
+        effective_itemsize=6.0,
+    )
+
+    with opt_flags.scoped_opt_flags_constraints(
+        {"block_m": 128, "block_k": 128, "is_persistent": False, "split_k": 1}
+    ):
+        actual = matmul(
+            a,
+            b,
+            None,
+            precision_config=PrecisionConfig(
+                c_mx_scale=out_scale,
+                c_microblock_size=MXFP_BLOCK_SIZE.value,
+                out_dtype=torch.float8_e4m3fn,
+            ),
+            epilogue=epilogue,
+            fused_activation=fused_activation,
+        )
+
+    ref = swiglu(torch.matmul(a, b), alpha=alpha, precision_config=SwiGLUPrecisionConfig(limit))
+    logical_scale = convert_layout(out_scale, layout.StridedLayout(-1)).storage.data
+    dequant = upcast_from_mxfp(actual, logical_scale, target_dtype=torch.bfloat16, axis=-1)
+    assert_close(ref, dequant, maxtol=4e-1, rmstol=4e-2)
+
+    group_index, valid_bytes = divmod(scale_blocks, 4)
+    if valid_bytes:
+        scale_group = out_scale.storage.data.select(-3, group_index).reshape(-1, 4)
+        assert torch.count_nonzero(scale_group[:, valid_bytes:]).item() == 0
+
+    first_unused_group = triton.cdiv(scale_blocks, 4)
+    n_scale_groups = out_scale.storage.data.shape[-3]
+    if first_unused_group < n_scale_groups:
+        unused_groups = out_scale.storage.data.narrow(
+            -3, first_unused_group, n_scale_groups - first_unused_group
+        )
+        assert torch.all(unused_groups == 0xFF)
+
+
 @pytest.mark.parametrize("scale_slice_sizes", [None, (128, 128), (130, 126), (129, 127)],
                          ids=["shared", "different-block-offsets", "different-slice-offsets", "equal-copy"])
 def test_gathered_ragged_act_scale_indexing(device, scale_slice_sizes):
