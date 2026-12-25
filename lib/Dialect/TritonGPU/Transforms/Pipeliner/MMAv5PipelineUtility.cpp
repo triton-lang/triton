@@ -77,6 +77,10 @@ bool ttng::isOperandPipelineableBase(
   if (!isLoadToBePipelined(localAllocSrc)) {
     return false;
   }
+  if (getSharedEncoding(localAllocSrc) != localAlloc.getType().getEncoding()) {
+    foundDef = localAlloc;
+    return false;
+  }
   if (canBeAsyncLoad(localAllocSrc)) {
     return true;
   }

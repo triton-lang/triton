@@ -1096,6 +1096,11 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
   // CHECK: ttng.tmem_wait store
   // CHECK: ttng.arrive_barrier
   // CHECK: ttng.tc_gen5_mma
+  // REMOTE-LABEL: @paired_mma_publishes_accumulator
+  // REMOTE: ttng.wait_barrier
+  // REMOTE-NEXT: ttng.fence_async_shared {bCluster = true}
+  // REMOTE-NEXT: ttng.cluster_barrier{{$}}
+  // REMOTE-NEXT: ttng.tc_gen5_mma
   tt.func @paired_mma_publishes_accumulator() {
     %true = arith.constant true
     %c0 = arith.constant 0 : i32
