@@ -36,6 +36,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/Support/LLVM.h"
@@ -705,6 +706,8 @@ scf::ForOp Prefetcher::createNewForOp() {
   auto newForOp =
       scf::ForOp::create(builder, forOp.getLoc(), forOp.getLowerBound(),
                          forOp.getUpperBound(), forOp.getStep(), loopArgs);
+  if (auto annotation = forOp->getAttr(LLVM::LoopAnnotationAttr::name))
+    newForOp->setAttr(LLVM::LoopAnnotationAttr::name, annotation);
 
   builder.setInsertionPointToStart(newForOp.getBody());
   IRMapping mapping;
