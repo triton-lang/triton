@@ -194,10 +194,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK: llvm.trunc %[[INC]] : i64 to i32
     // CHECK: llvm.mlir.constant(196608 : i32)
     // CHECK: %[[G2:.*]] = llvm.insertelement {{.*}} : vector<4xi32>
-    // Full and empty waves keep the original descriptor.
-    // CHECK: llvm.icmp "ult" %[[VALID:.*]], {{.*}} : i32
-    // CHECK: llvm.icmp "ne" %[[VALID]],
-    // CHECK: llvm.cond_br {{.*}}, ^[[TAIL:bb[0-9]+]]({{.*}}), ^[[FAST:bb[0-9]+]]
+    // The two bounds comparisons can be emitted in either order.
+    // CHECK: %[[VALID:.*]] = llvm.or {{.*}} : i32
+    // CHECK-DAG: %[[NONEMPTY:.*]] = llvm.icmp "ne" %[[VALID]],
+    // CHECK-DAG: %[[SHORT:.*]] = llvm.icmp "ult" %[[VALID]],
+    // CHECK: %[[CROSSES:.*]] = llvm.and %[[NONEMPTY]], %[[SHORT]] : i1
+    // CHECK: %[[SPLIT:.*]] = llvm.and {{.*}}, %[[CROSSES]] : i1
+    // CHECK: llvm.cond_br %[[SPLIT]], ^[[TAIL:bb[0-9]+]]({{.*}}), ^[[FAST:bb[0-9]+]]
     // CHECK: ^[[FAST]]:
     // CHECK: "llvm.amdgcn.tensor.load.to.lds"({{.*}}, %[[G1]], %[[G2]],
     // CHECK: llvm.br ^[[DONE:bb[0-9]+]]
