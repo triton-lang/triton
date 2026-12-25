@@ -33,6 +33,24 @@ def ffs(arg0, _semantic=None):
 
 
 @core.extern
+def sdot8(a, b, c, clamp=False, _semantic=None):
+    """c + sum(a[i] * b[i] for i in range(8)), with 8 signed i4 packed into each of a and b."""
+    return core.extern_elementwise("", "", [a, b, c, clamp], {
+        (core.int32, core.int32, core.int32, core.int1): ("__ockl_sdot8", core.int32),
+    }, is_pure=True, _semantic=_semantic)
+
+
+@core.extern
+def udot8(a, b, c, clamp=False, _semantic=None):
+    """c + sum(a[i] * b[i] for i in range(8)), with 8 unsigned i4 packed into each of a and b."""
+    return core.extern_elementwise(
+        "", "", [a, b, c, clamp], {
+            (core.int32, core.int32, core.int32, core.int1): ("__ockl_udot8", core.int32),
+            (core.uint32, core.uint32, core.uint32, core.int1): ("__ockl_udot8", core.uint32),
+        }, is_pure=True, _semantic=_semantic)
+
+
+@core.extern
 def abs(arg0, _semantic=None):
     return core.extern_elementwise(
         "", "", [arg0], {

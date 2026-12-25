@@ -6,7 +6,7 @@ import triton.language as tl
 
 from triton.language.extra import libdevice
 from triton.language.extra.libdevice import fast_dividef as my_fast_dividef
-from triton._internal_testing import is_cuda
+from triton._internal_testing import is_cuda, is_hip
 
 
 @pytest.mark.parametrize("dtype_str", ["float32", "float64"])
@@ -109,6 +109,30 @@ def test_ffs(device, dtype):
     # ffs returns the 1-based index of the least significant set bit, or 0.
     ref = [0 if v == 0 else ((v & -v).bit_length()) for v in vals]
     assert torch.equal(y.cpu(), torch.tensor(ref, dtype=torch.int32))
+
+
+@pytest.mark.skipif(not is_hip(), reason="AMD libdevice functions")
+@pytest.mark.parametrize("fn, dtype, clamp, c, expected", [
+    ("sdot8", torch.int32, False, [0, 10, 2**31 - 1, 0], [88, -10, -2**31 + 511, 8]),
+    ("sdot8", torch.int32, True, [0, 10, 2**31 - 1, 0], [88, -10, 2**31 - 1, 8]),
+    ("udot8", torch.uint32, False, [0, 10, 0, 2**32 - 1], [120, 550, 512, 1799]),
+    ("udot8", torch.uint32, True, [0, 10, 0, 2**32 - 1], [120, 550, 512, 2**32 - 1]),
+])
+def test_dot8(fn, dtype, clamp, c, expected, device):
+    from triton.language.extra.hip import libdevice as hip_libdevice
+
+    @triton.jit
+    def triton_dot8(a_ptr, b_ptr, c_ptr, out_ptr, FN: tl.constexpr, CLAMP: tl.constexpr, SIZE: tl.constexpr):
+        offs = tl.arange(0, SIZE)
+        a, b, c = tl.load(a_ptr + offs), tl.load(b_ptr + offs), tl.load(c_ptr + offs)
+        tl.store(out_ptr + offs, getattr(hip_libdevice, FN)(a, b, c, CLAMP))
+
+    a = torch.tensor([0x87654321, 0x87654321, 0x88888888, 0xFFFFFFFF], dtype=torch.uint32, device=device).view(dtype)
+    b = torch.tensor([0x12345678, 0xFFFFFFFF, 0x88888888, 0xFFFFFFFF], dtype=torch.uint32, device=device).view(dtype)
+    c = torch.tensor(c, dtype=dtype, device=device)
+    out = torch.empty_like(a)
+    triton_dot8[(1, )](a, b, c, out, FN=fn, CLAMP=clamp, SIZE=a.numel())
+    assert out.tolist() == expected
 
 
 @pytest.mark.parametrize("dtype_str", ["float32", "float64"])
