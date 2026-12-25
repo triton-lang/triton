@@ -1003,6 +1003,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 
 #blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0]}>
 #blocked_k = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [0, 1]}>
+#batched = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [1, 1, 32], warpsPerCTA = [1, 4, 1], order = [2, 1, 0]}>
 
 module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @sm120_dot_scaled_basic
@@ -1022,6 +1023,81 @@ module attributes {"ttg.target" = "cuda:120", "ttg.num-ctas" = 1 : i32, "ttg.num
         * tensor<32x128xi8, #blocked>, tensor<128x1xi8, #blocked>
         -> tensor<128x128xf32, #blocked>
     tt.return %d : tensor<128x128xf32, #blocked>
+  }
+
+  // CHECK-LABEL: @sm120_dot_scaled_fp8_fp4_n_packed
+  // CHECK: ttg.fp4_to_fp {{.*}} {axis = 1 : i32}
+  // CHECK: tt.dot {{.*}} : tensor<16x32xbf16,
+  tt.func public @sm120_dot_scaled_fp8_fp4_n_packed(
+    %a: tensor<16x32xf8E4M3FN, #blocked>, %sa: tensor<16x1xi8, #blocked>,
+    %b: tensor<32x4xi8, #blocked_k>, %sb: tensor<8x1xi8, #blocked>
+  ) -> tensor<16x8xf32, #blocked> {
+    %c = arith.constant dense<0.0> : tensor<16x8xf32, #blocked>
+    %d = tt.dot_scaled %a scale %sa, %b scale %sb, %c lhs = e4m3 rhs = e2m1 {fastMath = false, rhs_k_pack = false}
+      : tensor<16x32xf8E4M3FN, #blocked>, tensor<16x1xi8, #blocked>
+        * tensor<32x4xi8, #blocked_k>, tensor<8x1xi8, #blocked>
+        -> tensor<16x8xf32, #blocked>
+    tt.return %d : tensor<16x8xf32, #blocked>
+  }
+
+  // CHECK-LABEL: @sm120_dot_scaled_fp4_fp8_m_packed
+  // CHECK: ttg.fp4_to_fp {{.*}} {axis = 0 : i32}
+  // CHECK: tt.dot {{.*}} : tensor<16x32xbf16,
+  tt.func public @sm120_dot_scaled_fp4_fp8_m_packed(
+    %a: tensor<8x32xi8, #blocked>, %sa: tensor<16x1xi8, #blocked>,
+    %b: tensor<32x8xf8E4M3FN, #blocked_k>, %sb: tensor<8x1xi8, #blocked>
+  ) -> tensor<16x8xf32, #blocked> {
+    %c = arith.constant dense<0.0> : tensor<16x8xf32, #blocked>
+    %d = tt.dot_scaled %a scale %sa, %b scale %sb, %c lhs = e2m1 rhs = e4m3 {fastMath = false, lhs_k_pack = false}
+      : tensor<8x32xi8, #blocked>, tensor<16x1xi8, #blocked>
+        * tensor<32x8xf8E4M3FN, #blocked_k>, tensor<8x1xi8, #blocked>
+        -> tensor<16x8xf32, #blocked>
+    tt.return %d : tensor<16x8xf32, #blocked>
+  }
+
+  // CHECK-LABEL: @sm120_dot_scaled_fp8_fp4_block16
+  // CHECK: ttg.fp4_to_fp {{.*}} {axis = 0 : i32}
+  // CHECK: tt.dot {{.*}} : tensor<16x32xbf16,
+  tt.func public @sm120_dot_scaled_fp8_fp4_block16(
+    %a: tensor<16x32xf8E4M3FN, #blocked>, %sa: tensor<16x2xi8, #blocked>,
+    %b: tensor<16x8xi8, #blocked_k>, %sb: tensor<8x2xi8, #blocked>
+  ) -> tensor<16x8xf32, #blocked> {
+    %c = arith.constant dense<0.0> : tensor<16x8xf32, #blocked>
+    %d = tt.dot_scaled %a scale %sa, %b scale %sb, %c lhs = e4m3 rhs = e2m1 {fastMath = false}
+      : tensor<16x32xf8E4M3FN, #blocked>, tensor<16x2xi8, #blocked>
+        * tensor<16x8xi8, #blocked_k>, tensor<8x2xi8, #blocked>
+        -> tensor<16x8xf32, #blocked>
+    tt.return %d : tensor<16x8xf32, #blocked>
+  }
+
+  // CHECK-LABEL: @sm120_dot_scaled_fp8_fp4_e4m3_scales
+  // CHECK: ttg.fp4_to_fp {{.*}} {axis = 0 : i32}
+  // CHECK: tt.dot {{.*}} : tensor<16x32xbf16,
+  tt.func public @sm120_dot_scaled_fp8_fp4_e4m3_scales(
+    %a: tensor<16x32xf8E4M3FN, #blocked>, %sa: tensor<16x1xf8E4M3FN, #blocked>,
+    %b: tensor<16x8xi8, #blocked_k>, %sb: tensor<8x1xf8E4M3FN, #blocked>
+  ) -> tensor<16x8xf32, #blocked> {
+    %c = arith.constant dense<0.0> : tensor<16x8xf32, #blocked>
+    %d = tt.dot_scaled %a scale %sa, %b scale %sb, %c lhs = e4m3 rhs = e2m1 {fastMath = false}
+      : tensor<16x32xf8E4M3FN, #blocked>, tensor<16x1xf8E4M3FN, #blocked>
+        * tensor<16x8xi8, #blocked_k>, tensor<8x1xf8E4M3FN, #blocked>
+        -> tensor<16x8xf32, #blocked>
+    tt.return %d : tensor<16x8xf32, #blocked>
+  }
+
+  // CHECK-LABEL: @sm120_dot_scaled_fp8_fp4_batched
+  // CHECK: ttg.fp4_to_fp
+  // CHECK: tt.dot {{.*}} : tensor<8x16x32xbf16,
+  tt.func public @sm120_dot_scaled_fp8_fp4_batched(
+    %a: tensor<8x16x32xf8E4M3FN, #batched>, %sa: tensor<8x16x1xi8, #batched>,
+    %b: tensor<8x16x8xi8, #batched>, %sb: tensor<8x8x1xi8, #batched>
+  ) -> tensor<8x16x8xf32, #batched> {
+    %c = arith.constant dense<0.0> : tensor<8x16x8xf32, #batched>
+    %d = tt.dot_scaled %a scale %sa, %b scale %sb, %c lhs = e4m3 rhs = e2m1 {fastMath = false}
+      : tensor<8x16x32xf8E4M3FN, #batched>, tensor<8x16x1xi8, #batched>
+        * tensor<8x16x8xi8, #batched>, tensor<8x8x1xi8, #batched>
+        -> tensor<8x16x8xf32, #batched>
+    tt.return %d : tensor<8x16x8xf32, #batched>
   }
 }
 

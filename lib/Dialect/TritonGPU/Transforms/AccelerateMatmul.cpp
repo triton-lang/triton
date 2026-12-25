@@ -879,18 +879,31 @@ public:
       return elemType == ScaleDotElemType::E2M1;
     };
 
-    bool isFP4xFP4 = isFP4(aElemType) && isFP4(bElemType);
-    // TODO: Enable mixed-precision mxfp for sm120
-    if (!((isFP8(aElemType) && isFP8(bElemType)) || isFP4xFP4)) {
+    if ((!isFP8(aElemType) && !isFP4(aElemType)) ||
+        (!isFP8(bElemType) && !isFP4(bElemType)))
+      return rewriter.notifyMatchFailure(dotOp,
+                                         "unsupported SM120 MMA formats");
+    if ((isFP4(aElemType) && !dotOp.getLhsKPack()) ||
+        (isFP4(bElemType) && !dotOp.getRhsKPack()))
       return rewriter.notifyMatchFailure(
-          dotOp, "only FP8xFP8 and FP4xFP4 are supported on sm120");
+          dotOp, "SM120 native FP4 requires K-packed operands");
+    bool padA = isFP4(aElemType) && isFP8(bElemType);
+    bool padB = isFP8(aElemType) && isFP4(bElemType);
+    if (padA || padB) {
+      // The MMAv2 scale indices do not account for batch repetitions.
+      if (dotOp.getA().getType().getRank() != 2)
+        return rewriter.notifyMatchFailure(dotOp,
+                                           "batched SM120 mixed FP8/FP4");
+      auto scaleTy = aScaleType.getElementType();
+      bool isE8M0 = scaleTy.isInteger(8) || isa<Float8E8M0FNUType>(scaleTy);
+      if (!isE8M0 || dotOp.deduceScaleFactor() != 32)
+        return rewriter.notifyMatchFailure(
+            dotOp, "SM120 mixed FP8/FP4 requires E8M0 scales in groups of 32");
     }
-    if (isFP4xFP4 && (!dotOp.getLhsKPack() || !dotOp.getRhsKPack())) {
-      return rewriter.notifyMatchFailure(
-          dotOp, "SM120 native FP4xFP4 requires K-packed operands");
-    }
-    // Both m16n8k32 FP8 and m16n8k64 packed FP4 consume 32 bytes along K.
-    if (dotOp.getA().getType().getShape().back() < 32)
+
+    // The FP4 side of mixed m16n8k32 consumes only 16 packed bytes.
+    int minKBytesA = padA ? 16 : 32;
+    if (dotOp.getA().getType().getShape().back() < minKBytesA)
       return rewriter.notifyMatchFailure(dotOp,
                                          "K tile is too small for scaled MMA");
 
@@ -916,10 +929,14 @@ public:
     int bitwidthB = getIntOrFloatOrPtrBitWidth(oldBType.getElementType());
     int minBitwidth = std::min(bitwidthA, bitwidthB);
 
-    Value newA = convertDotOperandForMMA(a, 0, minBitwidth,
-                                         mmaResult.newRetType, rewriter);
-    Value newB = convertDotOperandForMMA(b, 1, minBitwidth,
-                                         mmaResult.newRetType, rewriter);
+    // Each packed FP4 byte occupies two register bytes in m16n8k32.
+    // Give the packed operand kWidth=2 until it is padded in MMA lowering.
+    int aWidth = padA ? 2 * bitwidthA : minBitwidth;
+    int bWidth = padB ? 2 * bitwidthB : minBitwidth;
+    Value newA =
+        convertDotOperandForMMA(a, 0, aWidth, mmaResult.newRetType, rewriter);
+    Value newB =
+        convertDotOperandForMMA(b, 1, bWidth, mmaResult.newRetType, rewriter);
     const auto mmaWarps = mmaResult.mmaEnc.getWarpsPerCTA(); // [wM, wN]
     // Convert scales to Linear layout
     auto convertScale = [&](Value scale, int opIdx) -> Value {
