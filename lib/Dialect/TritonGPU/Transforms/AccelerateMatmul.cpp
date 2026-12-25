@@ -839,6 +839,19 @@ public:
   }
 };
 
+// Native scaled MMA consumes encoded scale bytes. Other floating-point
+// scales (e.g. E5M2) need the numeric conversion in DecomposeScaledBlocked.
+static bool hasNativeScaleTypes(DotScaledOp dotOp) {
+  auto isNative = [](TypedValue<RankedTensorType> scale) {
+    if (!scale)
+      return false;
+    Type elemType = scale.getType().getElementType();
+    return elemType.isInteger(8) ||
+           isa<Float8E8M0FNUType, Float8E4M3FNType>(elemType);
+  };
+  return isNative(dotOp.getAScale()) && isNative(dotOp.getBScale());
+}
+
 class ScaledBlockedToMMA : public mlir::OpRewritePattern<triton::DotScaledOp> {
   int computeCapability;
 
@@ -858,8 +871,7 @@ public:
     if (numCTAs != 1) {
       return failure();
     }
-    // Skip if any scale is missing. This pattern requires both scales.
-    if (!dotOp.getAScale() || !dotOp.getBScale())
+    if (!hasNativeScaleTypes(dotOp))
       return failure();
 
     auto aScaleType = dotOp.getAScale().getType();
@@ -966,9 +978,8 @@ public:
         mlir::isa<NvidiaMmaEncodingAttr>(oldRetType.getEncoding()))
       return failure();
 
-    if (dotOp.getAScale() == nullptr || dotOp.getBScale() == nullptr) {
+    if (!hasNativeScaleTypes(dotOp))
       return failure();
-    }
 
     // get MMA encoding for the given number of warps
     auto retShapePerCTA = getShapePerCTA(oldRetType);
