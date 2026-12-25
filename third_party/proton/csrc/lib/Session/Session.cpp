@@ -291,6 +291,16 @@ void SessionManager::destroyFunctionMetadata(uint64_t functionId) {
       });
 }
 
+std::optional<FunctionMetadata>
+SessionManager::getFunctionMetadata(uint64_t functionId) {
+  std::lock_guard<std::mutex> lock(mutex);
+  for (const auto &[interface, count] : instrumentationInterfaceCounts) {
+    if (auto metadata = interface->getFunctionMetadata(functionId))
+      return metadata;
+  }
+  return std::nullopt;
+}
+
 void SessionManager::enterInstrumentedOp(uint64_t streamId, uint64_t functionId,
                                          uint8_t *buffer, size_t size) {
   std::lock_guard<std::mutex> lock(mutex);
