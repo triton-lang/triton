@@ -368,10 +368,14 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     %70 = tt.splat %31 : i1 -> tensor<4x32xi1, #blocked>
     %71 = arith.andi %70, %67 : tensor<4x32xi1, #blocked>
 
+    // CHECK-DAG: %[[KEEP:.*]] = llvm.mlir.constant(-1 : i64)
+    // CHECK-DAG: %[[LOW32:.*]] = llvm.mlir.constant(4294967295 : i64)
+    // CHECK: %[[ADDR_MASK:.*]] = llvm.select %[[PRED:[^,]+]], %[[KEEP]], %[[LOW32]]
+    // CHECK-NEXT: %[[SRC:.*]] = llvm.intr.ptrmask %{{.*}}, %[[ADDR_MASK]]
     // CHECK: %[[NEG1:.*]] = llvm.mlir.constant(2147483647 : i32)
     // CHECK-NEXT: %[[OOB_LDS:.*]] = llvm.inttoptr %[[NEG1]] :
-    // CHECK-NEXT: %[[LDS_PTR:.*]] = llvm.select %{{.*}}, %{{.*}}, %[[OOB_LDS]]
-    // CHECK-NEXT: rocdl.global.load.async.to.lds{{.*}} %{{.*}}, %[[LDS_PTR]],
+    // CHECK-NEXT: %[[LDS_PTR:.*]] = llvm.select %[[PRED]], %{{.*}}, %[[OOB_LDS]]
+    // CHECK-NEXT: rocdl.global.load.async.to.lds{{.*}} %[[SRC]], %[[LDS_PTR]],
 
     // CHECK: %[[INV_MASK:.*]] = llvm.icmp "ne" %{{.*}}, %{{.*}} : i1
     // CHECK: %[[OTHER_NEG1:.*]] = llvm.mlir.constant(2147483647 : i32)

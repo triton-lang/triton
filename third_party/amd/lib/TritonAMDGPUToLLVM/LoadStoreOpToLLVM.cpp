@@ -261,6 +261,15 @@ Value selectLdsAddressForPredicate(TritonLLVMOpBuilder &b, Value pred,
   return b.select(pred, shmemAddr, outOfRangeAddress);
 }
 
+// Clears the upper 32 bits of globalAddr if pred is false so it is always a
+// legal virtual address. Lowers to a single 32-bit select.
+Value legalizeGlobalAddressForPredicate(TritonLLVMOpBuilder &b, Value pred,
+                                        Value globalAddr) {
+  Value addrMask = b.select(pred, b.i64_val(-1), b.i64_val(0xFFFFFFFF));
+  return LLVM::PtrMaskOp::create(*b.builder, b.loc, globalAddr.getType(),
+                                 globalAddr, addrMask);
+}
+
 FailureOr<int32_t> getTDMCtrlBits(Operation *op, triton::CacheModifier cache,
                                   Attribute cachePolicy,
                                   std::optional<MemSyncScope> scope,
@@ -1192,6 +1201,10 @@ struct AsyncCopyGlobalToLocalOpConversion
         // predicate is warp-uniform, mask loads by setting the *shared* address
         // to out of range, the HW will drop the load before fetching the data
         // from global memory.
+        // The global address of a dropped load still requires to be within the
+        // GPU virtual address space range.
+        if (op.getMask())
+          srcElem = legalizeGlobalAddressForPredicate(b, cond, srcElem);
         Value predicatedAddress =
             selectLdsAddressForPredicate(b, cond, shmemAddr);
 
