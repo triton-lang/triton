@@ -584,7 +584,8 @@ def mma_scaled_warp_specialized_kernel(a_desc, b_desc, c_desc, a_scale_desc, b_s
         mbarrier.init(acc_empty_bars.index(i), count=1)
         mbarrier.init(acc_ready_bars.index(i), count=1)
     overlap_bar = mbarrier.allocate_mbarrier(batch=1, two_ctas=TWO_CTAS)
-    mbarrier.init(overlap_bar.index(0), count=1)
+    if USE_OVERLAP:
+        mbarrier.init(overlap_bar.index(0), count=1)
 
     p = PartitionArgs(a_desc, b_desc, c_desc, a_scale_desc, b_scale_desc, a_bufs, b_bufs, a_scale_bufs, b_scale_bufs,
                       load_empty_bars, load_ready_bars, acc_bufs, acc_empty_bars, acc_ready_bars, overlap_bar,
