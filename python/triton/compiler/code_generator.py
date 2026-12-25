@@ -1635,7 +1635,12 @@ class CodeGenerator(ast.NodeVisitor):
                         node,
                         "Cannot evaluate f-string containing non-constexpr conversion values, found conversion of type "
                         + str(type(evaluated)))
-                values[i] = ("{}" if conversion_code < 0 else "{!" + chr(conversion_code) + "}").format(evaluated.value)
+                formatted = evaluated.value
+                # Match Python: conversion runs first, then the optional format spec.
+                if conversion_code >= 0:
+                    formatted = ("{!" + chr(conversion_code) + "}").format(formatted)
+                format_spec = "" if value.format_spec is None else self.visit(value.format_spec)
+                values[i] = format(formatted, format_spec)
             else:
                 raise AssertionError("encountered unexpected node of type {} in a JoinedStr node".format(type(value)))
         return ''.join(values)
