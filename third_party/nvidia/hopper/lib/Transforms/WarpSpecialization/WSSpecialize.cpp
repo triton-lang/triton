@@ -1,5 +1,6 @@
 #include "CodePartitionUtility.h"
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/LLVMIR/LLVMAttrs.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
@@ -286,6 +287,8 @@ Operation *SpecializeForOp(scf::ForOp forOp, IRMapping &mapping,
       forOp.getLoc(), newLowerBound, newUpperBound, newStep, newLoopArgs);
   if (forOp->getAttr("tt.loop_schedule"))
     newForOp->setAttr("tt.loop_schedule", forOp->getAttr("tt.loop_schedule"));
+  if (auto annotation = forOp->getAttr(LLVM::LoopAnnotationAttr::name))
+    newForOp->setAttr(LLVM::LoopAnnotationAttr::name, annotation);
 
   // Initialize Value mapping from forOp to newForOp
   mapping.map(forOp.getInductionVar(), newForOp.getInductionVar());
