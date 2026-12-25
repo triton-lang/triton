@@ -420,7 +420,7 @@ class CUDABackend(BaseBackend):
         metadata["tensordesc_meta"] = mod.get_tensordesc_metadata()
         return mod
 
-    def make_llir(self, src, metadata, options, capability):
+    def make_llir(self, src, metadata, options, capability, language=Language.TRITON):
         ptx_version = get_ptx_version_from_options(options, self.target.arch)
 
         consan = is_enabled(options, "consan")
@@ -446,7 +446,9 @@ class CUDABackend(BaseBackend):
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
         nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
-        nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
+        # Sanitizers track synchronization at the original barrier endpoints.
+        infer_sync_restrict = language == Language.GLUON and not options.instrumentation_mode
+        nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version, infer_sync_restrict)
         if consan:
             passes.ttgpuir.add_concurrency_sanitizer(pm)
             passes.gluon.add_canonicalizer(pm)
@@ -666,7 +668,7 @@ please share the reproducer above with Triton project.
         elif language == Language.GLUON:
             stages["glir"] = lambda src, metadata: src
             stages["ttgir"] = lambda src, metadata: self.gluon_to_ttgir(src, metadata, options, capability)
-        stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, capability)
+        stages["llir"] = lambda src, metadata: self.make_llir(src, metadata, options, capability, language)
         stages["ptx"] = lambda src, metadata: self.make_ptx(src, metadata, options, self.target.arch)
         stages["cubin"] = lambda src, metadata: self.make_cubin(src, metadata, options, self.target.arch)
         if knobs.runtime.add_stages_inspection_hook is not None:

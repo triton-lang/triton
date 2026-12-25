@@ -129,7 +129,7 @@ def test_fence_sync_restrict_ptx(kind, instruction, ptx_version):
     assert compiled.asm["cubin"]
 
 
-@pytest.mark.parametrize("kind", ["release", "async_release"])
+@pytest.mark.parametrize("kind", ["release", "async_release", None])
 def test_fence_sync_restrict_warp_arrival(kind):
     from triton.experimental import gluon
     from triton.experimental.gluon import language as ttgl
@@ -145,9 +145,13 @@ def test_fence_sync_restrict_warp_arrival(kind):
         tile = ttgl.allocate_shared_memory(ttgl.int32, [256], shared)
         offsets = ttgl.arange(0, 256, layout=layout)
         tile.store(offsets)
-        hopper.fence_sync_restrict(KIND)
-        hopper.mbarrier.arrive(bar, sem="relaxed", scope="cluster")
-        hopper.mbarrier.wait(bar, 0, deps=[tile], sem="relaxed", scope="cluster")
+        if KIND is None:
+            hopper.mbarrier.arrive(bar)
+            hopper.mbarrier.wait(bar, 0, deps=[tile])
+        else:
+            hopper.fence_sync_restrict(KIND)
+            hopper.mbarrier.arrive(bar, sem="relaxed", scope="cluster")
+            hopper.mbarrier.wait(bar, 0, deps=[tile], sem="relaxed", scope="cluster")
         ttgl.barrier(cluster=True)
         ttgl.store(out + offsets, tile.load(layout))
         hopper.mbarrier.invalidate(bar)
@@ -162,6 +166,57 @@ def test_fence_sync_restrict_warp_arrival(kind):
     assert not re.search(r"\bbar(?:rier)?\.sync\b", publish), publish
     assert publish.count("bar.warp.sync") == 1
     assert publish.index("bar.warp.sync") < publish.index("release.sync_restrict::shared::cta.cluster")
+    if kind is None:
+        assert "fence.release.sync_restrict" in publish
+        wait = ptx.index("mbarrier.try_wait.parity.relaxed.cluster", arrive)
+        assert wait < ptx.index("fence.acquire.sync_restrict")
+
+
+@pytest.mark.parametrize("ptx_version, bulk", [(85, False), (86, False), (86, True)])
+def test_fence_sync_restrict_infer_warp_specialize(ptx_version, bulk):
+    from triton.experimental import gluon
+    from triton.experimental.gluon import language as ttgl
+    from triton.experimental.gluon.language.nvidia import hopper
+
+    @gluon.jit
+    def producer(tile, ready):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        tile.store(ttgl.arange(0, 128, layout=layout))
+        hopper.mbarrier.arrive(ready)
+
+    @gluon.jit
+    def consumer(out, tile, ready, BULK: ttgl.constexpr):
+        layout: ttgl.constexpr = ttgl.BlockedLayout([1], [32], [4], [0])
+        hopper.mbarrier.wait(ready, 0)
+        if BULK:
+            hopper.bulk.async_store(out, tile, 128)
+            hopper.bulk.store_wait(0, read_only=False, deps=[tile])
+        else:
+            ttgl.store(out + ttgl.arange(0, 128, layout=layout), tile.load(layout))
+
+    @gluon.jit
+    def kernel(out, BULK: ttgl.constexpr):
+        tile = ttgl.allocate_shared_memory(ttgl.int32, [128], ttgl.SwizzledSharedLayout(1, 1, 1, [0]))
+        ready = hopper.mbarrier.allocate_mbarrier()
+        hopper.mbarrier.init(ready, count=1)
+        ttgl.warp_specialize([(consumer, (out, tile, ready, BULK)), (producer, (tile, ready))], [4])
+        hopper.mbarrier.invalidate(ready)
+
+    src = gluon.GluonASTSource(kernel, {"out": "*i32", "BULK": "constexpr"}, {"BULK": bulk})
+    compiled = triton.compile(src, target=GPUTarget("cuda", 90, 32), options={"ptx_version": ptx_version})
+    ptx = compiled.asm["ptx"]
+    assert compiled.asm["cubin"]
+    if ptx_version < 86:
+        assert "sync_restrict" not in ptx
+        assert "mbarrier.arrive.relaxed" not in ptx
+        assert "mbarrier.try_wait.parity.relaxed" not in ptx
+    else:
+        fence = "fence.proxy.async::generic" if bulk else "fence"
+        assert ptx.index(f"{fence}.release.sync_restrict") < ptx.index("mbarrier.arrive.relaxed.cluster")
+        acquire = ptx.index(f"{fence}.acquire.sync_restrict")
+        assert ptx.index("mbarrier.try_wait.parity.relaxed.cluster") < acquire
+        consume = ptx[acquire:ptx.index("cp.async.bulk" if bulk else "st.global", acquire)]
+        assert not re.search(r"\bbar(?:rier)?\.sync\b", consume), consume
 
 
 @pytest.mark.parametrize("kind, arch, ptx_version, diagnostic", [
