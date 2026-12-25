@@ -39,7 +39,7 @@ struct TritonAMDGPUMembar
     ModuleAllocation allocation(mod, allocationFn,
                                 targetInfo.getSharedMemoryPartitionSize());
 
-    if (targetInfo.requiresAliasInfoForAsyncOps())
+    if (targetInfo.useAsyncMarks())
       AMD::annotateLocalLoadsSyncedViaAsyncWait(mod);
 
     auto solver = createDataFlowSolver();
