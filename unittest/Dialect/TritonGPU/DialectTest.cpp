@@ -578,6 +578,113 @@ TEST_F(LinearEncodingTest, DistributedEncodingToLinearEncoding) {
     }
   }
 }
+class MemDescReshapeTest : public ::testing::Test {
+public:
+  MemDescReshapeTest() { ctx.getOrLoadDialect<TritonGPUDialect>(); }
+
+protected:
+  // Reshapes a memdesc of type `srcTyStr` to `dstShape` through the op's type
+  // inference and checks that the result is partitioned along `partitionDim`
+  // with `numGroups` groups and keeps the reshaped linear layout, partition
+  // input included.
+  PartitionedSharedEncodingAttr
+  checkPartitionedReshape(StringRef srcTyStr, ArrayRef<int64_t> dstShape,
+                          unsigned partitionDim, unsigned numGroups) {
+    auto srcTy = dyn_cast_or_null<MemDescType>(parseType(srcTyStr, &ctx));
+    EXPECT_TRUE(srcTy) << "could not parse " << srcTyStr.str();
+    if (!srcTy)
+      return {};
+    MemDescType dstTy;
+    if (failed(MemDescReshapeOp::inferReturnTypes(&ctx, std::nullopt, srcTy,
+                                                  dstShape, dstTy))) {
+      ADD_FAILURE() << "MemDescReshapeOp::inferReturnTypes failed";
+      return {};
+    }
+    auto dstEnc = dyn_cast<PartitionedSharedEncodingAttr>(dstTy.getEncoding());
+    std::string dstTyStr;
+    llvm::raw_string_ostream(dstTyStr) << dstTy;
+    EXPECT_TRUE(dstEnc) << "partition dropped by reshape: " << dstTyStr;
+    if (!dstEnc)
+      return {};
+    EXPECT_EQ(dstEnc.getPartitionDim(), partitionDim);
+    EXPECT_EQ(dstEnc.getNumGroups(), numGroups);
+    EXPECT_EQ(toLinearLayoutIgnoringPadding(dstShape, dstEnc),
+              reshapeLayout(&ctx,
+                            toLinearLayoutIgnoringPadding(srcTy.getShape(),
+                                                          srcTy.getEncoding()),
+                            dstShape));
+    return dstEnc;
+  }
+
+  MLIRContext ctx;
+};
+
+// Reshaping a multi-group flat buffer back to 2D folds the group bits into the
+// outer row dimension, reducing numGroups from 4 to 1.
+TEST_F(MemDescReshapeTest, PartitionedMultiGroupUnflattened) {
+  constexpr const char *kPartitionedFlatMultiGroup =
+      "!ttg.memdesc<256xf16, #ttg.partitioned_shared<{numPartitions = 2, "
+      "numGroups = 4, partitionDim = 0, partitionLayout = "
+      "#ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, "
+      "order = [0]}>}>, #ttg.shared_memory, mutable>";
+  checkPartitionedReshape(kPartitionedFlatMultiGroup, {4, 64},
+                          /*partitionDim=*/1, /*numGroups=*/1);
+}
+
+// Flattening a padded column-partitioned buffer changes numGroups while
+// preserving the piece padding intervals.
+TEST_F(MemDescReshapeTest, PartitionedPaddedColsFlattened) {
+  constexpr const char *kPartitionedPaddedCols =
+      "!ttg.memdesc<4x64xf16, #ttg.partitioned_shared<{numPartitions = 2, "
+      "numGroups = 1, partitionDim = 1, partitionLayout = "
+      "#ttg.padded_shared<[32:+4] {order = [1, 0], shape = [4, 32]}>}>, "
+      "#ttg.shared_memory, mutable>";
+  auto dstEnc = checkPartitionedReshape(kPartitionedPaddedCols, {256},
+                                        /*partitionDim=*/0, /*numGroups=*/4);
+  ASSERT_TRUE(dstEnc);
+  auto dstPiece =
+      dyn_cast<PaddedSharedEncodingAttr>(dstEnc.getPartitionLayout());
+  ASSERT_TRUE(dstPiece) << "padding dropped by reshape";
+  EXPECT_THAT(dstPiece.getIntervals(), testing::ElementsAre(32));
+  EXPECT_THAT(dstPiece.getPaddings(), testing::ElementsAre(4));
+}
+
+// Non-default alignment on an inner shared_linear partition layout is preserved
+// across reshape and reflected by PartitionedSharedEncodingAttr::getAlignment.
+TEST_F(MemDescReshapeTest, PartitionedSharedLinearAlignmentPreserved) {
+  constexpr const char *kPartitionedAligned =
+      "!ttg.memdesc<16x64xf16, #ttg.partitioned_shared<{numPartitions = 2, "
+      "numGroups = 1, partitionDim = 0, partitionLayout = "
+      "#ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], "
+      "[0, 32], [1, 0], [2, 0], [4, 0]]}, alignment = 128>}>, "
+      "#ttg.shared_memory, mutable>";
+  auto dstEnc = checkPartitionedReshape(kPartitionedAligned, {2, 8, 64},
+                                        /*partitionDim=*/0, /*numGroups=*/1);
+  ASSERT_TRUE(dstEnc);
+  EXPECT_EQ(dstEnc.getAlignment(), 128);
+  auto dstPiece =
+      dyn_cast<SharedLinearEncodingAttr>(dstEnc.getPartitionLayout());
+  ASSERT_TRUE(dstPiece);
+  EXPECT_EQ(dstPiece.getAlignment(), 128);
+}
+
+// The inverse only rebuilds single-CTA layouts.
+TEST_F(MemDescReshapeTest, PartitionedMultiCTARejected) {
+  auto ty = cast<MemDescType>(parseType(
+      "!ttg.memdesc<16x64xf16, #ttg.partitioned_shared<{numPartitions = 2, "
+      "numGroups = 1, partitionDim = 0, partitionLayout = "
+      "#ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, "
+      "0], CGALayout = [[0, 0]]}>}>, #ttg.shared_memory, mutable>",
+      &ctx));
+  auto ll = toLinearLayout(ty.getShape(), ty.getEncoding());
+  ASSERT_FALSE(ll.getBases().lookup(StringAttr::get(&ctx, "block")).empty());
+  EXPECT_FALSE(linearLayoutToPartitionedShared(&ctx, ll, ty.getShape(),
+                                               /*alignment=*/16));
+  MemDescType dstTy;
+  EXPECT_TRUE(failed(MemDescReshapeOp::inferReturnTypes(&ctx, std::nullopt, ty,
+                                                        {2, 8, 64}, dstTy)));
+}
+
 } // namespace
 } // namespace mlir::triton::gpu
 

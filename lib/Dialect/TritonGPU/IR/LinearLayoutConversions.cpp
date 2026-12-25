@@ -1174,6 +1174,59 @@ partitionedSharedToLinearLayout(ArrayRef<int64_t> shape,
   return combineCtaCgaWithShape(localLayout, partitioned.getCGALayout(), shape);
 }
 
+// partitionedSharedToLinearLayout returns localLayout * partLayout * extension,
+// all three along the partition dim d:
+//   localLayout: (offset, block) -> one piece, pieceSize long along d
+//   partLayout:  identity1D(numPartitions, "partition", d)
+//   extension:   identity1D(numGroups, "offset", d)
+// Partition basis 0 gives d and pieceSize, numPartitions is the size of the
+// "partition" input, and numGroups is what remains of d. Factoring extension
+// and partLayout off the right recovers localLayout.
+PartitionedSharedEncodingAttr
+linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
+                                ArrayRef<int64_t> shape, int32_t alignment) {
+  auto kOffset = StringAttr::get(ctx, "offset");
+  auto kBlock = StringAttr::get(ctx, "block");
+  auto kPartition = StringAttr::get(ctx, "partition");
+  // Single-CTA only: partitionedSharedToLinearLayout factors the CGA out before
+  // it adds the partition and group bits, so block bases cannot be rebuilt.
+  if (!ll.isSurjective() || !ll.hasInDim(kOffset) || !ll.hasInDim(kBlock) ||
+      !ll.getBases().lookup(kBlock).empty())
+    return {};
+  auto partBases = ll.getBases().lookup(kPartition);
+  if (partBases.empty())
+    return {};
+  auto d = llvm::find_if(partBases[0], [](int32_t c) { return c != 0; });
+  if (d == partBases[0].end())
+    return {};
+  unsigned dim = d - partBases[0].begin();
+  int64_t pieceSize = *d;
+  unsigned numPartitions = ll.getInDimSize(kPartition);
+  int64_t groupSize = pieceSize * numPartitions;
+  if (!llvm::isPowerOf2_64(pieceSize) || shape[dim] < groupSize)
+    return {};
+  unsigned numGroups = shape[dim] / groupSize;
+
+  auto outDimNames = standardOutDimNames(ctx, shape.size());
+  LinearLayout partLayout =
+      LinearLayout::identity1D(numPartitions, kPartition, outDimNames[dim]);
+  LinearLayout extension =
+      LinearLayout::identity1D(numGroups, kOffset, outDimNames[dim]);
+
+  auto withoutExt = divideRight(ll, extension);
+  if (!withoutExt)
+    return {};
+  auto localLayout = divideRight(*withoutExt, partLayout);
+  if (!localLayout)
+    return {};
+  // divideRight keeps the now-empty "partition" input dim; drop it for
+  // shared_linear which expects ("offset", "block").
+  auto pieceLayout = localLayout->sublayout({kOffset, kBlock}, outDimNames);
+  return PartitionedSharedEncodingAttr::get(
+      ctx, numPartitions, numGroups, dim,
+      SharedLinearEncodingAttr::get(ctx, std::move(pieceLayout), alignment));
+}
+
 LinearLayout TritonGPUDialect::toLinearLayout(ArrayRef<int64_t> shape,
                                               Attribute layout) {
   CacheKey key{std::vector<int64_t>(shape.begin(), shape.end()), layout};
