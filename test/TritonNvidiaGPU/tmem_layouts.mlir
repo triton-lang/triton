@@ -240,3 +240,42 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
     tt.return %3 : f32
   }
 }
+
+// -----
+
+// Regression test for issue #13370: `TritonNvidiaGPUOptimizeTMemLayoutsPass`
+// did not converge when a TMEM load feeds both an axis-1 reduction and an
+// fp16 descriptor/local_store at numWarps=8. `TMemLoadReducePattern` and
+// `TMemToSharedMemPattern` kept rewriting the same load to competing
+// encodings; `TMemToSharedMemPattern` now defers when the load's forward
+// slice contains an axis-1 reduction.
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 4], order = [1, 0]}>
+#linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [0, 32]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0], [0, 64]], block = []}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#smem = #ttg.shared_memory
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 128, colStride = 1>
+
+// CHECK: #[[SPLITM:[a-zA-Z0-9_]+]] = #ttg.linear<{{.*}}lane = {{\[}}[1, 0], [2, 0], [4, 0], [8, 0], [0, 64]]
+// CHECK-LABEL: @tmem_load_axis1_reduce_and_fp16_local_store
+// CHECK: ttng.tmem_load
+// CHECK-SAME: tensor<128x128xf32, #[[SPLITM]]>
+// CHECK: tt.reduce
+// CHECK: tt.return
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:100"} {
+  tt.func public @tmem_load_axis1_reduce_and_fp16_local_store(
+      %arg0: !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>,
+      %arg1: !ttg.memdesc<128x128xf16, #shared, #smem, mutable>)
+      -> tensor<128xf32, #ttg.slice<{dim = 1, parent = #blocked}>> {
+    %0 = ttng.tmem_load %arg0 : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #linear>
+    %1 = ttg.convert_layout %0 : tensor<128x128xf32, #linear> -> tensor<128x128xf32, #blocked>
+    %2 = arith.truncf %1 : tensor<128x128xf32, #blocked> to tensor<128x128xf16, #blocked>
+    ttg.local_store %2, %arg1 : tensor<128x128xf16, #blocked> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+    %3 = "tt.reduce"(%1) <{axis = 1 : i32}> ({
+    ^bb0(%lhs: f32, %rhs: f32):
+      %4 = arith.minnumf %lhs, %rhs : f32
+      tt.reduce.return %4 : f32
+    }) : (tensor<128x128xf32, #blocked>) -> tensor<128xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+    tt.return %3 : tensor<128xf32, #ttg.slice<{dim = 1, parent = #blocked}>>
+  }
+}
