@@ -723,6 +723,15 @@ void createBarrierAndWaitOps(scf::ForOp forOp, CoarseSchedule &schedule,
          (!multibufferAccumulator && isa<ttng::TMEMStoreOp>(user))) &&
         user->getBlock() == mma->getBlock())
       syncCandidates.insert(user);
+    // A nested read before the MMA observes the previous iteration's MMA.
+    // Its completion barrier is selected only at the MMA, so a wait inside the
+    // nested region cannot name it. Wait before the enclosing op instead.
+    if (isa<ttng::TMEMLoadOp>(user) && user->getBlock() != mma->getBlock() &&
+        mma->getBlock() == forOp.getBody()) {
+      Operation *ancestor = forOp.getBody()->findAncestorOpInBlock(*user);
+      if (ancestor && ancestor->isBeforeInBlock(mma))
+        syncCandidates.insert(ancestor);
+    }
   }
 
   ttng::MMAv5PipelineableOperandsHelper mmaPipeHelper(mma, forOp,
@@ -820,14 +829,16 @@ void createBarrierAndWaitOps(scf::ForOp forOp, CoarseSchedule &schedule,
   if (mma.getTwoCtas() && !hasTMAOperandPipeline)
     ttng::ClusterBarrierOp::create(builder);
 
-  // Add waits before loads in conditional blocks
+  // Add waits before loads in conditional blocks that read this iteration's
+  // result. Loads before the MMA are ordered by the main wait above.
   for (auto user : alloc.getUsers()) {
     if (auto load = dyn_cast<ttng::TMEMLoadOp>(user)) {
       if (load->getBlock() == mma->getBlock()) {
         continue;
       }
       auto topLevelUser = forOp.getBody()->findAncestorOpInBlock(*load);
-      if (!topLevelUser) {
+      if (!topLevelUser || mma->getBlock() != forOp.getBody() ||
+          topLevelUser->isBeforeInBlock(mma)) {
         continue;
       }
       auto [loadStage, loadCluster] = schedule[topLevelUser];
