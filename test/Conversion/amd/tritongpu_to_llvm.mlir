@@ -1237,6 +1237,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 
 // -----
 
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // GFX1250-LABEL: @get_num_programs_multi_cta
+  tt.func private @get_num_programs_multi_cta() -> (i32, i32, i32) {
+    // GFX1250-DAG: [[NUM_CTAS:%.*]] = llvm.mlir.constant(2 : i32)
+    // GFX1250-DAG: [[AXIS_X:%.*]] = llvm.mlir.constant(0 : i32)
+    // GFX1250-DAG: [[GROUPS_X:%.*]] = llvm.call @__ockl_get_num_groups([[AXIS_X]])
+    // GFX1250-DAG: [[GROUPS_X32:%.*]] = llvm.trunc [[GROUPS_X]] : i64 to i32
+    // GFX1250-DAG: [[GRID_X:%.*]] = llvm.trunc [[GROUPS_X32]] : i32 to i32
+    // GFX1250: [[X:%.*]] = llvm.udiv [[GRID_X]], [[NUM_CTAS]] : i32
+    // GFX1250-NOT: llvm.udiv
+    // GFX1250: llvm.insertvalue [[X]], %{{.*}}[0]
+    // GFX1250-NOT: llvm.insertvalue [[X]],
+    // GFX1250: llvm.return
+    %x = tt.get_num_programs x : i32
+    %y = tt.get_num_programs y : i32
+    %z = tt.get_num_programs z : i32
+    tt.return %x, %y, %z : i32, i32, i32
+  }
+}
+
+// -----
+
 // Make sure there is no rocdl.grid.dim.* generated when global_scratch_memory_size is 0.
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32, ttg.global_scratch_memory_size = 0 : i32, ttg.global_scratch_memory_alignment = 1 : i32} {
   // CHECK-LABEL: @test_call_zero_scratch_no_grid_ops

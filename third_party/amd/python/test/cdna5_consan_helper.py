@@ -4,6 +4,7 @@ import os
 
 os.environ["TRITON_INSTRUMENTATION_MODE"] = "consan"
 import torch
+import triton
 from triton import knobs
 from triton.runtime._allocation import set_profile_allocator
 from triton.experimental import gluon
@@ -1169,6 +1170,77 @@ def multi_cta_startup():
             torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
+def profile_scratch_multi_cluster():
+    num_ctas, grid_x, grid_y = map(int, sys.argv[2:5])
+    default_alloc = sys.argv[5] == "True"
+    grid = (grid_x, grid_y, 1)
+    num_programs = grid_x * grid_y
+    cga_layout = tuple((1 << i, 0) for i in range(num_ctas.bit_length() - 1))
+    rows, cols = 8 * num_ctas, 32
+
+    @gluon.constexpr_function
+    def blocked_layout(num_warps, cga_layout):
+        return ttgl.BlockedLayout([1, 1], [1, 32], [num_warps, 1], [1, 0], cga_layout=[list(b) for b in cga_layout])
+
+    @gluon.constexpr_function
+    def shared_layout(cga_layout):
+        return ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0], cga_layout=[list(b) for b in cga_layout])
+
+    @gluon.jit
+    def kernel(output, GRID_X: ttgl.constexpr, M: ttgl.constexpr, N: ttgl.constexpr, CGA_LAYOUT: ttgl.constexpr):
+        layout: ttgl.constexpr = blocked_layout(ttgl.num_warps(), CGA_LAYOUT)
+        row = ttgl.arange(0, M, ttgl.SliceLayout(1, layout))
+        col = ttgl.arange(0, N, ttgl.SliceLayout(0, layout))
+        pid = ttgl.program_id(0) + GRID_X * ttgl.program_id(1)
+        offsets = pid * M * N + row[:, None] * N + col[None, :]
+        smem = ttgl.allocate_shared_memory(ttgl.int32, [M, N], shared_layout(CGA_LAYOUT))
+        smem.store(offsets)
+        ttgl.store(output + offsets, smem.load(layout))
+
+    output = torch.full((num_programs, rows, cols), -1, dtype=torch.int32, device="cuda")
+    kwargs = dict(GRID_X=grid_x, M=rows, N=cols, CGA_LAYOUT=cga_layout, num_warps=4, num_ctas=num_ctas)
+    profile_scratch_size = kernel.warmup(output, grid=grid, **kwargs).metadata.profile_scratch_size
+    assert profile_scratch_size > 0
+    expected_size = num_programs * num_ctas * profile_scratch_size
+    requested = []
+
+    # Reject a wrong size before the kernel can write past the buffer.
+    def check_size(size):
+        requested.append(size)
+        if size != expected_size:
+            raise RuntimeError(f"Profile scratch request of {size} bytes, expected {expected_size}")
+
+    if default_alloc:
+        set_profile_allocator(None)
+        active_driver = triton.runtime.driver.active
+        allocate_default = active_driver.allocate_default_profile_scratch
+
+        def allocate(size, alignment, stream):
+            check_size(size)
+            return allocate_default(size, alignment, stream)
+
+        active_driver.allocate_default_profile_scratch = allocate
+    else:
+        # Using the workgroup count instead of the cluster count for gridX
+        # increases the scratch stride between grid rows by a factor of num_ctas.
+        # Reserve a guard region to detect out-of-bounds writes safely.
+        scratch = torch.full((expected_size * num_ctas, ), -1, dtype=torch.int8, device="cuda")
+
+        def allocate(size, alignment, stream):
+            check_size(size)
+            return scratch[:size]
+
+        set_profile_allocator(allocate)
+
+    kernel[grid](output, **kwargs)
+    torch.cuda.synchronize()
+    assert requested == [expected_size], requested
+    if not default_alloc:
+        assert (scratch[expected_size:] == -1).all(), "ConSan wrote past the requested profile scratch"
+    expected = torch.arange(output.numel(), dtype=torch.int32).view_as(output)
+    torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+
+
 def tdm_store_kernel():
     FAILURE = sys.argv[2] == "True"
     XBLOCK_C: ttgl.constexpr = ttgl.constexpr(XBLOCK)
@@ -1493,6 +1565,7 @@ if __name__ == "__main__":
     tests["async_copy_mbarrier_storage"] = async_copy_mbarrier_storage
     tests["async_copy_mbarrier_pipeline_drain"] = async_copy_mbarrier_pipeline_drain
     tests["multi_cta_startup"] = multi_cta_startup
+    tests["profile_scratch_multi_cluster"] = profile_scratch_multi_cluster
     tests[sys.argv[1]]()
     torch.cuda.synchronize()
     print("ConSan helper completed", flush=True)
