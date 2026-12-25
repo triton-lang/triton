@@ -295,3 +295,16 @@ def test_fpsan_distinguishes_approximate_libdevice(op, fresh_knobs):
     )
 
     assert not torch.equal(builtin, external)
+
+
+@pytest.mark.skipif(not is_cuda(), reason="requires CUDA")
+def test_cuda_prmt_sign_extend():
+    @triton.jit
+    def kernel(X, Out):
+        x = tl.load(X)
+        tl.store(Out, tl.extra.cuda.prmt(x, 0, 0x9180))
+
+    x = torch.tensor([0xFE05], dtype=torch.int32, device="cuda")
+    out = torch.empty_like(x)
+    kernel[(1,)](x, out)
+    assert out.item() == (-2 << 16) + 5
