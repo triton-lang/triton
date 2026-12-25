@@ -639,3 +639,30 @@ def test_err_range_zero_step():
 
     err_msg = format_exception(e.type, value=e.value, tb=e.tb)
     assert "must not be zero" in err_msg, "error should explain the zero step"
+
+
+def test_ann_assign_single_evaluation(fresh_triton_cache):
+
+    @triton.jit
+    def kernel(counter_ptr, out_ptr):
+        old: tl.tensor = tl.atomic_add(counter_ptr, 1)
+        tl.store(out_ptr, old)
+
+    compiled = triton.compile(
+        triton.compiler.ASTSource(fn=kernel, signature={"counter_ptr": "*i32", "out_ptr": "*i32"}, constexprs={}))
+    assert compiled.asm["ttir"].count("tt.atomic_rmw") == 1
+
+
+def test_ann_assign_clears_pending_annotation(fresh_triton_cache):
+
+    @triton.jit
+    def kernel(out_ptr):
+        x: tl.constexpr
+        x: tl.tensor = 16
+        y: tl.constexpr
+        y: tl.constexpr = 1
+        y = 2
+        tl.store(out_ptr, x + y)
+
+    triton.compile(triton.compiler.ASTSource(fn=kernel, signature={"out_ptr": "*i32"}, constexprs={}))
+
