@@ -148,15 +148,21 @@ def _convert_dp_to_ep(
     pid_m = tl.program_id(0)
     off_m_global = pid_m + n_tokens_local * SRC_RANK
     off_m_local = pid_m
-    offs_r = tl.arange(0, N_RANKS)
-    offs_e = tl.arange(0, N_EXPT_ACT)
+    # Pad the lookup tile only. Routing indices and peer buffers use the exact top-k.
+    BLOCK_R: tl.constexpr = triton.next_power_of_2(N_RANKS)
+    BLOCK_E: tl.constexpr = triton.next_power_of_2(N_EXPT_ACT)
+    offs_r = tl.arange(0, BLOCK_R)
+    offs_e = tl.arange(0, BLOCK_E)
+    mask_e = offs_e < N_EXPT_ACT
     offs_n = tl.arange(0, BLOCK)
-    dst_row_indx = tl.load(dst_row_indx_ptr + off_m_global * dst_row_indx_stride_m + offs_e)
-    expt_indx = tl.load(expt_indx_ptr + off_m_global * expt_indx_stride_m + offs_e)
+    dst_row_indx = tl.load(dst_row_indx_ptr + off_m_global * dst_row_indx_stride_m + offs_e, mask=mask_e, other=0)
+    expt_indx = tl.load(expt_indx_ptr + off_m_global * expt_indx_stride_m + offs_e, mask=mask_e, other=0)
     expt_filter_ptr_rows = expt_filter_ptr + offs_r[:, None] * expt_filter_stride_m
-    expt_filter = (tl.load(expt_filter_ptr_rows + (expt_indx // 32)[None, :]) >> (expt_indx % 32)) & 1
+    words = tl.load(expt_filter_ptr_rows + (expt_indx // 32)[None, :],
+                    mask=(offs_r[:, None] < N_RANKS) & mask_e[None, :], other=0)
+    expt_filter = (words >> (expt_indx % 32)) & 1
     expt_ranks = tl.sum(offs_r[:, None] * expt_filter, axis=0)
-    dst_row_ptrs = tl.zeros((N_EXPT_ACT,), dtype=tl.int64)
+    dst_row_ptrs = tl.zeros((BLOCK_E,), dtype=tl.int64)
     for dst_rank in tl.static_range(N_RANKS):
         peer_dst_ptr = peer_dst_ptrs[dst_rank].to(tl.int64, bitcast=True)
         dst_row_ptrs = tl.where(dst_rank == expt_ranks, peer_dst_ptr, dst_row_ptrs)
@@ -168,7 +174,7 @@ def _convert_dp_to_ep(
     for start_n in range(0, src_shape_n, BLOCK):
         mask_n = start_n + offs_n < src_shape_n
         src = tl.load(src_ptrs, mask=mask_n, other=0.0)
-        tl.store(dst_ptrs, src[None, :], mask=mask_n[None, :])
+        tl.store(dst_ptrs, src[None, :], mask=mask_e[:, None] & mask_n[None, :])
         src_ptrs += BLOCK
         dst_ptrs += BLOCK
 
