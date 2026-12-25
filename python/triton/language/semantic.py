@@ -1724,19 +1724,15 @@ class TritonSemantic(Generic[TensorTy]):
                                       lhs_k_pack, rhs.type.shape, _to_scale_handle(rhs_scale),
                                       self._str_to_fp_type(rhs_format), rhs_k_pack)
 
-    def verify_scaled_shape(self, M, N, K, lhs_scale, rhs_scale, scale_factor):
+    def verify_scaled_shape(self, batch_shape, M, N, K, lhs_scale, rhs_scale, scale_factor):
         if any(scale is not None and scale.dtype == tl.uint8 for scale in (lhs_scale, rhs_scale)):
             assert K >= 32, f"dot_scaled with E8M0 scales requires K >= 32, got K={K}"
-        if lhs_scale is not None:
-            lhs_scale_shape = lhs_scale.type.shape
-            assert lhs_scale_shape[-2:] == [
-                M, K // scale_factor
-            ], f"lhs_scale must be a tensor of shape [..., {M}, {K // scale_factor}]. Got {lhs_scale_shape}"
-        if rhs_scale is not None:
-            rhs_scale_shape = rhs_scale.type.shape
-            assert rhs_scale_shape[-2:] == [
-                N, K // scale_factor
-            ], f"rhs_scale must be a tensor of shape [..., {N}, {K // scale_factor}]. Got {rhs_scale_shape}"
+        for name, scale, rows in (("lhs_scale", lhs_scale, M), ("rhs_scale", rhs_scale, N)):
+            if scale is None:
+                continue
+            expected = [*batch_shape, rows, K // scale_factor]
+            actual = list(scale.type.shape)
+            assert actual == expected, f"{name} must be a tensor of shape {expected}. Got {actual}"
 
     def dot_scaled(self, lhs: TensorTy, lhs_scale: TensorTy, lhs_format: str, rhs: TensorTy,
                    rhs_scale: Optional[TensorTy], rhs_format: str, acc: TensorTy | None, fast_math: bool,
@@ -1746,6 +1742,9 @@ class TritonSemantic(Generic[TensorTy]):
         lhs_rank = len(lhs.shape)
         rhs_rank = len(rhs.shape)
         assert lhs_rank == rhs_rank == 2 or lhs_rank == rhs_rank == 3, f"Both inputs must be either 2D or 3D; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
+        batch_shape = lhs.type.shape[:-2]
+        assert batch_shape == rhs.type.shape[:-2], \
+            f"lhs and rhs must have equal batch shapes, got {lhs.type.shape[0]} and {rhs.type.shape[0]}"
         lhs_format_enum = self._str_to_fp_type(lhs_format)
         rhs_format_enum = self._str_to_fp_type(rhs_format)
         allowed_formats = {"e2m1", "e4m3", "e5m2", "bf16", "fp16"}
@@ -1765,7 +1764,6 @@ class TritonSemantic(Generic[TensorTy]):
         PACKED_A_DIM = PACKED_A * K_LHS if lhs_k_pack else K_LHS
         PACKED_B_DIM = PACKED_B * K_RHS if rhs_k_pack else K_RHS
         assert PACKED_B_DIM == PACKED_A_DIM, f"Reduction dimension should pack the same number of elements; (lhs: {lhs.shape} vs rhs: {rhs.shape})"
-        B = lhs.type.shape[0] if lhs_rank == 3 else None
         K = K_LHS
         if not lhs_k_pack:
             M = M * PACKED_A
@@ -1773,7 +1771,7 @@ class TritonSemantic(Generic[TensorTy]):
             K = K * PACKED_A
         if not rhs_k_pack:
             N = N * PACKED_B
-        ret_ty = tl.block_type(out_dtype, [B, M, N] if B else [M, N])
+        ret_ty = tl.block_type(out_dtype, [*batch_shape, M, N])
         _0 = self.builder.get_fp32(0)
         if acc is None:
             acc_handle = self.builder.create_splat(ret_ty.to_ir(self.builder), _0)
@@ -1789,7 +1787,7 @@ class TritonSemantic(Generic[TensorTy]):
 
         scale_factor = self.deduce_scale_factor(lhs, lhs_scale, lhs_format, lhs_k_pack, rhs, rhs_scale, rhs_format,
                                                 rhs_k_pack)
-        self.verify_scaled_shape(M, N, K, None if lhs_scale_is_none else lhs_scale,
+        self.verify_scaled_shape(batch_shape, M, N, K, None if lhs_scale_is_none else lhs_scale,
                                  None if rhs_scale_is_none else rhs_scale, scale_factor)
         return self.make_tensor(
             self.builder.create_dot_scaled(lhs.handle, lhs_scale_handle, lhs_format_enum, rhs.handle, rhs_scale_handle,

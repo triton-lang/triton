@@ -2220,6 +2220,30 @@ def test_dot_scaled_min_k(fmt, k, scale_dtype):
         assert run_parser(kernel, args=(fmt, k, scale_dtype)).verify()
 
 
+@pytest.mark.parametrize("rhs_batch,lhs_scale_batch,rhs_scale_batch,error", [
+    (2, 2, 2, None),
+    (1, 2, 1, "lhs and rhs must have equal batch shapes"),
+    (2, 1, 2, "lhs_scale must be a tensor of shape"),
+    (2, 2, 4, "rhs_scale must be a tensor of shape"),
+])
+def test_dot_scaled_batch_shapes(rhs_batch, lhs_scale_batch, rhs_scale_batch, error):
+
+    @triton.jit
+    def kernel(B: tl.constexpr, SA: tl.constexpr, SB: tl.constexpr):
+        a = tl.full((2, 16, 64), 0, tl.uint8)
+        b = tl.full((B, 64, 32), 0, tl.uint8)
+        a_scale = tl.full((SA, 16, 2), 127, tl.uint8)
+        b_scale = tl.full((SB, 32, 2), 127, tl.uint8)
+        tl.dot_scaled(a, a_scale, "e5m2", b, b_scale, "e5m2")
+
+    args = (rhs_batch, lhs_scale_batch, rhs_scale_batch)
+    if error is None:
+        assert run_parser(kernel, args=args).verify()
+    else:
+        with pytest.raises(CompilationError, match=error):
+            run_parser(kernel, args=args)
+
+
 # ===-----------------------------------------------------------------------===#
 # Loop-carried variable lowering
 # ===-----------------------------------------------------------------------===#
