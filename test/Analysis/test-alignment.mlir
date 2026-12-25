@@ -858,7 +858,7 @@ tt.func @logic() {
   %4 = arith.divsi %0, %3 : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
   %5 = arith.andi %0, %1 : tensor<128xi32>
-  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  // expected-remark @below {{contiguity = [64], divisibility = [64], constancy = [1], constant_value = <none>}}
   %6 = arith.ori %0, %1 : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
   %7 = arith.xori %0, %1 : tensor<128xi32>
@@ -868,6 +868,75 @@ tt.func @logic() {
   %9 = arith.ori %2, %4 : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [8], constant_value = <none>}}
   %10 = arith.xori %2, %4 : tensor<128xi32>
+  tt.return
+}
+
+// -----
+
+tt.func @ori_axis_info(%pid: i32, %other: i32) {
+  // expected-remark @below {{contiguity = [1024], divisibility = [1073741824], constancy = [1], constant_value = <none>}}
+  %range = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1024], constancy = [1], constant_value = 1024}}
+  %c1024 = arith.constant 1024 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [1024], constancy = [1], constant_value = <none>}}
+  %base1024 = arith.muli %pid, %c1024 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [1024], constancy = [1024], constant_value = <none>}}
+  %splat1024 = tt.splat %base1024 : i32 -> tensor<1024xi32>
+  // Aligned power-of-2 base | arange preserves contiguity and divisibility.
+  // expected-remark @below {{contiguity = [1024], divisibility = [1024], constancy = [1], constant_value = <none>}}
+  %ori_aligned = arith.ori %splat1024, %range : tensor<1024xi32>
+  // Commuted operand order.
+  // expected-remark @below {{contiguity = [1024], divisibility = [1024], constancy = [1], constant_value = <none>}}
+  %ori_commuted = arith.ori %range, %splat1024 : tensor<1024xi32>
+  // Base divisibility smaller than range size splits contiguity accordingly.
+  // expected-remark @below {{contiguity = [1], divisibility = [512], constancy = [1], constant_value = 512}}
+  %c512 = arith.constant 512 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [512], constancy = [1], constant_value = <none>}}
+  %base512 = arith.muli %pid, %c512 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [512], constancy = [1024], constant_value = <none>}}
+  %splat512 = tt.splat %base512 : i32 -> tensor<1024xi32>
+  // expected-remark @below {{contiguity = [512], divisibility = [512], constancy = [1], constant_value = <none>}}
+  %ori_smaller = arith.ori %splat512, %range : tensor<1024xi32>
+  // Base divisibility larger than range size preserves the larger base divisibility.
+  // expected-remark @below {{contiguity = [1], divisibility = [2048], constancy = [1], constant_value = 2048}}
+  %c2048 = arith.constant 2048 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [2048], constancy = [1], constant_value = <none>}}
+  %base2048 = arith.muli %pid, %c2048 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [2048], constancy = [1024], constant_value = <none>}}
+  %splat2048 = tt.splat %base2048 : i32 -> tensor<1024xi32>
+  // expected-remark @below {{contiguity = [1024], divisibility = [2048], constancy = [1], constant_value = <none>}}
+  %ori_larger = arith.ori %splat2048, %range : tensor<1024xi32>
+  // Non-zero range start clamps contiguity and divisibility to range divisibility.
+  // expected-remark @below {{contiguity = [1024], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %range_off = tt.make_range {end = 1040 : i32, start = 16 : i32} : tensor<1024xi32>
+  // expected-remark @below {{contiguity = [16], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %ori_offset = arith.ori %splat1024, %range_off : tensor<1024xi32>
+  // Unaligned base must not preserve contiguity.
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = 3}}
+  %c3 = arith.constant 3 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %base3 = arith.muli %pid, %c3 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1024], constant_value = <none>}}
+  %splat3 = tt.splat %base3 : i32 -> tensor<1024xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %ori_unaligned = arith.ori %splat3, %range : tensor<1024xi32>
+  // Negative aligned base still has zero low bits in two's complement.
+  // expected-remark @below {{contiguity = [1], divisibility = [1024], constancy = [1024], constant_value = -1024}}
+  %neg1024 = arith.constant dense<-1024> : tensor<1024xi32>
+  // expected-remark @below {{contiguity = [1024], divisibility = [1024], constancy = [1], constant_value = <none>}}
+  %ori_neg = arith.ori %neg1024, %range : tensor<1024xi32>
+  // Zero identity preserves operand axis info.
+  // expected-remark @below {{contiguity = [1], divisibility = [4611686018427387904], constancy = [1024], constant_value = 0}}
+  %zero = arith.constant dense<0> : tensor<1024xi32>
+  // expected-remark @below {{contiguity = [1024], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %ori_zero = arith.ori %range_off, %zero : tensor<1024xi32>
+  // Scalar unit-contiguity divisibility preserves trailing zeros (gcd).
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = 16}}
+  %c16 = arith.constant 16 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %other16 = arith.muli %other, %c16 : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [16], constancy = [1], constant_value = <none>}}
+  %ori_scalar = arith.ori %base1024, %other16 : i32
   tt.return
 }
 
