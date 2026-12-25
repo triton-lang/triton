@@ -1402,28 +1402,33 @@ def _patch_lang(fn):
     return scope
 
 
+_INT_ANNOTATIONS = frozenset(("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"))
+_FLOAT_ANNOTATIONS = frozenset(("fp16", "bf16", "fp32", "fp64"))
+
+
 # TODO: wrap everything in triton tensors
 def _implicit_cvt(arg, annotation=None):
-    if isinstance(arg, bool):
-        handle = TensorHandle(np.array([arg], dtype=np.bool_), tl.int1)
-        return tl.tensor(handle, tl.int1)
     if isinstance(arg, int):
-        ty = tl.str_to_ty(triton.runtime.jit.mangle_type(arg), None)
-        dtype = np.int32
-        if -2**31 <= arg < 2**31:
-            dtype = np.int32
-        elif 2**31 <= arg < 2**32:
-            dtype = np.uint32
-        elif -2**63 <= arg < 2**63:
-            dtype = np.int64
-        elif 2**63 <= arg < 2**64:
-            dtype = np.uint64
+        if annotation in _FLOAT_ANNOTATIONS:
+            arg = float(arg)
+        elif annotation == "u1":
+            handle = TensorHandle((_int_constant(arg, np.uint32) & 1).astype(np.bool_), tl.int1)
+            return tl.tensor(handle, tl.int1)
+        elif annotation in _INT_ANNOTATIONS:
+            ty = tl.str_to_ty(annotation, None)
+            handle = TensorHandle(_int_constant(arg, _get_np_dtype(ty)), ty)
+            return tl.tensor(handle, ty)
+        elif isinstance(arg, bool):
+            handle = TensorHandle(np.array([arg], dtype=np.bool_), tl.int1)
+            return tl.tensor(handle, tl.int1)
         else:
-            raise ValueError(f"Unsupported integer value {arg}")
-        handle = TensorHandle(np.array([arg], dtype=dtype), ty)
-        return tl.tensor(handle, ty)
+            ty = tl.str_to_ty(triton.runtime.jit.mangle_type(arg), None)
+            handle = TensorHandle(_int_constant(arg, _get_np_dtype(ty)), ty)
+            return tl.tensor(handle, ty)
     if isinstance(arg, float):
-        ty_name = annotation if annotation in ("fp16", "bf16", "fp32", "fp64") else "fp32"
+        if annotation in _INT_ANNOTATIONS or annotation == "u1":
+            raise TypeError(f"'{type(arg).__name__}' object cannot be interpreted as an integer")
+        ty_name = annotation if annotation in _FLOAT_ANNOTATIONS else "fp32"
         if ty_name == "bf16":
             # As the launchers' extractBF16 does: round to fp32, then keep its upper 16 bits.
             bits = np.array([arg], dtype=np.float32).view(np.uint32) >> 16
@@ -1722,7 +1727,9 @@ class FunctionRewriter:
             if key not in fn_globals:
                 fn_globals[key] = value
         exec(compiled_code, fn_globals, local_namespace)
-        return local_namespace[self.fn.__name__]
+        rewritten = local_namespace[self.fn.__name__]
+        rewritten.__annotations__ = inspect.get_annotations(self.fn)
+        return rewritten
 
 
 class InterpretedFunction(KernelInterface[T]):
