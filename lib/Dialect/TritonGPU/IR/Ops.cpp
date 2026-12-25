@@ -270,6 +270,37 @@ struct CanonicalizeConvertFromGatherSource : public OpRewritePattern<GatherOp> {
   }
 };
 
+std::optional<unsigned> getSharedMemoryVecElems(RankedTensorType regTy,
+                                                MemDescType memTy) {
+  Attribute memEnc = memTy.getEncoding();
+  if (!isa_and_nonnull<SharedEncodingTrait>(memEnc) ||
+      isa<NVMMASharedEncodingAttr>(memEnc))
+    return std::nullopt;
+  MLIRContext *ctx = regTy.getContext();
+  unsigned bitwidth = getIntOrFloatOrPtrBitWidth(regTy.getElementType());
+  LinearLayout regLayout = toLinearLayout(regTy);
+  LinearLayout sharedLayout = toLinearLayoutIgnoringPadding(memTy);
+  auto kBlock = StringAttr::get(ctx, "block");
+  LinearLayout cvt = invertAndComposeLocal(sharedLayout, regLayout, {kBlock});
+  // A cost estimate: allow register permutations, since the backend merges
+  // adjacent accesses even where the lowering does not permute.
+  unsigned vec = largestVectorisation(ctx, cvt, bitwidth, std::nullopt).first;
+  if (isPaddedEncoding(memEnc))
+    vec = std::min<unsigned>(vec, getMinInterval(memEnc));
+  return vec;
+}
+
+bool isNarrowSharedMemoryAccess(RankedTensorType narrowTy,
+                                RankedTensorType wideTy, MemDescType memTy) {
+  unsigned bitwidth = getIntOrFloatOrPtrBitWidth(narrowTy.getElementType());
+  if (bitwidth >= 32)
+    return false;
+  auto narrowVec = getSharedMemoryVecElems(narrowTy, memTy);
+  auto wideVec = getSharedMemoryVecElems(wideTy, memTy);
+  return narrowVec && wideVec && *narrowVec < *wideVec &&
+         *narrowVec * bitwidth <= 32;
+}
+
 // alloc(cvt) -> alloc
 struct CanonicalizeConvertFromAlloc
     : public mlir::OpRewritePattern<triton::gpu::LocalAllocOp> {
@@ -282,6 +313,10 @@ struct CanonicalizeConvertFromAlloc
       return failure();
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
     if (!convert)
+      return failure();
+    // Keep the convert if folding it degrades the store to narrow accesses.
+    if (isNarrowSharedMemoryAccess(convert.getSrc().getType(),
+                                   convert.getType(), op.getType()))
       return failure();
     rewriter.replaceOpWithNewOp<triton::gpu::LocalAllocOp>(
         op, op->getResult(0).getType(), convert.getSrc());
@@ -299,6 +334,9 @@ struct CanonicalizeConvertFromLocalStore
                   PatternRewriter &rewriter) const override {
     auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
     if (!convert)
+      return failure();
+    if (isNarrowSharedMemoryAccess(convert.getSrc().getType(),
+                                   convert.getType(), op.getDst().getType()))
       return failure();
     rewriter.replaceOpWithNewOp<triton::gpu::LocalStoreOp>(op, convert.getSrc(),
                                                            op.getDst());

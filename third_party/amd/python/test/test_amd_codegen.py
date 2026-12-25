@@ -285,3 +285,27 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
         operands = b_ty + "_" + a_ty
     assert f"v_wmma_f16_16x16x{k_dim}_{operands}" in amdgcn
     assert "v_wmma_f32_" not in amdgcn
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp8e4nv"])
+@pytest.mark.parametrize("num_warps", [1, 4])
+def test_gfx1250_tdm_store_transposed_tile(dtype, num_warps):
+    # The convert in front of the descriptor store must survive the TDM
+    # lowering, otherwise the TDM buffer is filled one element at a time.
+    @triton.jit
+    def kernel(x_ptr, y_ptr, M, N, BM: tl.constexpr, BN: tl.constexpr):
+        x_desc = tl.make_tensor_descriptor(x_ptr, shape=[M, N], strides=[N, 1], block_shape=[BM, BN])
+        y_desc = tl.make_tensor_descriptor(y_ptr, shape=[N, M], strides=[M, 1], block_shape=[BN, BM])
+        m, n = tl.program_id(0) * BM, tl.program_id(1) * BN
+        y_desc.store([n, m], tl.trans(x_desc.load([m, n])))
+
+    signature = {
+        "x_ptr": f"*{dtype}", "y_ptr": f"*{dtype}", "M": "i32", "N": "i32", "BM": "constexpr", "BN": "constexpr"
+    }
+    k = triton.compile(src=triton.compiler.ASTSource(kernel, signature, {"BM": 128, "BN": 64}),
+                       target=GPUTarget("hip", "gfx1250", 32), options={"num_warps": num_warps})
+    # Stores between the last LDS read and the TDM store fill the TDM buffer.
+    ops = [l.split()[0] for l in k.asm["amdgcn"].splitlines() if l.strip().startswith(("ds_", "tensor_store"))]
+    ops = ops[:ops.index("tensor_store_from_lds")]
+    last_load = max(i for i, op in enumerate(ops) if op.startswith("ds_load"))
+    assert {op for op in ops[last_load + 1:] if op.startswith("ds_store")} == {"ds_store_b128"}

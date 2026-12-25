@@ -1158,6 +1158,25 @@ bool isRematBeneficial(ConvertLayoutOp convertOp, const SetVector<Value> &slice,
       continue;
     }
 
+    // Charge for a local_load rematerialized in a layout that narrows its
+    // shared-memory reads (e.g. a transpose pushed into the load).
+    if (auto localLoad = dyn_cast<LocalLoadOp>(op)) {
+      Value result = localLoad.getResult();
+      if (Attribute rematEncoding = layout.lookup(result)) {
+        auto oldTy = cast<RankedTensorType>(result.getType());
+        auto newTy = oldTy.cloneWithEncoding(rematEncoding);
+        auto memTy = localLoad.getSrc().getType();
+        if (isNarrowSharedMemoryAccess(newTy, oldTy, memTy)) {
+          unsigned oldVec = *getSharedMemoryVecElems(oldTy, memTy);
+          unsigned newVec = *getSharedMemoryVecElems(newTy, memTy);
+          rematerialisationCost += 8 *
+                                   getByteCount(result, /*minElementCount=*/0,
+                                                /*minBitWidth=*/32) *
+                                   (oldVec / newVec - 1);
+        }
+      }
+    }
+
     // If all of the results of the op are only used within the slice, when we
     // rematerialise, this operation does not get duplicated so it does not
     // contribute to our cost model.

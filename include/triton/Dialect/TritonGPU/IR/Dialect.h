@@ -457,6 +457,16 @@ bool isPaddedEncoding(Attribute encoding);
 // wrapped in partitioned).
 unsigned getMinInterval(Attribute encoding);
 
+// Elements per vectorized access between `regTy`'s layout and shared memory
+// `memTy`; std::nullopt for NVMMA layouts (ldmatrix/stmatrix).
+std::optional<unsigned> getSharedMemoryVecElems(RankedTensorType regTy,
+                                                MemDescType memTy);
+
+// True if `narrowTy`'s layout accesses `memTy` with at most 32 bits at a time
+// (sub-32-bit elements only) while `wideTy`'s layout vectorizes further.
+bool isNarrowSharedMemoryAccess(RankedTensorType narrowTy,
+                                RankedTensorType wideTy, MemDescType memTy);
+
 } // namespace mlir::triton::gpu
 
 namespace llvm {
