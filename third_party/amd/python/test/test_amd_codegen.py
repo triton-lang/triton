@@ -285,3 +285,38 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
         operands = b_ty + "_" + a_ty
     assert f"v_wmma_f16_16x16x{k_dim}_{operands}" in amdgcn
     assert "v_wmma_f32_" not in amdgcn
+
+
+@pytest.mark.parametrize("arch,warp_size,time_call,time_insn,wait_insn,hwreg", [
+    ("gfx942", 64, "llvm.amdgcn.s.memrealtime()", "s_memrealtime", "s_waitcnt", 4 | (8 << 6) | (7 << 11)),
+    ("gfx950", 64, "llvm.amdgcn.s.memrealtime()", "s_memrealtime", "s_waitcnt", 4 | (8 << 6) | (7 << 11)),
+    ("gfx1100", 32, "llvm.amdgcn.s.sendmsg.rtn.i64(i32 131)", "s_sendmsg_rtn_b64", "s_waitcnt", 23 | (10 << 6) |
+     (3 << 11)),
+    ("gfx1200", 32, "llvm.amdgcn.s.sendmsg.rtn.i64(i32 131)", "s_sendmsg_rtn_b64", "s_wait_kmcnt", 23 | (10 << 6) |
+     (3 << 11)),
+    ("gfx1250", 32, "llvm.amdgcn.s.sendmsg.rtn.i64(i32 131)", "s_sendmsg_rtn_b64", "s_wait_kmcnt", 23 | (10 << 6) |
+     (3 << 11)),
+])
+def test_hip_utils_use_llvm_intrinsics(arch, warp_size, time_call, time_insn, wait_insn, hwreg):
+
+    @triton.jit
+    def kernel(Time, Id):
+        offsets = tl.arange(0, 64)
+        start = tl.extra.hip.memrealtime()
+        tl.store(Time + offsets, start)
+        tl.store(Time + 64 + offsets, tl.extra.hip.memrealtime())
+        tl.store(Id + offsets, tl.extra.hip.smid())
+
+    source = triton.compiler.ASTSource(kernel, signature={"Time": "*i64", "Id": "*i32"}, constexprs={})
+    compiled = triton.compile(source, target=GPUTarget("hip", arch, warp_size))
+    llir = compiled.asm["llir"]
+    # Both impure timer reads survive; neither helper uses inline assembly.
+    assert sum(f"call i64 @{time_call}" in line for line in llir.splitlines()) == 2
+    assert f"@llvm.amdgcn.s.getreg(i32 {hwreg})" in llir
+    assert "asm " not in llir
+    amdgcn = compiled.asm["amdgcn"]
+    assert amdgcn.count(time_insn) == 2
+    assert amdgcn.count("sendmsg(MSG_RTN_GET_REALTIME)") == (2 if "sendmsg" in time_insn else 0)
+    assert "s_getreg_b32" in amdgcn
+    # LLVM inserts the counter wait the old inline asm spelled out.
+    assert wait_insn in amdgcn
