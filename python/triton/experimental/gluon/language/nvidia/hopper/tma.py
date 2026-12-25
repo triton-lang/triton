@@ -69,7 +69,8 @@ class _tensor_descriptor_type_base(base_type):
         self.strides_type._flatten_ir_types(builder, out)
 
     def mangle(self) -> str:
-        return f"{self._mangle_prefix}{self.block_type.mangle()}_{self.layout.mangle()}{self._mangle_prefix}"
+        return (f"{self._mangle_prefix}{self.block_type.mangle()}_{self.shape_type.mangle()}_"
+                f"{self.strides_type.mangle()}_{self.layout.mangle()}{self._mangle_prefix}")
 
 
 @dataclass(eq=True)
