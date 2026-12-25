@@ -151,6 +151,9 @@ public:
     // only support reduce with simple addition
     if (!isAddF32(reduceOp.getSingleCombiner()))
       return failure();
+    // The dot would drop any tt.print or tt.assert in the combiner.
+    if (!isMemoryEffectFree(reduceOp))
+      return failure();
     // operand of reduce has to be mul
     auto mulOp = reduceOp.getOperand(0).getDefiningOp<arith::MulFOp>();
     if (!mulOp)
