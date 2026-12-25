@@ -163,6 +163,12 @@ bool isGenericLinearEncoding(Attribute attr);
 Attribute inferEncodingFromLinearLayout(MLIRContext *ctx, LinearLayout ll,
                                         Attribute srcEnc);
 
+// Verify that every warpKBases entry on a WMMA dot operand stays within the
+// operand's K dimension. Returns an error message on failure, or std::nullopt
+// on success.
+std::optional<std::string>
+verifyDotOperandWarpKBasesShape(Attribute layout, ArrayRef<int64_t> shape);
+
 // Convert a distributed layout to a linear encoding
 LinearEncodingAttr toLinearEncoding(RankedTensorType type);
 LinearEncodingAttr toLinearEncoding(DistributedEncodingTrait layout,

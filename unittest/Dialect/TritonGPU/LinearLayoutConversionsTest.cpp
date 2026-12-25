@@ -2745,6 +2745,38 @@ TEST_F(LinearLayoutConversionsTest, WMMA_v3_2x4Warps_rhs) {
                          {S("dim0"), S("dim1")}));
 }
 
+// warpKBases = [4, 0]: warp bit 0 adds 4 * 64 = 256 to the operands' K basis;
+// warp bit 1 leaves K unchanged. The result layout is unchanged.
+TEST_F(LinearLayoutConversionsTest, WMMA_v3_WarpKBases) {
+  auto cgaLayout = CGAEncodingAttr::get1CTALayout(&ctx, 2);
+  LinearLayout ctaLayout({{S("register"), {}}, {S("warp"), {{1, 0}, {2, 0}}}},
+                         {S("dim0"), S("dim1")});
+  auto plain = AMDWmmaEncodingAttr::get(&ctx, /*version=*/3, ctaLayout,
+                                        /*isTransposed=*/true, cgaLayout,
+                                        /*instrShape=*/{16, 16, 64});
+  auto swapped = AMDWmmaEncodingAttr::get(&ctx, /*version=*/3, ctaLayout,
+                                          /*isTransposed=*/true, cgaLayout,
+                                          /*instrShape=*/{16, 16, 64},
+                                          /*warpKBases=*/{4, 0});
+  EXPECT_FALSE(plain.hasWarpKBases());
+  EXPECT_TRUE(swapped.hasWarpKBases());
+
+  EXPECT_EQ(toLinearLayout({128, 64}, swapped),
+            toLinearLayout({128, 64}, plain));
+
+  auto expectKShift = [&](ArrayRef<int64_t> shape, int opIdx, int kDim) {
+    auto expectedLL = toLinearLayout(shape, wmmaDotOp(plain, opIdx, 32));
+    auto bases = expectedLL.getBases();
+    bases[S("warp")][0][kDim] ^= 256;
+    LinearLayout expected(std::move(bases),
+                          llvm::to_vector(expectedLL.getOutDims()),
+                          /*requireSurjective=*/false);
+    EXPECT_EQ(toLinearLayout(shape, wmmaDotOp(swapped, opIdx, 32)), expected);
+  };
+  expectKShift({128, 512}, /*opIdx=*/0, /*kDim=*/1);
+  expectKShift({512, 64}, /*opIdx=*/1, /*kDim=*/0);
+}
+
 TEST_F(LinearLayoutConversionsTest, SliceOfBlocked) {
   auto parent = blocked({2, 4}, {4, 2}, {2, 2}, {2, 2}, {2, 2}, {1, 0}, {1, 0});
   EXPECT_EQ(toLinearLayout({128}, slice(parent, 0)),

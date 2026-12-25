@@ -846,8 +846,24 @@ AMDWmmaEncodingAttr::dotOperandToLinearLayout(Attribute dotOp,
       permuteDimNames(standardOutDimNames(ctx, rank), order);
   dotOperanLayout = dotOperanLayout.transposeOuts(repDimNames);
 
-  return combineCtaCgaWithShape(dotOperanLayout, dotWmmaLayout.getCGALayout(),
-                                shape);
+  auto result = combineCtaCgaWithShape(dotOperanLayout,
+                                       dotWmmaLayout.getCGALayout(), shape);
+  if (!wmmaLayout.hasWarpKBases())
+    return result;
+  auto bases = result.getBases();
+  auto kWarp = S("warp");
+  int kOut = dotWmmaLayout.getOpIdx() == 0 ? rank - 1 : rank - 2;
+  auto &warpBases = bases[kWarp];
+  auto warpKBases = wmmaLayout.getWarpKBases();
+  assert(warpKBases.size() == warpBases.size() &&
+         "warpKBases size must match warps");
+  for (auto [i, kb] : llvm::enumerate(warpKBases)) {
+    int64_t offset = static_cast<int64_t>(kb) * kDim;
+    assert(offset < shape[kOut] && "warpKBases must stay inside K");
+    warpBases[i][kOut] ^= static_cast<int32_t>(offset);
+  }
+  return LinearLayout(std::move(bases), llvm::to_vector(result.getOutDims()),
+                      /*requireSurjective=*/false);
 }
 
 LinearLayout

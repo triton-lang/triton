@@ -1267,8 +1267,28 @@ This simplifies both WMMA and dotOperand layouts lowering to linear layout.
     LinearLayoutParam:$ctaLayout,
     "bool":$isTransposed,
     "CGAEncodingAttr":$CGALayout,
-    ArrayRefParameter<"unsigned">:$instrShape
+    ArrayRefParameter<"unsigned">:$instrShape,
+    // K component of each warp basis for dot operands, in whole-instruction K
+    // steps (warpKBases[i] * instrShape[2] elements). Empty means all zero.
+    // Only the dot operand layouts use it; the result layout ignores it.
+    ArrayRefParameter<"unsigned">:$warpKBases
   );
+
+  let builders = [
+    AttrBuilder<(ins "unsigned":$version,
+                     "LinearLayout":$ctaLayout,
+                     "bool":$isTransposed,
+                     "CGAEncodingAttr":$CGALayout,
+                     "ArrayRef<unsigned>":$instrShape,
+                     CArg<"ArrayRef<unsigned>", "{}">:$warpKBases), [{
+      // All-zero warpKBases is the same layout as none; store it as empty so
+      // both spellings are one attribute.
+      if (llvm::all_of(warpKBases, [](unsigned x) { return x == 0; }))
+        warpKBases = {};
+      return $_get($_ctxt, version, std::move(ctaLayout), isTransposed, CGALayout, instrShape, warpKBases);
+    }]>
+  ];
+  let skipDefaultBuilders = 1;
 
   let genVerifyDecl = 1;
   let hasCustomAssemblyFormat = 1;
@@ -1277,6 +1297,9 @@ This simplifies both WMMA and dotOperand layouts lowering to linear layout.
     SmallVector<unsigned> getRepOrderForOperand(int opIdx) const;
     LinearLayout dotOperandToLinearLayout(Attribute dotOp, ArrayRef<int64_t> shape) const;
     LinearLayout getTileLayout(unsigned rank) const;
+    bool hasWarpKBases() const {
+      return llvm::any_of(getWarpKBases(), [](unsigned x) { return x != 0; });
+    }
     static SmallVector<unsigned, 3> getDefaultInstrShape() {
       return {16, 16, 16};
     }

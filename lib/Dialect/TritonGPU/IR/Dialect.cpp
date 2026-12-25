@@ -94,8 +94,15 @@ bool isGenericLinearEncoding(Attribute attr) {
     return true;
 
   // Unwrap wrapper encodings to find the root layout.
-  if (auto dotOp = dyn_cast<DotOperandEncodingAttr>(attr))
+  if (auto dotOp = dyn_cast<DotOperandEncodingAttr>(attr)) {
+    // warpKBases adds K to the operands' warp bases, which the register bases
+    // already cover, so the operand layout is not a permutation. The WMMA
+    // result layout ignores warpKBases and keeps its own check below.
+    if (auto wmma = dyn_cast<AMDWmmaEncodingAttr>(dotOp.getParent());
+        wmma && wmma.hasWarpKBases())
+      return true;
     return isGenericLinearEncoding(dotOp.getParent());
+  }
   if (auto slice = dyn_cast<SliceEncodingAttr>(attr))
     return isGenericLinearEncoding(slice.getParent());
   if (auto wmma = dyn_cast<AMDWmmaEncodingAttr>(attr))
@@ -110,6 +117,43 @@ Attribute inferEncodingFromLinearLayout(MLIRContext *ctx, LinearLayout ll,
     return GenericLinearEncodingAttr::get(ctx, std::move(ll));
   }
   return LinearEncodingAttr::get(ctx, std::move(ll));
+}
+
+std::optional<std::string>
+verifyDotOperandWarpKBasesShape(Attribute layout, ArrayRef<int64_t> shape) {
+  SmallVector<int64_t> curShape(shape);
+  while (auto slice = dyn_cast<SliceEncodingAttr>(layout)) {
+    unsigned dim = slice.getDim();
+    if (dim > curShape.size())
+      return std::nullopt;
+    curShape.insert(curShape.begin() + dim, 1);
+    layout = slice.getParent();
+  }
+  auto dotOp = dyn_cast<DotOperandEncodingAttr>(layout);
+  if (!dotOp)
+    return std::nullopt;
+  auto wmma = dyn_cast<AMDWmmaEncodingAttr>(dotOp.getParent());
+  if (!wmma || !wmma.hasWarpKBases())
+    return std::nullopt;
+
+  size_t rank = curShape.size();
+  if (rank < 2)
+    return std::nullopt;
+  int kOut = dotOp.getOpIdx() == 0 ? rank - 1 : rank - 2;
+  int64_t kDim = wmma.getInstrShape()[2];
+  int64_t kSize = curShape[kOut];
+  for (unsigned kb : wmma.getWarpKBases()) {
+    int64_t offset = static_cast<int64_t>(kb) * kDim;
+    if (offset >= kSize) {
+      std::string msg;
+      llvm::raw_string_ostream os(msg);
+      os << "warpKBases entry " << kb << " with instrShape K = " << kDim
+         << " produces K offset " << offset
+         << " which must be less than tensor K = " << kSize;
+      return msg;
+    }
+  }
+  return std::nullopt;
 }
 
 GenericLinearEncodingAttr
@@ -1711,6 +1755,7 @@ Attribute AMDWmmaEncodingAttr::parse(AsmParser &parser, Type type) {
   unsigned rank = 2;
   bool isTransposed = false;
   SmallVector<unsigned> instrShape = getDefaultInstrShape();
+  SmallVector<unsigned> warpKBases;
   Attribute cgaAttr = nullptr;
   Attribute warpLayAttr = nullptr;
 
@@ -1740,6 +1785,10 @@ Attribute AMDWmmaEncodingAttr::parse(AsmParser &parser, Type type) {
       if (parseIntArrayAttr(parser, attr, instrShape, "instrShape").failed()) {
         return {};
       }
+    }
+    if (attr.getName() == "warpKBases") {
+      if (parseIntArrayAttr(parser, attr, warpKBases, "warpKBases").failed())
+        return {};
     }
   }
 
@@ -1776,9 +1825,11 @@ Attribute AMDWmmaEncodingAttr::parse(AsmParser &parser, Type type) {
   if (!CGALayout.has_value())
     return {};
 
-  return parser.getChecked<AMDWmmaEncodingAttr>(parser.getContext(), version,
-                                                std::move(ctaLL), isTransposed,
-                                                *CGALayout, instrShape);
+  // ArrayRef arguments select the custom builder, which drops an all-zero
+  // warpKBases.
+  return parser.getChecked<AMDWmmaEncodingAttr>(
+      parser.getContext(), version, std::move(ctaLL), isTransposed, *CGALayout,
+      ArrayRef<unsigned>(instrShape), ArrayRef<unsigned>(warpKBases));
 }
 
 void AMDWmmaEncodingAttr::print(AsmPrinter &printer) const {
@@ -1795,16 +1846,26 @@ void AMDWmmaEncodingAttr::print(AsmPrinter &printer) const {
   if (getInstrShape() != ArrayRef(getDefaultInstrShape())) {
     printer << ", instrShape = [" << getInstrShape() << "]";
   }
+  if (hasWarpKBases())
+    printer << ", warpKBases = [" << getWarpKBases() << "]";
   printer << "}>";
 }
 
-LogicalResult
-AMDWmmaEncodingAttr::verify(function_ref<mlir::InFlightDiagnostic()> emitError,
-                            unsigned version, LinearLayout ctaLayout,
-                            bool isTransposed, CGAEncodingAttr cgaLayout,
-                            llvm::ArrayRef<unsigned> instrShape) {
+LogicalResult AMDWmmaEncodingAttr::verify(
+    function_ref<mlir::InFlightDiagnostic()> emitError, unsigned version,
+    LinearLayout ctaLayout, bool isTransposed, CGAEncodingAttr cgaLayout,
+    llvm::ArrayRef<unsigned> instrShape, llvm::ArrayRef<unsigned> warpKBases) {
   if (!(version >= 1 && version <= 3))
     return emitError() << "WMMA version must be in the [1, 3] range";
+  if (!warpKBases.empty()) {
+    if (version != 3)
+      return emitError() << "warpKBases is only supported for WMMA v3";
+    auto kWarp = StringAttr::get(cgaLayout.getContext(), "warp");
+    unsigned numWarpBits =
+        ctaLayout.hasInDim(kWarp) ? ctaLayout.getInDimSizeLog2(kWarp) : 0;
+    if (warpKBases.size() != numWarpBits)
+      return emitError() << "warpKBases must have one entry per warp basis";
+  }
 
   auto shape = SmallVector<unsigned>(instrShape);
   auto validShapesV1 = std::vector<llvm::SmallVector<unsigned>>{{16, 16, 16}};
@@ -2877,7 +2938,8 @@ bool AMDWmmaEncodingAttr::isEqualIgnoringCGALayout(
   return getVersion() == other.getVersion() &&
          getCtaLayout() == other.getCtaLayout() &&
          getInstrShape() == other.getInstrShape() &&
-         getIsTransposed() == other.getIsTransposed();
+         getIsTransposed() == other.getIsTransposed() &&
+         getWarpKBases() == other.getWarpKBases();
 }
 
 //===----------------------------------------------------------------------===//
@@ -4087,6 +4149,8 @@ struct TritonGPUVerifyTensorLayoutInterface
                        << rankedTy.getShape()
                        << " which is not a power of two.";
     }
+    if (auto err = verifyDotOperandWarpKBasesShape(layout, rankedTy.getShape()))
+      return makeErr() << *err;
     auto ll = toLinearLayout(rankedTy);
     ModuleOp module = op->getParentOfType<ModuleOp>();
 

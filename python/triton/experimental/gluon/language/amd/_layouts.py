@@ -118,6 +118,8 @@ class AMDWMMALayout(DistributedLayout):
         instr_shape (Optional[List[int]]): Instruction shape (M, N, K). Defaults to (16, 16, 16).
         cga_layout (Optional[List[List[int]]]): Bases describing CTA tiling.
         rank (Optional[int]): rank of warp and register bases. Default to 2 if missing.
+        warp_k_bases (Optional[List[int]]): K component of each warp basis for dot operands, in
+            whole instruction K steps (warp_k_bases[i] * instr_shape[2] elements). Empty means none.
 
     Current supported versions:
 
@@ -132,10 +134,14 @@ class AMDWMMALayout(DistributedLayout):
     instr_shape: Optional[List[int]] = None
     cga_layout: List[List[int]] = field(default_factory=list)
     rank: Optional[int] = None
+    warp_k_bases: Optional[List[int]] = None
 
     def __post_init__(self):
         super().__setattr__("version", _unwrap_if_constexpr(self.version))
         super().__setattr__("transposed", _unwrap_if_constexpr(self.transposed))
+        warp_k = _unwrap_if_constexpr(self.warp_k_bases)
+        warp_k = [int(_unwrap_if_constexpr(x)) for x in warp_k] if warp_k else []
+        super().__setattr__("warp_k_bases", warp_k if any(warp_k) else [])
         super().__setattr__("warp_bases", [list(inner) for inner in _unwrap_if_constexpr(self.warp_bases)])
         super().__setattr__("reg_bases",
                             [list(inner)
@@ -156,6 +162,7 @@ class AMDWMMALayout(DistributedLayout):
             self.cga_layout,
             self.instr_shape,
             self.rank,
+            self.warp_k_bases,
         )
 
     def mangle(self) -> str:
@@ -171,13 +178,18 @@ class AMDWMMALayout(DistributedLayout):
         warp_bases = nested_stringify(self.warp_bases)
         reg_bases = nested_stringify(self.reg_bases)
         cga_layout = nested_stringify(self.cga_layout)
-        return f"WMMA_{self.version}_{self.transposed}_{warp_bases}_{reg_bases}_{stringify(self.instr_shape)}_{cga_layout}_{self.rank}_WMMA"
+        warp_k = f"_WKB{stringify(self.warp_k_bases)}" if self.warp_k_bases else ""
+        return f"WMMA_{self.version}_{self.transposed}_{warp_bases}_{reg_bases}_{stringify(self.instr_shape)}_{cga_layout}_{self.rank}{warp_k}_WMMA"
 
     def verify(self):
         assert self.version >= 1 and self.version <= 3, "version must be in the [1, 3] range"
         if len(self.warp_bases) > 0:
             assert len(self.warp_bases[0]) == self.rank, "warp_bases basis rank mismatch"
         assert all(len(vec) == self.rank for vec in self.cga_layout), "cga_layout basis rank mismatch"
+        if self.warp_k_bases:
+            assert self.version == 3, "warp_k_bases is only supported for WMMA v3"
+            assert len(self.warp_k_bases) == len(self.warp_bases), "warp_k_bases needs one entry per warp basis"
+            assert all(x >= 0 for x in self.warp_k_bases), "warp_k_bases entries must be non-negative"
 
     def __hash__(self):
         return hash((
@@ -188,4 +200,5 @@ class AMDWMMALayout(DistributedLayout):
             tuple(self.instr_shape) if self.instr_shape else None,
             tuple(tuple(vec) for vec in self.cga_layout),
             self.rank,
+            tuple(self.warp_k_bases),
         ))

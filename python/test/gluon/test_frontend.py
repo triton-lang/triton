@@ -3824,6 +3824,108 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 """)
 
 
+def test_amd_wmma_warp_k_bases_layout():
+    plain = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 64])
+    k_swap = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 64], warp_k_bases=[4, 0])
+    # All-zero warp_k_bases is the plain layout.
+    zero = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 64], warp_k_bases=[0, 0])
+    assert zero == plain and hash(zero) == hash(plain) and zero.mangle() == plain.mangle()
+    assert k_swap != plain and k_swap.mangle() != plain.mangle()
+    with pytest.raises(AssertionError, match="one entry per warp basis"):
+        ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 64], warp_k_bases=[4])
+    for ver in (1, 2):
+        with pytest.raises(AssertionError, match="only supported for WMMA v3"):
+            ttgl.amd.AMDWMMALayout(ver, True, [[1, 0], [2, 0]], [], [16, 16, 16], warp_k_bases=[1, 0])
+
+
+def test_amd_wmma_warp_k_bases_exceeds_k():
+    expected_msg = "warpKBases entry 4 with instrShape K = 32 produces K offset 128 which must be less than tensor K = 64"
+    k_swap = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 32], warp_k_bases=[4, 0])
+    op_layout = ttgl.DotOperandLayout(0, k_swap, 8)
+
+    with pytest.raises(ValueError, match=expected_msg):
+        op_layout.format_tensor_view([64, 64])
+    with pytest.raises(ValueError, match=expected_msg):
+        op_layout.format_hardware_view([64, 64])
+
+    @gluon.jit
+    def to_ll_kernel(LAYOUT: ttgl.constexpr):
+        _ = ttgl.to_linear_layout(LAYOUT, [64, 64])
+
+    @gluon.jit
+    def bank_conflicts_kernel(REG_TYPE: ttgl.constexpr, SHARED_TYPE: ttgl.constexpr):
+        _ = ttgl.bank_conflicts(REG_TYPE, SHARED_TYPE)
+
+    @gluon.jit
+    def tensor_op_kernel(LAYOUT: ttgl.constexpr):
+        a = ttgl.full([64, 64], 0.0, ttgl.float16, LAYOUT)
+        _ = a.permute((1, 0))
+
+    for kernel, args in [
+        (to_ll_kernel, (op_layout, )),
+        (bank_conflicts_kernel, (
+            ttgl.distributed_type(ttgl.float16, [64, 64], op_layout),
+            ttgl.shared_memory_descriptor_type(ttgl.float16, [64, 64], ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0]),
+                                               [64, 64]),
+        )),
+        (tensor_op_kernel, (op_layout, )),
+    ]:
+        with pytest.raises(CompilationError) as e:
+            run_parser(kernel, *make_args(*args, num_warps=4), target=HIP_TARGET_CDNA5)
+        err = str(e.value.__cause__ or e.value)
+        assert expected_msg in err
+
+
+@pytest.mark.parametrize("kw_on_operands,kw_on_acc", [(True, False), (False, True)])
+def test_amd_wmma_scaled_rejects_warp_k_bases(kw_on_operands, kw_on_acc):
+
+    @gluon.jit
+    def kernel(KW_ON_OPERANDS: ttgl.constexpr, KW_ON_ACC: ttgl.constexpr):
+        acc_layout: ttgl.constexpr = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 128],
+                                                            warp_k_bases=[1, 0] if KW_ON_ACC else None)
+        op_parent: ttgl.constexpr = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 64],
+                                                           warp_k_bases=[1, 0] if KW_ON_OPERANDS else None)
+        a_layout: ttgl.constexpr = ttgl.DotOperandLayout(0, op_parent, 16)
+        b_layout: ttgl.constexpr = ttgl.DotOperandLayout(1, op_parent, 16)
+        a = ttgl.full([64, 128], 0x11, ttgl.uint8, a_layout)
+        b = ttgl.full([128, 32], 0x22, ttgl.uint8, b_layout)
+        acc = ttgl.full([64, 32], 0, ttgl.float32, acc_layout)
+        ttgl.amd.cdna5.wmma_scaled(a, 0x02, 'e2m1', b, 0x01, 'e2m1', acc)
+
+    with pytest.raises(CompilationError) as e:
+        run_parser(kernel, *make_args(kw_on_operands, kw_on_acc, num_warps=4), target=HIP_TARGET_CDNA5)
+    err = str(e.value.__cause__ or e.value)
+    assert "wmma_scaled does not support warp_k_bases" in err
+
+
+@gluon.jit
+def amd_wmma_warp_k_bases_kernel(PLAIN: ttgl.constexpr, K_SWAP: ttgl.constexpr):
+    # warp_k_bases only reorders K across warps in the operands; the result layout is unchanged.
+    ttgl.static_assert(ttgl.to_linear_layout(K_SWAP, [128, 64]) == ttgl.to_linear_layout(PLAIN, [128, 64]))
+    # Operands: warp bit 0 adds 4 instruction K steps (4 * 32 = 128) to K.
+    a_plain: ttgl.constexpr = ttgl.to_linear_layout(ttgl.DotOperandLayout(0, PLAIN, 8), [128, 512])
+    a_swap: ttgl.constexpr = ttgl.to_linear_layout(ttgl.DotOperandLayout(0, K_SWAP, 8), [128, 512])
+    ttgl.static_assert(a_plain.warp_bases == [[16, 0], [32, 0]])
+    ttgl.static_assert(a_swap.warp_bases == [[16, 128], [32, 0]])
+    ttgl.static_assert(a_swap.reg_bases == a_plain.reg_bases and a_swap.lane_bases == a_plain.lane_bases)
+    b_plain: ttgl.constexpr = ttgl.to_linear_layout(ttgl.DotOperandLayout(1, PLAIN, 8), [512, 64])
+    b_swap: ttgl.constexpr = ttgl.to_linear_layout(ttgl.DotOperandLayout(1, K_SWAP, 8), [512, 64])
+    ttgl.static_assert(b_plain.warp_bases == [[0, 0], [0, 0]])
+    ttgl.static_assert(b_swap.warp_bases == [[128, 0], [0, 0]])
+    ttgl.static_assert(b_swap.reg_bases == b_plain.reg_bases and b_swap.lane_bases == b_plain.lane_bases)
+    a = ttgl.full([128, 512], 1.0, ttgl.float16, ttgl.DotOperandLayout(0, K_SWAP, 8))
+    b = ttgl.full([512, 64], 1.0, ttgl.float16, ttgl.DotOperandLayout(1, K_SWAP, 8))
+    acc = ttgl.zeros([128, 64], ttgl.float32, K_SWAP)
+    ttgl.amd.cdna5.wmma(a, b, acc)
+
+
+def test_amd_wmma_warp_k_bases_ir():
+    plain = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 32])
+    k_swap = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, 32], warp_k_bases=[4, 0])
+    module = run_parser(amd_wmma_warp_k_bases_kernel, *make_args(plain, k_swap, num_warps=4), target=HIP_TARGET_CDNA5)
+    assert "warpKBases = [4, 0]" in module.str_nodebug()
+
+
 @gluon.jit
 def infer_layout_for_amd_wmma_kernel():
     layout: ttgl.constexpr = amd_layouts.AMDWMMALayout(version=2, transposed=True, warp_bases=[[1, 0], [2, 0]])
