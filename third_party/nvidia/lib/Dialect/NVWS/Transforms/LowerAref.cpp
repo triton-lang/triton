@@ -437,8 +437,17 @@ static MemDescType getAsMutable(MemDescType type) {
 static void propagateMutability(Value value) {
   for (Operation *user : value.getUsers()) {
     if (user->hasTrait<OpTrait::MemDescViewTrait>()) {
-      user->getResult(0).setType(
-          getAsMutable(cast<MemDescType>(user->getResult(0).getType())));
+      auto type = cast<MemDescType>(user->getResult(0).getType());
+      if (isa<MemDescSubsliceOp>(user)) {
+        auto sourceType = cast<MemDescType>(value.getType());
+        // The ring's depth may have changed during aref multibuffering.
+        type = MemDescType::get(type.getShape(), type.getElementType(),
+                                type.getEncoding(), type.getMemorySpace(), true,
+                                sourceType.getAllocShape());
+      } else {
+        type = getAsMutable(type);
+      }
+      user->getResult(0).setType(type);
       propagateMutability(user->getResult(0));
     }
   }
