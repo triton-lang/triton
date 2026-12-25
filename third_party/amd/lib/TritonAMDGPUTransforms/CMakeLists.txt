@@ -11,6 +11,7 @@ add_triton_library(TritonAMDGPUTransforms
   OptimizeDescriptorEncoding.cpp
   OptimizeEpilogue.cpp
   OptimizeDotOperands.cpp
+  OptimizeTransposedLocalLoad.cpp
   HoistLayoutConversions.cpp
   SinkLayoutConversions.cpp
   PrepareIfCombining.cpp

@@ -290,8 +290,9 @@ def test_gfx1250_tl_dot_fp16_acc(a_dtype, b_dtype, k_dim):
 @pytest.mark.parametrize("dtype", ["bf16", "fp8e4nv"])
 @pytest.mark.parametrize("num_warps", [1, 4])
 def test_gfx1250_tdm_store_transposed_tile(dtype, num_warps):
-    # The convert in front of the descriptor store must survive the TDM
-    # lowering, otherwise the TDM buffer is filled one element at a time.
+    # The transpose between the TDM load and the TDM store is done by a
+    # transposing LDS load, so the TDM store buffer is filled with full
+    # 128-bit stores rather than one element at a time.
     @triton.jit
     def kernel(x_ptr, y_ptr, M, N, BM: tl.constexpr, BN: tl.constexpr):
         x_desc = tl.make_tensor_descriptor(x_ptr, shape=[M, N], strides=[N, 1], block_shape=[BM, BN])
@@ -308,4 +309,5 @@ def test_gfx1250_tdm_store_transposed_tile(dtype, num_warps):
     ops = [l.split()[0] for l in k.asm["amdgcn"].splitlines() if l.strip().startswith(("ds_", "tensor_store"))]
     ops = ops[:ops.index("tensor_store_from_lds")]
     last_load = max(i for i, op in enumerate(ops) if op.startswith("ds_load"))
+    assert ops[last_load].startswith("ds_load_tr")
     assert {op for op in ops[last_load + 1:] if op.startswith("ds_store")} == {"ds_store_b128"}

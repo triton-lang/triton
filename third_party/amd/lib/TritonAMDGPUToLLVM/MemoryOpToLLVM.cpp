@@ -1,6 +1,7 @@
 #include "AsyncUtility.h"
 #include "AtomicRMWOpsEmitter.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
+#include "Dialect/TritonAMDGPU/Utility/CommonUtils.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
@@ -184,11 +185,8 @@ lowerDsReadTr(Operation *op,
           1 << (numAddrLaneBits - ldsParams.leadingLaneBases), kLane, kAddr) *
       LinearLayout::identity1D(1, kWarp, kAddr);
 
-  if (cvtLayout.getInDimSize(kReg) < fullTile.getInDimSize(kReg)) {
-    return failure();
-  }
-
-  auto maybeQuot = divideLeft(cvtLayout, tile);
+  auto maybeQuot = mlir::triton::AMD::divideByDsReadTrTile(
+      cvtLayout, ldsParams, logicalMaskSpanAffineOffset);
   if (!maybeQuot.has_value()) {
     return failure();
   }
@@ -199,12 +197,6 @@ lowerDsReadTr(Operation *op,
   // Sanity check
   assert(fullTile.getInDimSize(kReg) * logicalBitWidth ==
          ldsParams.instBitWidth);
-
-  // If we are lowering a subslice, the subslice offsets shall not touch the
-  // contiguous part of the tile
-  if (logicalMaskSpanAffineOffset & (tile.getOutDimSize(kOffset) - 1)) {
-    return failure();
-  }
 
   // fullTile.invert() is a map from kOffset, kAddr into kReg, kLane, kWarp
   // addrToOffset gives us a map from kAddr into kOffset, which is the map of
@@ -539,11 +531,9 @@ public:
                                                /*offsetInBytes=*/true);
 
     for (const auto &ldsParams : ldsParamsVec) {
-      if (triton::gpu::isPaddedEncoding(srcTy.getEncoding()) &&
-          triton::gpu::getMinInterval(srcTy.getEncoding()) <
-              ldsParams.instBitWidth / bitWidth) {
+      if (!mlir::triton::AMD::canUseDsReadTrOnSource(srcTy, ldsParams,
+                                                     bitWidth))
         continue;
-      }
 
       SmallVector<Value> values;
       auto result =

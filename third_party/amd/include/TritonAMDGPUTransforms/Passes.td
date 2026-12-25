@@ -317,6 +317,25 @@ def TritonAMDFoldTrueCmpI: Pass<"tritonamdgpu-fold-true-cmpi", "mlir::ModuleOp">
   }];
 }
 
+def TritonAMDGPUOptimizeTransposedLocalLoad
+    : Pass<"tritonamdgpu-optimize-transposed-local-load", "mlir::ModuleOp"> {
+  let summary = "Use transposing LDS loads for local_load + trans feeding a shared memory store";
+
+  let description = [{
+    A local_load whose transpose is written back to shared memory along the
+    dimension that is not contiguous in the source buffer moves a transpose
+    through registers, and with the default layouts either the load or the
+    store accesses shared memory one element at a time. On targets with a
+    transposing LDS load (ds_read_tr / ds_load_tr), this pass gives the
+    local_load a layout that the instruction produces directly and whose
+    transpose holds a full 128-bit vector per thread along the store's
+    contiguous dimension, so both sides are vectorized.
+  }];
+
+  let dependentDialects = ["mlir::triton::gpu::TritonGPUDialect",
+                           "mlir::triton::TritonDialect"];
+}
+
 def TritonAMDGPUOptimizeDotOperands : Pass<"tritonamdgpu-optimize-dot-operands", "mlir::ModuleOp"> {
   let summary = "Optimize shared memory use for dot operands";
 
