@@ -1,4 +1,5 @@
 #include "mlir/Analysis/SliceAnalysis.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/IRMapping.h"
@@ -44,20 +45,34 @@ public:
         return;
       if (!cvtNeedsSharedMemory(cvtOp))
         return;
+
+      Location loc = cvtOp.getLoc();
+      Value src = cvtOp.getSrc();
+      Type elementType = srcType.getElementType();
+      bool isPredicate = elementType.isInteger(1);
+      // A predicate can acquire a dot operand layout through a select.
+      // Store it as a byte so the shared memory descriptor is valid.
+      if (isPredicate) {
+        elementType = builder.getI8Type();
+        src = arith::ExtUIOp::create(builder, loc, srcType.clone(elementType),
+                                     src);
+      }
+
       auto order = getOrderForMemory(srcType);
       auto sharedMemorySpace =
           triton::gpu::SharedMemorySpaceAttr::get(srcType.getContext());
       auto tmpType = triton::gpu::MemDescType::get(
-          dstType.getShape(), dstType.getElementType(),
+          dstType.getShape(), elementType,
           triton::gpu::SwizzledSharedEncodingAttr::get(
               mod.getContext(), dstDotOp, srcType.getShape(), order,
-              triton::gpu::getCGALayout(srcEncoding), srcType.getElementType()),
+              triton::gpu::getCGALayout(srcEncoding), elementType),
           sharedMemorySpace);
-      auto tmp = triton::gpu::LocalAllocOp::create(builder, cvtOp.getLoc(),
-                                                   tmpType, cvtOp.getSrc());
-      auto newConvert = triton::gpu::LocalLoadOp::create(
-          builder, cvtOp.getLoc(), dstType, tmp);
-      cvtOp.replaceAllUsesWith(newConvert.getResult());
+      auto tmp = triton::gpu::LocalAllocOp::create(builder, loc, tmpType, src);
+      Value result = triton::gpu::LocalLoadOp::create(
+          builder, loc, dstType.clone(elementType), tmp);
+      if (isPredicate)
+        result = arith::TruncIOp::create(builder, loc, dstType, result);
+      cvtOp.replaceAllUsesWith(result);
       cvtOp.erase();
     });
   }
