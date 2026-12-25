@@ -328,6 +328,34 @@ def test_warp_specialize_tma_matmul(M, N, K, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_S
         assert "ttg.warp_specialize" in ttgir
 
 
+@pytest.mark.skipif(not is_hopper(), reason="Requires Hopper WGMMA")
+def test_warp_specialize_tma_fp8_row_major_rhs(with_allocator):
+
+    @triton.jit
+    def kernel(A, B, C, K):
+        a_desc = tl.make_tensor_descriptor(A, [64, K], [K, 1], [64, 32])
+        b_desc = tl.make_tensor_descriptor(B, [K, 32], [32, 1], [32, 32])
+        c_desc = tl.make_tensor_descriptor(C, [64, 32], [32, 1], [64, 32])
+        acc = tl.zeros((64, 32), tl.float32)
+        for k in tl.range(0, K, 32, num_stages=3, warp_specialize=True):
+            acc = tl.dot(a_desc.load([0, k]), b_desc.load([k, 0]), acc)
+        c_desc.store([0, 0], acc)
+
+    # Small integers keep both FP8 inputs and FP32 partial sums exact.
+    torch.manual_seed(42)
+    k = 128
+    a = torch.randint(-2, 3, (64, k), device="cuda", dtype=torch.float32).to(torch.float8_e5m2)
+    b = torch.randint(-2, 3, (k, 32), device="cuda", dtype=torch.float32).to(torch.float8_e5m2)
+    c = torch.empty((64, 32), device="cuda", dtype=torch.float32)
+    compiled = kernel[(1, )](a, b, c, k, num_warps=4, num_stages=3)
+    if is_compile_warmup():
+        return
+
+    torch.testing.assert_close(c, a.float() @ b.float(), atol=0, rtol=0)
+    assert "ttng.warp_group_dot" in compiled.asm["ttgir"]
+    assert "ttg.warp_specialize" in compiled.asm["ttgir"]
+
+
 @pytest.mark.parametrize("M,N,K", [(512, 512, 192), (4096, 2048, 512), (2048, 2048, 64)])
 @pytest.mark.skipif(not is_blackwell(), reason="CLC requires Blackwell")
 def test_warp_specialize_tma_matmul_clc(M, N, K):
