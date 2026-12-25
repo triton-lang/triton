@@ -201,6 +201,42 @@ def test_unpadded_batch_size_rowidxs_subtile():
     assert torch.equal(y_tri[unpadded:], torch.full_like(y_tri[unpadded:], sentinel))
 
 
+def test_reduce_int64_strides(device):
+    """Ensure forward and backward reduce kernels handle >= 2^31 element offsets without int32 wrap."""
+    if device != "cuda" or not torch.cuda.is_available():
+        pytest.skip("Requires CUDA device")
+    free_bytes, _ = torch.cuda.mem_get_info()
+    if free_bytes < 10 * (1 << 30):
+        pytest.skip("Need >= 10 GiB free CUDA memory for >= 2^31 element offset test")
+
+    half_elems = 1 << 31
+    stride_large = 1 << 30
+    slab = torch.empty(2 * half_elems + 512, dtype=torch.bfloat16, device=device)
+    try:
+        slab[:128].fill_(7.0)  # canary at base - 2^31
+        for i in range(3):
+            off = half_elems + i * stride_large
+            slab[off : off + 128].fill_(2.0)
+
+        # 1. Scale stride_s0 >= 2^31 in both forward and backward.
+        x = torch.ones((3, 2, 64), dtype=torch.bfloat16, device=device, requires_grad=True)
+        scale = torch.as_strided(slab[half_elems:], (3, 2, 64), (stride_large, 64, 1))
+        y, _ = reduce(x, dim=1, scale=scale)
+        torch.testing.assert_close(y[2], torch.full_like(y[2], 4.0), atol=0.0, rtol=0.0)
+        y.sum().backward()
+        torch.testing.assert_close(x.grad[2], torch.full_like(x.grad[2], 2.0), atol=0.0, rtol=0.0)
+
+        # 2. Input X stride_x1 >= 2^31 (scale=None).
+        x_s1 = torch.as_strided(slab[half_elems:], (1, 2, 3), (128, 64, stride_large))
+        y_s1, _ = reduce(x_s1, dim=1)
+        torch.testing.assert_close(y_s1[0, 2], torch.tensor(4.0, dtype=torch.bfloat16, device=device), atol=0.0, rtol=0.0)
+
+        assert torch.all(slab[:128] == 7.0)
+    finally:
+        del slab
+        torch.cuda.empty_cache()
+
+
 def bench_reduce(B: int = 4, M: int = 4096, N: int = 4096, *, dim: int = 0, dtype: torch.dtype = torch.float16,
                  iters: int = 200, mask_mode: str = "none"):
     torch.manual_seed(0)
