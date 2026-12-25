@@ -20,13 +20,19 @@ void peelLoopEpilogue(
   Value lowerBound = forOp.getLowerBound();
   Value upperBound = forOp.getUpperBound();
   Value step = forOp.getStep();
-  Value newUpperBound = arith::SubIOp::create(rewriter, loc, upperBound, step);
+  auto cond = arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::slt,
+                                    lowerBound, upperBound);
+  Value distance = arith::SubIOp::create(rewriter, loc, upperBound, lowerBound);
+  Value moreThanOne = arith::CmpIOp::create(
+      rewriter, loc, arith::CmpIPredicate::ugt, distance, step);
+  Value shorten = arith::AndIOp::create(rewriter, loc, cond, moreThanOne);
+  Value candidateUpperBound =
+      arith::SubIOp::create(rewriter, loc, upperBound, step);
+  Value newUpperBound = arith::SelectOp::create(
+      rewriter, loc, shorten, candidateUpperBound, lowerBound);
 
   rewriter.setInsertionPointAfter(forOp);
   Value lastIV = getLastInductionValue(rewriter, forOp);
-
-  auto cond = arith::CmpIOp::create(rewriter, loc, arith::CmpIPredicate::slt,
-                                    lowerBound, upperBound);
 
   // Create an if op to execute the peeled iteration
   IRMapping map;
