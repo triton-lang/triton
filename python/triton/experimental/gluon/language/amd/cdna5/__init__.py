@@ -72,8 +72,8 @@ def wmma_scaled(a, a_scale, a_format, b, b_scale, b_format, acc, _semantic=None)
         acc (tensor): Accumulator tensor.
     """
     _verify_wmma(3, a, b, acc)
-    assert not (a.type.layout.parent.k_warp_bases or b.type.layout.parent.k_warp_bases
-                or acc.type.layout.k_warp_bases), "wmma_scaled does not support k_warp_bases"
+    assert not (a.type.layout.parent.warp_k_bases or b.type.layout.parent.warp_k_bases
+                or acc.type.layout.warp_k_bases), "wmma_scaled does not support warp_k_bases"
     a_format = _unwrap_if_constexpr(a_format)
     b_format = _unwrap_if_constexpr(b_format)
     a_scale = _unwrap_if_constexpr(a_scale)

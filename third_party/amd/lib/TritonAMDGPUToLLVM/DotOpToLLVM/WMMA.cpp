@@ -200,21 +200,7 @@ Value getOperandVals(ConversionPatternRewriter &rewriter,
     outCoords.push_back({dim1, nCoord});
   }
 
-  // The caller asks for coordinates as seen by warp 0. With a kWarp parent a
-  // warp basis also moves K, so the same K coordinate is reachable from a
-  // register bit and from a warp bit; rebuild the operand layout without kWarp
-  // before inverting so the answer is always this wave's own register.
-  LinearLayout invLayout = dotLayout;
-  if (wmmaLayout.hasKWarp()) {
-    auto plainParent = AMDWmmaEncodingAttr::get(
-        ctx, wmmaLayout.getVersion(), wmmaLayout.getCtaLayout(),
-        wmmaLayout.getIsTransposed(), wmmaLayout.getCGALayout(),
-        wmmaLayout.getInstrShape());
-    auto plainDotEnc = DotOperandEncodingAttr::get(
-        ctx, dotEnc.getOpIdx(), plainParent, dotEnc.getKWidth());
-    invLayout = triton::gpu::toLinearLayout(tensorType.getShape(), plainDotEnc);
-  }
-  auto inDims = invLayout.pseudoinvert().apply(outCoords);
+  auto inDims = dotLayout.pseudoinvert().apply(outCoords);
 
   // inDims are ("register", "lane") of the chunk start; offset the register to
   // this instruction's part of the chunk.
@@ -671,18 +657,18 @@ LogicalResult convertScaledDot(triton::DotScaledOp op,
   if (isFp6A || isFp6B)
     return op.emitError("NYI: FP6 scaled dot");
 
-  // kWarp reorders K per warp for A and B only; the scale layouts keep the
+  // warpKBases reorders K per warp for A and B only; the scale layouts keep the
   // plain K order, so each warp would apply the scales of another K step.
-  auto operandHasKWarp = [](RankedTensorType ty) {
+  auto operandHasWarpKBases = [](RankedTensorType ty) {
     auto dotEnc = dyn_cast<DotOperandEncodingAttr>(ty.getEncoding());
     if (!dotEnc)
       return false;
     auto parent = dyn_cast<AMDWmmaEncodingAttr>(dotEnc.getParent());
-    return parent && parent.hasKWarp();
+    return parent && parent.hasWarpKBases();
   };
-  if (wmmaLayout.hasKWarp() || operandHasKWarp(aTensorTy) ||
-      operandHasKWarp(bTensorTy))
-    return op.emitError("NYI: scaled dot with a kWarp WMMA layout");
+  if (wmmaLayout.hasWarpKBases() || operandHasWarpKBases(aTensorTy) ||
+      operandHasWarpKBases(bTensorTy))
+    return op.emitError("NYI: scaled dot with a warpKBases WMMA layout");
 
   Type scaledAElemType =
       LLVM::AMD::scaleDotElemTypeToMLIRType(op.getContext(), op.getAElemType());

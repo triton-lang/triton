@@ -552,15 +552,16 @@ def run_gemm(a_dtype, b_dtype, k_dim, c_dtype, k_width, BLOCK_M, BLOCK_N, BLOCK_
 
 
 @gluon.jit
-def wmma_k_warp_bases_kernel(a_ptr, b_ptr, c_ptr,  #
+def wmma_warp_k_bases_kernel(a_ptr, b_ptr, c_ptr,  #
                              M: ttgl.constexpr, N: ttgl.constexpr, K: ttgl.constexpr,  #
-                             INSTR_SHAPE_K: ttgl.constexpr, K_WIDTH: ttgl.constexpr, K_WARP_BASES: ttgl.constexpr):
-    # The 4 warps split M and all read the whole of B. k_warp_bases only changes the order in which
-    # each warp walks K, so the result must match a plain dot.
+                             INSTR_SHAPE_K: ttgl.constexpr, K_WIDTH: ttgl.constexpr, WARP_K_BASES: ttgl.constexpr):
+    # The 4 warps split M and all read partitioned B along K. warp_k_bases only
+    # changes the K traversal order per warp, so the result must match a plain dot.
     BLOCKED_LAYOUT: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [4, 8], [4, 1], [1, 0])
     SHARED_LAYOUT: ttgl.constexpr = ttgl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+    B_SHARED_LAYOUT: ttgl.constexpr = PartitionedSharedLayout(2, 1, 0, SHARED_LAYOUT)
     WMMA_LAYOUT: ttgl.constexpr = ttgl.amd.AMDWMMALayout(3, True, [[1, 0], [2, 0]], [], [16, 16, INSTR_SHAPE_K],
-                                                         k_warp_bases=K_WARP_BASES)
+                                                         warp_k_bases=WARP_K_BASES)
 
     offs_am = ttgl.arange(0, M, layout=ttgl.SliceLayout(1, BLOCKED_LAYOUT))
     offs_ak = ttgl.arange(0, K, layout=ttgl.SliceLayout(0, BLOCKED_LAYOUT))
@@ -570,7 +571,7 @@ def wmma_k_warp_bases_kernel(a_ptr, b_ptr, c_ptr,  #
     b = ttgl.load(b_ptr + offs_bk[:, None] * N + offs_bn[None, :])
 
     a_smem = ttgl.allocate_shared_memory(a_ptr.type.element_ty, [M, K], SHARED_LAYOUT, a)
-    b_smem = ttgl.allocate_shared_memory(b_ptr.type.element_ty, [K, N], SHARED_LAYOUT, b)
+    b_smem = ttgl.allocate_shared_memory(b_ptr.type.element_ty, [K, N], B_SHARED_LAYOUT, b)
     a = a_smem.load(layout=ttgl.DotOperandLayout(0, WMMA_LAYOUT, K_WIDTH))
     b = b_smem.load(layout=ttgl.DotOperandLayout(1, WMMA_LAYOUT, K_WIDTH))
 
@@ -584,10 +585,10 @@ def wmma_k_warp_bases_kernel(a_ptr, b_ptr, c_ptr,  #
 
 @pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
 @pytest.mark.parametrize("dtype,k_dim", [("float16", 32), ("float8_e4m3fn", 64)])
-@pytest.mark.parametrize("k_warp_bases", [(1, 0), (1, 2)])
-def test_runtime_wmma_k_warp_bases(dtype, k_dim, k_warp_bases):
+@pytest.mark.parametrize("warp_k_bases", [(1, 0), (1, 2)])
+def test_runtime_wmma_warp_k_bases(dtype, k_dim, warp_k_bases):
     torch.manual_seed(42)
-    # K spans 4 instructions so every XOR in k_warp_bases stays inside K.
+    # K spans 4 instructions so every entry in warp_k_bases stays inside K.
     M, N, K = 64, 32, 4 * k_dim
     torch_dtype = getattr(torch, dtype)
     if torch_dtype == torch.float16:
@@ -598,8 +599,8 @@ def test_runtime_wmma_k_warp_bases(dtype, k_dim, k_warp_bases):
         b = torch.randint(20, 40, (K, N), dtype=torch.uint8).view(torch_dtype)
     c_device = torch.zeros((M, N), dtype=torch.float32).cuda()
 
-    wmma_k_warp_bases_kernel[(1, )](a.cuda(), b.cuda(), c_device, M, N, K, INSTR_SHAPE_K=k_dim, K_WIDTH=8,
-                                    K_WARP_BASES=k_warp_bases, num_warps=4)
+    wmma_warp_k_bases_kernel[(1, )](a.cuda(), b.cuda(), c_device, M, N, K, INSTR_SHAPE_K=k_dim, K_WIDTH=8,
+                                    WARP_K_BASES=warp_k_bases, num_warps=4)
 
     c_torch = a.to(torch.float32) @ b.to(torch.float32)
     torch.testing.assert_close(c_device.cpu(), c_torch, rtol=1e-4, atol=1e-4)

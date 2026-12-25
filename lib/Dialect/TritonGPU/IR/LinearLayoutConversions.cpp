@@ -848,21 +848,19 @@ AMDWmmaEncodingAttr::dotOperandToLinearLayout(Attribute dotOp,
 
   auto result = combineCtaCgaWithShape(dotOperanLayout,
                                        dotWmmaLayout.getCGALayout(), shape);
-  if (!wmmaLayout.hasKWarp())
+  if (!wmmaLayout.hasWarpKBases())
     return result;
-  // kWarp: warp bit i also XORs the operand's K coordinate by kWarp[i] whole
-  // instruction K steps, so the waves walk K in different orders. Each wave
-  // still covers all of K through its register bases.
   auto bases = result.getBases();
-  auto kWarpDim = S("warp");
+  auto kWarp = S("warp");
   int kOut = dotWmmaLayout.getOpIdx() == 0 ? rank - 1 : rank - 2;
-  auto &warpBases = bases[kWarpDim];
-  auto kWarp = wmmaLayout.getKWarp();
-  assert(kWarp.size() == warpBases.size() && "kWarp size must match warps");
-  for (auto [i, kx] : llvm::enumerate(kWarp)) {
-    int64_t delta = static_cast<int64_t>(kx) * kDim;
-    assert(delta < shape[kOut] && "kWarp XOR must stay inside K");
-    warpBases[i][kOut] ^= static_cast<int32_t>(delta);
+  auto &warpBases = bases[kWarp];
+  auto warpKBases = wmmaLayout.getWarpKBases();
+  assert(warpKBases.size() == warpBases.size() &&
+         "warpKBases size must match warps");
+  for (auto [i, kb] : llvm::enumerate(warpKBases)) {
+    int64_t offset = static_cast<int64_t>(kb) * kDim;
+    assert(offset < shape[kOut] && "warpKBases must stay inside K");
+    warpBases[i][kOut] ^= static_cast<int32_t>(offset);
   }
   return LinearLayout(std::move(bases), llvm::to_vector(result.getOutDims()),
                       /*requireSurjective=*/false);

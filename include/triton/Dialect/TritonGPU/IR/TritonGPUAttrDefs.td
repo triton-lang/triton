@@ -1268,10 +1268,10 @@ This simplifies both WMMA and dotOperand layouts lowering to linear layout.
     "bool":$isTransposed,
     "CGAEncodingAttr":$CGALayout,
     ArrayRefParameter<"unsigned">:$instrShape,
-    // Per-warp-bit XOR of the dot operands' K coordinate, in whole-instruction
-    // K steps (kWarp[i] * instrShape[2] elements). Empty means all zero. Only
-    // the dot operand layouts use it; the result layout ignores it.
-    ArrayRefParameter<"unsigned">:$kWarp
+    // K component of each warp basis for dot operands, in whole-instruction K
+    // steps (warpKBases[i] * instrShape[2] elements). Empty means all zero.
+    // Only the dot operand layouts use it; the result layout ignores it.
+    ArrayRefParameter<"unsigned">:$warpKBases
   );
 
   let builders = [
@@ -1280,12 +1280,12 @@ This simplifies both WMMA and dotOperand layouts lowering to linear layout.
                      "bool":$isTransposed,
                      "CGAEncodingAttr":$CGALayout,
                      "ArrayRef<unsigned>":$instrShape,
-                     CArg<"ArrayRef<unsigned>", "{}">:$kWarp), [{
-      // All-zero kWarp is the same layout as no kWarp; store it as empty so
+                     CArg<"ArrayRef<unsigned>", "{}">:$warpKBases), [{
+      // All-zero warpKBases is the same layout as none; store it as empty so
       // both spellings are one attribute.
-      if (llvm::all_of(kWarp, [](unsigned x) { return x == 0; }))
-        kWarp = {};
-      return $_get($_ctxt, version, std::move(ctaLayout), isTransposed, CGALayout, instrShape, kWarp);
+      if (llvm::all_of(warpKBases, [](unsigned x) { return x == 0; }))
+        warpKBases = {};
+      return $_get($_ctxt, version, std::move(ctaLayout), isTransposed, CGALayout, instrShape, warpKBases);
     }]>
   ];
   let skipDefaultBuilders = 1;
@@ -1297,8 +1297,8 @@ This simplifies both WMMA and dotOperand layouts lowering to linear layout.
     SmallVector<unsigned> getRepOrderForOperand(int opIdx) const;
     LinearLayout dotOperandToLinearLayout(Attribute dotOp, ArrayRef<int64_t> shape) const;
     LinearLayout getTileLayout(unsigned rank) const;
-    bool hasKWarp() const {
-      return llvm::any_of(getKWarp(), [](unsigned x) { return x != 0; });
+    bool hasWarpKBases() const {
+      return llvm::any_of(getWarpKBases(), [](unsigned x) { return x != 0; });
     }
     static SmallVector<unsigned, 3> getDefaultInstrShape() {
       return {16, 16, 16};
