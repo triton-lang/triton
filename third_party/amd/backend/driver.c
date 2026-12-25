@@ -164,7 +164,8 @@ static bool encodeTDMDescriptor(TDMDescriptor *desc, int elementBitWidth,
   int padAmountInDwords = padAmount * elementBitWidth / dwordSize;
 
   desc->group1_0 = (dataSize << 16);
-  if (padIntervalInDwords > 0 && padAmountInDwords > 0) {
+  if (!tdmNeedsIteration(padInterval, elementBitWidth) &&
+      padIntervalInDwords > 0 && padAmountInDwords > 0) {
     int log2PadInterval = (int)log2(padIntervalInDwords);
     desc->group1_0 |= (1 << 20);
     desc->group1_0 |= ((log2PadInterval - 1) << 22);

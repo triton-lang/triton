@@ -650,7 +650,8 @@ SmallVector<Value> createTDMDescriptor(RewriterBase &rewriter, Location loc,
   auto padIntervalInDwords = padIntervalBits / dwordSize;
   auto padAmountInDwords = padAmount * elementBitWidth / dwordSize;
   Value g1_0 = b.i32_val(dataSize << 16);
-  if (padIntervalInDwords > 0 && padAmountInDwords > 0) {
+  if (!tdmNeedsIteration(padInterval, elementBitWidth) &&
+      padIntervalInDwords > 0 && padAmountInDwords > 0) {
     assert(llvm::isPowerOf2_32(padIntervalInDwords));
     int32_t log2PadIntervalDwords = log2(padIntervalInDwords);
     assert(log2PadIntervalDwords <= 8 && "padInterval too large");
@@ -821,9 +822,9 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        const LLVMTypeConverter *typeConverter, Type elementType,
                        SmallVector<int64_t> blockShape, int numWarps,
                        unsigned padInterval, unsigned padAmount,
-                       MutableArrayRef<Value> groups, SmallVector<Value> offset,
-                       ArrayRef<Value> dstPtrs, Value pred, Value multicastMask,
-                       Value barrierPtr,
+                       SmallVectorImpl<Value> &groups,
+                       SmallVector<Value> offset, ArrayRef<Value> dstPtrs,
+                       Value pred, Value multicastMask, Value barrierPtr,
                        const triton::LinearLayout &sharedLayout, Value ctaId,
                        bool isStore, ArrayRef<unsigned> warpsPerCTA,
                        ArrayRef<unsigned> instrsPerCTA, unsigned instrIdx,
@@ -1061,6 +1062,30 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
     groups[3] = vecSet(b, groups[3], 2, g3_2);
   }
 
+  // The 2D descriptor ABI carries only groups 0 and 1. Materialize the
+  // iteration fields here, after computing the wave's global and padded LDS
+  // origins from the full tile. Both increments are in elements.
+  if (!isStore &&
+      tdmNeedsIteration(padInterval, elementType.getIntOrFloatBitWidth())) {
+    assert(numDims == 2 && "expected a verified 2D iterated load");
+    int64_t rows = padInterval / tileShape[1];
+    int64_t repeats = tileShape[0] / rows;
+    if (repeats > 1) {
+      group1 =
+          vecSet(b, group1, 0, b.or_(vecGet(b, group1, 0), b.i32_val(1 << 19)));
+      group1 = vecSet(b, group1, 4, b.i32_val(rows));
+      Value increment = b.mul(tensorStride[0], b.i64_val(rows));
+      Value high = b.and_(b.trunc(i32_ty, b.lshr(increment, b.i64_val(32))),
+                          b.i32_val(0xffff));
+      Value group2 = LLVM::ZeroOp::create(rewriter, loc, group0.getType());
+      group2 = vecSet(b, group2, 1, b.i32_val(padInterval + padAmount));
+      group2 = vecSet(b, group2, 2, b.trunc(i32_ty, increment));
+      group2 =
+          vecSet(b, group2, 3, b.or_(high, b.i32_val((repeats - 1) << 16)));
+      groups.push_back(group2);
+    }
+  }
+
   // Update group2/group3 for higher dimensions
   if (numDims >= 3)
     groups[2] = vecSet(b, groups[2], 0, tensorShape[numDims - 3]);
@@ -1253,7 +1278,80 @@ void emitTDMRawIntrinsic(RewriterBase &rewriter, Location loc,
   LLVM::createLLVMIntrinsicCallOp(rewriter, loc, intrinsicName, {}, groups);
 }
 
-// Emit a single TDM intrinsic (load or store) for the given block shape.
+// Iteration advances both addresses but reuses the first interval's bounds.
+// Only a wave straddling the row boundary needs multiple issues. Do this
+// after fused member selection so all fields belong to the issuing wave.
+void emitBoundedTDM(RewriterBase &rewriter, Location loc,
+                    ArrayRef<Value> groups, bool isLoad, int32_t auxBits) {
+  // Only iterated 2D loads append group 2 without group 3.
+  if (groups.size() != 3)
+    return emitTDMRawIntrinsic(rewriter, loc, groups, isLoad, auxBits);
+
+  assert(isLoad && "only loads support iterated padding");
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value zero = b.i32_val(0), one = b.i32_val(1);
+  Value g1 = groups[1], g2 = groups[2];
+  Value valid = decode48BitValue(rewriter, b, g1, 2);
+  Value rows = vecGet(b, g1, 4);
+  Value packed = vecGet(b, g2, 3);
+  Value count = b.lshr(packed, b.i32_val(16));
+  Value total = b.add(count, one);
+  // Native members of a mixed fused load have a zero group 2. A fully
+  // out-of-bounds wave can repeat the all-zero mask for every interval.
+  Value split = b.and_(
+      b.icmp_ne(count, zero),
+      b.and_(b.icmp_ne(valid, zero), b.icmp_ult(valid, b.mul(rows, total))));
+  Block *entry = rewriter.getInsertionBlock();
+  Block *done = entry->splitBlock(rewriter.getInsertionPoint());
+  Block *fast = rewriter.createBlock(done);
+  Block *tail = rewriter.createBlock(done);
+  Value index = tail->addArgument(i32_ty, loc);
+  rewriter.setInsertionPointToEnd(entry);
+  LLVM::CondBrOp::create(rewriter, loc, split, tail, ValueRange{zero}, fast,
+                         ValueRange{});
+  rewriter.setInsertionPointToEnd(fast);
+  emitTDMRawIntrinsic(rewriter, loc, groups, isLoad, auxBits);
+  LLVM::BrOp::create(rewriter, loc, done);
+
+  rewriter.setInsertionPointToEnd(tail);
+  // Issue up to three runs: complete intervals, one partial interval,
+  // and all remaining intervals with tensor_dim1 = 0. Merely shortening
+  // the walk would leave stale data in the unused part of LDS.
+  Value remaining = b.smax(b.sub(valid, b.mul(index, rows)), zero);
+  Value empty = b.icmp_eq(remaining, zero);
+  Value full = b.udiv(valid, rows);
+  Value end = b.select(empty, total, b.umax(full, b.add(index, one)));
+  Value last = b.icmp_eq(end, total);
+  Value runCount = b.sub(b.sub(end, index), one);
+  Value high = b.and_(packed, b.i32_val(0xffff));
+  Value runG2 = vecSet(b, g2, 3, b.or_(high, b.shl(runCount, b.i32_val(16))));
+
+  Value flags = vecGet(b, g1, 0);
+  Value logBytes = b.and_(b.lshr(flags, b.i32_val(16)), b.i32_val(3));
+  Value ldsDelta = b.shl(b.mul(index, vecGet(b, g2, 1)), logBytes);
+  Value runG0 =
+      vecSet(b, groups[0], 1, b.add(vecGet(b, groups[0], 1), ldsDelta));
+  Value step = b.or_(b.zext(i64_ty, vecGet(b, g2, 2)),
+                     b.shl(b.zext(i64_ty, high), b.i64_val(32)));
+  Value delta = b.mul(b.zext(i64_ty, b.select(empty, zero, index)), step);
+  advanceGlobalAddr(rewriter, b, runG0, b.shl(delta, b.zext(i64_ty, logBytes)));
+
+  // Preserve tensor_dim0 and tile_dim0. A split wave has fewer valid
+  // rows than its original 16-bit tile_dim1, so the high half stays zero.
+  Value dim0Hi = b.and_(vecGet(b, g1, 2), b.i32_val(0xffff));
+  Value runG1 =
+      vecSet(b, g1, 2, b.or_(dim0Hi, b.shl(remaining, b.i32_val(16))));
+  // As for partitioned loads, only the final issue signals the barrier.
+  // Counting one issue for waits is conservative when a wave issues more.
+  Value noBarrier = b.and_(flags, b.i32_val(~(1 << 18)));
+  runG1 = vecSet(b, runG1, 0, b.select(last, flags, noBarrier));
+  emitTDMRawIntrinsic(rewriter, loc, {runG0, runG1, runG2}, isLoad, auxBits);
+  LLVM::CondBrOp::create(rewriter, loc, last, done, ValueRange{}, tail,
+                         ValueRange{end});
+  rewriter.setInsertionPointToStart(done);
+}
+
+// Emit a TDM intrinsic (load or store) for the given block shape.
 // This handles both the 2D (d2 intrinsic) and >2D (full intrinsic) cases.
 void emitTDMIntrinsic(RewriterBase &rewriter, Location loc,
                       const LLVMTypeConverter *typeConverter,
@@ -1276,7 +1374,7 @@ void emitTDMIntrinsic(RewriterBase &rewriter, Location loc,
                     sharedLayout, ctaId, !isLoad, warpsPerCTA, instrsPerCTA,
                     instrIdx, warpUsedHint, isPureForm);
 
-  emitTDMRawIntrinsic(rewriter, loc, groups, isLoad, auxBits);
+  emitBoundedTDM(rewriter, loc, groups, isLoad, auxBits);
 }
 
 } // namespace
@@ -1750,9 +1848,6 @@ void emitTDMLoadFused(RewriterBase &rewriter, Location loc,
          "fused TDM load invariants");
 
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  // The fused op verifier guarantees a uniform rank across members, so every
-  // member shares this descriptor group count (2 for rank <= 2, otherwise 4).
-  size_t numGroups = members.front().desc.size();
   ArrayRef<uint32_t> hintPerMember = memberHints;
 
   SmallVector<SmallVector<Value, 4>, 4> filledPerMember(N);
@@ -1760,6 +1855,16 @@ void emitTDMLoadFused(RewriterBase &rewriter, Location loc,
     filledPerMember[i] =
         fillFusedTDMDescriptorMember(rewriter, loc, typeConverter, members[i],
                                      numWarps, ctaId, hintPerMember[i]);
+
+  // A fused load can mix native padding and iteration. Supply a zero
+  // group 2 for members that do not need iteration.
+  size_t numGroups = 0;
+  for (auto &filled : filledPerMember)
+    numGroups = std::max(numGroups, filled.size());
+  for (auto &filled : filledPerMember)
+    if (filled.size() < numGroups)
+      filled.push_back(
+          LLVM::ZeroOp::create(rewriter, loc, filled[0].getType()));
 
   // Build predicates for all but the last member; the last is the default.
   SmallVector<Value, 4> memberActive(N - 1);
@@ -1779,6 +1884,6 @@ void emitTDMLoadFused(RewriterBase &rewriter, Location loc,
     args[g] = acc;
   }
 
-  emitTDMRawIntrinsic(rewriter, loc, args, /*isLoad=*/true, auxBits);
+  emitBoundedTDM(rewriter, loc, args, /*isLoad=*/true, auxBits);
 }
 } // namespace mlir::LLVM::AMD

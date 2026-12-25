@@ -97,11 +97,10 @@ struct MakeTensorDescOpConversion
       uint64_t intervalBits = uint64_t(padInterval) * bitWidth;
       uint64_t paddingBits = uint64_t(padAmount) * bitWidth;
       if (intervalBits % 32 || paddingBits % 32 || intervalBits / 32 < 2 ||
-          intervalBits / 32 > 256 || paddingBits / 32 < 1 ||
-          paddingBits / 32 > 128)
+          paddingBits / 32 < 1 || paddingBits / 32 > 128)
         return op.emitOpError(
             "TDM padding must use a dword-aligned interval "
-            "of 2 to 256 dwords and amount of 1 to 128 dwords");
+            "of at least 2 dwords and amount of 1 to 128 dwords");
     }
 
     Type elementType =

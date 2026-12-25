@@ -15,6 +15,12 @@ extern "C" {
 
 #include <stdint.h>
 
+// The native three-bit pad_interval field encodes 2 through 256 dwords.
+// Larger intervals are handled when the per-wave load is materialized.
+static inline int tdmNeedsIteration(uint32_t interval, unsigned elementBits) {
+  return (uint64_t)interval * elementBits > 256 * 32;
+}
+
 // Compute warp distribution across dimensions.
 // Distributes warps starting from the first dimension, assigning as many
 // warps as possible without exceeding the block shape. Warps left over once
