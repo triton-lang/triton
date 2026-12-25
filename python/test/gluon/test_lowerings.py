@@ -2848,47 +2848,22 @@ def test_partitioned_shared_layout(M, K, num_partitions, num_groups, partition_d
 def test_partitioned_shared_layout_reshape(src_shape, dst_shape, partition_dim, num_partitions, num_groups, swizzle_cfg,
                                            partition_layout_type, device):
 
-    def make_blocked(shape):
-        rank = len(shape)
-        if rank == 1:
-            return ttgl.BlockedLayout(size_per_thread=[2], threads_per_warp=[THREADS_PER_WARP], warps_per_cta=[4],
-                                      order=[0])
-        if rank == 2:
-            return ttgl.BlockedLayout(size_per_thread=[1, 1], threads_per_warp=[2, THREADS_PER_WARP // 2],
-                                      warps_per_cta=[4, 1], order=[1, 0])
-        assert rank == 3
-        return ttgl.BlockedLayout(size_per_thread=[1, 1, 1], threads_per_warp=[1, 2, THREADS_PER_WARP // 2],
-                                  warps_per_cta=[2, 2, 1], order=[2, 1, 0])
-
-    @gluon.jit
-    def make_offsets(shape: ttgl.constexpr, layout: ttgl.constexpr):
-        if len(shape) == 1:
-            return ttgl.arange(0, shape[0], layout=layout)
-        elif len(shape) == 2:
-            i0 = ttgl.arange(0, shape[0], layout=ttgl.SliceLayout(1, layout))[:, None]
-            i1 = ttgl.arange(0, shape[1], layout=ttgl.SliceLayout(0, layout))[None, :]
-            return i0 * shape[1] + i1
-        else:
-            i0 = ttgl.arange(0, shape[0], layout=ttgl.SliceLayout(1, ttgl.SliceLayout(2, layout)))[:, None, None]
-            i1 = ttgl.arange(0, shape[1], layout=ttgl.SliceLayout(0, ttgl.SliceLayout(2, layout)))[None, :, None]
-            i2 = ttgl.arange(0, shape[2], layout=ttgl.SliceLayout(0, ttgl.SliceLayout(1, layout)))[None, None, :]
-            return (i0 * shape[1] + i1) * shape[2] + i2
-
     @gluon.jit
     def kernel(
         input_ptr,
         output_ptr,
         src_shape: ttgl.constexpr,
         dst_shape: ttgl.constexpr,
-        src_blocked: ttgl.constexpr,
-        dst_blocked: ttgl.constexpr,
+        numel: ttgl.constexpr,
+        flat_layout: ttgl.constexpr,
         partitioned_layout: ttgl.constexpr,
     ):
-        src_offs = make_offsets(src_shape, src_blocked)
+        offs = ttgl.arange(0, numel, layout=flat_layout)
+        src_offs = offs.reshape(src_shape)
         data = ttgl.load(input_ptr + src_offs)
         smem = ttgl.allocate_shared_memory(ttgl.float16, src_shape, partitioned_layout, data)
-        loaded = smem.reshape(dst_shape).load(dst_blocked)
-        dst_offs = make_offsets(dst_shape, dst_blocked)
+        dst_offs = offs.reshape(dst_shape)
+        loaded = smem.reshape(dst_shape).load(dst_offs.type.layout)
         ttgl.store(output_ptr + dst_offs, loaded)
 
     order = list(reversed(range(len(src_shape))))
@@ -2911,7 +2886,9 @@ def test_partitioned_shared_layout_reshape(src_shape, dst_shape, partition_dim, 
         partition_layout=inner_layout,
     )
 
-    input_tensor = torch.arange(math.prod(src_shape), device=device, dtype=torch.float16).reshape(src_shape)
+    numel = math.prod(src_shape)
+    flat_layout = ttgl.BlockedLayout([1], [THREADS_PER_WARP], [4], [0])
+    input_tensor = torch.arange(numel, device=device, dtype=torch.float16).reshape(src_shape)
     output_tensor = torch.empty(dst_shape, device=device, dtype=torch.float16)
 
     kernel[(1, )](
@@ -2919,8 +2896,8 @@ def test_partitioned_shared_layout_reshape(src_shape, dst_shape, partition_dim, 
         output_tensor,
         src_shape,
         dst_shape,
-        make_blocked(src_shape),
-        make_blocked(dst_shape),
+        numel,
+        flat_layout,
         partitioned_layout,
         num_warps=4,
     )

@@ -3089,6 +3089,19 @@ def test_to_linear_layout_padded(partitioned):
         run_parser(kernel, args=(layout, ), target=HIP_TARGET_CDNA5)
 
 
+def test_partitioned_shared_layout_reshape_invalid():
+    inner = ttgl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
+    layout = PartitionedSharedLayout(num_partitions=2, num_groups=2, partition_dim=1, partition_layout=inner)
+
+    @gluon.jit
+    def kernel(LAYOUT: ttgl.constexpr):
+        smem = ttgl.allocate_shared_memory(ttgl.float16, [8, 64], LAYOUT)
+        smem.reshape([512])
+
+    with pytest.raises(CompilationError, match="cannot express the shared encoding of the reshaped memdesc"):
+        run_parser(kernel, args=(layout, ), target=HIP_TARGET_CDNA5)
+
+
 def test_distributed_linear_layout_invalid_shape():
     with pytest.raises(ValueError, match="Shape element 0 must be a power of 2"):
         ttgl.DistributedLinearLayout([[1], [2]], [], [], [], [3])

@@ -647,18 +647,12 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
     return success();
   } else if (auto partitionedSrc =
                  dyn_cast<PartitionedSharedEncodingAttr>(srcEnc)) {
-    // The generic path below wraps the reshaped layout in a shared_linear
-    // encoding, which has no "partition" input, so the partition would be
-    // silently dropped. Rebuild a partitioned encoding from it instead.
     auto dstLL = reshapeLayout(
         ctx, toLinearLayoutIgnoringPadding(srcShape, srcEnc), dstShape);
     auto partitioned = linearLayoutToPartitionedShared(
         ctx, dstLL, dstShape, partitionedSrc.getAlignment());
     if (!partitioned)
       return failure();
-    // Padding is a function of the offset alone and a reshape leaves the
-    // offset unchanged, so a padded piece layout keeps its intervals around
-    // the reshaped linear component.
     if (auto padded = getPaddedEncoding(srcEnc)) {
       auto pieceLL =
           cast<SharedLinearEncodingAttr>(partitioned.getPartitionLayout())
