@@ -20,7 +20,7 @@ def _topk_backward(
     N_EXPTS_PAD: tl.constexpr,
 ):
     N_EXPTS_ACT_PAD: tl.constexpr = triton.next_power_of_2(N_EXPTS_ACT)
-    pid_m = tl.program_id(0)
+    pid_m = tl.program_id(0).to(tl.int64)
     if NRows is not None:
         n_rows = tl.load(NRows)
     if pid_m >= n_rows:
