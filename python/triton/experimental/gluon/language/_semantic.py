@@ -412,7 +412,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
     def shared_atomic_scatter_add(self, mem_desc, values, indices, axis, mask):
         return self.shared_atomic_scatter_rmw(mem_desc, "add", values, indices, axis, mask)
 
-    def bank_conflicts(self, distr_ty, shared_ty):
+    def bank_conflicts(self, distr_ty, shared_ty, is_load):
         if not isinstance(distr_ty, ttgl.distributed_type):
             raise TypeError(
                 f"bank_conflicts expects the register layout to be a distributed_type, got {type(distr_ty)}")
@@ -436,7 +436,7 @@ class GluonSemantic(TritonSemantic[TensorTy]):
         reg_attr = distr_ty.layout._to_ir(self.builder)
         shared_attr = shared_ty.layout._to_ir(self.builder)
         return self.builder.get_shared_bank_conflicts(reg_attr, shared_attr, list(distr_ty.shape),
-                                                      distr_ty.element_ty.primitive_bitwidth)
+                                                      distr_ty.element_ty.primitive_bitwidth, is_load)
 
     def to_linear_layout(self, layout, shape):
         from triton.experimental.gluon.language.nvidia.blackwell import (
