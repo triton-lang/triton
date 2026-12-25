@@ -356,3 +356,64 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// Scale produced by a 1-D load, expand_dims and broadcast.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [2, 2], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#slice0 = #ttg.slice<{dim = 0, parent = #blocked2}>
+// CHECK: #[[MMA:.*]] = #ttg.amd_mfma<{{.*}}>
+// CHECK-LABEL: @mfma_dot_scaled_scale_from_1d_load
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @mfma_dot_scaled_scale_from_1d_load(
+      %arg0: tensor<128x64xi8, #blocked>,
+      %arg1: tensor<64x128xi8, #blocked1>,
+      %arg2: tensor<128x4xi8, #blocked2>,
+      %arg3: tensor<4x!tt.ptr<i8>, #slice0>,
+      %arg4: tensor<128x128x!tt.ptr<f32>, #blocked1>
+      ) {
+    %scale1d = tt.load %arg3 : tensor<4x!tt.ptr<i8>, #slice0>
+    %expand = tt.expand_dims %scale1d {axis = 0 : i32} : tensor<4xi8, #slice0> -> tensor<1x4xi8, #blocked2>
+    %scaleB = tt.broadcast %expand : tensor<1x4xi8, #blocked2> -> tensor<128x4xi8, #blocked2>
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked1>
+    // CHECK: tt.dot_scaled {{.*}} -> tensor<128x128xf32, #[[MMA]]>
+    %1 = tt.dot_scaled %arg0 scale %arg2, %arg1 scale %scaleB, %cst lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<128x64xi8, #blocked>, tensor<128x4xi8, #blocked2> * tensor<64x128xi8, #blocked1>, tensor<128x4xi8, #blocked2> -> tensor<128x128xf32, #blocked1>
+    tt.store %arg4, %1 : tensor<128x128x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+}
+
+// -----
+
+// Scale produced by a reduction over the last axis.
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [2, 2], order = [1, 0]}>
+#blocked2 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#blocked3d = #ttg.blocked<{sizePerThread = [1, 1, 1], threadsPerWarp = [16, 4, 1], warpsPerCTA = [4, 1, 1], order = [2, 1, 0]}>
+#slice2 = #ttg.slice<{dim = 2, parent = #blocked3d}>
+// CHECK: #[[MMA:.*]] = #ttg.amd_mfma<{{.*}}>
+// CHECK-LABEL: @mfma_dot_scaled_scale_from_reduction
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  tt.func public @mfma_dot_scaled_scale_from_reduction(
+      %arg0: tensor<128x64xi8, #blocked>,
+      %arg1: tensor<64x128xi8, #blocked1>,
+      %arg2: tensor<128x4xi8, #blocked2>,
+      %arg3: tensor<128x4x2x!tt.ptr<i16>, #blocked3d>,
+      %arg4: tensor<128x128x!tt.ptr<f32>, #blocked1>
+      ) {
+    %s16 = tt.load %arg3 : tensor<128x4x2x!tt.ptr<i16>, #blocked3d>
+    %max = "tt.reduce"(%s16) <{axis = 2 : i32}> ({
+    ^bb0(%a: i16, %b: i16):
+      %m = arith.maxsi %a, %b : i16
+      tt.reduce.return %m : i16
+    }) : (tensor<128x4x2xi16, #blocked3d>) -> tensor<128x4xi16, #slice2>
+    %scaleB = arith.trunci %max : tensor<128x4xi16, #slice2> to tensor<128x4xi8, #slice2>
+    %cst = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked1>
+    // CHECK: tt.dot_scaled {{.*}} -> tensor<128x128xf32, #[[MMA]]>
+    %1 = tt.dot_scaled %arg0 scale %arg2, %arg1 scale %scaleB, %cst lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<128x64xi8, #blocked>, tensor<128x4xi8, #blocked2> * tensor<64x128xi8, #blocked1>, tensor<128x4xi8, #slice2> -> tensor<128x128xf32, #blocked1>
+    tt.store %arg4, %1 : tensor<128x128x!tt.ptr<f32>, #blocked1>
+    tt.return
+  }
+}
