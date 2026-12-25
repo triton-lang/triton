@@ -5398,12 +5398,13 @@ def _scaled_dot_scale_kernel(X, W, S, Y, RHS_SCALE: tl.constexpr, NORMAL_TYPE: t
     tl.store(Y + offsets, y)
 
 
+@pytest.mark.interpreter
 @pytest.mark.parametrize("rhs_scale", [False, True])
 @pytest.mark.parametrize("normal_type", ["bf16", "fp16"])
 @pytest.mark.parametrize("fast_math", [False, True])
 @pytest.mark.enable_warmup(min_capability=9)
 def test_scaled_dot_minimum_scale(rhs_scale, normal_type, fast_math, device):
-    if not is_cuda() or torch.cuda.get_device_capability() < (8, 9):
+    if not is_interpreter() and (not is_cuda() or torch.cuda.get_device_capability() < (8, 9)):
         pytest.skip("requires CUDA FP8 support")
 
     dtype = torch.bfloat16 if normal_type == "bf16" else torch.float16
