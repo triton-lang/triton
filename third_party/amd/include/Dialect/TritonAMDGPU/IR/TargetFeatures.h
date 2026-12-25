@@ -13,6 +13,8 @@ namespace mlir::triton::amdgpu {
 
 inline constexpr llvm::StringLiteral kWmmaRestrictedInstsFeature =
     "wmma-restricted-insts";
+// FP64 WMMA, gfx1251 only (LLVM feature: gfx1251-gemm-insts).
+inline constexpr llvm::StringLiteral kWmmaF64InstsFeature = "wmma-f64-insts";
 
 // For tuning heuristics only; query capabilities with has() or supports*().
 enum class ISAFamily {

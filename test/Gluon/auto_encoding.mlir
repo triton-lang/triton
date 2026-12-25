@@ -388,3 +388,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %fixed_input, %fixed_result : tensor<1x32xf32, #source>, tensor<8x32xf32, #result>
   }
 }
+
+// -----
+
+#wmma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 4]}>
+#a = #ttg.dot_op<{opIdx = 0, parent = #wmma, kWidth = 2}>
+#b = #ttg.dot_op<{opIdx = 1, parent = #wmma, kWidth = 2}>
+
+module attributes {"ttg.target" = "hip:gfx1251", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // The auto-encoded accumulator must adopt the gfx1251 FP64 WMMA layout
+  // without changing either operand's kWidth.
+  // CHECK: [[$WMMA:#[a-zA-Z0-9_]+]] = #ttg.amd_wmma<{{.*}}instrShape = [16, 16, 4]
+  // CHECK-LABEL: @wmma_f64_accumulator
+  // CHECK: %[[ZERO:.*]] = arith.constant {{.*}} : tensor<32x32xf64, [[$WMMA]]>
+  // CHECK: tt.dot {{.*}}, %[[ZERO]] :
+  // CHECK-SAME: kWidth = 2
+  // CHECK-SAME: kWidth = 2
+  // CHECK-SAME: -> tensor<32x32xf64, [[$WMMA]]>
+  tt.func public @wmma_f64_accumulator(%a: tensor<32x16xf64, #a>, %b: tensor<16x32xf64, #b>) -> tensor<32x32xf64, #wmma> {
+    %zero = arith.constant dense<0.0> : tensor<32x32xf64, #gluon.auto_encoding>
+    %acc = gluon.set_auto_layout %zero : tensor<32x32xf64, #gluon.auto_encoding> -> tensor<32x32xf64, #wmma>
+    %dot = tt.dot %a, %b, %acc, inputPrecision = ieee : tensor<32x16xf64, #a> * tensor<16x32xf64, #b> -> tensor<32x32xf64, #wmma>
+    tt.return %dot : tensor<32x32xf64, #wmma>
+  }
+}

@@ -283,6 +283,8 @@ chooseWmmaInstruction(tt::DotOp dot, int wmmaVersion,
         {fp8e5, fp8e4nv, f16},
         {fp8e5, fp8e5, f16},
     });
+    Type f64 = b.getF64Type();
+    candidates.push_back({f64, f64, f64});
   }
 
   // Use simple costmodel to define optimal set of the dot operands.
@@ -1533,8 +1535,10 @@ public:
     // kWidth is always equals to kBase for WMMA v1/2
     auto kWidth = kBase;
     if (wmmaVersion == 3) {
-      // kBase always consists of several groups of 8 elements except F32 case
-      kWidth = aElemType.isF32() ? 2 : 8;
+      // kBase always consists of several groups of 8 elements except for the
+      // 16x16x4 F32/F64 instructions, where each lane holds 2 consecutive K
+      // elements
+      kWidth = (aElemType.isF32() || aElemType.isF64()) ? 2 : 8;
     }
     assert(kWidth != 0);
 
