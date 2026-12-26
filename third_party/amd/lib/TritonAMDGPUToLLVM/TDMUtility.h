@@ -137,19 +137,6 @@ void emitTDMLoadFused(RewriterBase &rewriter, Location loc,
                       Value ctaId, int32_t auxBits,
                       ArrayRef<uint32_t> memberHints);
 
-// Effective warp count that drives hinted TDM descriptor layout.  A
-// `warp_used_hint` maps the active tile distribution to K = popcount(hint)
-// warps.
-int getTDMEffectiveWarps(int numWarps, std::optional<uint32_t> warpUsedHint);
-
-// Returns (warpsPerCTA, numTDMInstructions) for a given shared encoding.
-// For PartitionedSharedEncodingAttr, computes a partition-aligned warp
-// distribution.  For all other encodings, falls back to the default TDM warp
-// distribution with numTDMInstructions = 1.
-std::pair<SmallVector<unsigned>, unsigned>
-distributeTDMWarpsAlignToPartition(ArrayRef<int64_t> blockShape, int numWarps,
-                                   Attribute encoding);
-
 // Calculate the number of TDM gather/scatter instructions needed using the
 // same LinearLayout analysis as emitTDMGatherScatter: broadcasts are removed
 // and contiguity is considered when batching indices per instruction.
