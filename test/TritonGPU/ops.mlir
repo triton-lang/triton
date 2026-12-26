@@ -1,4 +1,4 @@
-// RUN: triton-opt --split-input-file %s | FileCheck %s
+// RUN: triton-opt --split-input-file %s | triton-opt --split-input-file | FileCheck %s
 
 // CHECK: #[[$WMMA_GEN1:.*]] = #ttg.amd_wmma<{{.*}}version = 1{{.*}}>
 // CHECK: #[[$WMMA_GEN2:.*]] = #ttg.amd_wmma<{{.*}}version = 2{{.*}}>
@@ -48,6 +48,16 @@ module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-w
     tt.return
   }
 }
+// -----
+
+// CHECK: #ttg.amd_wmma<{{.*}}rank = 3{{.*}}ctaLayout = {}
+#wmma = #ttg.amd_wmma<{version = 1, rank = 3, ctaLayout = {warp = []}}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @batched_wmma(%arg: tensor<2x16x16xf32, #wmma>) {
+    tt.return
+  }
+}
+
 // -----
 
 #blocked= #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
