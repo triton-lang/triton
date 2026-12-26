@@ -1951,9 +1951,39 @@ static LogicalResult verifyTMEMOperand(Operation *op, RankedTensorType type,
   return diag;
 }
 
+static LogicalResult foldConvertIntoTMEMStore(TMEMStoreOp op,
+                                              PatternRewriter &rewriter) {
+  auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
+  if (!convert || !isDistributedLayoutTMemCompatible(op.getOperation(),
+                                                     convert.getSrc().getType(),
+                                                     op.getDst().getType()))
+    return failure();
+
+  rewriter.modifyOpInPlace(
+      op, [&] { op.getSrcMutable().assign(convert.getSrc()); });
+  return success();
+}
+
+namespace {
+struct CanonicalizeConvertFromTMEMStore : OpRewritePattern<TMEMStoreOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(TMEMStoreOp op,
+                                PatternRewriter &rewriter) const override {
+    return foldConvertIntoTMEMStore(op, rewriter);
+  }
+};
+} // namespace
+
+void populateTMEMStoreConvertLayoutPatterns(RewritePatternSet &patterns) {
+  patterns.add<CanonicalizeConvertFromTMEMStore>(patterns.getContext());
+}
+
 LogicalResult TMEMStoreOp::canonicalize(TMEMStoreOp op,
                                         PatternRewriter &rewriter) {
-  return eraseIfPredicateIsFalse(op, rewriter);
+  if (succeeded(eraseIfPredicateIsFalse(op, rewriter)))
+    return success();
+  return foldConvertIntoTMEMStore(op, rewriter);
 }
 
 LogicalResult TMEMStoreOp::verify() {

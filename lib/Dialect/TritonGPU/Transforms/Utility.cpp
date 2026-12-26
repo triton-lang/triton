@@ -30,6 +30,11 @@ namespace mlir {
 
 using namespace triton;
 
+void ttg::populateConvertLayoutCleanupPatterns(RewritePatternSet &patterns) {
+  ConvertLayoutOp::getCanonicalizationPatterns(patterns, patterns.getContext());
+  ttng::populateTMEMStoreConvertLayoutPatterns(patterns);
+}
+
 SmallVector<unsigned, 3> mmaVersionToInstrShape(int version,
                                                 const ArrayRef<int64_t> &shape,
                                                 Type eltType, int numWarps) {
