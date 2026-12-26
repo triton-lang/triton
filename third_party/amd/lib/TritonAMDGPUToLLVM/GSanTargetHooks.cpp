@@ -172,6 +172,37 @@ public:
     return valueElemTy == intTy ? oldInt : b.bitcast(oldInt, valueElemTy);
   }
 
+  // GSan on AMD rejects descriptor accesses and multi-CTA kernels, so the
+  // descriptor and cluster hooks below are never reached.
+  Value materializeDescriptorArg(ConversionPatternRewriter &rewriter,
+                                 Location loc, Value desc) const override {
+    llvm::report_fatal_error("GSan descriptor lowering is not supported");
+  }
+
+  bool isSupportedIndexedDescriptorBlock(
+      ArrayRef<int64_t> blockShape) const override {
+    return false;
+  }
+
+  GSanDescriptorCTASlice
+  getDescriptorCTASlice(ConversionPatternRewriter &rewriter, Location loc,
+                        TensorDescType descTy, int numCTAs) const override {
+    llvm::report_fatal_error("GSan descriptor lowering is not supported");
+  }
+
+  std::pair<Value, int>
+  getDescriptorCheckWarp(ConversionPatternRewriter &rewriter, Location loc,
+                         int numWarps, int numCTAs) const override {
+    llvm::report_fatal_error("GSan descriptor lowering is not supported");
+  }
+
+  bool checksReplicatedLoadsPerCTA() const override { return false; }
+
+  Value emitElectWarp0Predicate(ConversionPatternRewriter &rewriter,
+                                Location loc) const override {
+    llvm::report_fatal_error("GSan mbarrier lowering is not supported");
+  }
+
 private:
   // AMD LDS is static: an empty side-effecting asm references global_smem so
   // LLVM keeps the GSan LDS reservation, which limits residency.

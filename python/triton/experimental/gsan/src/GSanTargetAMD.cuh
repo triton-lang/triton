@@ -5,6 +5,7 @@
 
 #include "GSan.h"
 #include "Hash.cuh"
+#include "TMA.cuh"
 
 extern "C" {
 GSAN_DEVICE __UINT64_TYPE__ __ockl_fprintf_stderr_begin();
@@ -71,6 +72,15 @@ static constexpr uint32_t kWaveSize = 32;
 // so load/store checks use tensorAccessCooperative.
 static constexpr bool kWaveCooperativeTensorAccess = true;
 
+// AMD does not instrument descriptor accesses yet; these keep the shared
+// descriptor checks compiling with their TMA behavior.
+static constexpr bool kDescAccessIsAsyncProxy = true;
+
+GSAN_DEVICE TensorDescInfo decodeTensorDesc(const void *descriptor, int rank,
+                                            int bytesPerElem) {
+  return decodeTMADesc(descriptor, rank, bytesPerElem);
+}
+
 GSAN_DEVICE uint64_t ballot(bool predicate) {
   return __builtin_amdgcn_ballot_w32(predicate);
 }
@@ -94,6 +104,9 @@ GSAN_DEVICE void atomicMaxRelaxedGpu(uint32_t *ptr, uint32_t value) {
   __scoped_atomic_fetch_max(ptr, value, __ATOMIC_RELAXED,
                             __MEMORY_SCOPE_DEVICE);
 }
+
+// Only descriptor entry points, which AMD does not instrument yet, use this.
+template <typename F> GSAN_DEVICE void forEachLaneSerially(F &&f) { f(); }
 
 // Workgroup-uniform hash of a key that is unique among live blocks (AQL
 // packet address, dispatch ID, workgroup ID). It only spreads blocks over the

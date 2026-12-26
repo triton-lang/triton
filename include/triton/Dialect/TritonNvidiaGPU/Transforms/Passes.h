@@ -31,6 +31,7 @@ namespace triton {
 namespace nvidia_gpu {
 
 void registerConSanNVIDIAHooks();
+void registerGSanNVIDIAHooks();
 
 #define GEN_PASS_DECL
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h.inc"

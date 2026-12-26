@@ -78,6 +78,7 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::triton::gpu::registerTritonGPUPasses();
   mlir::triton::nvidia_gpu::registerTritonNvidiaGPUPasses();
   mlir::triton::nvidia_gpu::registerConSanNVIDIAHooks();
+  mlir::triton::nvidia_gpu::registerGSanNVIDIAHooks();
   mlir::triton::instrument::registerTritonInstrumentPasses();
   mlir::triton::gluon::registerGluonPasses();
   mlir::test::registerTestAliasPass();
@@ -144,6 +145,7 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerTritonAMDGPUGSanInstrument();
   mlir::registerTritonAMDGPUOptimizeDotOperands();
   mlir::registerConSanAMDHooks();
+  mlir::registerGSanAMDHooks();
 
   // NVWS passes
   mlir::triton::registerNVWSTransformsPasses();
