@@ -2422,3 +2422,37 @@ def test_cache_policy_ir_attrs():
         tl.store(Out + offsets, value, cache_modifier=".wt", eviction_policy="evict_last")
 
     run_filecheck_test(kernel, args=(MockTensor(tl.float32), MockTensor(tl.float32), 128))
+
+
+def test_tensor_descriptor_type_mangle_distinguishes_shape_and_strides():
+    from triton.compiler.code_generator import mangle_fn
+    from triton.experimental.gluon.language.nvidia.hopper import tma
+
+    block = tl.block_type(tl.float16, [64, 64])
+    base_ty = tl.core.tensor_descriptor_base_type(block)
+    rt_shape = tl.core.tuple_type([tl.int32, tl.int32])
+    rt_strides_i32 = tl.core.tuple_type([tl.int32, tl.constexpr_type(1)])
+    rt_strides_i64 = tl.core.tuple_type([tl.int64, tl.constexpr_type(1)])
+    ce_shape_128 = tl.core.tuple_type([tl.constexpr_type(128), tl.constexpr_type(256)])
+    ce_shape_64 = tl.core.tuple_type([tl.constexpr_type(64), tl.constexpr_type(256)])
+
+    core_types = [
+        base_ty,
+        tl.core.tensor_descriptor_type(block, rt_shape, rt_strides_i32),
+        tl.core.tensor_descriptor_type(block, rt_shape, rt_strides_i64),
+        tl.core.tensor_descriptor_type(block, ce_shape_128, rt_strides_i32),
+        tl.core.tensor_descriptor_type(block, ce_shape_64, rt_strides_i32),
+        tl.core.tensor_descriptor_type(block, rt_strides_i32, rt_shape),
+    ]
+    core_mangled = [mangle_fn("helper", [ty], None) for ty in core_types]
+    assert len(set(core_mangled)) == len(core_types)
+
+    layout = gl.NVMMASharedLayout.get_default_for([64, 64], gl.float16)
+    tma_types = [
+        tma.tensor_descriptor_type(block, rt_shape, rt_strides_i32, layout),
+        tma.tensor_descriptor_type(block, rt_shape, rt_strides_i64, layout),
+        tma.tensor_descriptor_type(block, ce_shape_128, rt_strides_i32, layout),
+        tma.tensor_descriptor_type(block, ce_shape_64, rt_strides_i32, layout),
+    ]
+    tma_mangled = [mangle_fn("helper", [ty], None) for ty in tma_types]
+    assert len(set(tma_mangled)) == len(tma_types)

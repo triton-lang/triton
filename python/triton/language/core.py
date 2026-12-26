@@ -1576,6 +1576,9 @@ class tensor_descriptor_type(tensor_descriptor_base_type):
         return super().__eq__(other) and (self.shape_type == other.shape_type) and (self.strides_type
                                                                                     == other.strides_type)
 
+    def mangle(self) -> str:
+        return f"{super().mangle()}_{self.shape_type.mangle()}_{self.strides_type.mangle()}"
+
 
 class tensor_descriptor(tensor_descriptor_base):
     """A descriptor representing a tensor in global memory.
