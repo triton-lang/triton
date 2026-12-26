@@ -58,6 +58,130 @@ def test_float_arg_precision_follows_annotation():
     assert out.tolist() == [0, 1]
 
 
+@pytest.mark.parametrize("annotation, dtype, value, expected", [
+    ("i8", tl.int8, 200, -56),
+    ("u8", tl.uint8, 300, 44),
+    ("i16", tl.int16, 40000, -25536),
+    ("u16", tl.uint16, 70000, 4464),
+    ("i32", tl.int32, 2**31, -2**31),
+    ("u32", tl.uint32, 2**32 + 5, 5),
+    ("i64", tl.int64, 100000, 100000),
+    ("u64", tl.uint64, 1 << 40, 1 << 40),
+    ("i64", tl.int64, True, 1),
+    ("u32", tl.uint32, False, 0),
+])
+def test_implicit_cvt_int_follows_annotation(annotation, dtype, value, expected):
+    result = interpreter._implicit_cvt(value, annotation)
+    assert result.dtype == dtype
+    np_dtype = interpreter._get_np_dtype(dtype)
+    assert result.handle.data.dtype == np_dtype
+    assert result.handle.data[0] == np_dtype.type(expected)
+
+
+@pytest.mark.parametrize("value, annotation, expected", [
+    (0, "u1", False),
+    (1, "u1", True),
+    (2, "u1", False),
+    (3, "u1", True),
+    (2**32 + 1, "u1", True),
+    (True, "u1", True),
+    (False, "u1", False),
+    (True, None, True),
+    (True, "typing.Optional[bool]", True),
+])
+def test_implicit_cvt_bool_and_u1(value, annotation, expected):
+    result = interpreter._implicit_cvt(value, annotation)
+    assert result.dtype == tl.int1
+    assert result.handle.data.dtype == np.bool_
+    assert bool(result.handle.data[0]) is expected
+
+
+@pytest.mark.parametrize("value, annotation, dtype, expected", [
+    (3, "fp16", tl.float16, np.float16(3.0)),
+    (1, "bf16", tl.bfloat16, np.uint16(0x3F80)),
+    (16777217, "fp32", tl.float32, np.float32(16777216.0)),
+    (16777217, "fp64", tl.float64, np.float64(16777217.0)),
+    (True, "fp32", tl.float32, np.float32(1.0)),
+    (False, "fp64", tl.float64, np.float64(0.0)),
+])
+def test_implicit_cvt_int_to_float_annotation(value, annotation, dtype, expected):
+    result = interpreter._implicit_cvt(value, annotation)
+    assert result.dtype == dtype
+    assert result.handle.data.dtype == interpreter._get_np_dtype(dtype)
+    assert result.handle.data[0] == expected
+
+
+@pytest.mark.parametrize("value, annotation", [
+    (-1, "u8"),
+    (-1, "u32"),
+    (-1, "u64"),
+    (-1, "u1"),
+    (2**63, "i32"),
+    (2**63, "i64"),
+    (-2**63 - 1, "i64"),
+    (2**64, "u32"),
+    (2**64, "u64"),
+    (2**64, "u1"),
+    (10**400, "fp32"),
+])
+def test_implicit_cvt_overflow_errors(value, annotation):
+    with pytest.raises(OverflowError):
+        interpreter._implicit_cvt(value, annotation)
+
+
+@pytest.mark.parametrize("annotation", ["i8", "i32", "i64", "u32", "u64", "u1"])
+def test_implicit_cvt_rejects_float_for_int_annotation(annotation):
+    with pytest.raises(TypeError):
+        interpreter._implicit_cvt(1.5, annotation)
+
+
+@pytest.mark.parametrize("annotation", [None, "typing.Optional[int]", "int | None", "Tensor"])
+def test_implicit_cvt_int_fallback_and_int64_promotion(annotation):
+    small = interpreter._implicit_cvt(7, annotation)
+    assert small.dtype == tl.int32
+    assert small.handle.data.dtype == np.int32
+
+    promoted = interpreter._implicit_cvt(2**31, annotation)
+    assert promoted.dtype == tl.int64
+    assert promoted.handle.data.dtype == np.int64
+    assert int(promoted.handle.data[0]) == 2**31
+
+
+def test_scalar_arg_annotations_end_to_end():
+    import torch
+
+    IDX = tl.int64
+
+    def scalar_kernel(out_i64, out_f32, stride: IDX, mask: tl.uint32, seed: tl.uint64, n: int, flag: bool,
+                      scale: tl.float32, unannotated):
+        tl.store(out_i64 + 0, stride * 100000)
+        tl.store(out_i64 + 1, (mask - 2).to(tl.int64))
+        tl.store(out_i64 + 2, seed.to(tl.int64))
+        tl.store(out_i64 + 3, n.to(tl.int64))
+        tl.store(out_i64 + 4, tl.where(flag, 7, 9).to(tl.int64))
+        tl.store(out_i64 + 5, unannotated + unannotated)
+        tl.store(out_f32, tl.exp(scale))
+
+    def runtime_ann_kernel(out_i64, stride):
+        tl.store(out_i64, stride * 100000)
+
+    runtime_ann_kernel.__annotations__ = {"stride": tl.int64}
+
+    out_i64 = torch.zeros(6, dtype=torch.int64)
+    out_f32 = torch.zeros(1, dtype=torch.float32)
+    interpreter.InterpretedFunction(scalar_kernel)[(1, )](out_i64, out_f32, 100000, 1, 1 << 40, 2**31, 2, 0, 2**31)
+    assert out_i64.tolist() == [10000000000, 4294967295, 1 << 40, -2**31, 9, 2**32]
+    assert out_f32.tolist() == [1.0]
+
+    out_flag = torch.zeros(6, dtype=torch.int64)
+    interpreter.InterpretedFunction(scalar_kernel)[(1, )](out_flag, out_f32, 1, 2, 0, 0, 1, 0, 1)
+    assert out_flag[4].item() == 7
+
+    out_runtime = torch.zeros(1, dtype=torch.int64)
+    interpreter.InterpretedFunction(runtime_ann_kernel)[(1, )](out_runtime, 100000)
+    assert out_runtime.tolist() == [10000000000]
+
+
 def _element_ptrs(array: np.ndarray) -> np.ndarray:
     base = np.uint64(array.ctypes.data)
     offsets = np.arange(array.size, dtype=np.uint64) * np.uint64(array.itemsize)
