@@ -729,3 +729,106 @@ def test_conditional_store_pipeline(num_stages, device):
     # Expected output: [1, 2, 3, 4, ..., N]
     expected = torch.arange(1, N + 1, dtype=torch.int32, device=device)
     assert torch.equal(output, expected)
+
+
+@pytest.mark.parametrize("num_stages", [2, 3, 4])
+@pytest.mark.parametrize("K", [0, 32, 64, 256])
+@pytest.mark.parametrize("with_epilogue_if", [False, True])
+def test_loop_carried_if_ptr_update(num_stages, K, with_epilogue_if, device):
+    """Regression test for #6825: loop-carried `if` updating load pointers must not disable pipelining."""
+    check_capabilities()
+
+    @triton.jit
+    def matmul_if_ptr_kernel(
+        a_ptr,
+        b_ptr,
+        c_ptr,
+        side_ptr,
+        M,
+        N,
+        K_dim,
+        switch_k,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        stride_cm,
+        stride_cn,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+        NUM_STAGES: tl.constexpr,
+        WITH_EPILOGUE_IF: tl.constexpr,
+    ):
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        rn = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        rk = tl.arange(0, BLOCK_K)
+        a_ptrs = a_ptr + rm[:, None] * stride_am + rk[None, :] * stride_ak
+        b_ptrs = b_ptr + rk[:, None] * stride_bk + rn[None, :] * stride_bn
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        num_iters = tl.cdiv(K_dim, BLOCK_K)
+        for k in tl.range(0, num_iters, num_stages=NUM_STAGES):
+            a = tl.load(a_ptrs)
+            b = tl.load(b_ptrs)
+            acc = tl.dot(a, b, acc)
+            # Non-trivial runtime conditional pointer update with different strides on each branch.
+            if k < switch_k:
+                a_ptrs += BLOCK_K * stride_ak
+                b_ptrs += BLOCK_K * stride_bk
+            else:
+                a_ptrs += 2 * BLOCK_K * stride_ak
+                b_ptrs += 2 * BLOCK_K * stride_bk
+            if WITH_EPILOGUE_IF:
+                if k == num_iters - 1:
+                    tl.store(side_ptr + pid_m * (N // BLOCK_N) + pid_n, k + 1)
+        tl.store(c_ptr + rm[:, None] * stride_cm + rn[None, :] * stride_cn, acc.to(tl.float16))
+
+    M, N, BLOCK_M, BLOCK_N, BLOCK_K = 64, 64, 64, 64, 32
+    torch.manual_seed(0)
+    # Allocate extra K slack so the `else` branch (+2 * BLOCK_K) reads valid data.
+    k_alloc = max(K * 2, BLOCK_K * 4)
+    a = torch.randn((M, k_alloc), device=device, dtype=torch.float16)
+    b = torch.randn((k_alloc, N), device=device, dtype=torch.float16)
+    c = torch.empty((M, N), device=device, dtype=torch.float16)
+    side = torch.zeros((1, ), device=device, dtype=torch.int32)
+
+    num_iters = K // BLOCK_K
+    switch_k = num_iters // 2
+    compiled = matmul_if_ptr_kernel[(M // BLOCK_M, N // BLOCK_N)](
+        a,
+        b,
+        c,
+        side,
+        M,
+        N,
+        K,
+        switch_k,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        c.stride(0),
+        c.stride(1),
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+        BLOCK_K=BLOCK_K,
+        NUM_STAGES=num_stages,
+        WITH_EPILOGUE_IF=with_epilogue_if,
+        num_warps=4,
+    )
+
+    ref = torch.zeros((M, N), device=device, dtype=torch.float32)
+    cur_k = 0
+    for k in range(num_iters):
+        ref += a[:, cur_k:cur_k + BLOCK_K].float() @ b[cur_k:cur_k + BLOCK_K, :].float()
+        cur_k += BLOCK_K if k < switch_k else 2 * BLOCK_K
+    torch.testing.assert_close(c, ref.to(torch.float16), atol=1e-2, rtol=1e-2)
+    if with_epilogue_if:
+        assert side.item() == num_iters
+
+    # Verify software pipelining was not disabled on SM80+ (cp.async path).
+    if is_cuda() and torch.cuda.get_device_capability()[0] == 8 and num_stages >= 3:
+        ttgir = compiled.asm["ttgir"]
+        assert ttgir.count("ttg.async_copy_global_to_local") >= 2 * num_stages, ttgir
