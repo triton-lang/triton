@@ -22,7 +22,7 @@ if(TRITON_BUILD_PYTHON_MODULE)
       "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSan.h"
       "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/GSanTargetAMD.cuh"
       "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/Hash.cuh"
-      "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/TMA.cuh")
+      "${triton_SOURCE_DIR}/python/triton/experimental/gsan/src/TensorDesc.cuh")
     find_program(TRITON_AMD_GSAN_CLANGXX NAMES clang++
                  PATHS "${LLVM_SYSPATH}/bin"
                  REQUIRED NO_DEFAULT_PATH)

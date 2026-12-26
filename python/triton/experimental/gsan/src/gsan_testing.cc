@@ -1,5 +1,5 @@
 #include "python/triton/experimental/gsan/src/GSan.h"
-#include "python/triton/experimental/gsan/src/TMA.cuh"
+#include "python/triton/experimental/gsan/src/TensorDesc.cuh"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
@@ -389,7 +389,7 @@ void init_gsan_testing(py::module_ &m) {
       throw py::value_error("Invalid tensor descriptor arguments");
     std::array<uint64_t, 8> descriptor;
     std::memcpy(descriptor.data(), data.c_str(), sizeof(descriptor));
-    auto desc = gsan::decodeTensorDesc(descriptor.data(), rank, bytesPerElem);
+    auto desc = gsan::decodeTMADesc(descriptor.data(), rank, bytesPerElem);
     std::vector<uint64_t> strides;
     for (int dim = 0; dim < rank; ++dim)
       strides.push_back(desc.byteStride(dim));

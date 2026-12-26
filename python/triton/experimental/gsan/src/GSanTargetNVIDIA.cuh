@@ -4,6 +4,7 @@
 // Included by GSanLibrary.cu after assert_msg is defined.
 
 #include "GSan.h"
+#include "TensorDesc.cuh"
 
 extern "C" GSAN_DEVICE void __assertfail(const char *assertion,
                                          const char *file, unsigned line,
@@ -24,6 +25,17 @@ static constexpr uint32_t kWaveSize = 32;
 // Lanes are independently scheduled and may spin on each other's locks, so
 // load/store checks lock per lane.
 static constexpr bool kWaveCooperativeTensorAccess = false;
+
+// Whether the shared descriptor checks in GSanLibrary.cu use the async-proxy
+// clock. TMA accesses run in the async proxy and need a proxy fence to observe
+// earlier generic accesses of the same CTA.
+static constexpr bool kDescAccessIsAsyncProxy = true;
+
+// Descriptor accesses pass TMA tensor maps.
+GSAN_DEVICE TensorDescInfo decodeTensorDesc(const void *descriptor, int rank,
+                                            int bytesPerElem) {
+  return decodeTMADesc(descriptor, rank, bytesPerElem);
+}
 
 GSAN_DEVICE uint64_t ballot(bool predicate) {
   return __nvvm_vote_ballot_sync(~0u, predicate);
@@ -57,6 +69,10 @@ GSAN_DEVICE void atomicMaxRelaxedGpu(uint32_t *ptr, uint32_t value) {
                : "l"(ptr), "r"(value)
                : "memory");
 }
+
+// Lanes of a warp make independent forward progress, so per-lane locking is
+// safe as is.
+template <typename F> GSAN_DEVICE void forEachLaneSerially(F &&f) { f(); }
 
 } // namespace
 } // namespace gsan
