@@ -10,7 +10,7 @@ from triton.experimental.gluon import language as gl
 from triton._filecheck import filecheck_test, run_filecheck, run_filecheck_test, run_parser
 from triton.compiler.code_generator import CodeGenerator
 from triton.runtime.jit import MockTensor
-from triton.compiler.errors import CompilationError, CompileTimeAssertionFailure
+from triton.compiler.errors import CompilationError, CompileTimeAssertionFailure, UnsupportedLanguageConstruct
 import pytest
 from typing import NamedTuple
 
@@ -2422,3 +2422,166 @@ def test_cache_policy_ir_attrs():
         tl.store(Out + offsets, value, cache_modifier=".wt", eviction_policy="evict_last")
 
     run_filecheck_test(kernel, args=(MockTensor(tl.float32), MockTensor(tl.float32), 128))
+
+
+def test_annassign_evaluates_rhs_once():
+
+    @triton.jit
+    def inc(ptr):
+        return tl.atomic_add(ptr, 1)
+
+    @triton.jit
+    def kernel(counter_ptr, out_ptr):
+        old: tl.tensor = tl.atomic_add(counter_ptr, 1)
+        called: tl.tensor = inc(counter_ptr)
+        n = tl.program_id(0)
+        walrus: int = (n := n + 1)
+        pair: Pair = Pair(tl.arange(0, 4), tl.atomic_add(counter_ptr, 1))
+        zero: tl.tensor = 0
+        tup: tl.tuple = (0, 1)
+        tl.static_assert(isinstance(zero, tl.tensor) and zero.dtype == tl.int32)
+        tl.static_assert(isinstance(tup, tl.tuple))
+        tl.static_assert(isinstance(tup[0], tl.tensor) and isinstance(tup[1], tl.tensor))
+        tl.store(out_ptr, old)
+        tl.store(out_ptr, called)
+        tl.store(out_ptr, walrus)
+        tl.store(out_ptr, n)
+        tl.store(out_ptr, pair.second)
+        tl.store(out_ptr, zero)
+        tl.store(out_ptr, tup[0])
+        tl.store(out_ptr, tup[1])
+
+    module = run_parser(kernel, args=(MockTensor(tl.int32), MockTensor(tl.int32)))
+    assert module.verify()
+    ir = module.str_nodebug()
+    # One atomic_rmw for `old`, one inside `Pair(...)`, and one in `inc`.
+    assert ir.count("tt.atomic_rmw") == 3
+    assert ir.count("tt.call") == 1
+    assert ir.count("arith.addi") == 1
+
+    @gluon.jit
+    def gluon_kernel(out):
+        blocked: gl.constexpr = gl.BlockedLayout([1, 1], [1, 32], [4, 1], [1, 0])
+        shared: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
+        offs_m = gl.arange(0, 16, layout=gl.SliceLayout(1, blocked))[:, None]
+        offs_n = gl.arange(0, 16, layout=gl.SliceLayout(0, blocked))[None, :]
+        vals = gl.load(out + offs_m * 16 + offs_n)
+        smem: gl.shared_memory_descriptor = gl.allocate_shared_memory(vals.dtype, (16, 16), shared, value=vals)
+        gl.store(out + offs_m * 16 + offs_n, smem.load(blocked))
+
+    gluon_module = run_parser(gluon_kernel, args=(MockTensor(tl.float16), ))
+    assert gluon_module.verify()
+    assert gluon_module.str_nodebug().count("ttg.local_alloc") == 1
+
+
+def test_annassign_pending_annotations():
+
+    @triton.jit
+    def kernel():
+        a: tl.constexpr
+        a = 1
+        tl.static_assert(isinstance(a.type, tl.constexpr_type))
+
+        b: tl.constexpr
+        b: tl.tensor = 16
+        tl.static_assert(isinstance(b, tl.tensor) and b.dtype == tl.int32)
+
+        c: tl.constexpr
+        c: tl.constexpr = 1
+        tl.static_assert(isinstance(c.type, tl.constexpr_type))
+        c = 2
+        tl.static_assert(isinstance(c, tl.tensor) and c.dtype == tl.int32)
+
+        scalar = 11
+        pair = Pair(tl.arange(0, 4), scalar)
+        pair.second: tl.tensor
+        pair[1]: tl.tensor
+        anchor(b)
+        anchor(c)
+        anchor(pair.second)
+
+    module = run_parser(kernel)
+    assert module.verify()
+
+
+def test_annassign_constexpr():
+
+    @triton.jit
+    def reassign_from_tensor():
+        x = 1
+        x: tl.constexpr = 2  # noqa: F841
+
+    with pytest.raises(CompilationError, match="constexpr cannot be reassigned"):
+        run_parser(reassign_from_tensor)
+
+    @triton.jit
+    def reassign_from_constexpr():
+        x: tl.constexpr = 1
+        x: tl.constexpr = 2  # noqa: F841
+
+    with pytest.raises(CompilationError, match="constexpr cannot be reassigned"):
+        run_parser(reassign_from_constexpr)
+
+    @triton.jit
+    def tuple_and_branch_local_constexpr(out_ptr):
+        t: tl.constexpr = (0, 1)
+        tl.static_assert(isinstance(t, tl.tuple))
+        tl.static_assert(isinstance(t[0].type, tl.constexpr_type))
+        tl.static_assert(isinstance(t[1].type, tl.constexpr_type))
+
+        if tl.program_id(0) > 0:
+            k: tl.constexpr = 4
+            tl.store(out_ptr + tl.arange(0, k), tl.arange(0, k))
+        else:
+            k: tl.constexpr = 8
+            tl.store(out_ptr + tl.arange(0, k), tl.arange(0, k))
+
+    module = run_parser(tuple_and_branch_local_constexpr, args=(MockTensor(tl.int32), ))
+    assert module.verify()
+
+
+def test_annassign_non_name_targets():
+
+    @triton.jit
+    def attr_tensor():
+        scalar = 11
+        pair = Pair(tl.arange(0, 4), scalar)
+        pair.second: tl.tensor = 42
+
+    with pytest.raises(CompilationError, match="Attribute assignment is not supported"):
+        run_parser(attr_tensor)
+
+    @triton.jit
+    def subscript_tensor():
+        scalar = 11
+        pair = Pair(tl.arange(0, 4), scalar)
+        pair[1]: tl.tensor = 42
+
+    with pytest.raises(CompilationError, match="__setitem__ is not supported"):
+        run_parser(subscript_tensor)
+
+    @triton.jit
+    def attr_constexpr():
+        scalar = 11
+        pair = Pair(tl.arange(0, 4), scalar)
+        pair.second: tl.constexpr = 42
+
+    with pytest.raises(UnsupportedLanguageConstruct, match="constexpr annotation is only supported on variable names"):
+        run_parser(attr_constexpr)
+
+    @triton.jit
+    def subscript_constexpr():
+        scalar = 11
+        pair = Pair(tl.arange(0, 4), scalar)
+        pair[1]: tl.constexpr = 42
+
+    with pytest.raises(UnsupportedLanguageConstruct, match="constexpr annotation is only supported on variable names"):
+        run_parser(subscript_constexpr)
+
+    @triton.jit
+    def hashable_attr_constexpr():
+        x = tl.arange(0, 4)
+        x.dtype: tl.constexpr = 42
+
+    with pytest.raises(UnsupportedLanguageConstruct, match="constexpr annotation is only supported on variable names"):
+        run_parser(hashable_attr_constexpr)

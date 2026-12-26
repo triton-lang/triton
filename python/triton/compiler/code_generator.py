@@ -696,20 +696,25 @@ class CodeGenerator(ast.NodeVisitor):
     def visit_AnnAssign(self, node):
         # extract attributes
         annotation = self.visit(node.annotation)
-        target = self.visit(node.target)
-        value = self.visit(node.value)
-        # Bare annotation, without assigment
+        # Bare annotation, without assignment
         if node.value is None:
-            self.pending_annotations[target] = annotation
+            if isinstance(node.target, ast.Name):
+                self.pending_annotations[node.target.id] = annotation
             return None
         # constexpr
         if annotation == constexpr:
+            if not isinstance(node.target, ast.Name):
+                raise self._unsupported(node, "constexpr annotation is only supported on variable names")
+            target = self.visit(node.target)
             if target in self.lscope:
                 raise ValueError(f'{target} is already defined.'
                                  f' constexpr cannot be reassigned.')
-            value = normalize_value(value)
+            self.pending_annotations.pop(target, None)
+            value = normalize_value(self.visit(node.value))
             self.lscope[target] = value
             return self.lscope[target]
+        if isinstance(node.target, ast.Name):
+            self.pending_annotations.pop(node.target.id, None)
         # default: call visit_Assign
         return self.visit_Assign(node)
 
