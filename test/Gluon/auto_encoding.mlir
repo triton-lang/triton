@@ -388,3 +388,41 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %fixed_input, %fixed_result : tensor<1x32xf32, #source>, tensor<8x32xf32, #result>
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
+#auto = #gluon.auto_encoding
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK: [[$SCALE:#.*]] = #ttg.linear
+  // CHECK-LABEL: @scaled_downcast_fp8_auto_scale
+  // CHECK: [[SC:%.*]] = tt.load {{.*}} : tensor<16x1x!tt.ptr<i8>, [[$SCALE]]>
+  // CHECK: amdg.scaled_downcast_fp8 {{.*}} scale [[SC]] {{.*}} tensor<16x1xi8, [[$SCALE]]> -> tensor<16x32xf8E4M3FN, #blocked>
+  tt.func public @scaled_downcast_fp8_auto_scale(%x: tensor<16x32xf32, #blocked>, %ptr: !tt.ptr<i8>) -> tensor<16x32xf8E4M3FN, #blocked> {
+    %r = tt.make_range {start = 0 : i32, end = 16 : i32} : tensor<16xi32, #auto>
+    %offset = tt.expand_dims %r {axis = 1 : i32} : tensor<16xi32, #auto> -> tensor<16x1xi32, #auto>
+    %base = tt.splat %ptr : !tt.ptr<i8> -> tensor<16x1x!tt.ptr<i8>, #auto>
+    %p = tt.addptr %base, %offset : tensor<16x1x!tt.ptr<i8>, #auto>, tensor<16x1xi32, #auto>
+    %sc = tt.load %p : tensor<16x1x!tt.ptr<i8>, #auto>
+    %q = amdg.scaled_downcast_fp8 %x scale %sc {axis = 1 : i32} : tensor<16x32xf32, #blocked>, tensor<16x1xi8, #auto> -> tensor<16x32xf8E4M3FN, #blocked>
+    tt.return %q : tensor<16x32xf8E4M3FN, #blocked>
+  }
+}
+
+// -----
+
+#packed = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [8, 8], warpsPerCTA = [1, 1], order = [1, 0]}>
+#auto = #gluon.auto_encoding
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-DAG: [[$INPUT:#.*]] = #ttg.blocked<{sizePerThread = [1, 8]
+  // CHECK-DAG: [[$SCALE:#.*]] = #ttg.linear
+  // CHECK-LABEL: @scaled_downcast_fp4_auto_input
+  // CHECK: amdg.scaled_downcast_fp4 {{.*}} tensor<8x64xf32, [[$INPUT]]>, tensor<8x2xi8, [[$SCALE]]> -> tensor<8x32xi8,
+  tt.func public @scaled_downcast_fp4_auto_input() -> tensor<8x32xi8, #packed> {
+    %x = arith.constant dense<1.0> : tensor<8x64xf32, #auto>
+    %sc = arith.constant dense<127> : tensor<8x2xi8, #auto>
+    %q = amdg.scaled_downcast_fp4 %x scale %sc {axis = 1 : i32} : tensor<8x64xf32, #auto>, tensor<8x2xi8, #auto> -> tensor<8x32xi8, #auto>
+    %out = gluon.set_auto_layout %q : tensor<8x32xi8, #auto> -> tensor<8x32xi8, #packed>
+    tt.return %out : tensor<8x32xi8, #packed>
+  }
+}

@@ -160,6 +160,30 @@ LogicalResult inferLayout(
       return failure();
   }
 
+  // A scaled cast can have different layouts for the data and the scale.
+  // Infer each unresolved operand from the result, which may already have a
+  // concrete encoding even when there is no set_auto_layout in the function.
+  auto inferCastOperands = [&](gpu::CastFpOpInterface castOp, LayoutInfo info) {
+    for (auto [idx, operand] : llvm::enumerate(castOp->getOperands())) {
+      if (!typeCheck(operand.getType()))
+        continue;
+      if (auto enc = castOp.inferSrcEncoding(idx, info.encoding))
+        if (failed(updateEncoding({operand}, {enc, info.distance}, &func,
+                                  valueToEncoding, worklist, hashMemo)))
+          return failure();
+    }
+    return success();
+  };
+  auto result = func.walk([&](gpu::CastFpOpInterface castOp) {
+    auto ty = cast<RankedTensorType>(castOp->getResult(0).getType());
+    if (isa_and_present<gpu::LayoutEncodingTrait>(ty.getEncoding()) &&
+        failed(inferCastOperands(castOp, {ty.getEncoding(), 0})))
+      return WalkResult::interrupt();
+    return WalkResult::advance();
+  });
+  if (result.wasInterrupted())
+    return failure();
+
   // Equality constraints propagate without introducing an encoding choice.
   auto propagateSameEncoding = [&](ValueRange values, LayoutInfo info) {
     SmallVector<Value> inferredValues;
@@ -217,6 +241,9 @@ LogicalResult inferLayout(
         auto tiedArgs = getTiedArgs(definingOp, opResult.getResultNumber());
         if (failed(updateEncoding(tiedArgs, info, &func, valueToEncoding,
                                   worklist, hashMemo)))
+          return failure();
+      } else if (auto castOp = dyn_cast<gpu::CastFpOpInterface>(definingOp)) {
+        if (failed(inferCastOperands(castOp, info)))
           return failure();
       } else {
         auto srcEncoding = inferSrcEncoding(definingOp, info.encoding);
