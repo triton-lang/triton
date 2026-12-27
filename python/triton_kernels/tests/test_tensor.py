@@ -722,6 +722,25 @@ def test_make_ragged_tensor_metadata(n_slices):
     assert_equal(meta.block_schedule_data, ref.block_schedule_data)
 
 
+@pytest.mark.parametrize("n_slices", [1, 4, 33, 513])
+@pytest.mark.parametrize("stride", [2, 3])
+def test_make_ragged_tensor_metadata_strided(n_slices, stride):
+    torch.manual_seed(0)
+    device = "cuda"
+    max_slice_size = 200
+    backing = torch.randint(0, max_slice_size, (n_slices, stride), dtype=torch.int32, device=device)
+    slice_sizes = backing[:, 0]
+    slice_sizes[torch.randint(0, n_slices, (1, ))] = 0
+    assert slice_sizes.stride() == (stride, )
+    n_total_rows = int(slice_sizes.sum().item())
+    meta = make_ragged_tensor_metadata(slice_sizes, n_total_rows)
+    ref = make_ragged_tensor_metadata_torch(slice_sizes, n_total_rows)
+    assert_equal(meta.slice_sizes, ref.slice_sizes)
+    assert_equal(meta.slice_offs, ref.slice_offs)
+    assert_equal(meta.block_offs_data, ref.block_offs_data)
+    assert_equal(meta.block_schedule_data, ref.block_schedule_data)
+
+
 @pytest.mark.parametrize("n_slices,capacity", [(1, 0), (1, 1), (1, 15), (1, 16), (1, 17), (1, 512), (1, 3072),
                                                (1, 131072), (2, 512), (6, 3072)])
 def test_ragged_tensor_metadata_replay(n_slices, capacity):
