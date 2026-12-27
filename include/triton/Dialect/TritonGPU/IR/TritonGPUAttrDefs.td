@@ -145,6 +145,13 @@ When vec=2, elements are swizzled in pairs of 2.  In other words, the element at
         }
 
 
+        // ---- begin FMA ----
+        if (auto blockedEnc = mlir::dyn_cast<BlockedEncodingAttr>(dotOpEnc.getParent())) {
+          return blockedEnc.composeSharedLayoutForOperand(
+              CGALayout, dotOpEnc.getOpIdx(), shape, order, typeWidthInBit,
+              needTrans);
+        }
+
         auto mmaEnc = mlir::dyn_cast<NvidiaMmaEncodingAttr>(dotOpEnc.getParent());
 
         if(!mmaEnc)
@@ -922,7 +929,14 @@ for
     }]>
   ];
 
-  let extraClassDeclaration = extraDistributedDeclaration;
+  let extraClassDeclaration = extraDistributedDeclaration # [{
+    // Returns a swizzled shared layout from which the FMA dot reads the
+    // operand at |operandIdx| without bank conflicts.
+    SwizzledSharedEncodingAttr composeSharedLayoutForOperand(
+        CGAEncodingAttr cgaLayout, int operandIdx, ArrayRef<int64_t> operandShape,
+        ArrayRef<unsigned> sharedOrder, unsigned elemBitWidth,
+        bool needTrans) const;
+  }];
 
   let hasCustomAssemblyFormat = 1;
 }

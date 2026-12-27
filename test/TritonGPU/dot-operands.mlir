@@ -386,3 +386,24 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
     tt.return %res : tensor<64x16xf32, #acc>
   }
 }
+
+// -----
+
+// The FMA dot reads K^T, so the swizzle is computed for the transposed read of
+// the K rows stored contiguously along the head dimension.
+
+// CHECK-DAG: #[[$SHARED:.*]] = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 8, order = [1, 0]}>
+#load = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+#trans = #ttg.blocked<{sizePerThread = [4, 1], threadsPerWarp = [16, 2], warpsPerCTA = [1, 4], order = [0, 1]}>
+#fma = #ttg.blocked<{sizePerThread = [2, 2], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.target" = "cuda:80", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+// CHECK-LABEL: fma_swizzle_transposed_operand
+// CHECK: %[[ALLOC:.*]] = ttg.local_alloc %{{.*}} : (tensor<32x64xf32, #{{.*}}>) -> !ttg.memdesc<32x64xf32, #[[$SHARED]], #smem>
+// CHECK: ttg.memdesc_trans %[[ALLOC]] {order = array<i32: 1, 0>}
+  tt.func @fma_swizzle_transposed_operand(%q: tensor<16x64xf32, #ttg.dot_op<{opIdx = 0, parent = #fma}>>, %k: tensor<32x64xf32, #load>, %acc: tensor<16x32xf32, #fma>) -> tensor<16x32xf32, #fma> {
+    %kt = tt.trans %k {order = array<i32: 1, 0>} : tensor<32x64xf32, #load> -> tensor<64x32xf32, #trans>
+    %b = ttg.convert_layout %kt : tensor<64x32xf32, #trans> -> tensor<64x32xf32, #ttg.dot_op<{opIdx = 1, parent = #fma}>>
+    %r = tt.dot %q, %b, %acc, inputPrecision = ieee : tensor<16x64xf32, #ttg.dot_op<{opIdx = 0, parent = #fma}>> * tensor<64x32xf32, #ttg.dot_op<{opIdx = 1, parent = #fma}>> -> tensor<16x32xf32, #fma>
+    tt.return %r : tensor<16x32xf32, #fma>
+  }
+}
