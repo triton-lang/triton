@@ -922,7 +922,8 @@ def TT_DotScaledOp : TT_Op<"dot_scaled", [Pure,
 // Reduce Op
 //
 def TT_ReduceOp: TT_Op<"reduce",
-                       [Pure,
+                       [RecursiveMemoryEffects,
+                        RecursivelySpeculatable,
                         SameOperandsShape,
                         SameOperandsEncoding,
                         SingleBlock,
@@ -976,7 +977,8 @@ def TT_ReduceReturnOp: TT_Op<"reduce.return",
 // Scan Op
 //
 def TT_ScanOp: TT_Op<"scan",
-                       [Pure,
+                       [RecursiveMemoryEffects,
+                        RecursivelySpeculatable,
                         SameOperandsAndResultEncoding,
                         SameOperandsAndResultShape,
                         SingleBlock,
