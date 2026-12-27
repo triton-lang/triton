@@ -99,3 +99,21 @@ second:
 !4 = distinct !DISubprogram(name: "different_debug_locations", scope: !1, file: !1, line: 10, type: !2, scopeLine: 10, spFlags: DISPFlagDefinition, unit: !0)
 !6 = !DILocation(line: 20, column: 2, scope: !4)
 !7 = !DILocation(line: 21, column: 2, scope: !4)
+
+; Two switch cases reach the same successor, so the phi lists %entry twice.
+; CHECK-LABEL: @duplicate_predecessor
+define i64 @duplicate_predecessor(i32 %c, { i64, i32 } %a, { i64, i32 } %b) {
+entry:
+  switch i32 %c, label %other [
+    i32 0, label %join
+    i32 1, label %join
+  ]
+other:
+  br label %join
+join:
+; CHECK: phi i64 [ [[A:%.*]], %entry ], [ [[A]], %entry ], [ {{%.*}}, %other ]
+; CHECK: phi i32 [ [[B:%.*]], %entry ], [ [[B]], %entry ], [ {{%.*}}, %other ]
+  %s = phi { i64, i32 } [ %a, %entry ], [ %a, %entry ], [ %b, %other ]
+  %r = extractvalue { i64, i32 } %s, 0
+  ret i64 %r
+}

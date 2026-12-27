@@ -4,6 +4,7 @@
 /// optimizations down the compiler pipeline.
 //===----------------------------------------------------------------------===//
 #include "LLVMPasses.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 
@@ -23,11 +24,17 @@ static bool processPhiStruct(PHINode *phiNode) {
     builder.SetInsertPoint(phiNode);
     PHINode *newPhiNode =
         builder.CreatePHI(STy->getElementType(i), numOperands);
+    // A predecessor listed more than once (e.g. switch cases sharing a
+    // successor) must supply the same value on every edge.
+    SmallDenseMap<BasicBlock *, Value *> extracted;
     for (unsigned j = 0; j < numOperands; ++j) {
-      Value *operand = phiNode->getIncomingValue(j);
-      builder.SetInsertPoint(phiNode->getIncomingBlock(j)->getTerminator());
-      newPhiNode->addIncoming(builder.CreateExtractValue(operand, i),
-                              phiNode->getIncomingBlock(j));
+      BasicBlock *block = phiNode->getIncomingBlock(j);
+      Value *&value = extracted[block];
+      if (!value) {
+        builder.SetInsertPoint(block->getTerminator());
+        value = builder.CreateExtractValue(phiNode->getIncomingValue(j), i);
+      }
+      newPhiNode->addIncoming(value, block);
     }
     builder.restoreIP(insertInsertPt);
     newStruct = builder.CreateInsertValue(newStruct, newPhiNode, i);
