@@ -739,6 +739,8 @@ def test_mxfp(BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, nonKDim, NUM_WARPS, device)
     out = mxfp_matmul[grid](a, b, output, a_scale, b_scale, M, N, K, a_scale.stride(0), a.stride(0), a.stride(1),
                             b.stride(0), b.stride(1), output.stride(0), output.stride(1), BLOCK_M, BLOCK_N, BLOCK_K,
                             NUM_STAGES=NUM_STAGES, **kernel_kwargs, num_warps=NUM_WARPS)
+    if is_compile_warmup():
+        return
     a_scale_f32 = fp8e8m0_to_float32(a_scale)
     b_scale_f32 = fp8e8m0_to_float32(b_scale)
     a_scale_f32 = a_scale_f32.repeat_interleave(32, dim=1)
@@ -1790,6 +1792,9 @@ def test_batched_mxfp(BATCH_SIZE, BLOCK_BATCH_SIZE, BLOCK_M, BLOCK_N, BLOCK_K, N
         num_warps=NUM_WARPS,
         **kernel_kwargs,
     )
+
+    if is_compile_warmup():
+        return
 
     a_scale_f32 = fp8e8m0_to_float32(a_scale).repeat_interleave(32, dim=2)
     b_scale_f32 = fp8e8m0_to_float32(b_scale).repeat_interleave(32, dim=2)
