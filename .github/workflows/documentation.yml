@@ -43,10 +43,14 @@ jobs:
         run: |
           sudo mkdir /tmp/triton-docs/
           sudo mv docs/_build/html/* /tmp/triton-docs/
-          sudo git checkout gh-pages
+          # Fetch as late as possible; wheels.yml also pushes to gh-pages.
+          sudo git fetch origin gh-pages
+          sudo git checkout -B gh-pages FETCH_HEAD
           sudo cp -r CNAME /tmp/triton-docs/
           sudo cp -r index.html /tmp/triton-docs/
           sudo cp -r .nojekyll /tmp/triton-docs/
+          # Preserve the nightly wheel index published by wheels.yml.
+          if [ -d wheels ]; then sudo cp -r wheels /tmp/triton-docs/; fi
           sudo rm -rf *
           sudo cp -r /tmp/triton-docs/* .
           sudo git add .

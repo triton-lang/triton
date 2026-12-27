@@ -77,12 +77,17 @@ jobs:
           python --version
           # Make sure cibuildwheel is updated to latest, this will enable latest python builds
           python3 -m pip install cibuildwheel --upgrade --user
+          # Version the wheels as <VERSION>+nightly<YYYYMMDD>.git<HASH>, using
+          # the commit date so that both architectures agree and the newest
+          # nightly sorts highest.
+          NIGHTLY_DATE=$(TZ=UTC0 git show --quiet --date='format-local:%Y%m%d' --format='%cd')
           # Pass MAX_JOBS=4 because, at time of writing, the VM "only" has 32GB
           # of RAM and OOMs while building if we give it the default number of
           # workers (2 * NUM_CPUs).
           export CIBW_ENVIRONMENT="MAX_JOBS=4 \
                   TRITON_EXT_ENABLED=ON \
-                  TRITON_BUILD_WITH_CLANG_LLD=1"
+                  TRITON_BUILD_WITH_CLANG_LLD=1 \
+                  TRITON_NIGHTLY_DATE=${NIGHTLY_DATE}"
 
           # required to build Python 3.14 with cibuildwheel 2.23.3
           # todo: Need to update system Python to 3.11 and update cibuildwheel to latest
@@ -117,7 +122,7 @@ jobs:
 
           # A single abi3 wheel built on Python 3.12 supports Python 3.12+.
           export CIBW_BUILD="cp312-manylinux_${{ matrix.config.arch }}"
-          export CIBW_ENVIRONMENT="MAX_JOBS=4 TRITON_EXT_ENABLED=ON TRITON_BUILD_WITH_CLANG_LLD=1 TRITON_STABLE_ABI=ON"
+          export CIBW_ENVIRONMENT="MAX_JOBS=4 TRITON_EXT_ENABLED=ON TRITON_BUILD_WITH_CLANG_LLD=1 TRITON_STABLE_ABI=ON TRITON_NIGHTLY_DATE=${NIGHTLY_DATE}"
           python3 -m cibuildwheel . --output-dir wheelhouse
 
       - uses: actions/upload-artifact@v7
@@ -158,3 +163,71 @@ jobs:
           az logout
           az cache purge
           az account clear
+
+  Publish-Wheels:
+    needs: Build-Wheels
+    # Publish whichever wheels were built, even if a build job failed after
+    # uploading its artifacts (e.g., while publishing to Azure).
+    if: ${{ !cancelled() && github.ref_name == 'main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: cibw-wheels-*
+          path: wheelhouse
+          merge-multiple: true
+
+      - name: Upload wheels to the monthly pre-release
+        run: |
+          ls -l wheelhouse/*.whl
+          TAG="nightly-$(TZ=UTC0 git show --quiet --date='format-local:%Y-%m' --format='%cd')"
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+              --title "Nightly wheels (${TAG#nightly-})" \
+              --notes "Install the latest nightly wheel with \`pip install triton --index-url https://triton-lang.org/wheels/nightly/\`."
+          fi
+          gh release upload "$TAG" wheelhouse/*.whl --clobber
+
+      - name: Delete all but the two newest monthly pre-releases
+        run: |
+          gh release list --limit 100 --json tagName --jq '.[].tagName | select(test("^nightly-[0-9]{4}-[0-9]{2}$"))' \
+            | sort -r | tail -n +3 | xargs -r -n 1 gh release delete --cleanup-tag --yes
+
+      # Check out gh-pages as late as possible; documentation.yml also pushes to it.
+      - name: Checkout gh-pages
+        uses: actions/checkout@v6
+        with:
+          ref: gh-pages
+          path: gh-pages
+
+      - name: Publish the package index
+        run: |
+          TAGS=$(gh release list --limit 100 --json tagName --jq '.[].tagName | select(test("^nightly-[0-9]{4}-[0-9]{2}$"))')
+          for TAG in $TAGS; do
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '.assets[] | select(.name | endswith(".whl")) | .browser_download_url + (if .digest then "#" + (.digest | sub(":"; "=")) else "" end)'
+          done > wheel-urls.txt
+          rm -rf gh-pages/wheels/nightly
+          python3 utils/package-index.py gh-pages/wheels/nightly < wheel-urls.txt
+          cd gh-pages
+          git add --all wheels/nightly
+          git config user.email "N/A"
+          git config user.name "gh-actions-bot"
+          git diff --cached --quiet || git commit -m "[GH-PAGES] Updated nightly wheel index"
+          git push origin gh-pages
