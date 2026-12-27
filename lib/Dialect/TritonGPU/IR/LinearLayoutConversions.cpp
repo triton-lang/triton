@@ -1184,7 +1184,8 @@ partitionedSharedToLinearLayout(ArrayRef<int64_t> shape,
 // and partLayout off the right recovers localLayout.
 PartitionedSharedEncodingAttr
 linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
-                                ArrayRef<int64_t> shape, int32_t alignment) {
+                                ArrayRef<int64_t> shape,
+                                SharedEncodingTrait srcPartitionLayout) {
   auto kOffset = StringAttr::get(ctx, "offset");
   auto kBlock = StringAttr::get(ctx, "block");
   auto kPartition = StringAttr::get(ctx, "partition");
@@ -1222,9 +1223,17 @@ linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
   // divideRight keeps the now-empty "partition" input dim; drop it for
   // shared_linear which expects ("offset", "block").
   auto pieceLayout = localLayout->sublayout({kOffset, kBlock}, outDimNames);
-  return PartitionedSharedEncodingAttr::get(
-      ctx, numPartitions, numGroups, dim,
-      SharedLinearEncodingAttr::get(ctx, std::move(pieceLayout), alignment));
+  SharedEncodingTrait dstPieceLayout;
+  if (auto padded = dyn_cast<PaddedSharedEncodingAttr>(srcPartitionLayout)) {
+    dstPieceLayout = PaddedSharedEncodingAttr::get(ctx, padded.getIntervals(),
+                                                   padded.getPaddings(),
+                                                   std::move(pieceLayout));
+  } else {
+    dstPieceLayout = SharedLinearEncodingAttr::get(
+        ctx, std::move(pieceLayout), srcPartitionLayout.getAlignment());
+  }
+  return PartitionedSharedEncodingAttr::get(ctx, numPartitions, numGroups, dim,
+                                            dstPieceLayout);
 }
 
 LinearLayout TritonGPUDialect::toLinearLayout(ArrayRef<int64_t> shape,

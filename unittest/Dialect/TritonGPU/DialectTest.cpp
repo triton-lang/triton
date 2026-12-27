@@ -678,8 +678,9 @@ TEST_F(MemDescReshapeTest, PartitionedMultiCTARejected) {
       &ctx));
   auto ll = toLinearLayout(ty.getShape(), ty.getEncoding());
   ASSERT_FALSE(ll.getBases().lookup(StringAttr::get(&ctx, "block")).empty());
-  EXPECT_FALSE(linearLayoutToPartitionedShared(&ctx, ll, ty.getShape(),
-                                               /*alignment=*/16));
+  auto partitionedEnc = cast<PartitionedSharedEncodingAttr>(ty.getEncoding());
+  EXPECT_FALSE(linearLayoutToPartitionedShared(
+      &ctx, ll, ty.getShape(), partitionedEnc.getPartitionLayout()));
   MemDescType dstTy;
   EXPECT_TRUE(failed(MemDescReshapeOp::inferReturnTypes(&ctx, std::nullopt, ty,
                                                         {2, 8, 64}, dstTy)));

@@ -649,23 +649,9 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
                  dyn_cast<PartitionedSharedEncodingAttr>(srcEnc)) {
     auto dstLL = reshapeLayout(
         ctx, toLinearLayoutIgnoringPadding(srcShape, srcEnc), dstShape);
-    auto partitioned = linearLayoutToPartitionedShared(
-        ctx, dstLL, dstShape, partitionedSrc.getAlignment());
-    if (!partitioned)
-      return failure();
-    if (auto padded = getPaddedEncoding(srcEnc)) {
-      auto pieceLL =
-          cast<SharedLinearEncodingAttr>(partitioned.getPartitionLayout())
-              .getLinearLayout();
-      partitioned = PartitionedSharedEncodingAttr::get(
-          ctx, partitioned.getNumPartitions(), partitioned.getNumGroups(),
-          partitioned.getPartitionDim(),
-          PaddedSharedEncodingAttr::get(ctx, padded.getIntervals(),
-                                        padded.getPaddings(),
-                                        std::move(pieceLL)));
-    }
-    dstEnc = partitioned;
-    return success();
+    dstEnc = linearLayoutToPartitionedShared(
+        ctx, dstLL, dstShape, partitionedSrc.getPartitionLayout());
+    return success(dstEnc != nullptr);
   }
 
   // Generic LL case
