@@ -180,7 +180,7 @@ inferFp4ToFpResultType(RankedTensorType srcType, Type elemType, int32_t axis,
   auto result =
       inEnc.getDialect()
           .getRegisteredInterface<triton::DialectInferLayoutInterface>()
-          ->inferFp4ToFpOpEncoding(shape, axis, inEnc, outEnc,
+          ->inferFp4ToFpOpEncoding(srcType.getShape(), axis, inEnc, outEnc,
                                    /*fwdInference=*/true, loc);
   if (failed(result))
     return failure();
