@@ -247,29 +247,21 @@ void TargetInfo::releaseBeforeAtomicBarrier(Location loc,
     ROCDL::WaitStorecntOp::create(rewriter, loc, /*count=*/0);
     return;
   case ISAFamily::RDNA3:
-  case ISAFamily::RDNA4m: {
+  case ISAFamily::RDNA4m:
     // gfx11 has no store-counter wait intrinsic. Its releases never write
     // back L2, so an agent-scope release lowers to just the vmcnt/vscnt waits
     // at every scope. Agent scope also keeps this fence distinct from the
     // workgroup fences around the barrier: InstCombine merges adjacent fences
     // of equal scope and ordering regardless of their MMRA tags, which would
     // drop this one.
-    auto fence = LLVM::FenceOp::create(
-        rewriter, loc, LLVM::AtomicOrdering::release, /*syncscope=*/"agent");
-    Attribute globalMMRA =
-        rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
-    fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
+    LLVM::AMD::createAMDGPUMemoryFence(
+        rewriter, loc, LLVM::AtomicOrdering::release, "agent", "global");
     return;
-  }
-  default: {
-    auto fence =
-        LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::release,
-                              getAtomicSyncScope(scope));
-    Attribute globalMMRA =
-        rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
-    fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
+  default:
+    LLVM::AMD::createAMDGPUMemoryFence(rewriter, loc,
+                                       LLVM::AtomicOrdering::release,
+                                       getAtomicSyncScope(scope), "global");
     return;
-  }
   }
 }
 
@@ -282,12 +274,8 @@ void TargetInfo::acquireAfterAtomicBarrier(Location loc,
   // issuing wave's invalidate already covers every wave.
   if (!isWgpMode())
     return;
-  auto fence =
-      LLVM::FenceOp::create(rewriter, loc, LLVM::AtomicOrdering::acquire,
-                            /*syncscope=*/"workgroup");
-  Attribute globalMMRA =
-      rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "global");
-  fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), globalMMRA);
+  LLVM::AMD::createAMDGPUMemoryFence(
+      rewriter, loc, LLVM::AtomicOrdering::acquire, "workgroup", "global");
 }
 
 void TargetInfo::clusterBarrier(Location loc, RewriterBase &rewriter,
@@ -304,17 +292,13 @@ void TargetInfo::clusterBarrier(Location loc, RewriterBase &rewriter,
 }
 
 void TargetInfo::warpSync(Location loc, RewriterBase &rewriter) const {
-  Attribute localMMRA =
-      rewriter.getAttr<LLVM::MMRATagAttr>("amdgpu-synchronize-as", "local");
-  auto emitFence = [&](LLVM::AtomicOrdering ordering) {
-    auto fence = LLVM::FenceOp::create(rewriter, loc, ordering,
-                                       /*syncscope=*/"wavefront");
-    fence->setDiscardableAttr(LLVM::LLVMDialect::getMmraAttrName(), localMMRA);
-  };
+  warpSync(loc, rewriter, /*syncScope=*/"wavefront");
+}
 
-  emitFence(LLVM::AtomicOrdering::release);
-  ROCDL::WaveBarrierOp::create(rewriter, loc);
-  emitFence(LLVM::AtomicOrdering::acquire);
+void TargetInfo::warpSync(Location loc, RewriterBase &rewriter,
+                          StringRef syncScope) const {
+  LLVM::AMD::emitFencedBarrier<ROCDL::WaveBarrierOp>(rewriter, loc, syncScope,
+                                                     "local");
 }
 
 void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,

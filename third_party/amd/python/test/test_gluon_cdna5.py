@@ -1867,6 +1867,71 @@ def test_runtime_tensor_copy(M, N, BLOCK_M, BLOCK_N, NUM_BUFFERS, ASYNC_LOAD_TYP
     assert torch.equal(b_triton, a)
 
 
+@gluon.jit
+def tdm_buffer_reuse_kernel(a_ptr, b_ptr, BLOCK_M: ttgl.constexpr, BLOCK_N: ttgl.constexpr):
+    num_warps: ttgl.constexpr = ttgl.num_warps()
+    smem_layout: ttgl.constexpr = ttgl.PaddedSharedLayout.with_identity_for([[32, 4]], [BLOCK_M, BLOCK_N], [1, 0])
+    block_layout: ttgl.constexpr = ttgl.BlockedLayout([1, 8], [4, 8], [num_warps, 1], [1, 0])
+
+    a_desc = ttgl.amd.cdna5.tdm.make_tensor_descriptor(base=a_ptr, shape=(BLOCK_M, 2 * BLOCK_N),
+                                                       strides=(2 * BLOCK_N, 1), block_shape=(BLOCK_M, BLOCK_N),
+                                                       layout=smem_layout)
+    buffer = ttgl.allocate_shared_memory(a_desc.dtype, a_desc.block_shape, a_desc.layout)
+
+    ttgl.amd.cdna5.tdm.async_load(a_desc, [0, 0], buffer)
+    ttgl.amd.cdna5.tdm.async_wait(0)
+    first = buffer.load(layout=block_layout)
+
+    # Overwrite the buffer before the first block is used, so only the barrier
+    # between the read and the copy makes the read complete in time.
+    ttgl.amd.cdna5.tdm.async_load(a_desc, [0, BLOCK_N], buffer)
+    ttgl.amd.cdna5.tdm.async_wait(0)
+    second = buffer.load(layout=block_layout)
+
+    offs_m = ttgl.arange(0, BLOCK_M, layout=ttgl.SliceLayout(1, block_layout))
+    offs_n = ttgl.arange(0, BLOCK_N, layout=ttgl.SliceLayout(0, block_layout))
+    offs = offs_m[:, None] * (2 * BLOCK_N) + offs_n[None, :]
+    ttgl.store(b_ptr + offs, first)
+    ttgl.store(b_ptr + offs + BLOCK_N, second)
+
+
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx1250-strict"])
+def test_compile_tdm_buffer_reuse_one_warp(arch):
+    k = triton.compile(
+        gluon._runtime.GluonASTSource(
+            fn=tdm_buffer_reuse_kernel,
+            signature={"a_ptr": "*fp16", "b_ptr": "*fp16", "BLOCK_M": "constexpr", "BLOCK_N": "constexpr"},
+            constexprs={"BLOCK_M": 32, "BLOCK_N": 64},
+        ),
+        target=GPUTarget("hip", arch, 32),
+        options={"num_warps": 1},
+    )
+    amdgcn = k.asm["amdgcn"]
+
+    # With one warp the barrier between the read and the second copy is a warp
+    # barrier. It must still make the LDS reads complete before TDM overwrites
+    # the buffer.
+    copies = [m.start() for m in re.finditer("tensor_load_to_lds", amdgcn)]
+    assert len(copies) == 2
+    last_read = amdgcn.rfind("ds_load", copies[0], copies[1])
+    assert last_read != -1, "Can't find the LDS reads of the first block between the TDM copies"
+    assert "s_wait_dscnt 0x0" in amdgcn[last_read:copies[1]], \
+        "The LDS reads of the first block must complete before TDM overwrites the buffer"
+
+
+@pytest.mark.skipif(not is_hip_cdna5(), reason="Requires CDNA5")
+def test_runtime_tdm_buffer_reuse_one_warp():
+    BLOCK_M, BLOCK_N = 32, 64
+    torch.manual_seed(42)
+    a = torch.randint(0x0, 0xFFFF, (BLOCK_M, 2 * BLOCK_N), dtype=torch.uint16)
+    b = torch.zeros_like(a)
+
+    b_device = b.cuda()
+    tdm_buffer_reuse_kernel[(1, )](a.cuda(), b_device, BLOCK_M, BLOCK_N, num_warps=1)
+
+    assert torch.equal(b_device.cpu(), a)
+
+
 # ---------------------------------------------------------------------------
 # Partitioned TDM copy tests
 #
