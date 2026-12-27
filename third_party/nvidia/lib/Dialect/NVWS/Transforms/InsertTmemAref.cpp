@@ -176,13 +176,7 @@ struct TmemAccessDag {
     auto subDag =
         std::make_unique<Node>(nullptr, nullptr, std::nullopt, nullptr);
     assert(!tokArg.use_empty() && "expecting a token use in the loop body");
-    if (tokArg.hasOneUse()) {
-      addOp(*tokArg.getUses().begin(), subDag.get());
-    } else {
-      // The first TMEM access in the body is conditional: the token is used
-      // once in the then-branch and once in the else-branch of an scf.if.
-      addIfOp(tokArg, subDag.get());
-    }
+    addTokenUses(tokArg, subDag.get());
     loopNode->partitionId = getPartitionId(loop, tokPos);
 
     // finalNode keep track of partition ownership transfer ownership when
@@ -233,14 +227,19 @@ struct TmemAccessDag {
     if (newTok.use_empty())
       return newTok;
 
-    if (newTok.hasOneUse()) {
-      auto &use = *newTok.getUses().begin();
-      return addOp(use, newNode);
-    }
+    return addTokenUses(newTok, newNode);
+  }
+
+  // Continue the DAG after `node` with the users of `tok`, which must have at
+  // least one use.
+  Value addTokenUses(Value tok, Node *node) {
+    if (tok.hasOneUse())
+      return addOp(*tok.getUses().begin(), node);
 
     // Multiple uses of token are expected only in IfOp: one in then and one in
-    // else branches.
-    return addIfOp(newTok, newNode);
+    // else branches. This is also the shape when the first TMEM access after
+    // an alloc or in a loop body is conditional.
+    return addIfOp(tok, node);
   }
 
   static TmemAccessDag build(TMEMAllocOp allocOp) {
@@ -261,9 +260,8 @@ struct TmemAccessDag {
           user, nullptr, getPartitionId(user), accessDag.getRootNode()});
     } else {
       auto tok = allocOp.getToken();
-      assert(tok && tok.hasOneUse());
-      auto &tokUse = *tok.getUses().begin();
-      accessDag.addOp(tokUse, accessDag.getRootNode());
+      assert(tok && !tok.use_empty() && "expecting a used token");
+      accessDag.addTokenUses(tok, accessDag.getRootNode());
     }
     return accessDag;
   }

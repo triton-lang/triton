@@ -1210,3 +1210,42 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// The first TMEM access after the alloc is conditional, so the alloc's token
+// is used in both branches of the if.
+
+// CHECK-LABEL: @tmem_alloc_if_diamond
+// CHECK: %[[BUF:.*]], %[[TOK:.*]] = ttng.tmem_alloc
+// CHECK: scf.if
+// CHECK:   ttng.tmem_load %[[BUF]][%[[TOK]]]
+// CHECK: } else {
+// CHECK:   ttng.tmem_load %[[BUF]][%[[TOK]]]
+// CHECK: scf.for
+// CHECK:   ttng.tmem_load %[[BUF]]
+// CHECK-NOT: nvws.aref.create
+#linear_tmem_alloc_if = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 32]], warp = [[16, 0], [32, 0]], block = []}>
+#tmem_tmem_alloc_if = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @tmem_alloc_if_diamond(%o_ptr: !tt.ptr<f32>, %cond: i1) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %buf, %t0 = ttng.tmem_alloc : () -> (!ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %v, %t_if = scf.if %cond -> (tensor<64x64xf32, #linear_tmem_alloc_if>, !ttg.async.token) {
+      %v1, %t1 = ttng.tmem_load %buf[%t0] : !ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable> -> tensor<64x64xf32, #linear_tmem_alloc_if>
+      scf.yield %v1, %t1 : tensor<64x64xf32, #linear_tmem_alloc_if>, !ttg.async.token
+    } else {
+      %v2, %t2 = ttng.tmem_load %buf[%t0] : !ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable> -> tensor<64x64xf32, #linear_tmem_alloc_if>
+      scf.yield %v2, %t2 : tensor<64x64xf32, #linear_tmem_alloc_if>, !ttg.async.token
+    }
+    scf.for %i = %c0 to %c2 step %c1 : i32 {
+      %v3, %t3 = ttng.tmem_load %buf[%t_if] : !ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable> -> tensor<64x64xf32, #linear_tmem_alloc_if>
+      %sum = arith.addf %v, %v3 : tensor<64x64xf32, #linear_tmem_alloc_if>
+      %p = tt.splat %o_ptr : !tt.ptr<f32> -> tensor<64x64x!tt.ptr<f32>, #linear_tmem_alloc_if>
+      tt.store %p, %sum : tensor<64x64x!tt.ptr<f32>, #linear_tmem_alloc_if>
+    } {tt.warp_specialize}
+    tt.return
+  }
+}
