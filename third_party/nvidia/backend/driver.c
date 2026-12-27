@@ -1,3 +1,12 @@
+// Include Python.h before standard/system headers per CPython's C API rules.
+// Define _GNU_SOURCE as 1 (matching pyconfig.h) for RTLD_DEFAULT on glibc
+// < 2.36 and alloca even if a Python build's pyconfig.h omits it.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
 #include "cuda.h"
 #include <dlfcn.h>
 #include <stdalign.h>
@@ -6,8 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#define PY_SSIZE_T_CLEAN
-#include <Python.h>
 
 #ifndef CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE
 #define CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE 17
