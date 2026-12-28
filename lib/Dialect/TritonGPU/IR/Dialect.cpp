@@ -142,6 +142,8 @@ verifyDotOperandWarpKBasesShape(Attribute layout, ArrayRef<int64_t> shape) {
   int kOut = dotOp.getOpIdx() == 0 ? rank - 1 : rank - 2;
   int64_t kDim = wmma.getInstrShape()[2];
   int64_t kSize = curShape[kOut];
+  if (kSize == 1)
+    return std::nullopt;
   for (unsigned kb : wmma.getWarpKBases()) {
     int64_t offset = static_cast<int64_t>(kb) * kDim;
     if (offset >= kSize) {

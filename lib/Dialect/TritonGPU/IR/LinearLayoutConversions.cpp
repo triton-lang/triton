@@ -848,11 +848,11 @@ AMDWmmaEncodingAttr::dotOperandToLinearLayout(Attribute dotOp,
 
   auto result = combineCtaCgaWithShape(dotOperanLayout,
                                        dotWmmaLayout.getCGALayout(), shape);
-  if (!wmmaLayout.hasWarpKBases())
+  int kOut = dotWmmaLayout.getOpIdx() == 0 ? rank - 1 : rank - 2;
+  if (!wmmaLayout.hasWarpKBases() || shape[kOut] == 1)
     return result;
   auto bases = result.getBases();
   auto kWarp = S("warp");
-  int kOut = dotWmmaLayout.getOpIdx() == 0 ? rank - 1 : rank - 2;
   auto &warpBases = bases[kWarp];
   auto warpKBases = wmmaLayout.getWarpKBases();
   assert(warpKBases.size() == warpBases.size() &&

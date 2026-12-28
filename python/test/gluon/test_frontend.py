@@ -3913,6 +3913,14 @@ def amd_wmma_warp_k_bases_kernel(PLAIN: ttgl.constexpr, K_SWAP: ttgl.constexpr):
     ttgl.static_assert(b_plain.warp_bases == [[0, 0], [0, 0]])
     ttgl.static_assert(b_swap.warp_bases == [[128, 0], [0, 0]])
     ttgl.static_assert(b_swap.reg_bases == b_plain.reg_bases and b_swap.lane_bases == b_plain.lane_bases)
+    # Slicing K away leaves no K order to reorder.
+    ttgl.static_assert(
+        ttgl.to_linear_layout(ttgl.SliceLayout(1, ttgl.DotOperandLayout(0, K_SWAP, 8)), [128]) == ttgl.to_linear_layout(
+            ttgl.SliceLayout(1, ttgl.DotOperandLayout(0, PLAIN, 8)), [128]))
+    ttgl.static_assert(
+        ttgl.to_linear_layout(ttgl.SliceLayout(0, ttgl.DotOperandLayout(1, K_SWAP, 8)), [64]) == ttgl.to_linear_layout(
+            ttgl.SliceLayout(0, ttgl.DotOperandLayout(1, PLAIN, 8)), [64]))
+    _ = ttgl.arange(0, 64, layout=ttgl.SliceLayout(1, ttgl.DotOperandLayout(0, K_SWAP, 8)))[:, None]
     a = ttgl.full([128, 512], 1.0, ttgl.float16, ttgl.DotOperandLayout(0, K_SWAP, 8))
     b = ttgl.full([512, 64], 1.0, ttgl.float16, ttgl.DotOperandLayout(1, K_SWAP, 8))
     acc = ttgl.zeros([128, 64], ttgl.float32, K_SWAP)
