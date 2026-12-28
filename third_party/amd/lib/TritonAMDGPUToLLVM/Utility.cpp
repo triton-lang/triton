@@ -240,6 +240,17 @@ Value shuffleCommon(Location loc, RewriterBase &rewriter, ISAFamily isaFamily,
 
 } // namespace
 
+std::optional<AtomicBinOp> matchAtomicOpForElemType(triton::RMWOp atomicOp,
+                                                    Type elemTy) {
+  if (isa<FloatType>(elemTy)) {
+    if (atomicOp == triton::RMWOp::MAX)
+      return AtomicBinOp::fmax;
+    if (atomicOp == triton::RMWOp::MIN)
+      return AtomicBinOp::fmin;
+  }
+  return matchAtomicOp(atomicOp);
+}
+
 Value shuffleXor(Location loc, RewriterBase &rewriter, Value val, int i,
                  ISAFamily isaFamily) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -271,7 +282,12 @@ Value permute(Location loc, RewriterBase &rewriter, Value x, Value y,
   prmt_mask =
       b.or_(b.and_(prmt_mask, b.i32_val(0x000f000f)),
             b.shl(b.and_(prmt_mask, b.i32_val(0x00f000f0)), b.i32_val(4)));
-  Value args[] = {x, y, prmt_mask};
+  return permuteBytes(loc, rewriter, x, y, prmt_mask);
+}
+
+Value permuteBytes(Location loc, RewriterBase &rewriter, Value x, Value y,
+                   Value selector) {
+  Value args[] = {x, y, selector};
   auto op = createLLVMIntrinsicCallOp(rewriter, loc, "llvm.amdgcn.perm", i32_ty,
                                       args);
   return op.getResult(0);
@@ -1158,6 +1174,10 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
     // 2^120 to correct the exponent bias (f32 bias 127 - E4M3 bias 7 = 120).
     Value absVal = b.and_(fp8Val, b.i8_val(0x7F));
     Value vi32 = b.shl(b.zext(i32_ty, absVal), b.i32_val(20));
+    // S.1111.111 is the only E4M3FN NaN (the format has no infinities). Give
+    // it f32 NaN bits, which the multiply below keeps.
+    Value isNan = b.icmp_eq(vi32, b.i32_val(0x7F << 20));
+    vi32 = b.select(isNan, b.i32_val(0x7FC00000), vi32);
     Value rawF32 = b.fmul(b.bitcast(vi32, f32_ty), b.f32_val(0x1p120f));
     Value signBit =
         b.shl(b.and_(b.zext(i32_ty, fp8Val), b.i32_val(0x80)), b.i32_val(24));

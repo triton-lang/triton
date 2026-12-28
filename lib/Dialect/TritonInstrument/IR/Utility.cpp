@@ -204,17 +204,25 @@ uint32_t translateXorMask(uint32_t mask, uint32_t translation, int numCTAs) {
 static Value createCurrentCTAMask(OpBuilder &b, Location loc,
                                   RankedTensorType tensorType);
 
-uint32_t getMemDescLength(Value buf) {
-  auto memDescType = cast<MemDescType>(buf.getType());
-  if (isa<SharedEncodingTrait>(memDescType.getEncoding())) {
-    unsigned elSize =
-        getIntOrFloatOrPtrBitWidth(memDescType.getElementType()) / 8;
-    return static_cast<uint32_t>(product(getShapePerCTA(memDescType)) * elSize);
+uint32_t getSharedBytesPerCTA(Value buf) {
+  auto type = cast<MemDescType>(buf.getType());
+  assert(isa<SharedEncodingTrait>(type.getEncoding()) &&
+         "expected a shared-memory encoding");
+  auto layout = toLinearLayoutIgnoringPadding(type);
+  auto block = StringAttr::get(type.getContext(), "block");
+  auto dims = llvm::to_vector(layout.getOutDimNames());
+  // A broadcast CTA owns a full copy of its shard. Count distinct shards
+  // even when a block basis also changes the local offset.
+  auto shards = layout.sublayout({block}, dims);
+  auto shape = dropPipeliningDim(type.getShape(), type.getEncoding());
+  if (shape != dropPipeliningDim(type.getAllocShape(), type.getEncoding())) {
+    // Only count the CTAs reached by coordinates within the subview.
+    shards = layout.pseudoinvert().sublayout(dims, {block});
+    for (auto [dim, size] : llvm::zip_equal(dims, shape))
+      shards = shards.resizeInDim(dim, size);
   }
-  if (isa<TensorMemorySpaceAttr>(memDescType.getMemorySpace())) {
-    return getTmemAllocSizes(memDescType).numCols;
-  }
-  llvm_unreachable("Unsupported memory space for memdesc");
+  auto elems = type.getNumElements() >> shards.getImageSizeLog2();
+  return elems * type.getElementTypeBitWidth() / 8;
 }
 
 gpu::GlobalScratchAllocOp
@@ -565,6 +573,7 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
   hasAsyncProxyFenceTracking =
       hooks.needsAsyncProxyFenceTracking(module) &&
       bufferStatePlans[(int)MemType::SHARED_MEM].numLanes != 0;
+  bool directed = hasDirectedHandoff(module);
   int captureCounter = 0;
   int64_t captureBytes = 0;
 
@@ -684,6 +693,18 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
         SmallVector<int64_t> shape{numCTAs, numBufs, numCTAs, numBarriers, 2};
         if (hasClusterLoads && memType == MemType::SHARED_MEM)
           shape.push_back(2);
+        if (directed && hasAsyncProxyFenceTracking &&
+            memType == MemType::SHARED_MEM) {
+          auto allocate = [&](RegionToValueMap &map, ArrayRef<int64_t> dims,
+                              int bits) {
+            map.insert(entryRegion,
+                       createZeroInitStateTensor(b, dims, bits, fb));
+            passValueToWarpSpecialize(map.at(entryRegion), map);
+          };
+          allocate(directedVisibility, {numCTAs, numBufs, numCTAs}, 64);
+          allocate(directedTracking,
+                   {numCTAs, numBufs, numCTAs, numBarriers, 2}, 8);
+        }
         writeTracking[iMemType].insert(
             entryRegion, createZeroInitStateTensor(b, shape, 8, fb));
         passValueToWarpSpecialize(writeTracking[iMemType].at(entryRegion),
@@ -761,7 +782,7 @@ AuxDataMap::populateAndPassToWarpSpecialize(ModuleOp module, FuncOp entryPoint,
       numCommitKinds += !commits[i].empty();
     int expected = estimateConSanCaptureCount(
         numActiveMemTypes, numMBarriers > 0, !clusterBarrierSlots.empty(),
-        numCommitKinds, hasAsyncProxyFenceTracking);
+        numCommitKinds, hasAsyncProxyFenceTracking, directed);
     assert(captureCounter == expected &&
            "capture count changed -- update estimateConSanCaptureCount if this "
            "is expected!");
@@ -1090,4 +1111,24 @@ void AuxDataMap::createInWarpSpecialize(
   });
 }
 
+std::optional<DirectedFence> getDirectedFence(Operation *op) {
+  if (auto fence = dyn_cast<nvidia_gpu::FenceSyncRestrictOp>(op)) {
+    using Kind = nvidia_gpu::FenceSyncRestrictKind;
+    if (fence.getKind() == Kind::ASYNC_RELEASE)
+      return DirectedFence::Release;
+    if (fence.getKind() == Kind::ASYNC_ACQUIRE)
+      return DirectedFence::Acquire;
+  }
+  return std::nullopt;
+}
+
+bool hasDirectedHandoff(ModuleOp module) {
+  bool release = false, acquire = false;
+  module.walk([&](nvidia_gpu::FenceSyncRestrictOp fence) {
+    auto kind = getDirectedFence(fence);
+    release |= kind == DirectedFence::Release;
+    acquire |= kind == DirectedFence::Acquire;
+  });
+  return release && acquire;
+}
 } // namespace mlir::triton::instrument

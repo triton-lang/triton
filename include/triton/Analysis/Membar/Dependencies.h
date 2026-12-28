@@ -9,6 +9,10 @@ enum class Path {
   Any,
   LoopCarried,
   WaitThenOrder,    // Complete a TMEM access before a region barrier.
+  TMemRelease,      // Complete or acquire a transfer before releasing it.
+  TMemPublishWarp,  // Release, then join each warp before its leader signals.
+  TMemPublish,      // Release, then join the region before a scalar signal.
+  TMemHandoff,      // Release, join the region and acquire before a TMEM use.
   ClusterThenProxy, // A cluster acquire lets the owner use a CTA proxy fence.
 };
 
@@ -59,6 +63,10 @@ void walkEdges(const MembarCFG<Facts> &cfg, const Node<Facts> &producer,
 }
 
 void coalesceDemands(SmallVectorImpl<Demand> &demands);
+
+// Trace MMA and copy completions across the kernel's warp roles.
+SmallVector<Demand> discoverTMemCompletions(const MembarCFG<OpModel> &cfg,
+                                            BufferRegionAnalysis &regions);
 
 MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
                               Allocation &allocation,

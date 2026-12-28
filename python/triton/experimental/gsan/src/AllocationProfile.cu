@@ -248,7 +248,6 @@ extern "C" GSAN_DEVICE void __triton_gsan_mbarrier_init(void *, unsigned, int,
 extern "C" GSAN_DEVICE void
 __triton_gsan_mbarrier_arrive(void *, void *, unsigned, int, unsigned, unsigned,
                               unsigned, int, const char *, unsigned) {}
-extern "C" GSAN_DEVICE void __triton_gsan_mbarrier_wait(void *, void *,
-                                                        unsigned, int, unsigned,
-                                                        unsigned, const char *,
-                                                        unsigned) {}
+extern "C" GSAN_DEVICE void
+__triton_gsan_mbarrier_wait(void *, void *, unsigned, int, unsigned, unsigned,
+                            int, const char *, unsigned) {}

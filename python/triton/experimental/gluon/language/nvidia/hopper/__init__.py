@@ -17,6 +17,7 @@ __all__ = [
     "cluster",
     "fence_async_global",
     "fence_async_shared",
+    "fence_sync_restrict",
     "gdc",
     "mbarrier",
     "mma_v2",
@@ -61,6 +62,30 @@ def fence_async_shared(cluster=False, _semantic=None):
     """
     cluster = _core._unwrap_if_constexpr(cluster)
     _semantic.builder.create_fence_async_shared(cluster)
+
+
+@_core.builtin
+def fence_sync_restrict(kind, _semantic=None):
+    """
+    Issue a cluster-scope fence restricted to shared memory on SM90 or newer.
+
+    Place a release before signaling or an acquire after observing the signal.
+    The fence alone does not synchronize threads or wait for async operations.
+
+    Args:
+        kind (constexpr str): Select the ordering and proxy.
+
+            * ``"release"`` releases prior CTA shared-memory accesses.
+            * ``"acquire"`` acquires cluster shared memory for subsequent accesses.
+            * ``"async_release"`` and ``"async_acquire"`` provide the corresponding
+              ordering from the generic proxy to the async proxy.
+            * ``"async_release_read"`` releases only the issuing thread's prior
+              generic cluster shared-memory reads to the async proxy. This
+              non-cumulative fence requires PTX 9.4. Other kinds require PTX 8.6.
+    """
+    kind = _core._unwrap_if_constexpr(kind)
+    _check(isinstance(kind, str), lambda: "fence_sync_restrict kind must be a constexpr string", TypeError)
+    _semantic.builder.create_fence_sync_restrict(kind)
 
 
 @_core.builtin

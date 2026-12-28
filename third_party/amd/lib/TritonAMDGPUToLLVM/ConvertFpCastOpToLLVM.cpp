@@ -19,6 +19,7 @@
 #include "third_party/amd/lib/TritonAMDGPUToLLVM/ConvertFpCastOpToLLVM.h"
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TargetInfo.h"
+#include "Utility.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -59,7 +60,25 @@ enum class CvtRounding {
 // Converts a fixed number of values, given by the numElements of the rule that
 // uses it.
 using CvtImpl = SmallVector<Value> (*)(Location, ConversionPatternRewriter &,
-                                       const SmallVector<Value> &);
+                                       ArrayRef<Value>);
+
+// Converts a single value.
+using ScalarCvtImpl = Value (*)(Location, ConversionPatternRewriter &, Value);
+
+// A CvtImpl that applies `Convert` to each value on its own.
+template <ScalarCvtImpl Convert>
+SmallVector<Value> perElement(Location loc, ConversionPatternRewriter &rewriter,
+                              ArrayRef<Value> v) {
+  return llvm::map_to_vector(
+      v, [&](Value x) { return Convert(loc, rewriter, x); });
+}
+
+// A CvtImpl that runs `First` and then `Second` on its results.
+template <CvtImpl First, CvtImpl Second>
+SmallVector<Value> chain(Location loc, ConversionPatternRewriter &rewriter,
+                         ArrayRef<Value> v) {
+  return Second(loc, rewriter, First(loc, rewriter, v));
+}
 
 // One way of lowering a (src, dst, rounding) conversion. The rules themselves
 // are listed in getFpCvtRules, after the conversion routines they use.
@@ -87,23 +106,11 @@ struct FpCvtRule {
 
 template <typename FPType> struct FPTypeInfo {
   FPTypeInfo(Location loc, ConversionPatternRewriter &rewriter)
-      : loc(loc), rewriter(rewriter), b(loc, rewriter) {}
-  constexpr IntegerType getIntType() {
-    if constexpr (std::is_same_v<FPType, Float32Type>) {
-      return i32_ty;
-    }
-    if constexpr (std::is_same_v<FPType, Float16Type> ||
-                  std::is_same_v<FPType, BFloat16Type>) {
-      return i16_ty;
-    }
-    if constexpr (std::is_same_v<FPType, Float8E4M3FNType> ||
-                  std::is_same_v<FPType, Float8E5M2Type> ||
-                  std::is_same_v<FPType, Float8E4M3FNUZType> ||
-                  std::is_same_v<FPType, Float8E5M2FNUZType>) {
-      return i8_ty;
-    }
-    return nullptr;
-  }
+      : b(loc, rewriter),
+        semantics(FPType::get(rewriter.getContext()).getFloatSemantics()),
+        width(llvm::APFloat::getSizeInBits(semantics)) {}
+
+  IntegerType getIntType() { return b.builder->getIntegerType(width); }
 
   auto getHalfwayPointsForDstType(TypeID dstTyID) {
     using VecType =
@@ -202,49 +209,11 @@ template <typename FPType> struct FPTypeInfo {
     return VecType{};
   }
 
-  constexpr Value toLLVMIntValue(int32_t val) {
-    if constexpr (std::is_same_v<FPType, Float32Type>) {
-      return b.i32_val(val);
-    }
-    if constexpr (std::is_same_v<FPType, Float16Type> ||
-                  std::is_same_v<FPType, BFloat16Type>) {
-      return b.i16_val(val);
-    }
-    if constexpr (std::is_same_v<FPType, Float8E4M3FNType> ||
-                  std::is_same_v<FPType, Float8E5M2Type> ||
-                  std::is_same_v<FPType, Float8E4M3FNUZType> ||
-                  std::is_same_v<FPType, Float8E5M2FNUZType>) {
-      return b.i8_val(val);
-    }
-    return nullptr;
-  }
+  Value toLLVMIntValue(int32_t val) { return b.int_val(width, val); }
 
-  const llvm::fltSemantics &getFPSemantics() {
-    if constexpr (std::is_same_v<FPType, Float32Type>) {
-      return llvm::APFloat::IEEEsingle();
-    }
-    if constexpr (std::is_same_v<FPType, Float16Type>) {
-      return llvm::APFloat::IEEEhalf();
-    }
-    if constexpr (std::is_same_v<FPType, BFloat16Type>) {
-      return llvm::APFloat::BFloat();
-    }
-    if constexpr (std::is_same_v<FPType, Float8E4M3FNType>) {
-      return llvm::APFloat::Float8E4M3FN();
-    }
-    if constexpr (std::is_same_v<FPType, Float8E4M3FNUZType>) {
-      return llvm::APFloat::Float8E4M3FNUZ();
-    }
-    if constexpr (std::is_same_v<FPType, Float8E5M2FNUZType>) {
-      return llvm::APFloat::Float8E5M2FNUZ();
-    }
-
-    return llvm::APFloat::Bogus();
-  }
-
-  Location loc;
-  ConversionPatternRewriter &rewriter;
   TritonLLVMOpBuilder b;
+  const llvm::fltSemantics &semantics;
+  unsigned width;
 };
 
 Value checkIsNan(TritonLLVMOpBuilder &builder, Value v) {
@@ -256,31 +225,40 @@ Value checkIsNan(TritonLLVMOpBuilder &builder, Value v) {
   return LLVM::IsFPClass::create(rewriter, loc, i1_ty, v, controlBits);
 }
 
-Value Fp16ToFp32OneValue(Location loc, ConversionPatternRewriter &rewriter,
-                         const Value &v) {
+Value fp16ToFp32(Location loc, ConversionPatternRewriter &rewriter, Value v) {
 
   TritonLLVMOpBuilder b(loc, rewriter);
   return b.fpext(f32_ty, v);
 }
 
-Value Fp32ToFp16rtneOneValue(Location loc, RewriterBase &rewriter,
-                             const Value &v) {
+Value fp32ToFp16Rtne(Location loc, ConversionPatternRewriter &rewriter,
+                     Value v) {
   return LLVM::FPTruncOp::create(rewriter, loc, f16_ty, v);
 }
 
 template <typename SrcFPType>
   requires llvm::is_one_of<SrcFPType, Float16Type, BFloat16Type>::value
-SmallVector<Value> extToFp32(Location loc, ConversionPatternRewriter &rewriter,
-                             const SmallVector<Value> &v) {
-  SmallVector<Value> result;
-  for (Value x : v) {
-    if constexpr (std::is_same_v<SrcFPType, Float16Type>)
-      result.push_back(Fp16ToFp32OneValue(loc, rewriter, x));
-    else
-      result.push_back(AMD::convertBf16ToFp32(loc, rewriter, x));
-  }
-  return result;
+Value extToFp32(Location loc, ConversionPatternRewriter &rewriter, Value v) {
+  if constexpr (std::is_same_v<SrcFPType, Float16Type>)
+    return fp16ToFp32(loc, rewriter, v);
+  else
+    return AMD::convertBf16ToFp32(loc, rewriter, v);
 }
+
+template <RoundingMode rounding>
+Value fp32ToBf16(Location loc, ConversionPatternRewriter &rewriter, Value v) {
+  return AMD::convertFp32ToBf16(loc, rewriter, v, rounding);
+}
+
+Value fp16ToBf16Rtz(Location loc, ConversionPatternRewriter &rewriter,
+                    Value v) {
+  return AMD::convertFp32ToBf16(loc, rewriter, fp16ToFp32(loc, rewriter, v),
+                                RoundingMode::RTZ);
+}
+
+// Runs the Fp32 conversion `Convert` on Fp16/Bf16 values extended to Fp32.
+template <typename SrcFPType, CvtImpl Convert>
+constexpr CvtImpl viaFp32 = chain<perElement<extToFp32<SrcFPType>>, Convert>;
 
 //===----------------------------------------------------------------------===//
 // Fp8 upcasts: hardware
@@ -292,18 +270,11 @@ SmallVector<Value> extToFp32(Location loc, ConversionPatternRewriter &rewriter,
 template <typename ConvertOp>
 SmallVector<Value> scalePk8UpcastFromFp8(Location loc,
                                          ConversionPatternRewriter &rewriter,
-                                         const SmallVector<Value> &v) {
+                                         ArrayRef<Value> v) {
   assert(v.size() == 8);
-  const size_t inSize = v.size();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-  Type vInTy = nullptr;
   Type resTy = nullptr;
-  Type vResTy = nullptr;
-
-  const size_t intVecSize = (inSize * i8_ty.getWidth()) / i32_ty.getWidth();
-  vInTy = vec_ty(i32_ty, intVecSize);
-
   if constexpr ((std::is_same_v<ConvertOp, ROCDL::CvtPkScalePk8F32Fp8Op>) ||
                 (std::is_same_v<ConvertOp, ROCDL::CvtPkScalePk8F32Bf8Op>)) {
     resTy = f32_ty;
@@ -320,30 +291,14 @@ SmallVector<Value> scalePk8UpcastFromFp8(Location loc,
   }
   assert(resTy != nullptr);
 
-  vResTy = vec_ty(resTy, inSize);
-
-  auto vI8InTy = vec_ty(i8_ty, inSize);
-
-  Value vI8In = b.undef(vI8InTy);
-  SmallVector<Value, 8> idx;
-  for (size_t i = 0; i < inSize; ++i) {
-    idx.push_back(b.i32_val(i));
-    vI8In = b.insert_element(vI8InTy, vI8In, v[i], idx[i]);
-  }
-  auto vIn = b.bitcast(vI8In, vInTy);
-
+  Value vIn = b.bitcast(packLLVector(loc, v, rewriter), vec_ty(i32_ty, 2));
   // Create fp8(1.0) as scale
   Value scale = b.i32_val(127);
   // OpScale 0 = use bits [0:7] from scale
   IntegerAttr opscale = rewriter.getI32IntegerAttr(0);
-
-  auto result = ConvertOp::create(rewriter, loc, vResTy, vIn, scale, opscale);
-  SmallVector<Value> ret(inSize);
-  for (auto [i, value] : llvm::enumerate(ret)) {
-    value = b.extract_element(resTy, result, idx[i]);
-  }
-
-  return ret;
+  Value result = ConvertOp::create(rewriter, loc, vec_ty(resTy, v.size()), vIn,
+                                   scale, opscale);
+  return unpackLLVector(loc, result, rewriter);
 }
 
 // Convert four OCP Fp8/Bf8 values to Fp16/Bf16/Fp32 with the scaled
@@ -352,17 +307,10 @@ SmallVector<Value> scalePk8UpcastFromFp8(Location loc,
 template <typename ConvertOp>
 SmallVector<Value> scalePk4UpcastFromFp8(Location loc,
                                          ConversionPatternRewriter &rewriter,
-                                         const SmallVector<Value> &v) {
+                                         ArrayRef<Value> v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  Value fp8x4Vec = b.undef(fp8x4VecTy);
-  SmallVector<Value, 4> idx;
-  for (size_t i = 0; i < 4; i++) {
-    idx.push_back(b.i32_val(i));
-    fp8x4Vec = b.insert_element(fp8x4VecTy, fp8x4Vec, v[i], idx[i]);
-  }
-  auto i32v = b.bitcast(fp8x4Vec, i32_ty);
+  Value i32v = b.bitcast(packLLVector(loc, v, rewriter), i32_ty);
 
   Type resElemType;
   if constexpr (std::is_same_v<ConvertOp, ROCDL::CvtScaleF32PkF32Fp8Op> ||
@@ -378,15 +326,12 @@ SmallVector<Value> scalePk4UpcastFromFp8(Location loc,
   }
   Type resType = vec_ty(resElemType, 2);
   Value scale = b.f32_val(1);
-  auto result1 = ConvertOp::create(rewriter, loc, resType, i32v, scale,
-                                   /*srcLoHiSel=*/false);
-  auto result2 = ConvertOp::create(rewriter, loc, resType, i32v, scale,
-                                   /*srcLoHiSel=*/true);
-  SmallVector<Value> ret(4);
-  ret[0] = b.extract_element(resElemType, result1, idx[0]);
-  ret[1] = b.extract_element(resElemType, result1, idx[1]);
-  ret[2] = b.extract_element(resElemType, result2, idx[0]);
-  ret[3] = b.extract_element(resElemType, result2, idx[1]);
+  Value lo = ConvertOp::create(rewriter, loc, resType, i32v, scale,
+                               /*srcLoHiSel=*/false);
+  Value hi = ConvertOp::create(rewriter, loc, resType, i32v, scale,
+                               /*srcLoHiSel=*/true);
+  SmallVector<Value> ret = unpackLLVector(loc, lo, rewriter);
+  llvm::append_range(ret, unpackLLVector(loc, hi, rewriter));
   return ret;
 }
 
@@ -394,35 +339,19 @@ SmallVector<Value> scalePk4UpcastFromFp8(Location loc,
 // (v_cvt_pk_f32_{fp8,bf8}). The target decides the fp8 format; currently used
 // only for FNUZ formats on CDNA3 (see TargetFeatures::supportsCvtFp8Fnuz).
 template <typename ConvertOp>
-SmallVector<Value> Pk4F8ToFp32(Location loc,
-                               ConversionPatternRewriter &rewriter,
-                               const SmallVector<Value> &v) {
+SmallVector<Value> packedFp8ToFp32(Location loc,
+                                   ConversionPatternRewriter &rewriter,
+                                   ArrayRef<Value> v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  Value fp8x4Vec = b.undef(fp8x4VecTy);
-  SmallVector<Value, 4> idx;
-  for (size_t i = 0; i < 4; i++) {
-    idx.push_back(b.i32_val(i));
-    fp8x4Vec = b.insert_element(fp8x4VecTy, fp8x4Vec, v[i], idx[i]);
-  }
-  auto i32v = b.bitcast(fp8x4Vec, i32_ty);
-
-  auto resType = i64_ty;
-  auto dstType = f32_ty;
-
-  auto resultLo =
-      ConvertOp::create(rewriter, loc, resType, i32v, /*wordSel=*/false);
-  auto resultHi =
-      ConvertOp::create(rewriter, loc, resType, i32v, /*wordSel=*/true);
-  auto f32x2VecTy = vec_ty(dstType, 2);
-  SmallVector<Value> ret(4);
-  auto retVec = b.bitcast(resultLo, f32x2VecTy);
-  ret[0] = b.extract_element(dstType, retVec, idx[0]);
-  ret[1] = b.extract_element(dstType, retVec, idx[1]);
-  retVec = b.bitcast(resultHi, f32x2VecTy);
-  ret[2] = b.extract_element(dstType, retVec, idx[0]);
-  ret[3] = b.extract_element(dstType, retVec, idx[1]);
+  Value i32v = b.bitcast(packLLVector(loc, v, rewriter), i32_ty);
+  Value lo = ConvertOp::create(rewriter, loc, i64_ty, i32v, /*wordSel=*/false);
+  Value hi = ConvertOp::create(rewriter, loc, i64_ty, i32v, /*wordSel=*/true);
+  Type f32x2VecTy = vec_ty(f32_ty, 2);
+  SmallVector<Value> ret =
+      unpackLLVector(loc, b.bitcast(lo, f32x2VecTy), rewriter);
+  llvm::append_range(ret,
+                     unpackLLVector(loc, b.bitcast(hi, f32x2VecTy), rewriter));
   return ret;
 }
 
@@ -431,16 +360,12 @@ SmallVector<Value> Pk4F8ToFp32(Location loc,
 // Bf8; currently used for OCP formats on RDNA4 (see
 // TargetFeatures::supportsCvtFp8Ocp).
 template <typename ConvertOp>
-SmallVector<Value> F8x4ToFp32(Location loc, ConversionPatternRewriter &rewriter,
-                              const SmallVector<Value> &v) {
+SmallVector<Value> bytewiseFp8ToFp32(Location loc,
+                                     ConversionPatternRewriter &rewriter,
+                                     ArrayRef<Value> v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  Value fp8x4Vec = b.undef(fp8x4VecTy);
-  for (size_t i = 0; i < 4; i++)
-    fp8x4Vec = b.insert_element(fp8x4VecTy, fp8x4Vec, v[i], b.i32_val(i));
-  Value i32v = b.bitcast(fp8x4Vec, i32_ty);
-
+  Value i32v = b.bitcast(packLLVector(loc, v, rewriter), i32_ty);
   SmallVector<Value> ret(4);
   for (int i = 0; i < 4; i++)
     ret[i] = ConvertOp::create(rewriter, loc, f32_ty, i32v, /*byteSel=*/i);
@@ -457,43 +382,42 @@ template <typename SrcFPType>
                            Float8E4M3FNType, Float8E5M2Type>::value
 SmallVector<Value> unscaledFp8ToFp32(Location loc,
                                      ConversionPatternRewriter &rewriter,
-                                     const SmallVector<Value> &v) {
+                                     ArrayRef<Value> v) {
   if constexpr (std::is_same_v<SrcFPType, Float8E4M3FNUZType>)
-    return Pk4F8ToFp32<ROCDL::CvtPkF32Fp8Op>(loc, rewriter, v);
+    return packedFp8ToFp32<ROCDL::CvtPkF32Fp8Op>(loc, rewriter, v);
   else if constexpr (std::is_same_v<SrcFPType, Float8E5M2FNUZType>)
-    return Pk4F8ToFp32<ROCDL::CvtPkF32Bf8Op>(loc, rewriter, v);
+    return packedFp8ToFp32<ROCDL::CvtPkF32Bf8Op>(loc, rewriter, v);
   else if constexpr (std::is_same_v<SrcFPType, Float8E4M3FNType>)
-    return F8x4ToFp32<ROCDL::CvtF32Fp8Op>(loc, rewriter, v);
+    return bytewiseFp8ToFp32<ROCDL::CvtF32Fp8Op>(loc, rewriter, v);
   else
-    return F8x4ToFp32<ROCDL::CvtF32Bf8Op>(loc, rewriter, v);
+    return bytewiseFp8ToFp32<ROCDL::CvtF32Bf8Op>(loc, rewriter, v);
 }
 
 template <typename SrcFPType>
-SmallVector<Value> unscaledFp8ToFp16(Location loc,
-                                     ConversionPatternRewriter &rewriter,
-                                     const SmallVector<Value> &v) {
-  SmallVector<Value> ret = unscaledFp8ToFp32<SrcFPType>(loc, rewriter, v);
-  for (Value &x : ret)
-    x = Fp32ToFp16rtneOneValue(loc, rewriter, x);
-  return ret;
-}
+constexpr CvtImpl unscaledFp8ToFp16 =
+    chain<unscaledFp8ToFp32<SrcFPType>, perElement<fp32ToFp16Rtne>>;
 
 template <typename SrcFPType>
-SmallVector<Value> unscaledFp8ToBf16(Location loc,
-                                     ConversionPatternRewriter &rewriter,
-                                     const SmallVector<Value> &v) {
-  SmallVector<Value> ret = unscaledFp8ToFp32<SrcFPType>(loc, rewriter, v);
-  for (Value &x : ret)
-    x = AMD::convertFp32ToBf16(loc, rewriter, x, RoundingMode::RTZ);
-  return ret;
-}
+constexpr CvtImpl unscaledFp8ToBf16 =
+    chain<unscaledFp8ToFp32<SrcFPType>,
+          perElement<fp32ToBf16<RoundingMode::RTZ>>>;
 
 //===----------------------------------------------------------------------===//
 // Fp8 upcasts: software
 //===----------------------------------------------------------------------===//
 
-Value Fp8E4M3fnuzToFp16OneValue(Location loc,
-                                ConversionPatternRewriter &rewriter, Value v) {
+// Packs two i8 values into the high bytes of the two 16-bit halves of an i32:
+// | y | 0 | x | 0 |.
+Value packToHighBytes(Location loc, ConversionPatternRewriter &rewriter,
+                      Value x, Value y) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value zero = b.i8_val(0);
+  return b.bitcast(packLLVector(loc, ValueRange{zero, x, zero, y}, rewriter),
+                   i32_ty);
+}
+
+Value fp8E4M3FnuzToFp16(Location loc, ConversionPatternRewriter &rewriter,
+                        Value v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x2VecTy = vec_ty(i8_ty, 2);
   Value a = b.undef(fp8x2VecTy);
@@ -542,38 +466,20 @@ Value Fp8E4M3fnuzToFp16OneValue(Location loc,
   return a;
 }
 
-SmallVector<Value> Fp8E4M3fnuzToFp16SW(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
-  assert(v.size() == 4);
-  SmallVector<Value> result(4);
-  for (size_t i = 0; i < 4; i++)
-    result[i] = Fp8E4M3fnuzToFp16OneValue(loc, rewriter, v[i]);
-  return result;
-}
-
-SmallVector<Value> Fp8E4M3fnToFp16SW(Location loc,
-                                     ConversionPatternRewriter &rewriter,
-                                     const SmallVector<Value> &v) {
+SmallVector<Value> fp8E4M3FnToFp16(Location loc,
+                                   ConversionPatternRewriter &rewriter,
+                                   ArrayRef<Value> v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
   auto fp16x2VecTy = vec_ty(f16_ty, 2);
   auto i16x2VecTy = vec_ty(i16_ty, 2);
 
-  Value scale = b.undef(fp16x2VecTy);
-  scale = b.insert_element(fp16x2VecTy, scale, b.f16_val(0x1p+8), b.i32_val(0));
-  scale = b.insert_element(fp16x2VecTy, scale, b.f16_val(0x1p+8), b.i32_val(1));
+  Value scaleElem = b.f16_val(0x1p+8);
+  Value scale = packLLVector(loc, ValueRange{scaleElem, scaleElem}, rewriter);
 
   SmallVector<Value> results;
   for (size_t i = 0; i < 4; i += 2) {
-    // Pack two fp8 values into the high bytes of the 16-bit halves of an i32
-    Value a = b.undef(fp8x4VecTy);
-    a = b.insert_element(fp8x4VecTy, a, b.i8_val(0), b.i32_val(0));
-    a = b.insert_element(fp8x4VecTy, a, v[i], b.i32_val(1));
-    a = b.insert_element(fp8x4VecTy, a, b.i8_val(0), b.i32_val(2));
-    a = b.insert_element(fp8x4VecTy, a, v[i + 1], b.i32_val(3));
-    a = b.bitcast(a, i32_ty);
+    Value a = packToHighBytes(loc, rewriter, v[i], v[i + 1]);
 
     // Get sign and absolute value
     Value sign = b.and_(i32_ty, a, b.i32_val(0x80008000));
@@ -591,10 +497,10 @@ SmallVector<Value> Fp8E4M3fnToFp16SW(Location loc,
 
     // Set sign
     a = b.or_(i32_ty, a, sign);
-    a = b.bitcast(a, i16x2VecTy);
-
+    SmallVector<Value> halves =
+        unpackLLVector(loc, b.bitcast(a, i16x2VecTy), rewriter);
     for (size_t j = 0; j < 2; j++) {
-      Value r = b.extract_element(i16_ty, a, b.i32_val(j));
+      Value r = halves[j];
       // Check NaN
       Value vAbs = b.and_(v[i + j], b.i8_val(0x7F));
       r = b.select(b.icmp_eq(vAbs, b.i8_val(0x7F)), b.i16_val(0x7E00), r);
@@ -604,8 +510,8 @@ SmallVector<Value> Fp8E4M3fnToFp16SW(Location loc,
   return results;
 }
 
-Value Fp8E5M2fnuzToFp16OneValue(Location loc,
-                                ConversionPatternRewriter &rewriter, Value v) {
+Value fp8E5M2FnuzToFp16(Location loc, ConversionPatternRewriter &rewriter,
+                        Value v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto fp8x2VecTy = vec_ty(i8_ty, 2);
   Value a = b.undef(fp8x2VecTy);
@@ -642,64 +548,29 @@ Value Fp8E5M2fnuzToFp16OneValue(Location loc,
   return b.bitcast(o, f16_ty);
 }
 
-SmallVector<Value> Fp8E5M2fnuzToFp16SW(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
-  assert(v.size() == 4);
-  SmallVector<Value> result(4);
-  for (size_t i = 0; i < 4; i++)
-    result[i] = Fp8E5M2fnuzToFp16OneValue(loc, rewriter, v[i]);
-  return result;
-}
-
-SmallVector<Value> Fp8E5M2ToFp16SW(Location loc,
-                                   ConversionPatternRewriter &rewriter,
-                                   const SmallVector<Value> &v) {
+SmallVector<Value> fp8E5M2ToFp16(Location loc,
+                                 ConversionPatternRewriter &rewriter,
+                                 ArrayRef<Value> v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  Value a0 = b.undef(fp8x4VecTy);
-  a0 = b.insert_element(fp8x4VecTy, a0, b.int_val(8, 0), b.i32_val(0));
-  a0 = b.insert_element(fp8x4VecTy, a0, v[0], b.i32_val(1));
-  a0 = b.insert_element(fp8x4VecTy, a0, b.int_val(8, 0), b.i32_val(2));
-  a0 = b.insert_element(fp8x4VecTy, a0, v[1], b.i32_val(3));
-  a0 = b.bitcast(a0, i32_ty);
-  Value a1 = b.undef(fp8x4VecTy);
-  a1 = b.insert_element(fp8x4VecTy, a1, b.int_val(8, 0), b.i32_val(0));
-  a1 = b.insert_element(fp8x4VecTy, a1, v[2], b.i32_val(1));
-  a1 = b.insert_element(fp8x4VecTy, a1, b.int_val(8, 0), b.i32_val(2));
-  a1 = b.insert_element(fp8x4VecTy, a1, v[3], b.i32_val(3));
-  a1 = b.bitcast(a1, i32_ty);
-
+  // Bf8 is the high byte of the Fp16 with the same value.
   auto fp16x2VecTy = vec_ty(f16_ty, 2);
-  auto fp16x2Vec0 = b.bitcast(a0, fp16x2VecTy);
-  auto fp16x2Vec1 = b.bitcast(a1, fp16x2VecTy);
-
-  return {b.extract_element(f16_ty, fp16x2Vec0, b.i32_val(0)),
-          b.extract_element(f16_ty, fp16x2Vec0, b.i32_val(1)),
-          b.extract_element(f16_ty, fp16x2Vec1, b.i32_val(0)),
-          b.extract_element(f16_ty, fp16x2Vec1, b.i32_val(1))};
+  Value a0 = packToHighBytes(loc, rewriter, v[0], v[1]);
+  Value a1 = packToHighBytes(loc, rewriter, v[2], v[3]);
+  SmallVector<Value> ret =
+      unpackLLVector(loc, b.bitcast(a0, fp16x2VecTy), rewriter);
+  llvm::append_range(ret,
+                     unpackLLVector(loc, b.bitcast(a1, fp16x2VecTy), rewriter));
+  return ret;
 }
 
 template <typename SrcFPType>
   requires llvm::is_one_of<SrcFPType, Float8E4M3FNType, Float8E5M2Type>::value
-SmallVector<Value> OcpF8ToBf16SW(Location loc,
-                                 ConversionPatternRewriter &rewriter,
-                                 const SmallVector<Value> &v) {
+SmallVector<Value> ocpFp8ToBf16(Location loc,
+                                ConversionPatternRewriter &rewriter,
+                                ArrayRef<Value> v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  Value a0 = b.undef(fp8x4VecTy);
-  a0 = b.insert_element(fp8x4VecTy, a0, b.int_val(8, 0), b.i32_val(0));
-  a0 = b.insert_element(fp8x4VecTy, a0, v[0], b.i32_val(1));
-  a0 = b.insert_element(fp8x4VecTy, a0, b.int_val(8, 0), b.i32_val(2));
-  a0 = b.insert_element(fp8x4VecTy, a0, v[1], b.i32_val(3));
-  a0 = b.bitcast(a0, i32_ty);
-
-  Value a1 = b.undef(fp8x4VecTy);
-  a1 = b.insert_element(fp8x4VecTy, a1, b.int_val(8, 0), b.i32_val(0));
-  a1 = b.insert_element(fp8x4VecTy, a1, v[2], b.i32_val(1));
-  a1 = b.insert_element(fp8x4VecTy, a1, b.int_val(8, 0), b.i32_val(2));
-  a1 = b.insert_element(fp8x4VecTy, a1, v[3], b.i32_val(3));
-  a1 = b.bitcast(a1, i32_ty);
+  Value a0 = packToHighBytes(loc, rewriter, v[0], v[1]);
+  Value a1 = packToHighBytes(loc, rewriter, v[2], v[3]);
 
   Value b0 = b.and_(i32_ty, a0, b.i32_val(0x7fff7fff));
   Value b1 = b.and_(i32_ty, a1, b.i32_val(0x7fff7fff));
@@ -745,29 +616,18 @@ SmallVector<Value> OcpF8ToBf16SW(Location loc,
   out1 = b.or_(i32_ty, out1, sign1);
 
   auto bf16x2VecTy = vec_ty(bf16_ty, 2);
-  out0 = b.bitcast(out0, bf16x2VecTy);
-  out1 = b.bitcast(out1, bf16x2VecTy);
-
-  return {b.extract_element(bf16_ty, out0, b.i32_val(0)),
-          b.extract_element(bf16_ty, out0, b.i32_val(1)),
-          b.extract_element(bf16_ty, out1, b.i32_val(0)),
-          b.extract_element(bf16_ty, out1, b.i32_val(1))};
+  SmallVector<Value> ret =
+      unpackLLVector(loc, b.bitcast(out0, bf16x2VecTy), rewriter);
+  llvm::append_range(
+      ret, unpackLLVector(loc, b.bitcast(out1, bf16x2VecTy), rewriter));
+  return ret;
 }
 
-SmallVector<Value> Fp8E4M3fnuzToBf16SW(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
+SmallVector<Value> fp8E4M3FnuzToBf16(Location loc,
+                                     ConversionPatternRewriter &rewriter,
+                                     ArrayRef<Value> v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  // Create a packed representation of both fp8 values:
-  // Each i halfword (16bit) has the upper byte set to v[i] and the lower byte
-  // to 0 byte3             byte0 | v[1] | 0 | v[0] | 0 |
-  Value a0 = b.undef(fp8x4VecTy);
-  a0 = b.insert_element(fp8x4VecTy, a0, b.int_val(8, 0), b.i32_val(0));
-  a0 = b.insert_element(fp8x4VecTy, a0, v[0], b.i32_val(1));
-  a0 = b.insert_element(fp8x4VecTy, a0, b.int_val(8, 0), b.i32_val(2));
-  a0 = b.insert_element(fp8x4VecTy, a0, v[1], b.i32_val(3));
-  a0 = b.bitcast(a0, i32_ty);
+  Value a0 = packToHighBytes(loc, rewriter, v[0], v[1]);
 
   // Clear sign bits and align the 3bit mantissa fields of each halfword with
   // the mantissa position in bfloat16
@@ -800,40 +660,21 @@ SmallVector<Value> Fp8E4M3fnuzToBf16SW(Location loc,
   out0 = b.or_(i32_ty, out0, sign0);
 
   // Unpack the 2 bfloat16 values and return them
-  auto bf16x2VecTy = vec_ty(bf16_ty, 2);
-  out0 = b.bitcast(out0, bf16x2VecTy);
-  Value r0 = b.extract_element(bf16_ty, out0, b.i32_val(0));
-  Value r1 = b.extract_element(bf16_ty, out0, b.i32_val(1));
+  SmallVector<Value> r =
+      unpackLLVector(loc, b.bitcast(out0, vec_ty(bf16_ty, 2)), rewriter);
   // 0x80 is the fnuz NaN; the bit-trick above makes it -0.0, so map it to a
   // bf16 NaN per lane.
   Value bf16Nan = b.bitcast(b.i16_val(0x7FC0), bf16_ty);
   Value isNan0 = b.icmp_eq(v[0], b.i8_val(0x80));
   Value isNan1 = b.icmp_eq(v[1], b.i8_val(0x80));
-  return {b.select(isNan0, bf16Nan, r0), b.select(isNan1, bf16Nan, r1)};
+  return {b.select(isNan0, bf16Nan, r[0]), b.select(isNan1, bf16Nan, r[1])};
 }
 
-SmallVector<Value> Fp8E5M2fnuzToBf16SW(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
-  assert(v.size() == 4);
-  SmallVector<Value> fp16Vec = Fp8E5M2fnuzToFp16SW(loc, rewriter, v);
-  SmallVector<Value> result(4);
-  for (size_t i = 0; i < 4; i++) {
-    Value fp32 = Fp16ToFp32OneValue(loc, rewriter, fp16Vec[i]);
-    result[i] = AMD::convertFp32ToBf16(loc, rewriter, fp32, RoundingMode::RTZ);
-  }
-  return result;
-}
+constexpr CvtImpl fp8E5M2FnuzToBf16 =
+    chain<perElement<fp8E5M2FnuzToFp16>, perElement<fp16ToBf16Rtz>>;
 
 template <CvtImpl ToFp16>
-SmallVector<Value> fp8ToFp32ViaFp16(Location loc,
-                                    ConversionPatternRewriter &rewriter,
-                                    const SmallVector<Value> &v) {
-  SmallVector<Value> result = ToFp16(loc, rewriter, v);
-  for (Value &x : result)
-    x = Fp16ToFp32OneValue(loc, rewriter, x);
-  return result;
-}
+constexpr CvtImpl fp8ToFp32ViaFp16 = chain<ToFp16, perElement<fp16ToFp32>>;
 
 //===----------------------------------------------------------------------===//
 // Fp32 -> Fp16/Bf16 downcasts
@@ -841,86 +682,47 @@ SmallVector<Value> fp8ToFp32ViaFp16(Location loc,
 
 // Two values are converted with a <2 x f32> fptrunc, which CDNA4 and later
 // lower to the packed v_cvt_pk_[b]f16_f32; one value with a scalar fptrunc.
-SmallVector<Value> convertFp32ToFp16rtne(Location loc,
-                                         ConversionPatternRewriter &rewriter,
-                                         ArrayRef<Value> v, Type outElemTy) {
+SmallVector<Value> truncFp32ToFp16Bf16Rtne(Location loc,
+                                           ConversionPatternRewriter &rewriter,
+                                           ArrayRef<Value> v, Type outElemTy) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   if (v.size() == 1)
     return {b.fptrunc(outElemTy, v.front())};
 
   assert(v.size() == 2);
-  auto inVecTy = vec_ty(f32_ty, 2);
-  auto retVecTy = vec_ty(outElemTy, 2);
-  Value inVec = b.undef(inVecTy);
-  auto idx0 = b.i32_val(0);
-  auto idx1 = b.i32_val(1);
-  inVec = b.insert_element(inVecTy, inVec, v[0], idx0);
-  inVec = b.insert_element(inVecTy, inVec, v[1], idx1);
-  Value retVec = b.fptrunc(retVecTy, inVec);
-  SmallVector<Value> ret(2);
-  ret[0] = b.extract_element(outElemTy, retVec, idx0);
-  ret[1] = b.extract_element(outElemTy, retVec, idx1);
-  return ret;
-}
-
-SmallVector<Value> Fp32ToFp16rtne(Location loc,
-                                  ConversionPatternRewriter &rewriter,
-                                  const SmallVector<Value> &v) {
-  SmallVector<Value> result;
-  for (Value x : v)
-    result.push_back(Fp32ToFp16rtneOneValue(loc, rewriter, x));
-  return result;
+  Value retVec =
+      b.fptrunc(vec_ty(outElemTy, 2), packLLVector(loc, v, rewriter));
+  return unpackLLVector(loc, retVec, rewriter);
 }
 
 template <typename DstFPType>
-SmallVector<Value> Fp32ToFp16Bf16rtnePacked(Location loc,
+SmallVector<Value> packedFp32ToFp16Bf16Rtne(Location loc,
                                             ConversionPatternRewriter &rewriter,
-                                            const SmallVector<Value> &v) {
+                                            ArrayRef<Value> v) {
   Type dstTy = DstFPType::get(rewriter.getContext());
-  return convertFp32ToFp16rtne(loc, rewriter, v, dstTy);
+  return truncFp32ToFp16Bf16Rtne(loc, rewriter, v, dstTy);
 }
 
-SmallVector<Value> Fp32ToFp16rtz(Location loc,
-                                 ConversionPatternRewriter &rewriter,
-                                 const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Type v2f16Ty = vec_ty(f16_ty, 2);
-
-  Value result;
-  result = ROCDL::CvtPkRtz::create(rewriter, loc, v2f16Ty, v[0], v[1]);
-  SmallVector<Value> ret(2);
-  auto idx0 = b.i32_val(0);
-  auto idx1 = b.i32_val(1);
-  ret[0] = b.extract_element(f16_ty, result, idx0);
-  ret[1] = b.extract_element(f16_ty, result, idx1);
-  return ret;
-}
-
-template <RoundingMode rounding>
-SmallVector<Value> Fp32ToBf16OneValue(Location loc,
-                                      ConversionPatternRewriter &rewriter,
-                                      const SmallVector<Value> &v) {
-  assert(v.size() == 1);
-  return {AMD::convertFp32ToBf16(loc, rewriter, v[0], rounding)};
-}
-
-// Packs the two results with v_perm_b32.
-SmallVector<Value> Fp32ToBf16rtzPacked(Location loc,
+SmallVector<Value> packedFp32ToFp16Rtz(Location loc,
                                        ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
+                                       ArrayRef<Value> v) {
+  assert(v.size() == 2);
+  Value result =
+      ROCDL::CvtPkRtz::create(rewriter, loc, vec_ty(f16_ty, 2), v[0], v[1]);
+  return unpackLLVector(loc, result, rewriter);
+}
+
+// Packs the high halves of the two values, i.e. their RTZ bf16 results, with
+// one v_perm_b32.
+SmallVector<Value> packedFp32ToBf16Rtz(Location loc,
+                                       ConversionPatternRewriter &rewriter,
+                                       ArrayRef<Value> v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value f0 = b.bitcast(v[0], i32_ty);
   Value f1 = b.bitcast(v[1], i32_ty);
-  Value sel = b.i32_val(0x07060302);
   Value packed =
-      LLVM::createLLVMIntrinsicCallOp(rewriter, loc, "llvm.amdgcn.perm", i32_ty,
-                                      ValueRange{f1, f0, sel})
-          .getResult(0);
-  Value v2 = b.bitcast(packed, vec_ty(bf16_ty, 2));
-  return {b.extract_element(v2, b.i32_val(0)),
-          b.extract_element(v2, b.i32_val(1))};
+      LLVM::AMD::permuteBytes(loc, rewriter, f1, f0, b.i32_val(0x07060302));
+  return unpackLLVector(loc, b.bitcast(packed, vec_ty(bf16_ty, 2)), rewriter);
 }
 
 //===----------------------------------------------------------------------===//
@@ -933,58 +735,14 @@ SmallVector<Value> Fp32ToBf16rtzPacked(Location loc,
 template <typename ConvertOp>
 SmallVector<Value> scalePk8DowncastToFp8(Location loc,
                                          ConversionPatternRewriter &rewriter,
-                                         const SmallVector<Value> &v) {
-  const size_t inSize = 8;
-  assert(v.size() == inSize);
-
+                                         ArrayRef<Value> v) {
+  assert(v.size() == 8);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-
-  Type vFPInTy = nullptr;
-  if constexpr ((std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Fp8F32Op>) ||
-                (std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Bf8F32Op>)) {
-    vFPInTy = vec_ty(f32_ty, inSize);
-  } else if constexpr ((std::is_same_v<ConvertOp,
-                                       ROCDL::CvtScaleF32Pk8Fp8F16Op>) ||
-                       (std::is_same_v<ConvertOp,
-                                       ROCDL::CvtScaleF32Pk8Bf8F16Op>)) {
-    vFPInTy = vec_ty(f16_ty, inSize);
-  } else if constexpr ((std::is_same_v<ConvertOp,
-                                       ROCDL::CvtScaleF32Pk8Fp8Bf16Op>) ||
-                       (std::is_same_v<ConvertOp,
-                                       ROCDL::CvtScaleF32Pk8Bf8Bf16Op>)) {
-    vFPInTy = vec_ty(bf16_ty, inSize);
-  }
-
-  Type vFPResTy = nullptr;
-  Type vFPOutTy = nullptr;
-  if constexpr ((std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Fp8F32Op>) ||
-                (std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Bf8F32Op>) ||
-                (std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Fp8F16Op>) ||
-                (std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Bf8F16Op>) ||
-                (std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Fp8Bf16Op>) ||
-                (std::is_same_v<ConvertOp, ROCDL::CvtScaleF32Pk8Bf8Bf16Op>)) {
-    vFPResTy = vec_ty(i32_ty, 2);
-    vFPOutTy = vec_ty(i8_ty, inSize);
-  }
-
-  // make sure that all types were selected
-  assert(vFPInTy && vFPResTy && vFPOutTy);
-
-  // convert SmallVector to llvm vector
-  Value inVec = b.undef(vFPInTy);
-  for (size_t i = 0; i < inSize; ++i) {
-    inVec = b.insert_element(vFPInTy, inVec, v[i], b.i32_val(i));
-  }
-
-  auto resVec = ConvertOp::create(rewriter, loc, vFPResTy, inVec, b.f32_val(1));
-  auto outVec = b.bitcast(resVec, vFPOutTy);
-
-  // convert llvm vector to SmallVector
-  SmallVector<Value> result(inSize);
-  for (size_t i = 0; i < inSize; i++) {
-    result[i] = b.extract_element(i8_ty, outVec, b.i32_val(i));
-  }
-  return result;
+  Value inVec = packLLVector(loc, v, rewriter);
+  Value scale = b.f32_val(1);
+  Value resVec =
+      ConvertOp::create(rewriter, loc, vec_ty(i32_ty, 2), inVec, scale);
+  return unpackLLVector(loc, b.bitcast(resVec, vec_ty(i8_ty, 8)), rewriter);
 }
 
 // Convert four Fp16/Bf16/Fp32 values to OCP Fp8/Bf8 with the scaled
@@ -993,7 +751,7 @@ SmallVector<Value> scalePk8DowncastToFp8(Location loc,
 template <typename ConvertOp>
 SmallVector<Value> scalePk4DowncastToFp8(Location loc,
                                          ConversionPatternRewriter &rewriter,
-                                         const SmallVector<Value> &v) {
+                                         ArrayRef<Value> v) {
   assert(v.size() == 4);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
@@ -1010,30 +768,14 @@ SmallVector<Value> scalePk4DowncastToFp8(Location loc,
         ConvertOp::create(rewriter, loc, v2I16Ty, v2I16Vec, v[2], v[3], scale,
                           /*dstLoHiSel=*/true);
   } else {
-    Type v2F16Ty = vec_ty(v[0].getType(), 2);
-    Value srcVec = b.undef(v2F16Ty);
-    auto idx0 = b.i32_val(0);
-    auto idx1 = b.i32_val(1);
-    srcVec = b.insert_element(v2F16Ty, srcVec, v[0], idx0);
-    srcVec = b.insert_element(v2F16Ty, srcVec, v[1], idx1);
-    v2I16Vec =
-        ConvertOp::create(rewriter, loc, v2I16Ty, v2I16Vec, srcVec, scale,
-                          /*dstLoHiSel=*/false);
-    srcVec = b.insert_element(v2F16Ty, srcVec, v[2], idx0);
-    srcVec = b.insert_element(v2F16Ty, srcVec, v[3], idx1);
-    v2I16Vec =
-        ConvertOp::create(rewriter, loc, v2I16Ty, v2I16Vec, srcVec, scale,
-                          /*dstLoHiSel=*/true);
+    v2I16Vec = ConvertOp::create(rewriter, loc, v2I16Ty, v2I16Vec,
+                                 packLLVector(loc, v.take_front(2), rewriter),
+                                 scale, /*dstLoHiSel=*/false);
+    v2I16Vec = ConvertOp::create(rewriter, loc, v2I16Ty, v2I16Vec,
+                                 packLLVector(loc, v.take_back(2), rewriter),
+                                 scale, /*dstLoHiSel=*/true);
   }
-
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  auto fp8x4Vec = b.bitcast(v2I16Vec, fp8x4VecTy);
-  SmallVector<Value> ret(4);
-  for (size_t i = 0; i < 4; i++) {
-    auto idx = b.i32_val(i);
-    ret[i] = b.extract_element(i8_ty, fp8x4Vec, idx);
-  }
-  return ret;
+  return unpackLLVector(loc, b.bitcast(v2I16Vec, vec_ty(i8_ty, 4)), rewriter);
 }
 
 // Convert four Fp32 values to packed Fp8/Bf8 with the unscaled cvt
@@ -1041,10 +783,11 @@ SmallVector<Value> scalePk4DowncastToFp8(Location loc,
 // decides the format: FNUZ on CDNA3, OCP on RDNA4 (see
 // TargetFeatures::supportsCvtFp8Fnuz and TargetFeatures::supportsCvtFp8Ocp).
 template <typename ConvertOp>
-SmallVector<Value> Pk4Fp32ToF8(Location loc,
-                               ConversionPatternRewriter &rewriter,
-                               bool saturateInf, SmallVector<Value> v) {
-  assert(v.size() == 4);
+SmallVector<Value> packedFp32ToFp8(Location loc,
+                                   ConversionPatternRewriter &rewriter,
+                                   bool saturateInf, ArrayRef<Value> in) {
+  assert(in.size() == 4);
+  SmallVector<Value> v(in);
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   // The fp16_ovfl mode bit (see adjustModeRegister) saturates finite overflow,
@@ -1071,36 +814,24 @@ SmallVector<Value> Pk4Fp32ToF8(Location loc,
                              /*wordSel=*/false);
   result = ConvertOp::create(rewriter, loc, i32_ty, v[2], v[3], result,
                              /*wordSel=*/true);
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  auto fp8x4Vec = b.bitcast(result, fp8x4VecTy);
-  SmallVector<Value> ret(4);
-  for (size_t i = 0; i < 4; i++) {
-    auto idx = b.i32_val(i);
-    ret[i] = b.extract_element(i8_ty, fp8x4Vec, idx);
-  }
-  return ret;
+  return unpackLLVector(loc, b.bitcast(result, vec_ty(i8_ty, 4)), rewriter);
 }
 
 template <typename DstFPType>
 SmallVector<Value> unscaledFp32ToFp8(Location loc,
                                      ConversionPatternRewriter &rewriter,
-                                     const SmallVector<Value> &v) {
+                                     ArrayRef<Value> v) {
   using ConvertOp = std::conditional_t<
       llvm::is_one_of<DstFPType, Float8E4M3FNType, Float8E4M3FNUZType>::value,
       ROCDL::CvtPkFp8F32Op, ROCDL::CvtPkBf8F32Op>;
   constexpr bool isOcp =
       llvm::is_one_of<DstFPType, Float8E4M3FNType, Float8E5M2Type>::value;
-  return Pk4Fp32ToF8<ConvertOp>(loc, rewriter, /*saturateInf=*/isOcp, v);
+  return packedFp32ToFp8<ConvertOp>(loc, rewriter, /*saturateInf=*/isOcp, v);
 }
 
 template <typename SrcFPType, typename DstFPType>
-SmallVector<Value> unscaledToFp8ViaFp32(Location loc,
-                                        ConversionPatternRewriter &rewriter,
-                                        const SmallVector<Value> &v) {
-  assert(v.size() == 4);
-  return unscaledFp32ToFp8<DstFPType>(loc, rewriter,
-                                      extToFp32<SrcFPType>(loc, rewriter, v));
-}
+constexpr CvtImpl unscaledToFp8ViaFp32 =
+    viaFp32<SrcFPType, unscaledFp32ToFp8<DstFPType>>;
 
 //===----------------------------------------------------------------------===//
 // Fp8 downcasts: software
@@ -1119,22 +850,22 @@ template <typename SrcFPType, typename DstFPType>
                            BFloat16Type>::value &&
            llvm::is_one_of<DstFPType, Float8E4M3FNType, Float8E4M3FNUZType,
                            Float8E5M2FNUZType>::value
-Value downcastToFp8rtneOneValue(Location loc,
-                                ConversionPatternRewriter &rewriter, Value v) {
+Value downcastToFp8Rtne(Location loc, ConversionPatternRewriter &rewriter,
+                        Value v) {
   constexpr bool isFp8UZ =
       llvm::is_one_of<DstFPType, Float8E4M3FNUZType, Float8E5M2FNUZType>::value;
   auto b = TritonLLVMOpBuilder(loc, rewriter);
 
   FPTypeInfo<SrcFPType> srcFpInfo(loc, rewriter);
-  FPTypeInfo<DstFPType> dstFpInfo(loc, rewriter);
 
-  const llvm::fltSemantics &srcSemantic = srcFpInfo.getFPSemantics();
-  auto srcWidth = llvm::APFloat::getSizeInBits(srcSemantic);
+  const llvm::fltSemantics &srcSemantic = srcFpInfo.semantics;
+  unsigned srcWidth = srcFpInfo.width;
   auto srcMantissaBits = llvm::APFloat::semanticsPrecision(srcSemantic) - 1;
   auto srcExponentBits = srcWidth - srcMantissaBits - 1;
   auto srcBias = (1 << (srcExponentBits - 1)) - 1;
 
-  const llvm::fltSemantics &dstSemantic = dstFpInfo.getFPSemantics();
+  const llvm::fltSemantics &dstSemantic =
+      DstFPType::get(rewriter.getContext()).getFloatSemantics();
   auto dstWidth = llvm::APFloat::getSizeInBits(dstSemantic);
   auto dstMantissaBits = llvm::APFloat::semanticsPrecision(dstSemantic) - 1;
   auto dstExponentBits = dstWidth - dstMantissaBits - 1;
@@ -1228,7 +959,7 @@ Value downcastToFp8rtneOneValue(Location loc,
 
   Value isOverflow =
       b.icmp_ugt(intVal, srcFpInfo.toLLVMIntValue(dstMaxOfSrcType));
-  vFp8 = b.select(isOverflow, dstFpInfo.toLLVMIntValue(dstMaxPositive), vFp8);
+  vFp8 = b.select(isOverflow, b.i8_val(dstMaxPositive), vFp8);
 
   // Round subnormals to nearest even. Ref:
   // https://github.com/openxla/xla/blob/f20c6fe2/xla/service/elemental_ir_emitter.cc#L272
@@ -1256,7 +987,7 @@ Value downcastToFp8rtneOneValue(Location loc,
   }
 
   // NaN remains NaN after conversion
-  vFp8 = b.select(isNaN, dstFpInfo.toLLVMIntValue(positiveNan), vFp8);
+  vFp8 = b.select(isNaN, b.i8_val(positiveNan), vFp8);
 
   // Set sign bit
   vFp8 = b.or_(vFp8, sign);
@@ -1271,255 +1002,215 @@ Value downcastToFp8rtneOneValue(Location loc,
   return vFp8;
 }
 
-template <typename SrcFPType, typename DstFPType>
-SmallVector<Value> swDowncastToFp8(Location loc,
-                                   ConversionPatternRewriter &rewriter,
-                                   const SmallVector<Value> &v) {
-  SmallVector<Value> result;
-  for (Value x : v)
-    result.push_back(
-        downcastToFp8rtneOneValue<SrcFPType, DstFPType>(loc, rewriter, x));
-  return result;
-}
+constexpr CvtImpl fp16ToFp8E5M2FnuzRtne =
+    viaFp32<Float16Type,
+            perElement<downcastToFp8Rtne<Float32Type, Float8E5M2FNUZType>>>;
 
-SmallVector<Value> Fp16ToFp8E5M2fnuzSW(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
-  assert(v.size() == 2);
-  return swDowncastToFp8<Float32Type, Float8E5M2FNUZType>(
-      loc, rewriter, extToFp32<Float16Type>(loc, rewriter, v));
-}
-
-SmallVector<Value> Fp16ToFp8E5M2rtneSW(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
-
-  assert(v.size() == 4);
+Value fp16ToFp8E5M2Rtne(Location loc, ConversionPatternRewriter &rewriter,
+                        Value fp16) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value i16 = b.bitcast(fp16, i16_ty);
 
-  SmallVector<Value> result(4);
-  for (size_t i = 0; i < 4; ++i) {
-    Value fp16 = v[i];
-    Value i16 = b.bitcast(fp16, i16_ty);
+  Value s = b.and_(i16_ty, i16, b.i16_val(0x8000));
+  Value exp =
+      b.and_(i16_ty, b.lshr(i16_ty, i16, b.i16_val(10)), b.i16_val(0x1F));
+  Value man = b.and_(i16_ty, i16, b.i16_val(0x03FF));
+  Value sig = b.and_(i16_ty, i16, b.i16_val(0x7FFF));
 
-    Value s = b.and_(i16_ty, i16, b.i16_val(0x8000));
-    Value exp =
-        b.and_(i16_ty, b.lshr(i16_ty, i16, b.i16_val(10)), b.i16_val(0x1F));
-    Value man = b.and_(i16_ty, i16, b.i16_val(0x03FF));
-    Value sig = b.and_(i16_ty, i16, b.i16_val(0x7FFF));
+  // Round 10-bit mantissa to 2-bit nearest, ties to even
+  Value bias = b.add(
+      i16_ty,
+      b.lshr(i16_ty, b.and_(i16_ty, sig, b.i16_val(0x0100)), b.i16_val(8)),
+      b.i16_val(0x007F));
+  i16 = b.add(i16_ty, sig, bias);
 
-    // Round 10-bit mantissa to 2-bit nearest, ties to even
-    Value bias = b.add(
-        i16_ty,
-        b.lshr(i16_ty, b.and_(i16_ty, sig, b.i16_val(0x0100)), b.i16_val(8)),
-        b.i16_val(0x007F));
-    i16 = b.add(i16_ty, sig, bias);
+  // Handle overflow using saturation mode, by setting sig to be the max.
+  // Any number equal or larger than 0x7B80 after rounding (including
+  // infinite 0x7C00) will cause overflow
+  i16 = b.select(b.icmp_uge(sig, b.i16_val(0x7B80)), b.i16_val(0x7B00), i16);
 
-    // Handle overflow using saturation mode, by setting sig to be the max.
-    // Any number equal or larger than 0x7B80 after rounding (including
-    // infinite 0x7C00) will cause overflow
-    i16 = b.select(b.icmp_uge(sig, b.i16_val(0x7B80)), b.i16_val(0x7B00), i16);
+  // Handle NaN value by keeping it Nan
+  i16 = b.select(
+      b.and_(b.icmp_eq(exp, b.i16_val(0x1F)), b.icmp_ne(man, b.i16_val(0x0))),
+      b.i16_val(0x7E00), i16);
 
-    // Handle NaN value by keeping it Nan
-    i16 = b.select(
-        b.and_(b.icmp_eq(exp, b.i16_val(0x1F)), b.icmp_ne(man, b.i16_val(0x0))),
-        b.i16_val(0x7E00), i16);
+  // Add sign bit
+  i16 = b.or_(i16_ty, s, i16);
 
-    // Add sign bit
-    i16 = b.or_(i16_ty, s, i16);
-
-    // Truncate to 8-bit
-    result[i] = b.trunc(i8_ty, b.lshr(i16_ty, i16, b.i16_val(8)));
-  }
-
-  return result;
+  // Truncate to 8-bit
+  return b.trunc(i8_ty, b.lshr(i16_ty, i16, b.i16_val(8)));
 }
 
-SmallVector<Value> Bf16ToFp8E5M2SW(Location loc,
-                                   ConversionPatternRewriter &rewriter,
-                                   const SmallVector<Value> &v) {
-  assert(v.size() == 4);
+Value bf16ToFp8E5M2Rtne(Location loc, ConversionPatternRewriter &rewriter,
+                        Value bf16) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value i16 = b.bitcast(bf16, i16_ty);
 
-  SmallVector<Value> result(4);
-  for (size_t i = 0; i < 4; ++i) {
-    Value fp16 = v[i];
-    Value i16 = b.bitcast(fp16, i16_ty);
+  Value s = b.and_(i16_ty, i16, b.i16_val(0x8000));
+  Value exp =
+      b.and_(i16_ty, b.lshr(i16_ty, i16, b.i16_val(7)), b.i16_val(0xFF));
+  Value man = b.and_(i16_ty, i16, b.i16_val(0x7F));
 
-    Value s = b.and_(i16_ty, i16, b.i16_val(0x8000));
-    Value exp =
-        b.and_(i16_ty, b.lshr(i16_ty, i16, b.i16_val(7)), b.i16_val(0xFF));
-    Value man = b.and_(i16_ty, i16, b.i16_val(0x7F));
+  // Convert 8-bit exponent to 5-bit exponent
+  Value exp5 = b.select(b.icmp_ult(exp, b.i16_val(0x71)), b.i16_val(0),
+                        b.sub(i16_ty, exp, b.i16_val(0x70)));
 
-    // Convert 8-bit exponent to 5-bit exponent
-    Value exp5 = b.select(b.icmp_ult(exp, b.i16_val(0x71)), b.i16_val(0),
-                          b.sub(i16_ty, exp, b.i16_val(0x70)));
+  // Handle subnormal values (exp5 = 0)
+  // - exp <  0x6e: mantissa = 0x0000 (0)
+  // - exp == 0x6e: mantissa = 0x0000 (0),
+  //                           0x0020 (1/4)
+  // - exp == 0x6f: mantissa = 0x0020 (1/4),
+  //                           0x0040 (1/2)
+  // - exp == 0x70: mantissa = 0x0040 (1/2),
+  //                           0x0060 (3/4),
+  //                           0x0080 (1)
+  man = b.select(b.icmp_ult(exp, b.i16_val(0x6e)), b.i16_val(0), man);
+  man = b.select(
+      b.icmp_eq(exp, b.i16_val(0x6e)),
+      b.select(b.icmp_ne(man, b.i16_val(0)), b.i16_val(0x0020), b.i16_val(0)),
+      man);
+  man = b.select(b.icmp_eq(exp, b.i16_val(0x6f)),
+                 b.select(b.icmp_uge(man, b.i16_val(0x0040)), b.i16_val(0x0040),
+                          b.i16_val(0x0020)),
+                 man);
+  man = b.select(b.icmp_eq(exp, b.i16_val(0x70)),
+                 b.select(b.icmp_ugt(man, b.i16_val(0x0020)),
+                          b.select(b.icmp_uge(man, b.i16_val(0x0060)),
+                                   b.i16_val(0x0080), b.i16_val(0x0060)),
+                          b.i16_val(0x0040)),
+                 man);
 
-    // Handle subnormal values (exp5 = 0)
-    // - exp <  0x6e: mantissa = 0x0000 (0)
-    // - exp == 0x6e: mantissa = 0x0000 (0),
-    //                           0x0020 (1/4)
-    // - exp == 0x6f: mantissa = 0x0020 (1/4),
-    //                           0x0040 (1/2)
-    // - exp == 0x70: mantissa = 0x0040 (1/2),
-    //                           0x0060 (3/4),
-    //                           0x0080 (1)
-    man = b.select(b.icmp_ult(exp, b.i16_val(0x6e)), b.i16_val(0), man);
-    man = b.select(
-        b.icmp_eq(exp, b.i16_val(0x6e)),
-        b.select(b.icmp_ne(man, b.i16_val(0)), b.i16_val(0x0020), b.i16_val(0)),
-        man);
-    man = b.select(b.icmp_eq(exp, b.i16_val(0x6f)),
-                   b.select(b.icmp_uge(man, b.i16_val(0x0040)),
-                            b.i16_val(0x0040), b.i16_val(0x0020)),
-                   man);
-    man = b.select(b.icmp_eq(exp, b.i16_val(0x70)),
-                   b.select(b.icmp_ugt(man, b.i16_val(0x0020)),
-                            b.select(b.icmp_uge(man, b.i16_val(0x0060)),
-                                     b.i16_val(0x0080), b.i16_val(0x0060)),
-                            b.i16_val(0x0040)),
-                   man);
+  // Round 7-bit mantissa to 2-bit
+  Value sig = b.or_(i16_ty, b.shl(i16_ty, exp5, b.i16_val(7)), man);
+  Value bias = b.add(
+      i16_ty,
+      b.lshr(i16_ty, b.and_(i16_ty, sig, b.i16_val(0x0020)), b.i16_val(5)),
+      b.i16_val(0x000F));
+  i16 = b.add(i16_ty, sig, bias);
 
-    // Round 7-bit mantissa to 2-bit
-    Value sig = b.or_(i16_ty, b.shl(i16_ty, exp5, b.i16_val(7)), man);
-    Value bias = b.add(
-        i16_ty,
-        b.lshr(i16_ty, b.and_(i16_ty, sig, b.i16_val(0x0020)), b.i16_val(5)),
-        b.i16_val(0x000F));
-    i16 = b.add(i16_ty, sig, bias);
+  // Handle overflow using saturation mode, by setting sig to be the max.
+  // Overflow will happe for the following cases:
+  // - Any number equal or larger than 0x0F70 after rounding
+  // - Exponent larged than 0x8E (including infinite 0xFF)
+  i16 = b.select(b.or_(b.icmp_ugt(exp, b.i16_val(0x8E)),
+                       b.icmp_uge(sig, b.i16_val(0x0F70))),
+                 b.i16_val(0x0F7F), i16);
 
-    // Handle overflow using saturation mode, by setting sig to be the max.
-    // Overflow will happe for the following cases:
-    // - Any number equal or larger than 0x0F70 after rounding
-    // - Exponent larged than 0x8E (including infinite 0xFF)
-    i16 = b.select(b.or_(b.icmp_ugt(exp, b.i16_val(0x8E)),
-                         b.icmp_uge(sig, b.i16_val(0x0F70))),
-                   b.i16_val(0x0F7F), i16);
+  // Handle NaN value by keeping it Nan
+  i16 = b.select(
+      b.and_(b.icmp_eq(exp, b.i16_val(0xFF)), b.icmp_ne(man, b.i16_val(0x0))),
+      b.i16_val(0x0FC0), i16);
 
-    // Handle NaN value by keeping it Nan
-    i16 = b.select(
-        b.and_(b.icmp_eq(exp, b.i16_val(0xFF)), b.icmp_ne(man, b.i16_val(0x0))),
-        b.i16_val(0x0FC0), i16);
+  // Add sign bit
+  i16 = b.or_(i16_ty, b.lshr(i16_ty, s, b.i16_val(3)), i16);
 
-    // Add sign bit
-    i16 = b.or_(i16_ty, b.lshr(i16_ty, s, b.i16_val(3)), i16);
-
-    // Truncate to 8-bit
-    result[i] = b.trunc(i8_ty, b.lshr(i16_ty, i16, b.i16_val(5)));
-  }
-
-  return result;
+  // Truncate to 8-bit
+  return b.trunc(i8_ty, b.lshr(i16_ty, i16, b.i16_val(5)));
 }
 
-SmallVector<Value> Fp32ToFp8E5M2rtneSW(Location loc,
-                                       ConversionPatternRewriter &rewriter,
-                                       const SmallVector<Value> &v) {
-  assert(v.size() == 4);
+Value fp32ToFp8E5M2Rtne(Location loc, ConversionPatternRewriter &rewriter,
+                        Value fp32) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value i32 = b.bitcast(fp32, i32_ty);
 
-  SmallVector<Value> result(4);
-  for (size_t i = 0; i < 4; ++i) {
-    Value fp32 = v[i];
-    Value i32 = b.bitcast(fp32, i32_ty);
+  Value s = b.and_(i32_ty, i32, b.i32_val(0x80000000));
+  Value exp =
+      b.and_(i32_ty, b.lshr(i32_ty, i32, b.i32_val(23)), b.i32_val(0xFF));
+  Value man = b.and_(i32_ty, i32, b.i32_val(0x007FFFFF));
 
-    Value s = b.and_(i32_ty, i32, b.i32_val(0x80000000));
-    Value exp =
-        b.and_(i32_ty, b.lshr(i32_ty, i32, b.i32_val(23)), b.i32_val(0xFF));
-    Value man = b.and_(i32_ty, i32, b.i32_val(0x007FFFFF));
+  // Convert 8-bit exponent to 5-bit
+  Value exp5 = b.select(b.icmp_ult(exp, b.i32_val(0x71)), b.i32_val(0),
+                        b.sub(i32_ty, exp, b.i32_val(0x70)));
 
-    // Convert 8-bit exponent to 5-bit
-    Value exp5 = b.select(b.icmp_ult(exp, b.i32_val(0x71)), b.i32_val(0),
-                          b.sub(i32_ty, exp, b.i32_val(0x70)));
+  // Handle subnormal values (exp5 = 0)
+  // - exp <  0x6e: mantissa = 0x00000000 (0)
+  // - exp == 0x6e: mantissa = 0x00000000 (0),
+  //                           0x00200000 (1/4)
+  // - exp == 0x6f: mantissa = 0x00200000 (1/4),
+  //                           0x00400000 (1/2)
+  // - exp == 0x70: mantissa = 0x00400000 (1/2),
+  //                           0x00600000 (3/4),
+  //                           0x00800000 (1)
+  man = b.select(b.icmp_ult(exp, b.i32_val(0x6e)), b.i32_val(0), man);
+  man = b.select(b.icmp_eq(exp, b.i32_val(0x6e)),
+                 b.select(b.icmp_ne(man, b.i32_val(0)), b.i32_val(0x00200000),
+                          b.i32_val(0)),
+                 man);
+  man = b.select(b.icmp_eq(exp, b.i32_val(0x6f)),
+                 b.select(b.icmp_uge(man, b.i32_val(0x00400000)),
+                          b.i32_val(0x00400000), b.i32_val(0x00200000)),
+                 man);
+  man =
+      b.select(b.icmp_eq(exp, b.i32_val(0x70)),
+               b.select(b.icmp_ugt(man, b.i32_val(0x00200000)),
+                        b.select(b.icmp_uge(man, b.i32_val(0x00600000)),
+                                 b.i32_val(0x00800000), b.i32_val(0x00600000)),
+                        b.i32_val(0x00400000)),
+               man);
 
-    // Handle subnormal values (exp5 = 0)
-    // - exp <  0x6e: mantissa = 0x00000000 (0)
-    // - exp == 0x6e: mantissa = 0x00000000 (0),
-    //                           0x00200000 (1/4)
-    // - exp == 0x6f: mantissa = 0x00200000 (1/4),
-    //                           0x00400000 (1/2)
-    // - exp == 0x70: mantissa = 0x00400000 (1/2),
-    //                           0x00600000 (3/4),
-    //                           0x00800000 (1)
-    man = b.select(b.icmp_ult(exp, b.i32_val(0x6e)), b.i32_val(0), man);
-    man = b.select(b.icmp_eq(exp, b.i32_val(0x6e)),
-                   b.select(b.icmp_ne(man, b.i32_val(0)), b.i32_val(0x00200000),
-                            b.i32_val(0)),
-                   man);
-    man = b.select(b.icmp_eq(exp, b.i32_val(0x6f)),
-                   b.select(b.icmp_uge(man, b.i32_val(0x00400000)),
-                            b.i32_val(0x00400000), b.i32_val(0x00200000)),
-                   man);
-    man = b.select(
-        b.icmp_eq(exp, b.i32_val(0x70)),
-        b.select(b.icmp_ugt(man, b.i32_val(0x00200000)),
-                 b.select(b.icmp_uge(man, b.i32_val(0x00600000)),
-                          b.i32_val(0x00800000), b.i32_val(0x00600000)),
-                 b.i32_val(0x00400000)),
-        man);
+  // Round 23-bit mantissa to 2-bit nearest, ties to even
+  Value sig = b.or_(i32_ty, b.shl(i32_ty, exp5, b.i32_val(23)), man);
+  Value bias = b.add(
+      i32_ty,
+      b.lshr(i32_ty, b.and_(i32_ty, sig, b.i32_val(0x00200000)), b.i32_val(21)),
+      b.i32_val(0x000FFFFF));
+  i32 = b.add(i32_ty, sig, bias);
 
-    // Round 23-bit mantissa to 2-bit nearest, ties to even
-    Value sig = b.or_(i32_ty, b.shl(i32_ty, exp5, b.i32_val(23)), man);
-    Value bias =
-        b.add(i32_ty,
-              b.lshr(i32_ty, b.and_(i32_ty, sig, b.i32_val(0x00200000)),
-                     b.i32_val(21)),
-              b.i32_val(0x000FFFFF));
-    i32 = b.add(i32_ty, sig, bias);
+  // Handle overflow using saturation mode, by setting sig to be the max.
+  // Overflow will happe for the following cases:
+  // - Any number equal or larger than 0x0F700000 after rounding
+  // - Exponent larged than 0x8E (including infinite 0xFF)
+  i32 = b.select(b.or_(b.icmp_ugt(exp, b.i32_val(0x8E)),
+                       b.icmp_uge(sig, b.i32_val(0x0F700000))),
+                 b.i32_val(0x0F7FFFFF), i32);
 
-    // Handle overflow using saturation mode, by setting sig to be the max.
-    // Overflow will happe for the following cases:
-    // - Any number equal or larger than 0x0F700000 after rounding
-    // - Exponent larged than 0x8E (including infinite 0xFF)
-    i32 = b.select(b.or_(b.icmp_ugt(exp, b.i32_val(0x8E)),
-                         b.icmp_uge(sig, b.i32_val(0x0F700000))),
-                   b.i32_val(0x0F7FFFFF), i32);
+  // Handle NaN value by keeping it Nan
+  i32 = b.select(
+      b.and_(b.icmp_eq(exp, b.i32_val(0xFF)), b.icmp_ne(man, b.i32_val(0x0))),
+      b.i32_val(0x0FC00000), i32);
 
-    // Handle NaN value by keeping it Nan
-    i32 = b.select(
-        b.and_(b.icmp_eq(exp, b.i32_val(0xFF)), b.icmp_ne(man, b.i32_val(0x0))),
-        b.i32_val(0x0FC00000), i32);
+  // Add sign bit
+  i32 = b.or_(i32_ty, b.lshr(i32_ty, s, b.i32_val(3)), i32);
 
-    // Add sign bit
-    i32 = b.or_(i32_ty, b.lshr(i32_ty, s, b.i32_val(3)), i32);
-
-    // Truncate to 8-bit
-    result[i] = b.trunc(i8_ty, b.lshr(i32_ty, i32, b.i32_val(21)));
-  }
-  return result;
+  // Truncate to 8-bit
+  return b.trunc(i8_ty, b.lshr(i32_ty, i32, b.i32_val(21)));
 }
 
-SmallVector<Value> Fp16ToFp8E5M2rtz(Location loc,
+// Truncates the two Fp16 values of `fp16x2` to OCP Bf8 (RTZ): Bf8 is the high
+// byte of an Fp16.
+SmallVector<Value> fp16x2ToFp8E5M2Rtz(Location loc,
+                                      ConversionPatternRewriter &rewriter,
+                                      Value fp16x2) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value bytes = b.bitcast(fp16x2, vec_ty(i8_ty, 4));
+  return {b.extract_element(i8_ty, bytes, b.i32_val(1)),
+          b.extract_element(i8_ty, bytes, b.i32_val(3))};
+}
+
+SmallVector<Value> fp16ToFp8E5M2Rtz(Location loc,
                                     ConversionPatternRewriter &rewriter,
-                                    const SmallVector<Value> &v) {
-  auto b = TritonLLVMOpBuilder(loc, rewriter);
-  auto fp16x2VecTy = vec_ty(f16_ty, 2);
-  Value fp16x2Vec0 = b.undef(fp16x2VecTy);
-  Value fp16x2Vec1 = b.undef(fp16x2VecTy);
-  fp16x2Vec0 = b.insert_element(fp16x2VecTy, fp16x2Vec0, v[0], b.i32_val(0));
-  fp16x2Vec0 = b.insert_element(fp16x2VecTy, fp16x2Vec0, v[1], b.i32_val(1));
-  fp16x2Vec1 = b.insert_element(fp16x2VecTy, fp16x2Vec1, v[2], b.i32_val(0));
-  fp16x2Vec1 = b.insert_element(fp16x2VecTy, fp16x2Vec1, v[3], b.i32_val(1));
-
-  Value a0 = b.bitcast(fp16x2Vec0, i32_ty);
-  Value a1 = b.bitcast(fp16x2Vec1, i32_ty);
-
-  auto fp8x4VecTy = vec_ty(i8_ty, 4);
-  a0 = b.bitcast(a0, fp8x4VecTy);
-  a1 = b.bitcast(a1, fp8x4VecTy);
-
-  return {b.extract_element(i8_ty, a0, b.i32_val(1)),
-          b.extract_element(i8_ty, a0, b.i32_val(3)),
-          b.extract_element(i8_ty, a1, b.i32_val(1)),
-          b.extract_element(i8_ty, a1, b.i32_val(3))};
+                                    ArrayRef<Value> v) {
+  assert(v.size() == 4);
+  SmallVector<Value> ret = fp16x2ToFp8E5M2Rtz(
+      loc, rewriter, packLLVector(loc, v.take_front(2), rewriter));
+  llvm::append_range(
+      ret, fp16x2ToFp8E5M2Rtz(loc, rewriter,
+                              packLLVector(loc, v.take_back(2), rewriter)));
+  return ret;
 }
 
-SmallVector<Value> Fp32ToFp8E5M2rtz(Location loc,
+// Converts pairs with v_cvt_pkrtz_f16_f32 and takes the high bytes of the
+// results.
+SmallVector<Value> fp32ToFp8E5M2Rtz(Location loc,
                                     ConversionPatternRewriter &rewriter,
-                                    const SmallVector<Value> &v) {
+                                    ArrayRef<Value> v) {
   assert(v.size() == 4);
-  SmallVector<Value> lo = Fp32ToFp16rtz(loc, rewriter, {v[0], v[1]});
-  SmallVector<Value> hi = Fp32ToFp16rtz(loc, rewriter, {v[2], v[3]});
-  return Fp16ToFp8E5M2rtz(loc, rewriter, {lo[0], lo[1], hi[0], hi[1]});
+  Type v2f16Ty = vec_ty(f16_ty, 2);
+  Value lo = ROCDL::CvtPkRtz::create(rewriter, loc, v2f16Ty, v[0], v[1]);
+  Value hi = ROCDL::CvtPkRtz::create(rewriter, loc, v2f16Ty, v[2], v[3]);
+  SmallVector<Value> ret = fp16x2ToFp8E5M2Rtz(loc, rewriter, lo);
+  llvm::append_range(ret, fp16x2ToFp8E5M2Rtz(loc, rewriter, hi));
+  return ret;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1600,128 +1291,151 @@ const SmallVector<FpCvtRule> &getFpCvtRules() {
   static const SmallVector<FpCvtRule> rules = {
       // Fp8 -> Fp16
       rule<Fp8Fnuz, F16>(Exact, FnuzHW, 4, unscaledFp8ToFp16<Fp8Fnuz>),
-      rule<Fp8Fnuz, F16>(Exact, Always, 4, Fp8E4M3fnuzToFp16SW),
+      rule<Fp8Fnuz, F16>(Exact, Always, 4, perElement<fp8E4M3FnuzToFp16>),
       rule<Fp8, F16>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F16Fp8Op>),
       rule<Fp8, F16>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF16Fp8Op>),
       rule<Fp8, F16>(Exact, OcpHW, 4, unscaledFp8ToFp16<Fp8>),
-      rule<Fp8, F16>(Exact, Always, 4, Fp8E4M3fnToFp16SW),
+      rule<Fp8, F16>(Exact, Always, 4, fp8E4M3FnToFp16),
       rule<Bf8Fnuz, F16>(Exact, FnuzHW, 4, unscaledFp8ToFp16<Bf8Fnuz>),
-      rule<Bf8Fnuz, F16>(Exact, Always, 4, Fp8E5M2fnuzToFp16SW),
+      rule<Bf8Fnuz, F16>(Exact, Always, 4, perElement<fp8E5M2FnuzToFp16>),
       rule<Bf8, F16>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F16Bf8Op>),
       rule<Bf8, F16>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF16Bf8Op>),
-      rule<Bf8, F16>(Exact, Always, 4, Fp8E5M2ToFp16SW),
+      rule<Bf8, F16>(Exact, Always, 4, fp8E5M2ToFp16),
 
       // Fp8 -> Bf16
       rule<Fp8Fnuz, BF16>(Exact, FnuzHW, 4, unscaledFp8ToBf16<Fp8Fnuz>),
-      rule<Fp8Fnuz, BF16>(Exact, Always, 2, Fp8E4M3fnuzToBf16SW),
+      rule<Fp8Fnuz, BF16>(Exact, Always, 2, fp8E4M3FnuzToBf16),
       rule<Fp8, BF16>(Exact, ScaledPk8Up, 8,
                       scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8Bf16Fp8Op>),
       rule<Fp8, BF16>(Exact, ScaledPk4, 4,
                       scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkBf16Fp8Op>),
       rule<Fp8, BF16>(Exact, OcpHW, 4, unscaledFp8ToBf16<Fp8>),
-      rule<Fp8, BF16>(Exact, Always, 4, OcpF8ToBf16SW<Fp8>),
+      rule<Fp8, BF16>(Exact, Always, 4, ocpFp8ToBf16<Fp8>),
       rule<Bf8Fnuz, BF16>(Exact, FnuzHW, 4, unscaledFp8ToBf16<Bf8Fnuz>),
-      rule<Bf8Fnuz, BF16>(Exact, Always, 4, Fp8E5M2fnuzToBf16SW),
+      rule<Bf8Fnuz, BF16>(Exact, Always, 4, fp8E5M2FnuzToBf16),
       rule<Bf8, BF16>(Exact, ScaledPk8Up, 8,
                       scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8Bf16Bf8Op>),
       rule<Bf8, BF16>(Exact, ScaledPk4, 4,
                       scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkBf16Bf8Op>),
       rule<Bf8, BF16>(Exact, OcpHW, 4, unscaledFp8ToBf16<Bf8>),
-      rule<Bf8, BF16>(Exact, Always, 4, OcpF8ToBf16SW<Bf8>),
+      rule<Bf8, BF16>(Exact, Always, 4, ocpFp8ToBf16<Bf8>),
 
       // Fp8 -> Fp32
       rule<Fp8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Fp8Fnuz>),
       rule<Fp8Fnuz, F32>(Exact, Always, 4,
-                         fp8ToFp32ViaFp16<Fp8E4M3fnuzToFp16SW>),
+                         fp8ToFp32ViaFp16<perElement<fp8E4M3FnuzToFp16>>),
       rule<Fp8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Fp8Op>),
       rule<Fp8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Fp8Op>),
       rule<Fp8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Fp8>),
-      rule<Fp8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<Fp8E4M3fnToFp16SW>),
+      rule<Fp8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<fp8E4M3FnToFp16>),
       rule<Bf8Fnuz, F32>(Exact, FnuzHW, 4, unscaledFp8ToFp32<Bf8Fnuz>),
       rule<Bf8Fnuz, F32>(Exact, Always, 4,
-                         fp8ToFp32ViaFp16<Fp8E5M2fnuzToFp16SW>),
+                         fp8ToFp32ViaFp16<perElement<fp8E5M2FnuzToFp16>>),
       rule<Bf8, F32>(Exact, ScaledPk8Up, 8,
                      scalePk8UpcastFromFp8<ROCDL::CvtPkScalePk8F32Bf8Op>),
       rule<Bf8, F32>(Exact, ScaledPk4, 4,
                      scalePk4UpcastFromFp8<ROCDL::CvtScaleF32PkF32Bf8Op>),
       rule<Bf8, F32>(Exact, OcpHW, 4, unscaledFp8ToFp32<Bf8>),
-      rule<Bf8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<Fp8E5M2ToFp16SW>),
+      rule<Bf8, F32>(Exact, Always, 4, fp8ToFp32ViaFp16<fp8E5M2ToFp16>),
 
       // Fp16/Bf16 -> Fp32
-      rule<F16, F32>(Exact, Always, 4, extToFp32<F16>),
-      rule<BF16, F32>(Exact, Always, 4, extToFp32<BF16>),
+      rule<F16, F32>(Exact, Always, 4, perElement<extToFp32<F16>>),
+      rule<BF16, F32>(Exact, Always, 4, perElement<extToFp32<BF16>>),
 
       // Fp16 -> Fp8
       rule<F16, Fp8Fnuz>(RTNE, FnuzHW, 4, unscaledToFp8ViaFp32<F16, Fp8Fnuz>),
-      rule<F16, Fp8Fnuz>(RTNE, Always, 2, swDowncastToFp8<F16, Fp8Fnuz>),
+      rule<F16, Fp8Fnuz>(RTNE, Always, 2,
+                         perElement<downcastToFp8Rtne<F16, Fp8Fnuz>>),
       rule<F16, Fp8>(RTNE, ScaledPk8Down, 8,
                      scalePk8DowncastToFp8<ROCDL::CvtScaleF32Pk8Fp8F16Op>),
       rule<F16, Fp8>(RTNE, ScaledPk4, 4,
                      scalePk4DowncastToFp8<ROCDL::CvtScaleF32PkFp8F16Op>),
       rule<F16, Fp8>(RTNE, OcpHW, 4, unscaledToFp8ViaFp32<F16, Fp8>),
-      rule<F16, Fp8>(RTNE, Always, 4, swDowncastToFp8<F16, Fp8>),
+      rule<F16, Fp8>(RTNE, Always, 4, perElement<downcastToFp8Rtne<F16, Fp8>>),
       rule<F16, Bf8Fnuz>(RTNE, FnuzHW, 4, unscaledToFp8ViaFp32<F16, Bf8Fnuz>),
-      rule<F16, Bf8Fnuz>(RTNE, Always, 2, Fp16ToFp8E5M2fnuzSW),
+      rule<F16, Bf8Fnuz>(RTNE, Always, 2, fp16ToFp8E5M2FnuzRtne),
       rule<F16, Bf8>(RTNE, ScaledPk8Down, 8,
                      scalePk8DowncastToFp8<ROCDL::CvtScaleF32Pk8Bf8F16Op>),
       rule<F16, Bf8>(RTNE, ScaledPk4, 4,
                      scalePk4DowncastToFp8<ROCDL::CvtScaleF32PkBf8F16Op>),
       rule<F16, Bf8>(RTNE, OcpHW, 4, unscaledToFp8ViaFp32<F16, Bf8>),
-      rule<F16, Bf8>(RTNE, Always, 4, Fp16ToFp8E5M2rtneSW),
-      rule<F16, Bf8>(RTZ, Always, 4, Fp16ToFp8E5M2rtz),
+      rule<F16, Bf8>(RTNE, Always, 4, perElement<fp16ToFp8E5M2Rtne>),
+      rule<F16, Bf8>(RTZ, Always, 4, fp16ToFp8E5M2Rtz),
 
       // Bf16 -> Fp8
       rule<BF16, Fp8Fnuz>(RTNE, FnuzHW, 4, unscaledToFp8ViaFp32<BF16, Fp8Fnuz>),
-      rule<BF16, Fp8Fnuz>(RTNE, Always, 4, swDowncastToFp8<BF16, Fp8Fnuz>),
+      rule<BF16, Fp8Fnuz>(RTNE, Always, 4,
+                          perElement<downcastToFp8Rtne<BF16, Fp8Fnuz>>),
       rule<BF16, Fp8>(RTNE, ScaledPk8Down, 8,
                       scalePk8DowncastToFp8<ROCDL::CvtScaleF32Pk8Fp8Bf16Op>),
       rule<BF16, Fp8>(RTNE, ScaledPk4, 4,
                       scalePk4DowncastToFp8<ROCDL::CvtScaleF32PkFp8Bf16Op>),
       rule<BF16, Fp8>(RTNE, OcpHW, 4, unscaledToFp8ViaFp32<BF16, Fp8>),
-      rule<BF16, Fp8>(RTNE, Always, 4, swDowncastToFp8<BF16, Fp8>),
+      rule<BF16, Fp8>(RTNE, Always, 4,
+                      perElement<downcastToFp8Rtne<BF16, Fp8>>),
       rule<BF16, Bf8Fnuz>(RTNE, FnuzHW, 4, unscaledToFp8ViaFp32<BF16, Bf8Fnuz>),
-      rule<BF16, Bf8Fnuz>(RTNE, Always, 4, swDowncastToFp8<BF16, Bf8Fnuz>),
+      rule<BF16, Bf8Fnuz>(RTNE, Always, 4,
+                          perElement<downcastToFp8Rtne<BF16, Bf8Fnuz>>),
       rule<BF16, Bf8>(RTNE, ScaledPk8Down, 8,
                       scalePk8DowncastToFp8<ROCDL::CvtScaleF32Pk8Bf8Bf16Op>),
       rule<BF16, Bf8>(RTNE, ScaledPk4, 4,
                       scalePk4DowncastToFp8<ROCDL::CvtScaleF32PkBf8Bf16Op>),
       rule<BF16, Bf8>(RTNE, OcpHW, 4, unscaledToFp8ViaFp32<BF16, Bf8>),
-      rule<BF16, Bf8>(RTNE, Always, 4, Bf16ToFp8E5M2SW),
+      rule<BF16, Bf8>(RTNE, Always, 4, perElement<bf16ToFp8E5M2Rtne>),
 
       // Fp32 -> Fp16/Bf16
-      rule<F32, F16>(RTNE, PkFp32ToFp16, 2, Fp32ToFp16Bf16rtnePacked<F16>),
-      rule<F32, F16>(RTNE, Always, 2, Fp32ToFp16rtne),
-      rule<F32, F16>(RTZ, Always, 2, Fp32ToFp16rtz),
-      rule<F32, BF16>(RTNE, PkFp32ToFp16, 2, Fp32ToFp16Bf16rtnePacked<BF16>),
-      rule<F32, BF16>(RTNE, Always, 1, Fp32ToBf16OneValue<RoundingMode::RTNE>),
-      rule<F32, BF16>(RTZ, Always, 2, Fp32ToBf16rtzPacked,
+      rule<F32, F16>(RTNE, PkFp32ToFp16, 2, packedFp32ToFp16Bf16Rtne<F16>),
+      rule<F32, F16>(RTNE, Always, 2, perElement<fp32ToFp16Rtne>),
+      rule<F32, F16>(RTZ, Always, 2, packedFp32ToFp16Rtz),
+      rule<F32, BF16>(RTNE, PkFp32ToFp16, 2, packedFp32ToFp16Bf16Rtne<BF16>),
+      rule<F32, BF16>(RTNE, Always, 1,
+                      perElement<fp32ToBf16<RoundingMode::RTNE>>),
+      rule<F32, BF16>(RTZ, Always, 2, packedFp32ToBf16Rtz,
                       /*needsContiguousElements=*/true),
-      rule<F32, BF16>(RTZ, Always, 1, Fp32ToBf16OneValue<RoundingMode::RTZ>),
+      rule<F32, BF16>(RTZ, Always, 1,
+                      perElement<fp32ToBf16<RoundingMode::RTZ>>),
+
+      // Fp16 <-> Bf16, through the Fp32 -> Fp16/Bf16 rules above
+      rule<BF16, F16>(RTNE, PkFp32ToFp16, 2,
+                      viaFp32<BF16, packedFp32ToFp16Bf16Rtne<F16>>),
+      rule<BF16, F16>(RTNE, Always, 2,
+                      viaFp32<BF16, perElement<fp32ToFp16Rtne>>),
+      rule<BF16, F16>(RTZ, Always, 2, viaFp32<BF16, packedFp32ToFp16Rtz>),
+      rule<F16, BF16>(RTNE, PkFp32ToFp16, 2,
+                      viaFp32<F16, packedFp32ToFp16Bf16Rtne<BF16>>),
+      rule<F16, BF16>(RTNE, Always, 1,
+                      viaFp32<F16, perElement<fp32ToBf16<RoundingMode::RTNE>>>),
+      rule<F16, BF16>(RTZ, Always, 2, viaFp32<F16, packedFp32ToBf16Rtz>,
+                      /*needsContiguousElements=*/true),
+      rule<F16, BF16>(RTZ, Always, 1,
+                      viaFp32<F16, perElement<fp32ToBf16<RoundingMode::RTZ>>>),
 
       // Fp32 -> Fp8
       rule<F32, Fp8Fnuz>(RTNE, FnuzHW, 4, unscaledFp32ToFp8<Fp8Fnuz>),
-      rule<F32, Fp8Fnuz>(RTNE, Always, 2, swDowncastToFp8<F32, Fp8Fnuz>),
+      rule<F32, Fp8Fnuz>(RTNE, Always, 2,
+                         perElement<downcastToFp8Rtne<F32, Fp8Fnuz>>),
       rule<F32, Fp8>(RTNE, ScaledPk8Down, 8,
                      scalePk8DowncastToFp8<ROCDL::CvtScaleF32Pk8Fp8F32Op>),
       rule<F32, Fp8>(RTNE, ScaledPk4, 4,
                      scalePk4DowncastToFp8<ROCDL::CvtScaleF32PkFp8F32Op>),
       rule<F32, Fp8>(RTNE, OcpHW, 4, unscaledFp32ToFp8<Fp8>),
-      rule<F32, Fp8>(RTNE, Always, 4, swDowncastToFp8<F32, Fp8>),
+      rule<F32, Fp8>(RTNE, Always, 4, perElement<downcastToFp8Rtne<F32, Fp8>>),
       rule<F32, Bf8Fnuz>(RTNE, FnuzHW, 4, unscaledFp32ToFp8<Bf8Fnuz>),
-      rule<F32, Bf8Fnuz>(RTNE, Always, 2, swDowncastToFp8<F32, Bf8Fnuz>),
+      rule<F32, Bf8Fnuz>(RTNE, Always, 2,
+                         perElement<downcastToFp8Rtne<F32, Bf8Fnuz>>),
       rule<F32, Bf8>(RTNE, ScaledPk8Down, 8,
                      scalePk8DowncastToFp8<ROCDL::CvtScaleF32Pk8Bf8F32Op>),
       rule<F32, Bf8>(RTNE, ScaledPk4, 4,
                      scalePk4DowncastToFp8<ROCDL::CvtScaleF32PkBf8F32Op>),
       rule<F32, Bf8>(RTNE, OcpHW, 4, unscaledFp32ToFp8<Bf8>),
-      rule<F32, Bf8>(RTNE, Always, 4, Fp32ToFp8E5M2rtneSW),
-      rule<F32, Bf8>(RTZ, Always, 4, Fp32ToFp8E5M2rtz),
+      rule<F32, Bf8>(RTNE, Always, 4, perElement<fp32ToFp8E5M2Rtne>),
+      rule<F32, Bf8>(RTZ, Always, 4, fp32ToFp8E5M2Rtz),
   };
   return rules;
 }
@@ -1802,6 +1516,12 @@ struct FpToFpOpConversion
     auto dstElementType = getElementTypeOrSelf(op.getResult());
 
     auto roundingMode = op.getRounding();
+    // The verifier only allows a missing rounding mode for upcasts, which use
+    // exact rules, and for conversions that keep the bit width (Fp16 <-> Bf16),
+    // which default to RTNE.
+    if (!roundingMode && srcElementType.getIntOrFloatBitWidth() ==
+                             dstElementType.getIntOrFloatBitWidth())
+      roundingMode = RoundingMode::RTNE;
 
     auto maybeMaxElementsPerThread = getNumContiguousElementsPerThread(op);
     if (!maybeMaxElementsPerThread) {
@@ -1811,21 +1531,14 @@ struct FpToFpOpConversion
     }
     const size_t maxElementsPerThread = maybeMaxElementsPerThread.value();
 
-    // Fp16 <-> Bf16 is lowered as an exact upcast to Fp32 followed by the
-    // Fp32 -> dst rule.
-    bool useFp32Intermediate =
-        (srcElementType.isBF16() && dstElementType.isF16()) ||
-        (srcElementType.isF16() && dstElementType.isBF16());
-    if (useFp32Intermediate)
-      roundingMode = roundingMode.value_or(RoundingMode::RTNE);
-    const FpCvtRule *rule =
-        selectRule(useFp32Intermediate ? f32_ty : srcElementType,
-                   dstElementType, roundingMode, maxElementsPerThread);
+    const FpCvtRule *rule = selectRule(srcElementType, dstElementType,
+                                       roundingMode, maxElementsPerThread);
     if (rule == nullptr) {
+      // Report the rounding mode of the op, not the default chosen above.
       std::string rmError;
-      if (roundingMode.has_value())
+      if (auto opRounding = op.getRounding())
         rmError = std::string(" with rounding mode ") +
-                  stringifyRoundingMode(roundingMode.value()).str();
+                  stringifyRoundingMode(*opRounding).str();
       op->emitError("Unsupported conversion from ")
           << srcElementType << " to " << dstElementType << rmError;
       return SmallVector<Value>{};
@@ -1835,21 +1548,15 @@ struct FpToFpOpConversion
 
     const size_t numElements = rule->numElements;
 
-    // extract a chunk of input element defined by the rule (i.e., the
-    // instruction property) filled the rest of the values with undefs if the
-    // input vector is too small
+    // Take the next numElements inputs, padding with undef if fewer are left.
     SmallVector<Value> inVals;
-    inVals.reserve(std::min(numElements, operands.size()));
+    inVals.reserve(numElements);
     for (unsigned i = 0; i < std::min(numElements, operands.size()); i++) {
       inVals.push_back(operands[i][0]);
     }
-    inVals.resize(numElements,
-                  b.undef(typeConverter->convertType(srcElementType)));
-
-    if (useFp32Intermediate)
-      for (Value &v : inVals)
-        v = srcElementType.isBF16() ? AMD::convertBf16ToFp32(loc, rewriter, v)
-                                    : Fp16ToFp32OneValue(loc, rewriter, v);
+    if (inVals.size() < numElements)
+      inVals.resize(numElements,
+                    b.undef(typeConverter->convertType(srcElementType)));
 
     SmallVector<Value> outVals = rule->convert(loc, rewriter, inVals);
     assert(outVals.size() == inVals.size());
@@ -1869,7 +1576,7 @@ private:
 
 namespace mlir::triton::AMD {
 Value convertBf16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
-                        const Value &v) {
+                        Value v) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto as_int16 = b.bitcast(v, i16_ty);
   auto as_int32 = b.zext(i32_ty, as_int16);
@@ -1878,7 +1585,7 @@ Value convertBf16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
 }
 
 Value convertFp32ToBf16(Location loc, ConversionPatternRewriter &rewriter,
-                        const Value &v, const RoundingMode rounding) {
+                        Value v, const RoundingMode rounding) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto as_int32 = b.bitcast(v, i32_ty);
   if (rounding == RoundingMode::RTZ) {
@@ -1920,7 +1627,7 @@ SmallVector<Value> convertFp32ToF16rtne(Location loc,
     for (unsigned i = 0; i < numElem; i++) {
       inVals.push_back(operands[i][0]);
     }
-    return convertFp32ToFp16rtne(loc, rewriter, inVals, outElemTy);
+    return truncFp32ToFp16Bf16Rtne(loc, rewriter, inVals, outElemTy);
   }
 
   if (outElemTy.isBF16()) {

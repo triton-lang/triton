@@ -15,6 +15,26 @@ constexpr unsigned unseen = std::numeric_limits<unsigned>::max();
 
 auto origin(const Demand &d) { return std::tie(d.first, d.path, d.source); }
 
+// Each mask is one step, in execution order. A single insertion point can
+// supply several consecutive steps, including both sides of a rendezvous.
+SmallVector<unsigned, 4> getSteps(Path path, unsigned first, unsigned region) {
+  unsigned release = bit(SyncKind::TMemRelease);
+  switch (path) {
+  case Path::WaitThenOrder:
+    return {first, region};
+  case Path::TMemRelease:
+    return {first, release};
+  case Path::TMemPublishWarp:
+    return {first, release, warpBarrier};
+  case Path::TMemPublish:
+    return {first, release, region};
+  case Path::TMemHandoff:
+    return {first, release, region, bit(SyncKind::TMemAcquire)};
+  default:
+    return {};
+  }
+}
+
 template <typename Facts> struct CutSolver {
   const MembarCFG<Facts> &cfg;
   ArrayRef<SyncKind> actions;
@@ -70,14 +90,18 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
     // A worker's own effect can leave once. Incoming parent effects follow
     // the default continuation, while remaining visible to worker consumers.
     const bool workerSource = cfg.nodes[d.source].inWorker;
-    const unsigned width = workerSource ? 4 : 2;
+    unsigned first = cfg.requiredMask(d.first);
+    auto steps = getSteps(d.path, first, regionBarrier);
+    // The low bits count completed steps, or hold a single flag for the
+    // loop-carried and cluster-proxy paths.
+    const unsigned states = steps.size() > 2 ? 4 : 2;
+    const unsigned width = workerSource ? 2 * states : states;
     const unsigned root = width * cfg.nodes.size();
     if (i == 0 || origin(demands[i - 1]) != origin(d)) {
       parent.assign(root, unseen);
       queue.assign(1, root);
       next = 0;
     }
-    unsigned first = cfg.requiredMask(d.first);
     // Only a cluster-scoped fence covers a peer access before its owner
     // acquires it. This includes fences inserted just before the acquire.
     auto needAtInsertionPoint = [&](bool advanced) {
@@ -85,11 +109,12 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
                  ? bit(SyncKind::ClusterProxyFence)
                  : first;
     };
-    auto covered = [&](unsigned mask, bool &advanced) {
-      if (d.path != Path::WaitThenOrder)
+    auto covered = [&](unsigned mask, unsigned &advanced) {
+      if (steps.empty())
         return bool(mask & needAtInsertionPoint(advanced));
-      advanced |= bool(mask & first);
-      return advanced && (mask & regionBarrier);
+      while (advanced < steps.size() && (mask & steps[advanced]))
+        ++advanced;
+      return advanced == steps.size();
     };
 
     unsigned acquire =
@@ -111,7 +136,7 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
       unsigned state = queue[next++];
       const Node<Facts> &from =
           cfg.nodes[state == root ? d.source : state / width];
-      bool advanced = state & 1;
+      unsigned advanced = state & (states - 1);
       // The insertion point precedes even a leading acquire. The producer
       // starts at exit, after any internal scratch rendezvous.
       if (state != root) {
@@ -124,16 +149,19 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
         continue;
       advanced |= bool(from.fixed.after & acquire);
       for (Edge edge : from.next) {
-        bool mayExitWorker = workerSource && (state == root || (state & 2));
+        bool mayExitWorker =
+            workerSource && (state == root || (state & states));
         if (!edge.follow(mayExitWorker))
           continue;
-        bool after = advanced || (d.path == Path::LoopCarried &&
-                                  cfg.invalidatesIteration(edge, d.source));
+        unsigned after = advanced;
+        if (d.path == Path::LoopCarried &&
+            cfg.invalidatesIteration(edge, d.source))
+          after = 1;
         const auto &to = cfg.nodes[edge.to];
         if (covered(credits[to.insertionPointId], after) ||
             covered(to.fixed.before, after))
           continue;
-        unsigned child = width * edge.to + 2 * mayExitWorker + after;
+        unsigned child = width * edge.to + states * mayExitWorker + after;
         if (parent[child] == unseen) {
           parent[child] = state;
           queue.push_back(child);
@@ -150,21 +178,28 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
     if (!best)
       pending = demands.drop_front(i);
 
-    // A violated handoff needs a wait up to its last rendezvous or another
-    // rendezvous after it. At the same insertion point, the wait executes
-    // first.
+    // Match the longest already-placed suffix backwards. Every repair of
+    // this path must supply the preceding step here or a later step closer
+    // to the sink. Fixed synchronization executes after inserted actions.
     labels.clear();
-    bool needsBarrier = d.path == Path::WaitThenOrder;
+    unsigned remaining = steps.size();
+    auto retreat = [&](unsigned mask) {
+      while (remaining && (mask & steps[remaining - 1]))
+        --remaining;
+    };
     for (unsigned state = sink; state != root; state = parent[state]) {
       const Node<Facts> &node = cfg.nodes[state / width];
-      unsigned mask = credits[node.insertionPointId] | node.fixed.before;
-      if (state != sink)
-        mask |= node.fixed.inside | node.fixed.after;
-      needsBarrier &= !(mask & regionBarrier);
+      if (state != sink) {
+        retreat(node.fixed.after);
+        retreat(node.fixed.inside);
+      }
+      retreat(node.fixed.before);
+      retreat(credits[node.insertionPointId]);
       if (!node.insertionCost)
         continue;
-      unsigned need =
-          needsBarrier ? regionBarrier : needAtInsertionPoint(state & 1);
+      assert((steps.empty() || remaining) && "path already covered");
+      unsigned need = steps.empty() ? needAtInsertionPoint(state & 1)
+                                    : steps[remaining - 1];
       for (unsigned i = actions.size(); i-- > 0;)
         if (coverage(actions[i]) & need)
           labels.insert(node.insertionPointId * actions.size() + i);
@@ -373,8 +408,7 @@ void solveGroup(ArrayRef<ArrayRef<unsigned>> rows, ArrayRef<Score> costs,
 
 // One binary variable per site. Every uncovered path gives a valid covering
 // inequality: at least one site on the witness must be selected. For an ordered
-// handoff this splits the path at its last rendezvous: any feasible placement
-// has a wait up to that point or a rendezvous after it, even if it moves both.
+// handoff the witness splits the path at the last match of each required step.
 // Keep these inequalities across branches and separate only when all are met.
 template <typename Facts>
 void CutSolver<Facts>::refine(ArrayRef<Demand> required, CutSolution &best,

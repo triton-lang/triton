@@ -14,6 +14,8 @@ LogicalResult convertFMADot(triton::DotOp op, triton::DotOp::Adaptor adaptor,
 namespace mlir {
 namespace triton {
 
+class GSanTargetHooks;
+
 constexpr int patternBenefitDefault = 1;
 constexpr int patternBenefitPrioritizeOverLLVMConversions = 10;
 constexpr int patternBenefitClampOptimizedPattern = 20;
@@ -105,13 +107,23 @@ void populateInstrumentationToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                            RewritePatternSet &patterns,
                                            const TargetInfoBase &targetInfo);
 
+// Optional target operation for copying bit 31 from one i32 into another.
+using FpSanCopySign = Value (*)(ConversionPatternRewriter &, Location, Value,
+                                Value);
+struct FpSanLoweringOptions {
+  FpSanCopySign copySign = nullptr;
+  bool packNarrowPayloads = false;
+};
+
 void populateFpSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
-                                 RewritePatternSet &patterns);
+                                 RewritePatternSet &patterns,
+                                 FpSanLoweringOptions options = {});
 
 void populateGSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                 RewritePatternSet &patterns,
                                 ModuleAxisInfoAnalysis &axisInfoAnalysis,
-                                const TargetInfoBase &targetInfo);
+                                const TargetInfoBase &targetInfo,
+                                const GSanTargetHooks &hooks);
 
 } // namespace triton
 } // namespace mlir

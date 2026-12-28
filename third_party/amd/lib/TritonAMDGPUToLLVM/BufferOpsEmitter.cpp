@@ -4,6 +4,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/PatternMatch.h"
+#include "third_party/amd/include/Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
 #include "BufferOpsEmitter.h"
@@ -81,9 +82,9 @@ Value BufferEmitter::createResourceDescriptor(Value basePtr, Value numRecords) {
   Value stride = b.int_val(16, 0);
   Value flagsConst = b.int_val(32, flags);
   Type rsrcType = LLVM::LLVMPointerType::get(rewriter.getContext(), 8);
-  Value numRecords64 = numRecords
-                           ? b.zext(i64_ty, numRecords)
-                           : b.int_val(64, std::numeric_limits<int>::max() - 1);
+  Value numRecords64 =
+      numRecords ? b.zext(i64_ty, numRecords)
+                 : b.int_val(64, triton::amdgpu::kDefaultBufferSizeBytes);
 
   Value resource = rewriter.createOrFold<ROCDL::MakeBufferRsrcOp>(
       loc, rsrcType, basePtr, stride, numRecords64, flagsConst);
@@ -94,7 +95,7 @@ Value BufferEmitter::getScalarOffsetBytes(Type elemTy, Value soffset) {
   if (!soffset)
     return {};
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  const int elemBytes = std::max(8u, elemTy.getIntOrFloatBitWidth()) / 8;
+  const int elemBytes = triton::amdgpu::getBufferOpElemBytes(elemTy);
   return b.mul(b.i32_val(elemBytes), soffset);
 }
 
@@ -301,8 +302,8 @@ void BufferEmitter::fillCommonArgs(Type type, Value rsrcDesc,
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   // 1. Create the (masked) offset
   Type elementType = getElementTypeOrSelf(type);
-  const int valueElemNBits = std::max(8u, elementType.getIntOrFloatBitWidth());
-  const int elementByteWidth = valueElemNBits / 8;
+  const int elementByteWidth =
+      triton::amdgpu::getBufferOpElemBytes(elementType);
   // The range check adds `soffset + voffset + size` without wrapping, so an
   // access at voffset 0xFFFFFFFF ends past 2^32 and is out of bounds for any
   // 32-bit num_records. Read-modify-write atomics fault on a misaligned

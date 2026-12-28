@@ -51,6 +51,14 @@ void InlineAsmOp::getEffects(
     return;
   effects.emplace_back(MemoryEffects::Read::get());
   effects.emplace_back(MemoryEffects::Write::get());
+  // Model each TMEM view just like elementwise inline assembly. Shared
+  // memory synchronization remains the threadwise assembly caller's job.
+  for (OpOperand &operand : getOperation()->getOpOperands()) {
+    auto desc = dyn_cast<MemDescType>(operand.get().getType());
+    if (desc && isa<nvidia_gpu::TensorMemorySpaceAttr>(desc.getMemorySpace()))
+      cast<DialectInlineAsmInterface>(&desc.getDialect())
+          ->getOperandEffects(operand, effects);
+  }
 }
 
 Speculation::Speculatability InlineAsmOp::getSpeculatability() {
@@ -692,9 +700,19 @@ LogicalResult MemDescReinterpretOp::verify() {
     return dropPipeliningDim(ty.getShape(), encoding) !=
            dropPipeliningDim(ty.getAllocShape(), encoding);
   };
-  if (isa<PartitionedSharedEncodingAttr>(srcEnc) ||
-      isa<PartitionedSharedEncodingAttr>(dstEnc))
-    return emitError("cannot reinterpret partitioned shared layouts");
+
+  auto srcPart = dyn_cast<PartitionedSharedEncodingAttr>(srcEnc);
+  auto dstPart = dyn_cast<PartitionedSharedEncodingAttr>(dstEnc);
+  if (static_cast<bool>(srcPart) != static_cast<bool>(dstPart))
+    return emitError(
+        "cannot reinterpret between partitioned and non-partitioned layouts");
+  if (srcPart) {
+    if (srcPart.getNumPartitions() != dstPart.getNumPartitions())
+      return emitError(
+          "partitioned reinterpret must preserve the partition count");
+    if (isLayoutSubview(srcTy))
+      return emitError("cannot reinterpret a partitioned source subview");
+  }
 
   if (isPaddedEncoding(srcEnc) != isPaddedEncoding(dstEnc))
     return emitError(
@@ -1695,6 +1713,10 @@ size_t getSharedMemorySize(Type type) {
   if (auto desc = dyn_cast<MemDescType>(type)) {
     if (!isa<SharedMemorySpaceAttr>(desc.getMemorySpace()))
       return 8;
+    // A partitioned descriptor carries one 32-bit shared pointer per base.
+    if (auto layout =
+            dyn_cast<PartitionedSharedEncodingAttr>(desc.getEncoding()))
+      return 4 * (layout.getNumPartitions() + desc.getRank());
     return 8 + desc.getRank() * 4;
   }
   llvm::report_fatal_error(

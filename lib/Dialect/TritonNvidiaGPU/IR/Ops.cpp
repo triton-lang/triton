@@ -470,6 +470,13 @@ Type BarrierExpectOp::getPredicateOperandTypeLike() {
 }
 
 // -- WaitBarrierOp --
+LogicalResult WaitBarrierOp::verify() {
+  if (getSem() && getSem() != MemSemantic::ACQUIRE &&
+      getSem() != MemSemantic::RELAXED)
+    return emitOpError("wait semantics must be acquire or relaxed");
+  return success();
+}
+
 LogicalResult WaitBarrierOp::canonicalize(WaitBarrierOp op,
                                           PatternRewriter &rewriter) {
   // Dependencies keep allocations live even when the wait is predicated off.
@@ -517,6 +524,11 @@ static LogicalResult verifyBarrierCGALayout(Operation *op, Value barrier,
 
 // -- ArriveBarrierOp --
 LogicalResult ArriveBarrierOp::verify() {
+  if (getSem() && getSem() != MemSemantic::RELEASE &&
+      getSem() != MemSemantic::RELAXED)
+    return emitOpError("arrival semantics must be release or relaxed");
+  if (getSem() == MemSemantic::RELAXED && (isMulticast() || getFromCTA()))
+    return emitOpError("relaxed arrivals require direct routing");
   if (getCount() < 1)
     return emitOpError("count must be greater than or equal to 1");
   if (getPerWarp() && gpu::lookupNumWarps(*this) <= 1)
@@ -1903,6 +1915,11 @@ void TCGen5MMAScaledOp::build(OpBuilder &builder, OperationState &state,
 }
 
 bool TCGen5MMAScaledOp::isAsync() { return getIsAsync(); }
+
+// -- TCGen5FenceOp --
+LogicalResult TCGen5FenceOp::verify() {
+  return verifyTcgen05Target(getOperation());
+}
 
 // -- TMEMWaitOp --
 LogicalResult TMEMWaitOp::verify() {

@@ -117,6 +117,8 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
                           mlir::createTritonAMDGPUOptimizeBufferOpPtr);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonAMDFoldTrueCmpI);
   ADD_PASS_WRAPPER_0("add_fp_sanitizer", mlir::createTritonAMDGPUFpSanitizer);
+  ADD_PASS_WRAPPER_0("add_gsan_instrument",
+                     mlir::createTritonAMDGPUGSanInstrument);
 
   ADD_PASS_OPTION_WRAPPER_1("add_block_pingpong",
                             mlir::createTritonAMDGPUBlockPingpong, int32_t);
@@ -134,6 +136,10 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
                      mlir::createTritonAMDGPUOptimizeDescriptorEncoding);
   ADD_PASS_WRAPPER_0("add_convert_to_tensor_ops",
                      mlir::createTritonAMDGPUConvertToTensorOps);
+  ADD_PASS_WRAPPER_0("add_expand_tdm_reduce",
+                     mlir::createTritonAMDGPUExpandTDMReduce);
+  ADD_PASS_WRAPPER_0("add_lower_global_reduce",
+                     mlir::createTritonAMDGPULowerGlobalReduce);
   mlir::registerConSanAMDHooks();
   m.def("add_in_thread_transpose", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
@@ -365,6 +371,8 @@ void init_triton_amd(py::module_ &m) {
   auto ttgpuir_m = passes.def_submodule("ttgpuir");
   init_triton_amd_passes_ttgpuir(ttgpuir_m);
 
+  m.attr("DEFAULT_BUFFER_SIZE_BYTES") =
+      mlir::triton::amdgpu::kDefaultBufferSizeBytes;
   m.attr("CALLING_CONV_AMDGPU_KERNEL") =
       (unsigned)llvm::CallingConv::AMDGPU_KERNEL;
 

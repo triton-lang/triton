@@ -584,7 +584,8 @@ emitIndices(Location loc, RewriterBase &rewriter, const TargetInfoBase &target,
 SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
     Location loc, triton::gpu::MemDescType memDescTy,
     const LinearLayout &regLayout, ArrayRef<Value> idxValues, unsigned axis,
-    RewriterBase &rewriter, const TargetInfoBase &targetInfo) {
+    RewriterBase &rewriter, const TargetInfoBase &targetInfo,
+    bool *mayBeRedundant) {
   MLIRContext *ctx = memDescTy.getContext();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   auto sharedLayout = triton::gpu::toLinearLayoutIgnoringPadding(memDescTy);
@@ -613,6 +614,10 @@ SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
   for (uint32_t i = 0; i < idxValues.size(); ++i)
     registerIndices.push_back(i);
   LinearLayout cvt = getGatherScatterLayout(sharedLayout, regLayout, axisDim);
+  // The indexed axis is a free input, so distinct threads may choose the
+  // same index even when their source layout is injective.
+  if (mayBeRedundant)
+    *mayBeRedundant = mayHaveRedundantWriters(cvt);
   bool crossCTA = !cvt.isIdentityOnOutDim(kBlock) ||
                   triton::gpu::getSharedSubviewMasks(memDescTy).block;
   bool blockAffectsOffset = !cvt.sublayoutIsZero({kBlock}, {kOffset});
@@ -767,16 +772,50 @@ uint32_t applyPadding(uint32_t baseOffset,
   return static_cast<uint32_t>(out);
 }
 
+bool mayHaveRedundantWriters(const LinearLayout &layout,
+                             unsigned fixedLaneMask) {
+  if (layout.isInjective())
+    return false;
+
+  if (fixedLaneMask) {
+    auto lane =
+        StringAttr::get(layout.getInDimNames().begin()->getContext(), "lane");
+    unsigned n = layout.getInDimSizeLog2(lane);
+    SmallVector<size_t> varying;
+    for (unsigned i = 0; i < n; ++i)
+      if (!(fixedLaneMask & (1u << i)))
+        varying.push_back(i);
+    return mayHaveRedundantWriters(
+        ColumnAction(varying, lane, n).apply(layout));
+  }
+
+  // Register bits and a dynamic scatter index may vary within one thread.
+  // Distinct threads have disjoint destinations iff each thread bit adds
+  // an independent dimension to the image of those per-thread inputs.
+  SmallVector<StringAttr> perThread;
+  int threadBits = 0;
+  for (auto dim : layout.getInDimNames()) {
+    if (dim == "lane" || dim == "warp" || dim == "block")
+      threadBits += layout.getInDimSizeLog2(dim);
+    else
+      perThread.push_back(dim);
+  }
+  auto local =
+      layout.sublayout(perThread, llvm::to_vector(layout.getOutDimNames()));
+  return layout.getImageSizeLog2() < local.getImageSizeLog2() + threadBits;
+}
+
 LowerLdStCallback makeSharedStoreEmitter(const TargetInfoBase &targetInfo,
-                                         Value pred) {
-  return [&targetInfo, pred](RewriterBase &rewriter, Location loc,
-                             ArrayRef<Value> vals, Value shmemAddr, int idx,
-                             VectorType vecTy,
-                             Value ctaId) -> SmallVector<Value> {
+                                         Value pred, bool mayBeRedundant) {
+  return [&targetInfo, pred,
+          mayBeRedundant](RewriterBase &rewriter, Location loc,
+                          ArrayRef<Value> vals, Value shmemAddr, int idx,
+                          VectorType vecTy, Value ctaId) -> SmallVector<Value> {
     auto length = vecTy.getNumElements();
     Value valsVec =
         packLLVector(loc, ArrayRef<Value>(vals).slice(idx, length), rewriter);
-    targetInfo.storeDShared(rewriter, loc, shmemAddr, ctaId, valsVec, pred);
+    targetInfo.storeDShared(rewriter, loc, shmemAddr, ctaId, valsVec, pred,
+                            mayBeRedundant);
     return {};
   };
 }
@@ -995,6 +1034,24 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
   return outVals;
 }
 
+Value lowerLocalLoad(Operation *op, triton::gpu::MemDescType srcTy,
+                     const SharedMemoryObject &smemObj,
+                     const LLVMTypeConverter *typeConverter,
+                     RewriterBase &rewriter, const TargetInfoBase &targetInfo) {
+  auto loc = op->getLoc();
+  auto *ctx = op->getContext();
+  auto regTy = cast<RankedTensorType>(op->getResult(0).getType());
+  auto regLayout = triton::gpu::toLinearLayout(regTy).removeZeroBasesAlongDim(
+      str_attr("register"));
+  auto sharedLayout = triton::gpu::toLinearLayoutIgnoringPadding(srcTy);
+  auto cvt =
+      invertAndComposeLocal(sharedLayout, regLayout, {str_attr("block")});
+  auto values = lowerLocalLdSt(loc, ctx, cvt, {}, smemObj.getBaseElemType(),
+                               srcTy, smemObj, rewriter, targetInfo,
+                               makeSharedLoadEmitter(targetInfo, op));
+  return packUniqueTensorElements(loc, typeConverter, values, rewriter, regTy);
+}
+
 SmallVector<Value>
 lowerLocalLdSt(Location loc, MLIRContext *ctx,
                LinearLayout cvt, // Map from registers to offset[, partition]
@@ -1033,6 +1090,14 @@ lowerLocalLdSt(Location loc, MLIRContext *ctx,
     auto bitwidth = getIntOrFloatOrPtrBitWidth(llvmElemTy);
     paddingShifts = getPaddedSharedShifts(srcTy.getEncoding(), bitwidth,
                                           /*offsetInBytes=*/true);
+  }
+
+  // A tile origin can flip low address bits in a swizzled allocation.
+  // Keep each vector below the lowest bit the origin can change.
+  if (maskSpanAffineOffset) {
+    int alignment = maskSpanAffineOffset & -maskSpanAffineOffset;
+    maybeMaxVecElems =
+        std::min(maybeMaxVecElems.value_or(alignment), alignment);
   }
 
   // Get shared memory bases from the SharedMemoryObject.
@@ -2230,12 +2295,13 @@ SmallVector<Value> broadcastTensorResult(Operation *op,
 
   auto [laneId, warpId] = getLaneAndWarpId(rewriter, loc);
   SmallVector<Value> smemBases = {smemBase};
-  lowerLdSt(loc, ctx, storeCvt, uniqueResultVals, valueElemTy, smemBases,
-            /*paddingShifts=*/{}, /*affineOffset=*/b.i32_val(0),
-            /*maskSpanAffineOffset=*/0, /*affineBlockOffset=*/Value(),
-            /*maskSpanAffineBlock=*/0, laneId, warpId, rewriter, targetInfo,
-            /*maybeMaxVecElems=*/{},
-            makeSharedStoreEmitter(targetInfo, threadPred));
+  lowerLdSt(
+      loc, ctx, storeCvt, uniqueResultVals, valueElemTy, smemBases,
+      /*paddingShifts=*/{}, /*affineOffset=*/b.i32_val(0),
+      /*maskSpanAffineOffset=*/0, /*affineBlockOffset=*/Value(),
+      /*maskSpanAffineBlock=*/0, laneId, warpId, rewriter, targetInfo,
+      /*maybeMaxVecElems=*/{},
+      makeSharedStoreEmitter(targetInfo, threadPred, /*mayBeRedundant=*/false));
   if (crossCTA)
     targetInfo.clusterBarrier(loc, rewriter, op);
   else

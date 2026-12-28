@@ -17,7 +17,8 @@ void addDemand(MembarDemands &demands, ArrivalMode mode, Demand demand) {
   if (mode != ArrivalMode::Scalar) {
     if (demand.first == SyncKind::RegionBarrier)
       demand.first = SyncKind::WarpBarrier;
-    demand.path = Path::Any;
+    if (demand.path == Path::TMemPublish)
+      demand.path = Path::TMemPublishWarp;
   }
   demands.required.push_back(demand);
 }
@@ -27,10 +28,19 @@ void addDemand(MembarDemands &demands, ArrivalMode mode, Demand demand) {
 MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
                               Allocation &allocation,
                               const MembarFilterFn &sharedFilter) {
-  // Skip thread-only producers when no operation can observe them.
+  // A transfer from another role or CTA may have no producer in this CFG
+  // path. Within one role and CTA the ordinary conflict walk sees both ends.
+  bool peerTransfers = false;
   unsigned allJoins = 0;
-  for (const auto &node : cfg.nodes)
+  for (const auto &node : cfg.nodes) {
     allJoins |= node.effects.shared.threads.joins;
+    const auto &tensor = node.effects.tensor;
+    if (tensor.nonLocal && tensor.issue != TMemData::Issue::None)
+      peerTransfers = true;
+  }
+  Operation *entry = cfg.nodes.front().op;
+  peerTransfers = entry->getParentOfType<gpu::WarpSpecializeOp>() ||
+                  (peerTransfers && gpu::lookupNumCTAs(entry) > 1);
   MembarDemands demands;
   for (unsigned source = 0; source < cfg.nodes.size(); ++source) {
     const auto &producer = cfg.nodes[source];
@@ -71,6 +81,22 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
           bit(SyncKind::RegionBarrier), trackRebind);
     }
 
+    // The publisher may be in another warp role. Acquire between observing
+    // its signal and the first access to potentially shared TMEM on each path.
+    if (out.tensor.observesPeer &&
+        (peerTransfers || isa<gpu::WarpSpecializeOp>(producer.op)))
+      walkEdges(
+          cfg, producer, 0u,
+          [&](unsigned sink, unsigned, bool) -> std::optional<unsigned> {
+            const auto &in = cfg.nodes[sink].effects.tensor;
+            if (in.nonLocal) {
+              demands.required.push_back({source, sink, SyncKind::TMemAcquire});
+              return std::nullopt;
+            }
+            return 0;
+          },
+          bit(SyncKind::TMemAcquire));
+
     if (auto need = out.tensor.firstAction())
       walkEdges<unsigned>(
           cfg, producer, 0,
@@ -83,14 +109,20 @@ MembarDemands discoverDemands(const MembarCFG<OpModel> &cfg,
             if (dep == TMemData::Dependency::None)
               return rebound;
             Demand demand{source, sink, *need};
-            if (dep == TMemData::Dependency::Region &&
-                *need != SyncKind::RegionBarrier)
-              demand.path = Path::WaitThenOrder;
+            if (dep == TMemData::Dependency::Region) {
+              // A notification publishes to its peer. A conflicting TMEM
+              // operation must itself acquire after the rendezvous.
+              demand.path = in.tensor.accesses.empty() ? Path::TMemPublish
+                                                       : Path::TMemHandoff;
+            } else if (in.tensor.boundary == TMemData::Boundary::Publish &&
+                       out.tensor.nonLocal) {
+              demand.path = Path::TMemRelease;
+            }
             addDemand(demands, in.arrivalMode, demand);
             return rebound;
           },
-          // A TMEM wait can still need a later cross-warp rendezvous.
-          bit(*need) & fullBarrier, trackRebind);
+          // Neither a wait nor a release alone covers a cross-warp handoff.
+          0, trackRebind);
   }
   coalesceDemands(demands.required);
   coalesceDemands(demands.optional);
@@ -132,8 +164,12 @@ void discoverInitDemands(const MembarCFG<OpModel> &cfg, unsigned source,
 // Order conflicting peer accesses across allocation lifetimes and before
 // CTA exit. A wait moves the start of the demand on its path.
 void discoverReuseDemands(const MembarCFG<OpModel> &cfg, unsigned source,
-                          const SMemAccess &access, bool trackWait,
+                          const SMemAccess &access,
                           SmallVectorImpl<Demand> &demands) {
+  // A strong cluster barrier orders synchronous accesses, including scratch.
+  // An outstanding asynchronous access can complete at a later wait and
+  // require another barrier before a peer reuses the storage.
+  bool trackWait = access.completion != SMemAccess::Completion::Synchronous;
   // Track each allocation separately across backedges. A zero frame
   // denotes multiple possible views or unknown storage.
   llvm::SmallDenseMap<Operation *, unsigned> frames;
@@ -239,14 +275,10 @@ void discoverTMemExitDemands(MembarCFG<OpModel> &cfg,
 
 SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
   SmallVector<const BufferRegionFootprint *> peerEntries;
-  bool hasWait = false;
-  for (const auto &node : cfg.nodes) {
-    const auto &shared = node.effects.shared;
-    hasWait |= bool(shared.threads.pending & ThreadEffects::SharedCompletion);
-    for (const auto &access : shared.accesses)
+  for (const auto &node : cfg.nodes)
+    for (const auto &access : node.effects.shared.accesses)
       if (access.entryCrossCTA)
         peerEntries.push_back(access.footprint);
-  }
 
   SmallVector<Demand> demands;
   for (auto [source, producer] : llvm::enumerate(cfg.nodes)) {
@@ -256,9 +288,7 @@ SmallVector<Demand> discoverClusterDemands(MembarCFG<OpModel> &cfg) {
       if (access.exit == SMemAccess::None ||
           (!access.exitCrossCTA && peerEntries.empty()))
         continue;
-      // Implicit scratch is synchronous and has no descriptor issuer.
-      discoverReuseDemands(cfg, source, access, hasWait && access.issuer,
-                           demands);
+      discoverReuseDemands(cfg, source, access, demands);
     }
   }
 

@@ -162,15 +162,16 @@ def gluon_tensordescriptors_to_specialize():
     ]
 
 
-def test_hip_pointer_range_without_importing_torch(monkeypatch):
+@pytest.mark.parametrize("storage_bytes", [2**31 - 1, 2**31, 2**31 + 1])
+def test_hip_pointer_range_without_importing_torch(monkeypatch, storage_bytes):
 
     class Tensor:
 
         def untyped_storage(self):
             pytest.fail("Only torch.Tensor storage should be inspected")
 
-    tensor = torch.empty(2**31 - 1, dtype=torch.uint8, device="meta")
-    large_storage_view = torch.empty(2**31, dtype=torch.uint8, device="meta")[:1]
+    tensor = torch.empty(2**31 - 2, dtype=torch.uint8, device="meta")
+    large_storage_view = torch.empty(storage_bytes, dtype=torch.uint8, device="meta")[:1]
     parameter = torch.nn.Parameter(torch.empty(1))
     original_import = builtins.__import__
 

@@ -99,6 +99,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
+  // A one-way release without a matching acquire cannot substitute for
+  // the proxy fence between a generic write and an async read.
+  // CHECK-LABEL: @restricted_release_before_async_read
+  tt.func @restricted_release_before_async_read(%value: tensor<64x64xf32, #blocked>, %desc: !tt.tensordesc<64x64xf32, #shared>) {
+    %c0 = arith.constant 0 : i32
+    %buffer = ttg.local_alloc %value {allocation.offset = 0 : i32} : (tensor<64x64xf32, #blocked>) -> !ttg.memdesc<64x64xf32, #shared, #smem, mutable>
+    // CHECK: ttng.fence_sync_restrict async_release
+    // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
+    // CHECK-NEXT: ttng.async_tma_copy_local_to_global
+    ttng.fence_sync_restrict async_release
+    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %buffer : !tt.tensordesc<64x64xf32, #shared>, !ttg.memdesc<64x64xf32, #shared, #smem, mutable>
+    ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
+    tt.return
+  }
+
   // CHECK-LABEL: fence_write_after_write
   tt.func @fence_write_after_write(%value: tensor<64x64xf32, #blocked>, %desc: !tt.tensordesc<64x64xf32, #shared>, %bar: !ttg.memdesc<1xi64, #shared1, #smem, mutable>) {
     %c0 = arith.constant 0 : i32

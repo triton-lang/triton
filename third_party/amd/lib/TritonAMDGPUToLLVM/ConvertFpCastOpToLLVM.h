@@ -7,9 +7,9 @@
 
 namespace mlir::triton::AMD {
 Value convertBf16ToFp32(Location loc, ConversionPatternRewriter &rewriter,
-                        const Value &v);
+                        Value v);
 Value convertFp32ToBf16(Location loc, ConversionPatternRewriter &rewriter,
-                        const Value &v, const RoundingMode rounding);
+                        Value v, const RoundingMode rounding);
 SmallVector<Value>
 convertFp32ToF16rtne(Location loc, ConversionPatternRewriter &rewriter,
                      Type inElemTy, Type outElemTy,

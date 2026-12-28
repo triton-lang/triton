@@ -665,7 +665,8 @@ struct LocalSharedMemoryAddress {
 SmallVector<std::pair<Value, Value>> computeBlockLocalOffsets(
     Location loc, triton::gpu::MemDescType memDescTy,
     const LinearLayout &regLayout, ArrayRef<Value> idxValues, unsigned axis,
-    RewriterBase &rewriter, const TargetInfoBase &targetInfo);
+    RewriterBase &rewriter, const TargetInfoBase &targetInfo,
+    bool *mayBeRedundant = nullptr);
 
 SmallVector<LocalSharedMemoryAddress>
 materializeLocalAddrs(Location loc, triton::gpu::MemDescType memDescTy,
@@ -705,8 +706,12 @@ uint32_t applyPadding(uint32_t baseOffset,
 using LowerLdStCallback = std::function<SmallVector<Value>(
     RewriterBase &, Location, ArrayRef<Value>, Value, int, VectorType, Value)>;
 
+// The layout maps every element to its physical destination. fixedLaneMask
+// identifies lane bits fixed to a constant by the store predicate.
+bool mayHaveRedundantWriters(const LinearLayout &layout,
+                             unsigned fixedLaneMask = 0);
 LowerLdStCallback makeSharedStoreEmitter(const TargetInfoBase &targetInfo,
-                                         Value pred);
+                                         Value pred, bool mayBeRedundant);
 LowerLdStCallback makeSharedLoadEmitter(const TargetInfoBase &targetInfo,
                                         Operation *localLoadOp = nullptr);
 
@@ -726,6 +731,12 @@ lowerLdSt(Location loc, MLIRContext *ctx, LinearLayout cvt,
           Value warpId, RewriterBase &rewriter,
           const TargetInfoBase &targetInfo, std::optional<int> maybeMaxVecElems,
           LowerLdStCallback lowerInst);
+
+// Load a shared memory view into the operation's distributed tensor result.
+Value lowerLocalLoad(Operation *op, triton::gpu::MemDescType srcTy,
+                     const SharedMemoryObject &smemObj,
+                     const LLVMTypeConverter *typeConverter,
+                     RewriterBase &rewriter, const TargetInfoBase &targetInfo);
 
 // Lower local_load/local_store via ld.shared/st.shared
 SmallVector<Value>
@@ -817,13 +828,36 @@ void makeAllWarpGroupsIsolatedFromAbove(Operation *op);
 // Set the correct loop annotation on LLVM branch ops.
 void fixUpLoopAnnotation(ModuleOp mod);
 
-// Use storePred is supplied to skip selected producer lanes.
-SmallVector<Value> convertLayoutViaSharedMemory(
+struct SharedMemoryPack {
+  static constexpr unsigned maxBits = 128;
+
+  struct Field {
+    unsigned index;
+    Type type;
+    unsigned firstWord, numWords;
+  };
+  SmallVector<Field> fields;
+  VectorType type;
+  Value base;
+
+  SmallVector<Value> encode(Location loc, RewriterBase &rewriter,
+                            const Field &field, Value value) const;
+  Value decode(Location loc, RewriterBase &rewriter, const Field &field,
+               ArrayRef<Value> words) const;
+};
+
+SmallVector<SharedMemoryPack>
+getSharedMemoryPacks(TritonLLVMOpBuilder &b, Value smem,
+                     ArrayRef<Type> elemTypes, ArrayRef<unsigned> offsets,
+                     unsigned maxPackBits = SharedMemoryPack::maxBits);
+
+SmallVector<SmallVector<Value>> convertLayoutViaSharedMemory(
     Location loc, ConversionPatternRewriter &rewriter,
     const LinearLayout &srcLayout, const LinearLayout &dstLayout,
-    ArrayRef<Value> inVals, Type llvmElemTy, Value smemBase,
-    Operation *sourceOp, const TargetInfoBase &targetInfo,
-    Value storePred = {});
+    ArrayRef<SmallVector<Value>> inVals, ArrayRef<Type> elemTypes,
+    ArrayRef<unsigned> offsets, Operation *sourceOp,
+    const TargetInfoBase &targetInfo, Value storePred = {},
+    unsigned fixedLaneMask = 0);
 
 void transferSwizzlingLocalMem(triton::gpu::ConvertLayoutOp op, Value src,
                                const TargetInfoBase &targetInfo,
