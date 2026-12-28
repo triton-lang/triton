@@ -1188,19 +1188,11 @@ Value convertF8ToF32_SW(RewriterBase &rewriter, Location loc, Value fp8Val,
   return b.fpext(f32_ty, b.bitcast(i16Val, f16_ty));
 }
 
-static LLVM::LLVMFuncOp getAmdgcnPerm(RewriterBase &rewriter, Operation *op) {
-  auto permU32FnTy =
-      LLVM::LLVMFunctionType::get(i32_ty, {i32_ty, i32_ty, i32_ty});
-  return appendOrGetExternFuncOp(rewriter, op, "llvm.amdgcn.perm", permU32FnTy);
-}
-
 // fp4 -> fp8 (LUT) -> fp32 with the FNUZ fp8 cvt. Returns the 8 elements of
 // `input` (| e7e6 | e5e4 | e3e2 | e1e0 |) as f32, in element order.
 static SmallVector<Value, 8>
-upcast8xMxfp4ToF32_Fnuz(RewriterBase &rewriter, Operation *op, Value input) {
-  Location loc = op->getLoc();
+upcast8xMxfp4ToF32_Fnuz(Location loc, RewriterBase &rewriter, Value input) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  LLVM::LLVMFuncOp funcOp = getAmdgcnPerm(rewriter, op);
   // Step 1: extract EM bits for elements 0,2,4,6 and 1,3,5,7 respectively.
   // e2m1_6420_idx = | 0[0e6EM] | 0[0e4EM] | 0[0e2EM] | 0[0e0EM] |
   Value e2m1_6420_idx = b.and_(input, b.i32_val(0x07070707));
@@ -1211,12 +1203,10 @@ upcast8xMxfp4ToF32_Fnuz(RewriterBase &rewriter, Operation *op, Value input) {
   // Step 2: convert fp4 to fp8 using LUT
   Value resLutLo = b.i32_val(0xc4c0b800);
   Value resLutHi = b.i32_val(0xd4d0ccc8);
-  Value res_6420 = LLVM::createLLVMCallOp(rewriter, loc, funcOp,
-                                          {resLutHi, resLutLo, e2m1_6420_idx})
-                       .getResult();
-  Value res_7531 = LLVM::createLLVMCallOp(rewriter, loc, funcOp,
-                                          {resLutHi, resLutLo, e2m1_7531_idx})
-                       .getResult();
+  Value res_6420 =
+      permuteBytes(loc, rewriter, resLutHi, resLutLo, e2m1_6420_idx);
+  Value res_7531 =
+      permuteBytes(loc, rewriter, resLutHi, resLutLo, e2m1_7531_idx);
 
   // Step 3: extract sign bits
   Value s_6420 = b.or_(b.shl(input, b.i32_val(4)), b.i32_val(0x7f7f7f7f));
@@ -1254,20 +1244,17 @@ upcast8xMxfp4ToF32_Fnuz(RewriterBase &rewriter, Operation *op, Value input) {
 
 // Truncates pairs of f32 to bf16 (keeps the high 16 bits) with one perm per
 // pair.
-static SmallVector<Value> truncF32PairsToBf16(RewriterBase &rewriter,
-                                              Operation *op,
+static SmallVector<Value> truncF32PairsToBf16(Location loc,
+                                              RewriterBase &rewriter,
                                               ArrayRef<Value> f32Vals) {
-  Location loc = op->getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  LLVM::LLVMFuncOp funcOp = getAmdgcnPerm(rewriter, op);
   Value sel = b.i32_val(0x07060302);
   SmallVector<Value> results;
   for (unsigned i = 0; i < f32Vals.size(); i += 2) {
     // v2f32->v2bf16: {e1.f32[31:16], e0.f32[31:16]}
-    Value res = LLVM::createLLVMCallOp(rewriter, loc, funcOp,
-                                       {b.bitcast(f32Vals[i + 1], i32_ty),
-                                        b.bitcast(f32Vals[i], i32_ty), sel})
-                    .getResult();
+    Value hi = b.bitcast(f32Vals[i + 1], i32_ty);
+    Value lo = b.bitcast(f32Vals[i], i32_ty);
+    Value res = permuteBytes(loc, rewriter, hi, lo, sel);
     res = b.bitcast(res, vec_ty(bf16_ty, 2));
     results.push_back(b.extract_element(res, b.i32_val(0)));
     results.push_back(b.extract_element(res, b.i32_val(1)));
@@ -1281,12 +1268,13 @@ scaledUpcast8xMxfp4ToBf16_Fnuz(RewriterBase &rewriter, Operation *op,
                                const triton::AMD::TargetInfo &targetInfo) {
   // The fp8 LUT encodes FNUZ (bias 8) values; an OCP cvt would double them.
   assert(targetInfo.supportsCvtFp8Fnuz() && "requires the FNUZ fp8 cvt");
-  auto b = TritonLLVMOpBuilder(op->getLoc(), rewriter);
+  Location loc = op->getLoc();
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
   SmallVector<Value, 8> f32Vals =
-      upcast8xMxfp4ToF32_Fnuz(rewriter, op, b.bitcast(packedVec, i32_ty));
+      upcast8xMxfp4ToF32_Fnuz(loc, rewriter, b.bitcast(packedVec, i32_ty));
   for (Value &v : f32Vals)
     v = b.fmul(v, scaleF32);
-  return truncF32PairsToBf16(rewriter, op, f32Vals);
+  return truncF32PairsToBf16(loc, rewriter, f32Vals);
 }
 
 SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
@@ -1296,7 +1284,6 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
          "Expected Fp4ToFpOp or ScaledUpcastFp4Op");
   Location loc = op->getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  LLVM::LLVMFuncOp funcOp = getAmdgcnPerm(rewriter, op);
 
   // Start with 8 mxfp4 elements in a single i32 register
   // | e7e6 | e5e4 | e3e2 | e1e0 |
@@ -1304,8 +1291,13 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
 
   // fp4 to bf16 with the FNUZ fp8 cvt: fp4->fp8->fp32
   if (targetInfo.supportsCvtFp8Fnuz() && !toFp16)
-    return truncF32PairsToBf16(rewriter, op,
-                               upcast8xMxfp4ToF32_Fnuz(rewriter, op, input));
+    return truncF32PairsToBf16(loc, rewriter,
+                               upcast8xMxfp4ToF32_Fnuz(loc, rewriter, input));
+
+  auto permU32FnTy =
+      LLVM::LLVMFunctionType::get(i32_ty, {i32_ty, i32_ty, i32_ty});
+  LLVM::LLVMFuncOp funcOp =
+      appendOrGetExternFuncOp(rewriter, op, "llvm.amdgcn.perm", permU32FnTy);
 
   // MXFP4 has 4 bits, S.EE.M, for Sign, Exponent, and Mantissa respectively.
   // For a specific S, we have a total of 8 bit patterns. We can encode all
