@@ -279,7 +279,8 @@ py::object layoutToGluon(Attribute layout, bool isRubin = false) {
     return getLayoutClass("AMDWMMALayout")(
         amdWmma.getVersion(), amdWmma.getIsTransposed(),
         ctaLayout.getBases().lookup(kWarp), ctaLayout.getBases().lookup(kReg),
-        toStdVector(amdWmma.getInstrShape()), cgaBases, amdWmma.getRank());
+        toStdVector(amdWmma.getInstrShape()), cgaBases, amdWmma.getRank(),
+        toStdVector(amdWmma.getWarpKBases()));
   } else if (auto paddedShared =
                  dyn_cast<ttg::PaddedSharedEncodingAttr>(layout)) {
     auto *ctx = paddedShared.getContext();
@@ -334,6 +335,12 @@ py::object layoutToGluon(Attribute layout, bool isRubin = false) {
 template <typename CondT> void check(CondT &&cond, const char *msg) {
   if (!std::forward<CondT>(cond))
     throw py::value_error(msg);
+}
+
+static void checkDotOperandWarpKBasesShape(Attribute layout,
+                                           ArrayRef<int64_t> shape) {
+  if (auto err = ttg::verifyDotOperandWarpKBasesShape(layout, shape))
+    throw py::value_error(err->c_str());
 }
 
 tt::MemSemanticAttr getSemAttr(MLIRContext *ctx,
@@ -445,6 +452,7 @@ void init_gluon_ir(py::module_ &m) {
       .def("get_distributed_ty",
            [](GluonOpBuilder &self, Type &elementType,
               std::vector<int64_t> &shape, Attribute layout) -> Type {
+             checkDotOperandWarpKBasesShape(layout, shape);
              return self.getChecked<RankedTensorType>(shape, elementType,
                                                       layout);
            })
@@ -519,11 +527,12 @@ void init_gluon_ir(py::module_ &m) {
                throw py::value_error(
                    "padded shared layouts have no linear layout "
                    "representation");
+             checkDotOperandWarpKBasesShape(layout, shape);
              auto linearLayout = ttg::toLinearLayout(shape, layout);
 
              if (isa<ttg::DistributedEncodingTrait>(layout)) {
-               auto attr =
-                   ttg::LinearEncodingAttr::get(ctx, std::move(linearLayout));
+               Attribute attr = ttg::inferEncodingFromLinearLayout(
+                   ctx, std::move(linearLayout), layout);
                return layoutToGluon(attr, self.isRubin());
              }
              if (isa<ttg::SharedEncodingTrait>(layout)) {
@@ -601,7 +610,8 @@ void init_gluon_ir(py::module_ &m) {
               std::vector<std::vector<int32_t>> &warpBases,
               std::vector<std::vector<int32_t>> &regBases,
               std::vector<std::vector<int32_t>> &cgaBases,
-              std::vector<unsigned> &instrShape, unsigned rank) -> Attribute {
+              std::vector<unsigned> &instrShape, unsigned rank,
+              std::vector<unsigned> &warpKBases) -> Attribute {
              auto ctx = self.getContext();
              auto kReg = mlir::StringAttr::get(ctx, "register");
              auto kWarp = mlir::StringAttr::get(ctx, "warp");
@@ -609,8 +619,9 @@ void init_gluon_ir(py::module_ &m) {
                  tt::LinearLayout({{kReg, regBases}, {kWarp, warpBases}},
                                   tt::standardOutDimNames(ctx, rank));
              auto cgaLayout = buildCgaLayoutAttr(ctx, cgaBases, rank);
-             return ttg::AMDWmmaEncodingAttr::get(
-                 ctx, version, ctaLayout, transposed, cgaLayout, instrShape);
+             return ttg::AMDWmmaEncodingAttr::get(ctx, version, ctaLayout,
+                                                  transposed, cgaLayout,
+                                                  instrShape, warpKBases);
            })
       .def("get_padded_shared_layout",
            [](GluonOpBuilder &self, std::vector<unsigned> &intervals,
@@ -927,6 +938,7 @@ void init_gluon_ir(py::module_ &m) {
            [](GluonOpBuilder &self, Attribute regLayoutAttr,
               Attribute sharedLayoutAttr, std::vector<int64_t> &shape,
               int bitwidth) -> int {
+             checkDotOperandWarpKBasesShape(regLayoutAttr, shape);
              auto regLayout = ttg::toLinearLayout(shape, regLayoutAttr);
              auto smemLayout =
                  ttg::toLinearLayoutIgnoringPadding(shape, sharedLayoutAttr);
@@ -1852,6 +1864,7 @@ void init_gluon_ir(py::module_ &m) {
             throw py::value_error("PaddedSharedLayout cannot be visualized: "
                                   "toLinearLayout not implemented");
 
+          checkDotOperandWarpKBasesShape(attr, shape);
           auto ll = ttg::toLinearLayout(shape, attr);
           if (isa<ttg::DistributedEncodingTrait>(attr)) {
             return ttg::getDistributedLayoutStr(ll, useHwView);
