@@ -31,7 +31,7 @@ Value tt::getLastInductionValue(OpBuilder &b, scf::ForOp loop) {
       b, loc, diff,
       arith::ConstantOp::create(b, loc, b.getIntegerAttr(diff.getType(), 1)));
   Value ceilStep = arith::MulIOp::create(
-      b, loc, arith::DivSIOp::create(b, loc, diff, loop.getStep()),
+      b, loc, arith::DivUIOp::create(b, loc, diff, loop.getStep()),
       loop.getStep());
   return arith::AddIOp::create(b, loc, ceilStep, loop.getLowerBound());
 }
