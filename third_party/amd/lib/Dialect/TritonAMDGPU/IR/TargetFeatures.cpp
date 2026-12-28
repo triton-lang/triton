@@ -329,13 +329,13 @@ bool TargetFeatures::supportsCvtPkFp32ToFp16Bf16() const {
 }
 
 ArrayRef<StringRef> TargetFeatures::getUnsupportedWmmaFeatures() const {
-  static const StringRef kGFX1250[] = {kWmmaF64InstsFeature};
+  static const StringRef kNoF64[] = {kWmmaF64InstsFeature};
   static const StringRef kGFX1250Strict[] = {kWmmaRestrictedInstsFeature,
                                              kWmmaF64InstsFeature};
   if (isGFX1250Strict())
     return kGFX1250Strict;
-  if (getBaseArch() == "gfx1250")
-    return kGFX1250;
+  if (!has(llvm::AMDGPU::FEAT_GFX1251_GEMM_INSTS))
+    return kNoF64;
   return {};
 }
 

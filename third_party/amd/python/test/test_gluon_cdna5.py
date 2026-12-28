@@ -101,7 +101,7 @@ def test_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_
     _check_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd)
 
 
-@pytest.mark.parametrize("arch", ["gfx1250", "gfx1250-strict", "gfx1251"])
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1250", "gfx1250-strict", "gfx1251"])
 @pytest.mark.parametrize("BLOCK_M,BLOCK_N,BLOCK_K", get_test_gemm_block_mnk())
 def test_compile_gemm_f64(BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd):
     _check_compile_gemm("float64", "float64", 4, "float64", BLOCK_M, BLOCK_N, BLOCK_K, arch, capfd)
@@ -132,7 +132,7 @@ def _check_compile_gemm(a_dtype, b_dtype, k_dim, c_dtype, BLOCK_M, BLOCK_N, BLOC
     src = gluon._runtime.GluonASTSource(fn, signature, constexprs)
     target = GPUTarget("hip", arch, 32)
 
-    if a_dtype == "fp64" and arch in ("gfx1250", "gfx1250-strict"):
+    if a_dtype == "fp64" and arch != "gfx1251":
         with pytest.raises(RuntimeError):
             triton.compile(src=src, target=target)
         err = "".join(capfd.readouterr())
