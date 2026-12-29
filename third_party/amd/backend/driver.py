@@ -299,6 +299,7 @@ class HIPLauncher(object):
         self.launch = wrap_handle_tensordesc(utils.launch, signature, tensordesc_meta)
         self.launch_cooperative_grid = metadata.launch_cooperative_grid
         self.warp_size = metadata.warp_size
+        self.num_ctas = getattr(metadata, "num_ctas", 1)
         # Check if cooperative groups are supported on the device.
         if self.launch_cooperative_grid:
             driver = triton.runtime.driver.active
@@ -319,7 +320,7 @@ class HIPLauncher(object):
         def allocate_scratch(size, align, allocator):
             if size > 0:
                 grid_size = gridX * gridY * gridZ
-                alloc_size = grid_size * size
+                alloc_size = grid_size * self.num_ctas * size
                 alloc_fn = allocator.get()
                 return alloc_fn(alloc_size, align, stream)
             return None
@@ -327,7 +328,7 @@ class HIPLauncher(object):
         def allocate_default_profile_scratch(size, align):
             if size > 0:
                 grid_size = gridX * gridY * gridZ
-                alloc_size = grid_size * size
+                alloc_size = grid_size * self.num_ctas * size
                 return active_driver.allocate_default_profile_scratch(alloc_size, align, stream)
             return None
 

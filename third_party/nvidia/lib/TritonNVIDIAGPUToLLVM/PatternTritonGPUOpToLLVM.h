@@ -17,8 +17,8 @@ void populateBarrierOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                      PatternBenefit benefit,
                                      NVIDIA::TargetInfo &info);
 
-void createFenceMBarrierInitReleaseCluster(OpBuilder &builder, Location loc,
-                                           Value pred);
+void createMBarrierInit(OpBuilder &builder, Location loc, Value barrierPtr,
+                        int count, Value pred, const TargetInfo &targetInfo);
 
 void populateClusterOpsToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                       RewritePatternSet &patterns,

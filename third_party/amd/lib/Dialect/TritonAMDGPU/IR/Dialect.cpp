@@ -25,6 +25,7 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/IR/OpImplementation.h"
+#include "third_party/amd/backend/include/TDMCommon.h"
 #include "third_party/amd/include/Utils/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/Triton/IR/Interfaces.h"
@@ -142,27 +143,23 @@ std::string getStringFromCoords(mlir::triton::AMD::ElemLocationKey coords) {
   return os.str();
 }
 
-// Helper function to verify TDM block dimensions
-LogicalResult verifyTDMBlockSize(Operation *op, ArrayRef<int64_t> blockShape) {
-  if (blockShape.empty() || blockShape.size() > 5)
-    return op->emitOpError("TDM supports 1D to 5D descriptors");
-  constexpr int64_t maxBlockSize = std::numeric_limits<uint16_t>::max();
-  for (size_t i = 0; i < blockShape.size(); ++i) {
-    if (blockShape[i] <= 0)
-      return op->emitOpError("TDM block dimensions must be positive");
-    if (blockShape[i] > maxBlockSize) {
-      return op->emitOpError("TDM block dimension ")
-             << i << " (" << blockShape[i] << ") exceeds maximum size of "
-             << maxBlockSize;
-    }
+LogicalResult verifyTDMTileSize(Operation *op, ArrayRef<int64_t> tileShape) {
+  constexpr int64_t maxSize = std::numeric_limits<uint16_t>::max();
+  for (auto [axis, size] : llvm::enumerate(tileShape)) {
+    if (size > maxSize)
+      return op->emitOpError("TDM tile dimension ")
+             << axis << " (" << size << ") exceeds maximum size of " << maxSize;
   }
   return success();
 }
 
 LogicalResult verifyTDMDescriptor(Operation *op,
                                   triton::TensorDescType descTy) {
-  if (failed(verifyTDMBlockSize(op, descTy.getShape())))
-    return failure();
+  auto shape = descTy.getShape();
+  if (shape.empty() || shape.size() > 5)
+    return op->emitOpError("TDM supports 1D to 5D descriptors");
+  if (llvm::any_of(shape, [](int64_t dim) { return dim <= 0; }))
+    return op->emitOpError("TDM block dimensions must be positive");
   if (auto layout = descTy.getSharedLayout()) {
     auto shared = dyn_cast<gpu::SharedEncodingTrait>(layout);
     if (!shared || cast<gpu::LayoutEncodingTrait>(layout).getRank() !=
@@ -1768,6 +1765,105 @@ void ConcatOp::getCanonicalizationPatterns(mlir::RewritePatternSet &patterns,
 }
 
 namespace {
+
+// C++ wrapper for the shared tdmGetWarpDistribution function.
+SmallVector<unsigned> distributeTDMWarps(ArrayRef<int64_t> blockShape,
+                                         int numWarps) {
+  int numDims = blockShape.size();
+  SmallVector<int> warps(numDims);
+  tdmGetWarpDistribution(blockShape.data(), numDims, numWarps, warps.data());
+  return SmallVector<unsigned>(warps.begin(), warps.end());
+}
+
+// Compute a warp distribution that respects LDS partition boundaries.
+//
+// The default distributeTDMWarps may assign a warp a chunk that spans
+// multiple partitions along partitionDim. This function ensures each warp's
+// chunk stays within a single partition piece.
+//
+// Algorithm:
+//   1. Start with numLogicalPieces warps along partitionDim (one per piece).
+//      If numWarps < numLogicalPieces, use all warps and emit multiple TDM
+//      instructions.
+//   2. Subdivide partition pieces along partitionDim (adding more warps), but
+//      ONLY when partitionDim is not the innermost dimension.
+//   3. Distribute remaining warps to non-partition, non-inner dimensions.
+//
+// The innermost dimension (numDims-1) is never subdivided beyond the initial
+// partition assignment.  TDM writes data as a linear element stream with LDS
+// padding applied every padInterval elements.  If the per-warp innermost
+// extent differs from the inner layout's row width, padding boundaries in
+// the linear stream won't align with the shared memory row structure.
+//
+// Returns: (warpsPerCTA, numTDMInstructions)
+std::pair<SmallVector<unsigned>, unsigned>
+distributePartitionedTDMWarps(ArrayRef<int64_t> blockShape, int numWarps,
+                              PartitionedSharedEncodingAttr partitionedEnc) {
+  unsigned numDims = blockShape.size();
+  unsigned partitionDim = partitionedEnc.getPartitionDim();
+  unsigned numLogicalPieces = partitionedEnc.getNumLogicalPieces();
+  int64_t pieceSize =
+      blockShape[partitionDim] / static_cast<int64_t>(numLogicalPieces);
+  unsigned innerDim = numDims - 1;
+
+  assert(partitionDim < numDims && "partitionDim out of range");
+  assert(blockShape[partitionDim] % numLogicalPieces == 0 &&
+         "block shape must be divisible by numLogicalPieces");
+
+  unsigned warpsAlongPartition =
+      std::gcd(static_cast<unsigned>(numWarps), numLogicalPieces);
+  unsigned numTDMInstructions =
+      llvm::divideCeil(numLogicalPieces, warpsAlongPartition);
+
+  // Subdivide partition pieces to absorb more warps, but only when
+  // partitionDim != innerDim.  Subdividing the innermost dimension would
+  // make the per-warp row width narrower than the inner layout row,
+  // misaligning TDM's linear padding with the shared memory row structure.
+  int remainingWarps = numWarps / warpsAlongPartition;
+  if (partitionDim != innerDim) {
+    while (remainingWarps >= 2 &&
+           pieceSize % ((warpsAlongPartition / numLogicalPieces) * 2) == 0 &&
+           static_cast<int64_t>(warpsAlongPartition * 2) <=
+               blockShape[partitionDim]) {
+      warpsAlongPartition *= 2;
+      remainingWarps /= 2;
+    }
+  }
+
+  SmallVector<unsigned> warps(numDims, 1);
+  warps[partitionDim] = warpsAlongPartition;
+
+  // Distribute remaining warps to non-partition, non-inner dimensions.
+  for (unsigned i = 0; i < numDims && remainingWarps > 1; ++i) {
+    if (i == partitionDim || i == innerDim)
+      continue;
+    while (remainingWarps > 1 &&
+           static_cast<int64_t>(warps[i] * 2) <= blockShape[i]) {
+      warps[i] *= 2;
+      remainingWarps /= 2;
+    }
+  }
+
+  return {warps, numTDMInstructions};
+}
+
+} // namespace
+
+int getTDMEffectiveWarps(int numWarps, std::optional<uint32_t> warpUsedHint) {
+  return warpUsedHint ? static_cast<int>(llvm::popcount(*warpUsedHint))
+                      : numWarps;
+}
+
+std::pair<SmallVector<unsigned>, unsigned>
+distributeTDMWarpsAlignToPartition(ArrayRef<int64_t> blockShape, int numWarps,
+                                   Attribute encoding) {
+  if (auto partitionedEnc =
+          dyn_cast_if_present<PartitionedSharedEncodingAttr>(encoding))
+    return distributePartitionedTDMWarps(blockShape, numWarps, partitionedEnc);
+  return {distributeTDMWarps(blockShape, numWarps), 1};
+}
+
+namespace {
 // Axis-aligned warp hint rule (see triton-lang/triton#10056).
 // Legal iff the active warps form a regular axis-aligned bit pattern: after
 // anchoring at i0 (the lowest active warp), the varying warp-id bits span
@@ -1897,6 +1993,26 @@ LogicalResult verifyTDMSharedMemoryEncoding(Operation *op,
   return success();
 }
 
+LogicalResult verifyTDMCopyTile(Operation *op, ArrayRef<int64_t> shape,
+                                Attribute encoding,
+                                std::optional<uint32_t> hint = std::nullopt,
+                                unsigned storePadding = 0) {
+  auto tile =
+      encoding ? gpu::getShapePerCTA(encoding, shape) : llvm::to_vector(shape);
+  int numWarps =
+      getTDMEffectiveWarps(gpu::maybeLookupNumWarps(op).value_or(1), hint);
+  auto [warps, numInstr] =
+      distributeTDMWarpsAlignToPartition(tile, numWarps, encoding);
+  if (numInstr > 1) {
+    auto part = cast<PartitionedSharedEncodingAttr>(encoding);
+    tile[part.getPartitionDim()] /= numInstr;
+  }
+  for (auto [size, count] : llvm::zip_equal(tile, warps))
+    size /= count;
+  tile.back() += storePadding;
+  return verifyTDMTileSize(op, tile);
+}
+
 LogicalResult verifyPartitionedHintFitsSingleInstruction(
     Operation *op, gpu::MemDescType smemTy, uint32_t hint,
     std::optional<size_t> memberIdx = std::nullopt) {
@@ -1963,7 +2079,8 @@ LogicalResult AsyncTDMCopyGlobalToLocalOp::verify() {
       return failure();
   }
 
-  return success();
+  return verifyTDMCopyTile(getOperation(), tensorDescTy.getShape(),
+                           tensorDescTy.getSharedLayout(), getWarpUsedHint());
 }
 
 // -- AsyncCopyLocalToGlobalOp --
@@ -2030,6 +2147,9 @@ LogicalResult AsyncTDMFusedCopyGlobalToLocalOp::verify() {
     if (failed(verifyPartitionedHintFitsSingleInstruction(
             getOperation(), smemTy, hintValue, idx)))
       return failure();
+    if (failed(verifyTDMCopyTile(getOperation(), tensorDescTy.getShape(),
+                                 tensorDescTy.getSharedLayout(), hintValue)))
+      return failure();
   }
 
   return success();
@@ -2092,7 +2212,9 @@ LogicalResult AsyncTDMCopyLocalToGlobalOp::verify() {
              << ")";
   }
 
-  return success();
+  return verifyTDMCopyTile(getOperation(), smemTy.getShape(),
+                           smemTy.getEncoding(), std::nullopt,
+                           paddedEnc ? paddedEnc.getPaddings()[0] : 0);
 }
 
 LogicalResult AsyncTDMScatterOp::verify() {
@@ -2104,6 +2226,8 @@ LogicalResult AsyncTDMScatterOp::verify() {
   if (blockShape.size() != 2)
     return emitOpError("TDM scatter only supports 2D tensors, got ")
            << blockShape.size() << "D";
+  if (failed(verifyTDMTileSize(getOperation(), blockShape)))
+    return failure();
 
   if (failed(verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
                                       getScope(),
@@ -2179,6 +2303,8 @@ LogicalResult AsyncTDMGatherOp::verify() {
   if (blockShape.size() != 2)
     return emitOpError("TDM gather only supports 2D tensors, got ")
            << blockShape.size() << "D";
+  if (failed(verifyTDMTileSize(getOperation(), blockShape)))
+    return failure();
 
   if (failed(verifyBufferAccessPolicy(getOperation(), getCachePolicyAttr(),
                                       getScope(),
@@ -2428,7 +2554,10 @@ Attribute getTDMPrefetchIssueEncoding(MLIRContext *ctx,
 LogicalResult TDMPrefetchOp::verify() {
   if (failed(verifyTDMDescriptor(getOperation(), getDesc().getType())))
     return failure();
-  if (getIndices().size() != getDesc().getType().getShape().size())
+  auto blockShape = getDesc().getType().getShape();
+  if (failed(verifyTDMTileSize(getOperation(), blockShape)))
+    return failure();
+  if (getIndices().size() != blockShape.size())
     return emitOpError("requires one index per descriptor dimension");
   return success();
 }
