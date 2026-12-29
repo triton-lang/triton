@@ -62,6 +62,8 @@ class TensorDescriptor:
     layout: NVMMASharedLayout
     padding: str = "zero"
     round_f32_to_tf32: bool = False
+    # Allow small-allocation TMA mode when a virtual shape overstates the backing memory.
+    allow_small_alloc: bool = False
 
     def __post_init__(self):
         rank = len(self.shape)
@@ -89,7 +91,7 @@ class TensorDescriptor:
 
     @staticmethod
     def from_tensor(tensor: Any, block_shape: List[int], layout: NVMMASharedLayout, padding="zero",
-                    round_f32_to_tf32=False):
+                    round_f32_to_tf32=False, allow_small_alloc=False):
         """
         Create a TensorDescriptor from a tensor.
 
@@ -100,6 +102,8 @@ class TensorDescriptor:
             layout: NVMMASharedLayout for shared memory
             padding: "zero" (default) or "nan" for out-of-bounds padding
             round_f32_to_tf32: Round float32 to TF32 precision (default False)
+            allow_small_alloc: Allow small-allocation TMA mode when a virtual
+                shape overstates the backing memory (default False)
         """
         shape = fp6_logical_shape(tensor.shape) if layout.padding in ("b6x16_p32", "b6p2x16") else tensor.shape
         return TensorDescriptor(
@@ -110,6 +114,7 @@ class TensorDescriptor:
             layout,
             padding,
             round_f32_to_tf32,
+            allow_small_alloc,
         )
 
 
