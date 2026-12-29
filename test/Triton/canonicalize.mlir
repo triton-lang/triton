@@ -243,6 +243,46 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32} {
 
 // -----
 
+tt.func @fp_to_fp_e8m0_pos_zero_nofold() -> tensor<4xf8E8M0FNU> {
+  // CHECK-LABEL: @fp_to_fp_e8m0_pos_zero_nofold
+  // CHECK: tt.fp_to_fp
+  %cst = arith.constant dense<0.000000e+00> : tensor<4xf32>
+  %cst_converted = tt.fp_to_fp %cst, rounding = rtne : tensor<4xf32> -> tensor<4xf8E8M0FNU>
+  tt.return %cst_converted : tensor<4xf8E8M0FNU>
+}
+
+// -----
+
+tt.func @fp_to_fp_e8m0_neg_zero_nofold() -> tensor<4xf8E8M0FNU> {
+  // CHECK-LABEL: @fp_to_fp_e8m0_neg_zero_nofold
+  // CHECK: tt.fp_to_fp
+  %cst = arith.constant dense<-0.000000e+00> : tensor<4xf32>
+  %cst_converted = tt.fp_to_fp %cst, rounding = rtne : tensor<4xf32> -> tensor<4xf8E8M0FNU>
+  tt.return %cst_converted : tensor<4xf8E8M0FNU>
+}
+
+// -----
+
+tt.func @fp_to_fp_e8m0_pos_zero_nofold_scalar() -> f8E8M0FNU {
+  // CHECK-LABEL: @fp_to_fp_e8m0_pos_zero_nofold_scalar
+  // CHECK: tt.fp_to_fp
+  %cst = arith.constant 0.000000e+00 : f32
+  %cst_converted = tt.fp_to_fp %cst, rounding = rtne : f32 -> f8E8M0FNU
+  tt.return %cst_converted : f8E8M0FNU
+}
+
+// -----
+
+tt.func @fp_to_fp_e8m0_neg_zero_nofold_scalar() -> f8E8M0FNU {
+  // CHECK-LABEL: @fp_to_fp_e8m0_neg_zero_nofold_scalar
+  // CHECK: tt.fp_to_fp
+  %cst = arith.constant -0.000000e+00 : f32
+  %cst_converted = tt.fp_to_fp %cst, rounding = rtne : f32 -> f8E8M0FNU
+  tt.return %cst_converted : f8E8M0FNU
+}
+
+// -----
+
 // CHECK-LABEL: @fold_broadcast_constant_pattern
 tt.func @fold_broadcast_constant_pattern(%cst : f32) -> tensor<8x2xf32> {
     // CHECK: %[[cst:.*]] = arith.constant dense<1.000000e+00> : tensor<8x2xf32>
