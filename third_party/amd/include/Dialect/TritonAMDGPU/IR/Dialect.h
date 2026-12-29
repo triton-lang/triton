@@ -56,6 +56,19 @@ FailureOr<triton::LinearLayout> inferScaledUpcastFp4ScaleLayout(
     const triton::LinearLayout &outputLL, ArrayRef<int64_t> scaleShape,
     int64_t axis, function_ref<InFlightDiagnostic()> emitError = nullptr);
 
+// Effective warp count that drives hinted TDM descriptor layout.  A
+// `warp_used_hint` maps the active tile distribution to K = popcount(hint)
+// warps.
+int getTDMEffectiveWarps(int numWarps, std::optional<uint32_t> warpUsedHint);
+
+// Returns (warpsPerCTA, numTDMInstructions) for a given shared encoding.
+// For PartitionedSharedEncodingAttr, computes a partition-aligned warp
+// distribution.  For all other encodings, falls back to the default TDM warp
+// distribution with numTDMInstructions = 1.
+std::pair<SmallVector<unsigned>, unsigned>
+distributeTDMWarpsAlignToPartition(ArrayRef<int64_t> blockShape, int numWarps,
+                                   Attribute encoding);
+
 /// Number of elements of `elementType` in one 256-byte TDM prefetch.
 int getTDMPrefetchWidthInElem(Type elementType);
 

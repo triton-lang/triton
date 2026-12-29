@@ -6,7 +6,6 @@
 #include "mlir/IR/BuiltinTypes.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/Types.h"
-#include <limits>
 
 using namespace mlir;
 using namespace mlir::triton;
@@ -72,11 +71,8 @@ struct MakeTensorDescOpConversion
     auto blockShape = tensorDescTy.getShape();
     if (blockShape.empty() || blockShape.size() > 5)
       return op.emitOpError("TDM supports 1D to 5D descriptors");
-    if (llvm::any_of(blockShape, [](int64_t size) {
-          return size <= 0 || size > std::numeric_limits<uint16_t>::max();
-        }))
-      return op.emitOpError(
-          "TDM block dimensions must be positive and at most 65535");
+    if (llvm::any_of(blockShape, [](int64_t size) { return size <= 0; }))
+      return op.emitOpError("TDM block dimensions must be positive");
     auto shared = dyn_cast<SharedEncodingTrait>(sharedEnc);
     if (!shared ||
         cast<LayoutEncodingTrait>(sharedEnc).getRank() != blockShape.size())

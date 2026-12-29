@@ -285,10 +285,8 @@ int getNumberOfAsyncCopyInstructions(RankedTensorType globalType,
       std::min(ptrContig, globalToSharedLayout.getNumConsecutiveInOut());
 
   // For padded layouts the padding interval limits the vectorization.
-  auto srcEnc = sharedType.getEncoding();
-  if (auto padEnc = dyn_cast<triton::gpu::PaddedSharedEncodingAttr>(srcEnc)) {
+  if (auto padEnc = ttg::getPaddedEncoding(sharedType.getEncoding()))
     ptrContig = std::min<int>(ptrContig, padEnc.getMinInterval());
-  }
 
   // Divide number of registers by contig to get the number of async intrinsics.
   // Strip zero bases from the register dimension first — a zero basis means
@@ -695,14 +693,13 @@ struct TritonAMDGPUUpdateAsyncWaitCountPass
       auto v = [&]() -> int {
         using namespace triton::amdgpu;
         if (auto copyOp = dyn_cast<AsyncTDMCopyGlobalToLocalOp>(op)) {
-          int numWarps = ttg::lookupNumWarps(op);
+          int numWarps = getTDMEffectiveWarps(ttg::lookupNumWarps(op),
+                                              copyOp.getWarpUsedHint());
           // Count what the lowering emits: it distributes the copy over the
           // descriptor's per-CTA block shape and shared layout. These differ
           // from the destination's when it is one piece of a partitioned
           // buffer (plain descriptor layout). Descriptors without a layout
           // fall back to the destination's.
-          // warp_used_hint changes descriptor layout, not the number of static
-          // TDM instructions. Count the sequence sized by numWarps.
           auto descTy = copyOp.getDesc().getType();
           Attribute encoding = descTy.getSharedLayout();
           SmallVector<int64_t> shape;
@@ -714,17 +711,15 @@ struct TritonAMDGPUUpdateAsyncWaitCountPass
             shape = llvm::to_vector(smemTy.getShape());
           }
           auto [_, numInstr] =
-              mlir::LLVM::AMD::distributeTDMWarpsAlignToPartition(
-                  shape, numWarps, encoding);
+              distributeTDMWarpsAlignToPartition(shape, numWarps, encoding);
           return numInstr;
         } else if (isa<AsyncTDMFusedCopyGlobalToLocalOp>(op)) {
           return 1;
         } else if (auto copyOp = dyn_cast<AsyncTDMCopyLocalToGlobalOp>(op)) {
           auto smemTy = copyOp.getSrc().getType();
           int numWarps = ttg::lookupNumWarps(op);
-          auto [_, numInstr] =
-              mlir::LLVM::AMD::distributeTDMWarpsAlignToPartition(
-                  smemTy.getShape(), numWarps, smemTy.getEncoding());
+          auto [_, numInstr] = distributeTDMWarpsAlignToPartition(
+              ttg::getShapePerCTA(smemTy), numWarps, smemTy.getEncoding());
           return numInstr;
         } else if (auto scatterOp = dyn_cast<AsyncTDMScatterOp>(op)) {
           return mlir::LLVM::AMD::getTDMGatherScatterIntrinsicCount(

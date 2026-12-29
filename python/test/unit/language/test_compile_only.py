@@ -155,7 +155,7 @@ def test_fence_sync_restrict_warp_arrival(kind):
     src = gluon.GluonASTSource(kernel, {"out": "*i32", "KIND": "constexpr"}, {"KIND": kind})
     ptx = triton.compile(src, target=GPUTarget("cuda", 100, 32), options={"num_ctas": 2, "num_warps": 4}).asm["ptx"]
     # Both CTAs contribute four warp leaders to the same physical counter.
-    assert re.search(r"mbarrier\.init(?:\.layout::v1)?\.shared::cta\.b64\s+\[[^\]]+\],\s*8;", ptx)
+    assert re.search(r"@%p\d+\s+mbarrier\.init(?:\.layout::v1)?\.shared(?:::cta)?\.b64\s+\[[^\]]+\],\s*8;", ptx)
     arrive = ptx.index("mbarrier.arrive.relaxed.cluster.shared::cluster")
     publish = ptx[ptx.index("barrier.cluster.wait"):arrive]
     assert "st.shared" in publish or "stmatrix" in publish
