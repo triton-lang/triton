@@ -21,9 +21,16 @@ struct GetNumProgramsOpConversion
                                                     mlir::gpu::Dimension::z};
     Location loc = op->getLoc();
     assert(op.getAxisAsInt() < 3);
-    Value blockId =
+    Value gridDim =
         ::mlir::gpu::GridDimOp::create(rewriter, loc, dims[op.getAxisAsInt()]);
-    rewriter.replaceOpWithNewOp<arith::TruncIOp>(op, i32_ty, blockId);
+    Value numPrograms = arith::TruncIOp::create(rewriter, loc, i32_ty, gridDim);
+    // HIP launches clusters of (numCTAs, 1, 1) workgroups.
+    int numCTAs = triton::gpu::lookupNumCTAs(op);
+    if (op.getAxis() == triton::ProgramIDDim::X && numCTAs > 1) {
+      auto b = TritonLLVMOpBuilder(loc, rewriter);
+      numPrograms = b.udiv(numPrograms, b.i32_val(numCTAs));
+    }
+    rewriter.replaceOp(op, numPrograms);
     return success();
   }
 };
