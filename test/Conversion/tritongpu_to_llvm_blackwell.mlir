@@ -252,9 +252,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-LABEL: @tensor_memory_ld
   // CHECK: nvg.tensor_memory_base
   // CHECK: tcgen05.st.sync.aligned.32x32b.x128.b32
-  // CHECK: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK: nvvm.tcgen05.ld {{.*}}shape = shape_32x32b : vector<128xi32>
   // CHECK: nvvm.tcgen05.wait <load>
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
   tt.func public @tensor_memory_ld(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %arg2: !tt.ptr<f16>) {
     %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked1>
     %0 = ttng.tmem_alloc %cst_0 {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #blocked1>) -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -300,9 +301,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-LABEL: @tensor_memory_ld_m64
   // CHECK: nvg.tensor_memory_base
   // CHECK: tcgen05.st.sync.aligned.32x32b.x128.b32
-  // CHECK: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK: nvvm.tcgen05.ld {{.*}}shape = shape_32x32b : vector<128xi32>
   // CHECK: nvvm.tcgen05.wait <load>
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
   tt.func public @tensor_memory_ld_m64(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %arg2: !tt.ptr<f16>) {
     %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #linear>
     %0 = ttng.tmem_alloc %cst_0 {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf32, #linear>) -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -320,9 +322,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-LABEL: @tensor_memory_unpack_f16
   // CHECK-DAG: nvg.tensor_memory_base
   // CHECK: tcgen05.st.sync.aligned.32x32b.x64.unpack::16b.b32
-  // CHECK: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK: nvvm.tcgen05.ld {{.*}} pack shape = shape_32x32b : vector<64xi32>
   // CHECK: nvvm.tcgen05.wait <load>
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
   tt.func public @tensor_memory_unpack_f16() {
     %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x128xf16, #blocked1>
     %0 = ttng.tmem_alloc %cst_0 {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x128xf16, #blocked1>) -> !ttg.memdesc<128x128xf16, #tmem, #ttng.tensor_memory, mutable>
@@ -648,10 +651,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // CHECK-LABEL: @tensor_memory_ld_128x256
   // CHECK-COUNT-4: tcgen05.st.sync.aligned.32x32b.x64.b32
   // CHECK-NOT: tcgen05.st
-  // CHECK: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK-COUNT-4: nvvm.tcgen05.ld {{.*}}shape = shape_32x32b : vector<64xi32>
   // CHECK-NOT: tcgen05.ld
   // CHECK: nvvm.tcgen05.wait <load>
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
   tt.func public @tensor_memory_ld_128x256(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %arg2: !tt.ptr<f16>) {
     %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x256xf32, #blocked>
     %0 = ttng.tmem_alloc %cst_0 {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x256xf32, #blocked>) -> !ttg.memdesc<128x256xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -668,9 +672,10 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.shared = 65544 : i32, ttg.target = "cuda:100", ttg.tensor_memory_size = 128 : i32, "ttg.threads-per-warp" = 32 : i32} {
   // CHECK-LABEL: @tensor_memory_ld_128x256_8_warps
   // CHECK: tcgen05.st.sync.aligned.32x32b.x128.b32
-  // CHECK: nvvm.tcgen05.wait <store>
+  // CHECK-NOT: nvvm.tcgen05.wait <store>
   // CHECK: nvvm.tcgen05.ld {{.*}}shape = shape_32x32b : vector<128xi32>
   // CHECK: nvvm.tcgen05.wait <load>
+  // CHECK-NEXT: nvvm.tcgen05.wait <store>
   tt.func public @tensor_memory_ld_128x256_8_warps(%arg0: !tt.ptr<f16>, %arg1: !tt.ptr<f16>, %arg2: !tt.ptr<f16>) {
     %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x256xf32, #blocked>
     %0 = ttng.tmem_alloc %cst_0 {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (tensor<128x256xf32, #blocked>) -> !ttg.memdesc<128x256xf32, #tmem, #ttng.tensor_memory, mutable>
@@ -1255,11 +1260,38 @@ tt.func private @subslice_cga_allocshape_preserved(%arg0: !ttg.memdesc<512x256xf
 #tmem_scales = #ttng.tensor_memory_scales_encoding<>
 
 module attributes {"ttg.num-warps" = 8 : i32} {
+// Both warp groups store distinct columns.
 // CHECK-LABEL: @load_store_16x32bx1_broadcast
 tt.func private @load_store_16x32bx1_broadcast(%arg0: !ttg.memdesc<16x8xi8, #tmem_scales, #ttng.tensor_memory, mutable>, %arg1: tensor<16x8xi8, #linear>) {
   %true = arith.constant true
+  // CHECK: %[[TRUE:.+]] = llvm.mlir.constant(true)
   // CHECK: @$0 tcgen05.st.sync.aligned.16x32bx2.x1.b32 [$1 + 0], 0, {$2}
+  // CHECK-SAME: "b,r,r" %[[TRUE]],
   ttng.tmem_store %arg1, %arg0, %true : tensor<16x8xi8, #linear> -> !ttg.memdesc<16x8xi8, #tmem_scales, #ttng.tensor_memory, mutable>
+  tt.return
+}
+}
+
+// -----
+
+#linear = #ttg.linear<{register = [[0, 1], [0, 2]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[0, 0], [0, 0], [0, 0], [0, 4]], block = []}>
+#tmem_scales = #ttng.tensor_memory_scales_encoding<>
+
+module attributes {"ttg.num-warps" = 16 : i32} {
+// Warp bit 2 replicates the store and bit 3 selects the column.
+// Keep warp groups 0 and 2 when the source predicate is true.
+// CHECK-LABEL: @tmem_store_replicated_warp_groups
+// CHECK-SAME: %[[PRED:[^ ]+]]: i1
+// CHECK-DAG: %[[ZERO:.+]] = llvm.mlir.constant(0 : i32)
+// CHECK-DAG: %[[MASK:.+]] = llvm.mlir.constant(4 : i32)
+// CHECK: %[[WARP:.+]] = ttg.warp_id
+// CHECK: %[[REPLICA:.+]] = llvm.and %[[WARP]], %[[MASK]] : i32
+// CHECK: %[[OWNER:.+]] = llvm.icmp "eq" %[[REPLICA]], %[[ZERO]] : i32
+// CHECK: %[[STORE:.+]] = llvm.and %[[PRED]], %[[OWNER]] : i1
+// CHECK: @$0 tcgen05.st.sync.aligned.32x32b.x1.b32
+// CHECK-SAME: "b,r,r" %[[STORE]],
+tt.func private @tmem_store_replicated_warp_groups(%dst: !ttg.memdesc<32x8xi8, #tmem_scales, #ttng.tensor_memory, mutable>, %src: tensor<32x8xi8, #linear>, %pred: i1) {
+  ttng.tmem_store %src, %dst, %pred : tensor<32x8xi8, #linear> -> !ttg.memdesc<32x8xi8, #tmem_scales, #ttng.tensor_memory, mutable>
   tt.return
 }
 }

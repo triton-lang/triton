@@ -25,7 +25,7 @@ struct BlockInfo {
     // The forward walk invalidates relative addresses on backedges.
     for (const auto &a : accesses)
       for (const auto &b : other.accesses)
-        if (a.conflict(b, filter, allocation) == membar::Conflict::Always)
+        if (a.conflicts(b, filter, allocation, /*rebound=*/false))
           return true;
     return false;
   }

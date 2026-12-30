@@ -10,6 +10,7 @@
 #include <numeric>
 
 namespace mlir::triton::membar {
+
 namespace {
 
 using namespace nvidia_gpu;
@@ -18,16 +19,9 @@ struct BarrierUses {
   SmallVector<InitBarrierOp> inits;
   SmallVector<ArriveBarrierOp> arrivals;
   SmallVector<BarrierExpectOp> expects;
-  bool hasTMA = false;
   bool closed = true;
 
-  bool add(OpOperand &use) {
-    Operation *op = use.getOwner();
-    if (auto tma = dyn_cast<TMALoadLikeOpInterface>(op)) {
-      // The same allocation used as a TMA payload is not a closed barrier.
-      hasTMA = true;
-      return &use == &tma.getBarrierMutable();
-    }
+  bool add(Operation *op) {
     // A group with a per-warp contribution already has finalized counts.
     if (auto init = dyn_cast<InitBarrierOp>(op))
       inits.push_back(init);
@@ -38,8 +32,7 @@ struct BarrierUses {
              expect && !expect.getPerWarp())
       expects.push_back(expect);
     else
-      // Wait dependencies only keep their allocations live.
-      return isa<WaitBarrierOp, InvalBarrierOp, gpu::LocalDeallocOp>(op);
+      return false;
     return true;
   }
 };
@@ -48,8 +41,7 @@ struct BarrierUses {
 static uint64_t getDistributionScale(const BarrierUses &uses,
                                      bool distributeAll) {
   auto usePerWarp = [=](auto op) { return distributeAll || op.getPerWarp(); };
-  if (uses.inits.empty() || (!llvm::any_of(uses.arrivals, usePerWarp) &&
-                             !llvm::any_of(uses.expects, usePerWarp)))
+  if (uses.inits.empty())
     return 0;
   constexpr uint64_t maxCount = (1 << 20) - 1;
   uint64_t maxInitCount = 0;
@@ -60,34 +52,33 @@ static uint64_t getDistributionScale(const BarrierUses &uses,
     maxInitCount =
         std::max(maxInitCount, uint64_t(init.getCount()) * ctasPerBarrier);
   }
-  uint64_t scale = 1;
-  if (!uses.expects.empty()) {
-    scale = gpu::lookupNumWarps(uses.expects.front());
-    if (!uses.arrivals.empty() || scale == 1)
-      return 0;
-    for (BarrierExpectOp expect : uses.expects) {
-      // A phase has at most maxInitCount expectations. Bound the transaction
-      // balance even when copies complete before other warps add their shares.
-      if (gpu::lookupNumWarps(expect) != scale ||
-          expect.getSize() > maxCount / maxInitCount ||
-          expect.getSize() % scale != 0)
-        return 0;
-    }
-  } else {
-    if (uses.hasTMA)
-      return 0;
-    for (ArriveBarrierOp arrive : uses.arrivals) {
-      if (!usePerWarp(arrive))
-        continue;
-      uint64_t numWarps = gpu::lookupNumWarps(arrive);
-      // The smallest scale making each count divisible by its warp count.
-      scale = std::lcm(
-          scale, numWarps / std::gcd(numWarps, uint64_t(arrive.getCount())));
-    }
-    for (ArriveBarrierOp arrive : uses.arrivals)
-      if (arrive.getCount() > maxCount / scale)
-        return 0;
+  // Each distributed expectation contributes exactly once per warp.
+  // Ordinary arrivals can split any count divisible by their warp count.
+  auto first = llvm::find_if(uses.expects, usePerWarp);
+  uint64_t scale =
+      first == uses.expects.end() ? 1 : gpu::lookupNumWarps(*first);
+  for (ArriveBarrierOp arrive : uses.arrivals) {
+    if (!usePerWarp(arrive))
+      continue;
+    uint64_t numWarps = gpu::lookupNumWarps(arrive);
+    // Each count * scale must be divisible by numWarps. Take the least
+    // common multiple of the factors still missing from each count.
+    scale = std::lcm(
+        scale, numWarps / std::gcd(numWarps, uint64_t(arrive.getCount())));
   }
+  for (BarrierExpectOp expect : uses.expects) {
+    if (!usePerWarp(expect))
+      continue;
+    // A phase has at most maxInitCount expectations. Bound the transaction
+    // balance even when copies complete before other warps add their shares.
+    if (scale == 1 || gpu::lookupNumWarps(expect) != scale ||
+        expect.getSize() > maxCount / maxInitCount ||
+        expect.getSize() % scale != 0)
+      return 0;
+  }
+  for (ArriveBarrierOp arrive : uses.arrivals)
+    if (arrive.getCount() > maxCount / scale)
+      return 0;
   if (maxInitCount > maxCount / scale)
     return 0;
   return scale;
@@ -115,18 +106,24 @@ static SmallVector<BarrierUses> collectGroups(ModuleAllocation &allocation,
           isa<arith::SelectOp, BranchOpInterface,
               gpu::WarpSpecializePartitionsOp, gpu::WarpYieldOp>(op))
         return;
-      for (OpOperand &use : op->getOpOperands()) {
-        if (!isa<gpu::MemDescType>(use.get().getType()))
+      // Wait dependencies only keep allocations live. Transaction completions
+      // update the byte balance. These uses can refer to differently scaled
+      // counters because none of them changes the arrival count.
+      if (isa<WaitBarrierOp, InvalBarrierOp, gpu::LocalDeallocOp>(op) ||
+          completesTransactions(op))
+        return;
+      for (Value value : op->getOperands()) {
+        if (!isa<gpu::MemDescType>(value.getType()))
           continue;
         // Alias IDs retain the known inputs to an unknown join. The region
         // also tracks descriptors from other allocation frames.
-        auto ids = buffers.getAllBufferIdsWithAliases(use.get());
+        auto ids = buffers.getAllBufferIdsWithAliases(value);
         for (auto id : ids) {
           auto &group = uses[id];
           if (group.closed)
             group.closed = ids.size() == 1 &&
-                           hasSingleOrigin(regions.getRegionInfo(use.get())) &&
-                           group.add(use);
+                           hasSingleOrigin(regions.getRegionInfo(value)) &&
+                           group.add(op);
         }
       }
     });

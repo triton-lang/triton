@@ -205,6 +205,65 @@ def test_memory_leak(device) -> None:
         assert result.exc is None, result.exc
 
 
+def test_concurrent_kernel_load() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    @triton.jit
+    def kernel():
+        pass
+
+    compiled = kernel.warmup(grid=(1, ))
+    loading, reading = Event(), Event()
+    launchers = []
+
+    def on_load_start(*args):
+        launchers.append(compiled.run)
+        loading.set()
+        assert reading.wait(timeout=10)
+
+    def read_launcher():
+        assert loading.wait(timeout=10)
+        reading.set()
+        # The JIT reads run and then function in this order.
+        return compiled.run, compiled.function
+
+    hooks = triton.knobs.runtime.kernel_load_start_hook
+    hooks.add(on_load_start)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(read_launcher)
+            launcher = compiled.run
+            assert reader.result() == (launcher, compiled.function)
+    finally:
+        hooks.remove(on_load_start)
+    assert compiled.function is not None
+    assert launchers == [launcher]
+
+
+def test_kernel_load_end_hook_failure() -> None:
+
+    @triton.jit
+    def kernel():
+        pass
+
+    modules = []
+
+    def on_load_end(module, *args):
+        modules.append(module)
+        raise ValueError("load hook failed")
+
+    hooks = triton.knobs.runtime.kernel_load_end_hook
+    hooks.add(on_load_end)
+    try:
+        for _ in range(2):
+            with pytest.raises(ValueError, match="load hook failed"):
+                kernel[(1, )]()
+    finally:
+        hooks.remove(on_load_end)
+    assert modules[0] == modules[1]
+
+
 def test_load_hook() -> None:
 
     used_start_hook = False

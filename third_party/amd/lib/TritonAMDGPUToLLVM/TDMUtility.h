@@ -24,6 +24,10 @@ SmallVector<Value> unpackTDMDescriptor(RewriterBase &rewriter, Location loc,
 SmallVector<Value> scalarizeTDMDescriptor(RewriterBase &rewriter, Location loc,
                                           ArrayRef<Value> vectors);
 
+std::tuple<Value, SmallVector<Value>, SmallVector<Value>>
+decodeTDMDescriptorFull(RewriterBase &rewriter, Location loc,
+                        ArrayRef<Value> groups, size_t numDims);
+
 // Updates TDM descriptor fields in place.
 // Mirrors the parameter semantics of `amdg.update_tensor_descriptor`.
 //
@@ -75,6 +79,9 @@ SmallVector<Value> createTDMDescriptor(RewriterBase &rewriter, Location loc,
 // `sharedLayout`: layout of the whole allocation, with one dimension per
 // descriptor dimension. Each warp starts at its tile origin in it; the
 // verifiers require each transfer region to be contiguous before padding.
+// `blockShape`: block copied by one instruction. `instrsPerCTA`: how many
+// instructions tile the CTA block along each dimension. `instrIdx`: index of
+// the instruction being filled.
 void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        const LLVMTypeConverter *typeConverter, Type elementType,
                        SmallVector<int64_t> blockShape, int numWarps,
@@ -84,6 +91,7 @@ void fillTDMDescriptor(RewriterBase &rewriter, Location loc,
                        Value barrierPtr,
                        const triton::LinearLayout &sharedLayout, Value ctaId,
                        bool isStore, ArrayRef<unsigned> warpsPerCTA,
+                       ArrayRef<unsigned> instrsPerCTA, unsigned instrIdx,
                        std::optional<uint32_t> warpUsedHint = std::nullopt,
                        bool isPureForm = false);
 
@@ -129,19 +137,6 @@ void emitTDMLoadFused(RewriterBase &rewriter, Location loc,
                       Value ctaId, int32_t auxBits,
                       ArrayRef<uint32_t> memberHints);
 
-// Effective warp count that drives hinted TDM descriptor layout.  A
-// `warp_used_hint` maps the active tile distribution to K = popcount(hint)
-// warps.
-int getTDMEffectiveWarps(int numWarps, std::optional<uint32_t> warpUsedHint);
-
-// Returns (warpsPerCTA, numTDMInstructions) for a given shared encoding.
-// For PartitionedSharedEncodingAttr, computes a partition-aligned warp
-// distribution.  For all other encodings, falls back to the default TDM warp
-// distribution with numTDMInstructions = 1.
-std::pair<SmallVector<unsigned>, unsigned>
-distributeTDMWarpsAlignToPartition(ArrayRef<int64_t> blockShape, int numWarps,
-                                   Attribute encoding);
-
 // Calculate the number of TDM gather/scatter instructions needed using the
 // same LinearLayout analysis as emitTDMGatherScatter: broadcasts are removed
 // and contiguity is considered when batching indices per instruction.
@@ -177,15 +172,16 @@ LogicalResult emitTDMGatherScatter(
 // Emit prefetches for a TDM tile to make it available for an actual load in
 // the future. Data is prefetched cooperatively across all CTAs, warps, and
 // lanes to cover the entire TDM tile.
+// `prefetchShape` is the tile in 256-byte chunks (amdgpu::getTDMPrefetchShape).
+// `issueEncoding` comes from amdgpu::getTDMPrefetchIssueEncoding and maps each
+// thread to the 256-byte chunks it prefetches.
 // Returns the prefetched memory offsets. This should only be used for testing
 // purposes.
-SmallVector<Value> emitTDMPrefetch(RewriterBase &rewriter, Location loc,
-                                   ArrayRef<Value> desc,
-                                   ArrayRef<int64_t> blockShape, int numLanes,
-                                   int numWarps, int numCTAs,
-                                   ArrayRef<Value> offset, Value pred,
-                                   Type elementType, Value laneId, Value warpId,
-                                   Value ctaId, bool isSpeculative);
+SmallVector<Value>
+emitTDMPrefetch(RewriterBase &rewriter, Location loc, ArrayRef<Value> desc,
+                ArrayRef<int64_t> prefetchShape, Attribute issueEncoding,
+                ArrayRef<Value> offset, Value pred, Type elementType,
+                Value laneId, Value warpId, Value ctaId, bool isSpeculative);
 
 } // namespace mlir::LLVM::AMD
 

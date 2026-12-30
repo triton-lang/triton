@@ -39,6 +39,12 @@ void addLocalLoadNoAliasScope(LLVM::AliasAnalysisOpInterface llLoadOp);
 // Attaches the "AsyncCopies" alias scope to llLoadDirectToLdsOp
 void addAsyncCopyAliasScope(LLVM::AliasAnalysisOpInterface llLoadDirectToLdsOp);
 
+// Async loads into LDS mask redundant threads either by branching around the
+// load or by giving them an out-of-range LDS address, which the hardware drops.
+bool globalLoadToLdsMasksViaLdsAddress(bool supportsDirectToLdsScatter,
+                                       RankedTensorType ptrType, bool hasMask);
+bool bufferLoadToLdsMasksViaLdsAddress(RankedTensorType ptrType, bool hasOther);
+
 // Finds the largest supported vecSize smaller than maxVecSize. Returns 0 if
 // there is none
 unsigned

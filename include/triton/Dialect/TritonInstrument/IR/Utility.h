@@ -9,6 +9,7 @@
 #include "triton/Dialect/TritonInstrument/IR/ConSanConstants.h"
 #include "triton/Dialect/TritonInstrument/IR/Dialect.h"
 #include "triton/Tools/LinearLayout.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/MathExtras.h"
 
 #include <array>
@@ -70,7 +71,8 @@ constexpr int kCaptureSizeBytes = 8;
 inline int estimateConSanCaptureCount(int numActiveMemTypes, bool hasMBarriers,
                                       bool hasClusterBarriers,
                                       int numCommitKinds,
-                                      bool hasAsyncProxyFenceTracking) {
+                                      bool hasAsyncProxyFenceTracking,
+                                      bool directed) {
   int perMemType = kCapturesPerMemType * numActiveMemTypes;
   int barrierCaptures =
       hasMBarriers || hasClusterBarriers ? kBarrierBaseCaptures : 0;
@@ -81,10 +83,15 @@ inline int estimateConSanCaptureCount(int numActiveMemTypes, bool hasMBarriers,
           ? kProxyFenceBaseCaptures +
                 (hasMBarriers ? kProxyFenceBarrierCaptures : 0)
           : 0;
+  if (hasMBarriers && hasAsyncProxyFenceTracking && directed)
+    barrierCaptures += 2;
   return perMemType + barrierCaptures + proxyFenceCaptures + kFixedCaptures +
          numCommitKinds;
 }
 
+enum class DirectedFence { Release, Acquire };
+std::optional<DirectedFence> getDirectedFence(Operation *op);
+bool hasDirectedHandoff(ModuleOp module);
 bool tracksLoadSeparately(Operation *op);
 
 void createAssertInThread(ImplicitLocOpBuilder &b, Value condition,
@@ -113,7 +120,8 @@ TypedValue<RankedTensorType> createConstIntTensor(OpBuilder &builder,
                                                   Location loc, int64_t val,
                                                   RankedTensorType tensorType,
                                                   bool isSigned = false);
-uint32_t getMemDescLength(Value buf);
+// Logical bytes per CTA, excluding allocation padding.
+uint32_t getSharedBytesPerCTA(Value buf);
 // Permute a CTA bitset by XORing each CTA ID with the translation.
 uint32_t translateXorMask(uint32_t mask, uint32_t translation, int numCTAs);
 FuncOp getEntryPoint(ModuleOp module);
@@ -240,11 +248,14 @@ struct AuxDataMap {
   // Packed descriptors for tracked mbarrier allocations. Barriers are shared
   // memory descriptors.
   RegionToValueMap barriers;
+  llvm::SmallPtrSet<Operation *, 8> conditionalWaits;
 
   // scratch, <Cbar x K x i64>
   // Packed barrier lifecycle state. Zero means invalid/uninitialized. Bit 0 is
   // phase, bits [1..20] are the initial arrival count, bits [21..40] are the
   // current arrival count, and bits [41..61] hold a signed tx-count.
+  // Bit 63 reserves slots while hardware reports are resolved. awaitReports
+  // tests this flag by comparing the entire packed i64 word with signed zero.
   RegionToValueMap barrierStates;
 
   // scratch, <Cbuf x B x Cmask [x S] x iV>
@@ -273,6 +284,14 @@ struct AuxDataMap {
   // covered by fence.proxy.async on the path to that consumer. CTA dimensions
   // distinguish source and consumer CTAs.
   RegionToValueMap proxyAccessVisibility;
+
+  // [storage CTA, buffer, observer CTA]. For the current local generic
+  // write, keep four partition masks: its writer, partitions that released
+  // it and partitions that waited on its publication or acquired it.
+  RegionToValueMap directedVisibility;
+  // [storage CTA, buffer, barrier CTA, barrier, phase]. Independent of
+  // ordinary tracking so arrivals of either kind can accumulate in a phase.
+  RegionToValueMap directedTracking;
 
   // scratch, <Cbuf x B x Cbar x K x Cmask x F x i64>
   // Phase-specific barrier publication table for packed proxyAccessVisibility

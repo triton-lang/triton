@@ -18,7 +18,8 @@ namespace mlir::triton::amdgpu {
 LogicalResult createSchedBarrier(OpBuilder &builder, Location loc,
                                  uint32_t mask);
 void createWarpPipelineBorder(OpBuilder &builder, Location loc,
-                              StringRef marker, int priority);
+                              StringRef marker, int priority,
+                              StringRef scheduleHint, int delay);
 } // namespace mlir::triton::amdgpu
 
 inline void dumpScheduleDebug(triton::CoarseSchedule &schedule,

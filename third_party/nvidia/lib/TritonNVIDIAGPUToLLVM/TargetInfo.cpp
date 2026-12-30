@@ -358,7 +358,8 @@ void TargetInfo::storeRelaxed(RewriterBase &rewriter, Location loc, Value ptr,
 }
 
 void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
-                              Value ctaId, Value val, Value pred) const {
+                              Value ctaId, Value val, Value pred,
+                              bool mayBeRedundant) const {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   MLIRContext *ctx = rewriter.getContext();
   auto ptrTy = cast<LLVM::LLVMPointerType>(ptr.getType());
@@ -366,7 +367,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
 
   if (!isa<VectorType>(val.getType())) {
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, {val}, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -384,7 +385,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       v = b.zext(int_ty(8), b.bitcast(v, int_ty(elemBitwidth)));
     }
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, vals, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -398,7 +399,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       }
     }
     storeDShared(rewriter, loc, ptr, ctaId, packLLVector(loc, vals, rewriter),
-                 pred);
+                 pred, mayBeRedundant);
     return;
   }
 
@@ -419,7 +420,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       newVals.push_back(b.bitcast(v, i32_ty));
     }
     storeDShared(rewriter, loc, ptr, ctaId,
-                 packLLVector(loc, newVals, rewriter), pred);
+                 packLLVector(loc, newVals, rewriter), pred, mayBeRedundant);
     return;
   }
 
@@ -435,7 +436,7 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
       storeDShared(
           rewriter, loc, newPtr, ctaId,
           packLLVector(loc, ArrayRef(vals).slice(i * maxVec, maxVec), rewriter),
-          pred);
+          pred, mayBeRedundant);
     }
     return;
   }
@@ -451,30 +452,38 @@ void TargetInfo::storeDShared(RewriterBase &rewriter, Location loc, Value ptr,
     ptr = mapa(rewriter, loc, ptr, ctaId);
   }
 
-  PTXBuilder builder;
-  auto st = builder.create("st")
-                ->o(ctaId ? "shared::cluster" : "shared::cta")
-                .v(vec, /*predicate=*/vec > 1)
-                .b(elemBitwidth);
-  auto *ptrOpr = builder.newAddrOperand(ptr, "r");
-
-  if (isConstantTruePred(pred)) {
-    b.store(val, ptr, /*align=*/vec * elemBitwidth / 8);
-  } else {
-    PTXBuilder::Operand *valOpr;
-    std::string constraint = getConstraintForBitwidth(elemBitwidth);
-    if (vec > 1) {
-      SmallVector<std::pair<Value, std::string>> vecVals;
-      for (int i = 0; i < vec; i++) {
-        vecVals.push_back({b.extract_element(val, b.i32_val(i)), constraint});
-      }
-      valOpr = builder.newListOperand(vecVals);
-    } else {
-      valOpr = builder.newOperand(val, constraint);
-    }
-    st(ptrOpr, valOpr).predicate(pred, "b");
-    builder.launch(rewriter, loc, void_ty(ctx));
+  bool relaxed = mayBeRedundant && getComputeCapability() >= 70;
+  bool unconditional = isConstantTruePred(pred);
+  unsigned width = vec * elemBitwidth;
+  if (unconditional && !relaxed) {
+    b.store(val, ptr, /*align=*/width / 8);
+    return;
   }
+  if (unconditional && width <= 64) {
+    b.store(b.bitcast(val, int_ty(width)), ptr, /*align=*/width / 8,
+            /*isVolatile=*/false, /*isNonTemporal=*/false,
+            /*isInvariantGroup=*/false, LLVM::AtomicOrdering::monotonic,
+            ctaId ? "cluster" : "block");
+    return;
+  }
+
+  // LLVM lowers a 128-bit atomic store to an exchange. Use a single
+  // vector PTX store to retain per-element atomicity and the access width.
+  PTXBuilder builder;
+  auto &st = builder.create("st")
+                 ->o("relaxed", relaxed)
+                 .o(ctaId ? "cluster" : "cta", relaxed)
+                 .o(ctaId ? "shared::cluster" : "shared::cta")
+                 .v(vec, /*predicate=*/vec > 1)
+                 .b(elemBitwidth);
+  auto *ptrOpr = builder.newAddrOperand(ptr, "r");
+  auto *inputs = builder.newListOperand();
+  std::string constraint = getConstraintForBitwidth(elemBitwidth);
+  for (Value element : unpackLLVector(loc, val, rewriter))
+    inputs->listAppend(builder.newOperand(element, constraint));
+  st(ptrOpr, vec == 1 ? inputs->listGet(0) : inputs)
+      .maybePredicate(unconditional ? Value() : pred);
+  builder.launch(rewriter, loc, void_ty(ctx));
 }
 
 Value TargetInfo::loadDShared(RewriterBase &rewriter, Location loc, Value ptr,

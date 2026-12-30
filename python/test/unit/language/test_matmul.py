@@ -253,6 +253,52 @@ def test_tma_matmul_mixed_consumers(num_ctas, num_stages, K, warp_specialize, de
 
 
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
+@pytest.mark.parametrize("num_ctas", [1, 2])
+@pytest.mark.parametrize("num_stages, warp_specialize", [(1, False), (2, False), (2, True)])
+def test_matmul_rhs_from_dot(num_ctas, num_stages, warp_specialize, device):
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
+    @triton.jit
+    def kernel(Q, K, V, Out, n, NUM_STAGES: tl.constexpr, WARP_SPECIALIZE: tl.constexpr):
+        x = tl.arange(0, 128)
+        q = Q.load([0, 0])
+        acc = tl.full((128, 128), 0, tl.float32)
+        for i in tl.range(n, num_stages=NUM_STAGES, warp_specialize=WARP_SPECIALIZE):
+            k = K.load([128 * i, 0])
+            qk = tl.dot(q, k.T)
+            p = tl.math.exp2(qk * 0.125).to(tl.float16)
+            v = V.load([128 * i, 0])
+            acc = tl.dot(v, p.T, acc)
+        tl.store(Out + x[:, None] * 128 + x[None, :], acc)
+
+    n = 4
+    q = torch.ones((128, 64), device=device, dtype=torch.float16)
+    k = (torch.arange(n, device=device, dtype=torch.float16) / 8).repeat_interleave(128)
+    k = k[:, None].expand(-1, 64).contiguous()
+    v = torch.ones((n * 128, 128), device=device, dtype=torch.float16)
+    out = torch.empty((128, 128), device=device, dtype=torch.float32)
+    descriptors = [TensorDescriptor.from_tensor(t, [128, t.shape[1]]) for t in (q, k, v)]
+
+    # The first dot produces 8*i and the second sums 128 copies of 2**i.
+    expected = 128 * (1 + 2 + 4 + 8)
+    compiled = kernel[(1, )](*descriptors, out, n, NUM_STAGES=num_stages, WARP_SPECIALIZE=warp_specialize,
+                             num_ctas=num_ctas)
+    if is_compile_warmup():
+        return
+    assert torch.all(out == expected)
+    if num_ctas == 2:
+        assert "ttng.cluster_barrier" in compiled.asm["ttgir"]
+        assert "ttng.fence_async_shared {bCluster = true}" in compiled.asm["ttgir"]
+        assert "st.shared::cluster" in compiled.asm["ptx"]
+        assert "fence.proxy.async.shared::cluster" in compiled.asm["ptx"]
+    if warp_specialize:
+        assert "ttg.warp_specialize" in compiled.asm["ttgir"]
+    elif num_stages > 1:
+        prologue = compiled.asm["ttgir"].split("scf.for", 1)[0]
+        assert prologue.count("ttng.async_tma_copy_global_to_local") > 1
+
+
+@pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize(
     "reset_period, reset_value, snapshot, store_after_loop",
     [(period, value, snapshot, store_after_loop)
@@ -1327,9 +1373,11 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
     elif is_hip():
         if not (is_hip_cdna4() or is_hip_cdna5()):
             pytest.skip("Scaled fp4 matmul is only natively supported on CDNA4")
-        if scale_type != 'float8_e8m0fnu':
+        if is_hip_cdna4() and scale_type != 'float8_e8m0fnu':
             pytest.skip("CDNA4 only supports E8M0 scale")
-        if (nonKDim == 16 and BLOCK_K < 128) or (nonKDim == 32 and BLOCK_K < 64):
+        if not with_a_scale and not with_b_scale and scale_type != 'float8_e8m0fnu':
+            pytest.skip("Without scales the scale type is unused; covered by the E8M0 case")
+        if is_hip_cdna4() and ((nonKDim == 16 and BLOCK_K < 128) or (nonKDim == 32 and BLOCK_K < 64)):
             pytest.skip(f"CDNA4 does not support {BLOCK_K=} for scaled mfma {nonKDim=} variants")
 
     NUM_STAGES = 1
@@ -1380,8 +1428,14 @@ def test_block_scale_fp4(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, VEC_SIZE, with_a_sc
                                      **kernel_kwargs)
     if is_compile_warmup():
         return
-    if is_hip_cdna5() and not pack_along_k:
-        assert "ds_load_tr4_b64" in k.asm["amdgcn"]
+    if is_hip_cdna5():
+        amdgcn = k.asm["amdgcn"]
+        if not pack_along_k:
+            assert "ds_load_tr4_b64" in amdgcn
+        if nonKDim == 16 or triton.runtime.driver.active.get_current_target().arch == "gfx1250-strict":
+            assert "_f32_16x16x128_f8f6f4" in amdgcn
+        else:
+            assert "_f32_32x16x128_f4" in amdgcn
     torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
     sm12_mn_packed_fallback = (is_cuda() and torch.cuda.get_device_capability()[0] == 12 and not pack_along_k)
     nvfp4_fallback = BLOCK_M < 128 or sm12_mn_packed_fallback
@@ -1570,8 +1624,10 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
     a, a_ref = create_operand(A_DATA_TYPE, M, K, 1)
     b, b_ref = create_operand(B_DATA_TYPE, K, N, 0, B_TRANS, PACK_B_ALONG_K)
 
-    a_scale_mxfp4 = MXScaleTensor(size=(M, (K + 32 - 1) // 32), device=device).random(high=32.0)
-    b_scale_mxfp4 = MXScaleTensor(size=(N, (K + 32 - 1) // 32), device=device).random(high=32.0)
+    # CDNA5 scaled WMMA rounds partial sums to a step set by the largest block scale.
+    scale_high = 16.0 if is_hip_cdna5() else 32.0
+    a_scale_mxfp4 = MXScaleTensor(size=(M, (K + 32 - 1) // 32), device=device).random(high=scale_high)
+    b_scale_mxfp4 = MXScaleTensor(size=(N, (K + 32 - 1) // 32), device=device).random(high=scale_high)
     a_scale = a_scale_mxfp4.data
     b_scale = b_scale_mxfp4.data
 

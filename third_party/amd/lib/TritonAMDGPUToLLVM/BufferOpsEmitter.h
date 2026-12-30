@@ -57,8 +57,11 @@ namespace mlir::LLVM::AMD {
 // Failure to meet 1) will result in a scalarized loop (very poor performance).
 // Failure to meet 2) and 3) will result in incorrect memory access.
 struct BufferEmitter {
+  // Set `usesDefaultDescriptor` only when the op's descriptor is built by
+  // createResourceDescriptor with the default bound.
   BufferEmitter(RewriterBase &rw, Location loc,
-                mlir::triton::AMD::TargetInfo ti);
+                mlir::triton::AMD::TargetInfo ti,
+                bool usesDefaultDescriptor = false);
 
   // Create a resource descriptor (V#) for `basePtr`. `numRecords` is the i32
   // byte bound; null means the default 2^31 - 2 bytes.
@@ -117,6 +120,7 @@ private:
   RewriterBase &rewriter;
   Location loc;
   mlir::triton::AMD::TargetInfo targetInfo;
+  bool usesDefaultDescriptor;
 };
 
 } // namespace mlir::LLVM::AMD

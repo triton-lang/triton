@@ -122,8 +122,8 @@ AMDRotatingSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   assert(shape.size() >= 2);
   int colDim = shared.getOrder()[0];
   int rowDim = shared.getOrder()[1];
-  int numCols = shape[colDim];
-  int numRows = shape[rowDim];
+  int numCols = shapePerCTA[colDim];
+  int numRows = shapePerCTA[rowDim];
   StringAttr colDimName = outDimNames[colDim];
   StringAttr rowDimName = outDimNames[rowDim];
 
@@ -147,8 +147,8 @@ AMDRotatingSharedEncodingAttr::toLinearLayout(ArrayRef<int64_t> shape) const {
   // Add the remaining dimensions.
   for (int i = 2; i < rank; i++) {
     int dim = shared.getOrder()[i];
-    ctaLayout *=
-        LinearLayout::identity1D(shape[dim], S("offset"), outDimNames[dim]);
+    ctaLayout *= LinearLayout::identity1D(shapePerCTA[dim], S("offset"),
+                                          outDimNames[dim]);
   }
 
   return combineCtaCgaWithShape(ctaLayout, shared.getCGALayout(), shape);
@@ -1316,6 +1316,30 @@ LinearLayout toLinearLayoutIgnoringPadding(MemDescType type) {
       dropPipeliningDim(type.getAllocShape(), encoding), encoding);
 }
 
+SharedSubviewMasks getSharedSubviewMasks(MemDescType type) {
+  auto encoding = type.getEncoding();
+  auto shape = dropPipeliningDim(type.getShape(), encoding);
+  auto allocation = dropPipeliningDim(type.getAllocShape(), encoding);
+  if (shape == allocation)
+    return {};
+
+  // MemDescSubsliceOp aligns the origin to the view size in each dimension.
+  // For size 2^k, the low k bits vary within the view. Map the higher bits
+  // through the inverse layout to find which offset and CTA bits can change.
+  auto *ctx = type.getContext();
+  auto inverse = toLinearLayoutIgnoringPadding(type).pseudoinvert();
+  auto offset = S("offset"), block = S("block");
+  SharedSubviewMasks masks;
+  for (auto [dim, size, extent] : llvm::zip_equal(
+           standardOutDimNames(ctx, shape.size()), shape, allocation))
+    for (unsigned bit = llvm::Log2_64(size); bit < llvm::Log2_64(extent);
+         ++bit) {
+      masks.offset |= inverse.getBasis(dim, bit, offset);
+      masks.block |= inverse.getBasis(dim, bit, block);
+    }
+  return masks;
+}
+
 LinearLayout getLayoutWithinBlock(const LinearLayout &layout) {
   assert(!layout.getInDimNames().empty());
   MLIRContext *ctx = layout.getInDimNames().begin()->getContext();
@@ -1459,7 +1483,8 @@ LinearLayout chooseScaledWmmaScaleLayout(
   auto nonOpSelLayout =
       combineCtaCgaWithShape(ctaLayout, cgaLayout, dotOperandShape);
 
-  if (wmmaMDim > 16)
+  // If the non-K dim equals the warp size, scales already fill all lanes.
+  if (depth == 1)
     return nonOpSelLayout;
 
   // This is the tricky part. For a single tile, only 16 threads
@@ -1776,6 +1801,7 @@ chooseMfmaLikeStoreLayout(RankedTensorType valType) {
 
 LinearLayout getTDMLinearLayout(ArrayRef<int64_t> blockShape,
                                 ArrayRef<unsigned> warpsPerCTA,
+                                ArrayRef<unsigned> instrsPerCTA,
                                 const LinearLayout &cgaLayout, int totalWarps,
                                 std::optional<uint32_t> warpUsedHint) {
   int numDims = blockShape.size();
@@ -1783,6 +1809,7 @@ LinearLayout getTDMLinearLayout(ArrayRef<int64_t> blockShape,
 
   assert(numDims >= 1 && numDims <= 5 && "TDM supports 1D to 5D tensors");
   assert(static_cast<int>(warpsPerCTA.size()) == numDims);
+  assert(static_cast<int>(instrsPerCTA.size()) == numDims);
 
   SmallVector<unsigned> messageShape(numDims);
   unsigned activeWarps = 1;
@@ -1836,7 +1863,7 @@ LinearLayout getTDMLinearLayout(ArrayRef<int64_t> blockShape,
   }
 
   return (identityStandardND(S("message"), messageShape, order) * warpLayout *
-          cgaLayout)
+          identityStandardND(S("instr"), instrsPerCTA, order) * cgaLayout)
       .transposeOuts(standardOutDimNames(ctx, numDims));
 }
 

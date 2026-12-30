@@ -29,22 +29,17 @@ Value shiftRightI32ByDpp(RewriterBase &rewriter, Value val) {
   return generateI32DppMove(rewriter, val, 0x111); // shift right 1 lane
 }
 
-Value generatePopcount64(RewriterBase &rewriter, Value val) {
-  auto loc = val.getLoc();
+// Returns the integer type of a ballot result: i32 for wave32, i64 for wave64.
+Type getBallotType(RewriterBase &rewriter) {
+  return int_ty(mlir::triton::gpu::lookupThreadsPerWarp(rewriter));
+}
+
+// Returns the number of set bits in the wave-sized `mask` as an i32.
+Value genPopcount(RewriterBase &rewriter, Value mask) {
+  auto loc = mask.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value m1 = b.i64_val(0x5555555555555555); // binary: 0101 0101..
-  Value m2 = b.i64_val(0x3333333333333333); // binary: 0011 0011..
-  Value m4 = b.i64_val(0x0f0f0f0f0f0f0f0f); // binary: 0000 1111..
-  // binary: 0000 0001 0000 0001..
-  Value h01 = b.i64_val(0x0101010101010101);
-  // put count of each 2 bits into those 2 bits
-  val = b.sub(val, b.and_(m1, b.lshr(val, b.i64_val(1))));
-  // put count of each 4 bits into those 4 bits
-  val = b.add(b.and_(val, m2), b.and_(b.lshr(val, b.i64_val(2)), m2));
-  // put count of each 8 bits into those 8 bits
-  val = b.and_(b.add(val, b.lshr(val, b.i64_val(4))), m4);
-  // left 8 bits of x + (x<<8) + (x<<16) + (x<<24) + ...
-  return b.lshr(b.mul(val, h01), b.i64_val(56));
+  Value cnt = LLVM::CtPopOp::create(rewriter, loc, mask.getType(), mask);
+  return mask.getType().isInteger(32) ? cnt : b.trunc(i32_ty, cnt);
 }
 
 Value genReadFirstLane(RewriterBase &rewriter, Value v) {
@@ -93,43 +88,21 @@ Value genI32TiledOp(RewriterBase &rewriter, Generator genCall, Value argToSplit,
   return b.bitcast(vec, ty);
 }
 
-Value genPrefixSum(RewriterBase &rewriter, Value v0) {
-  auto loc = v0.getLoc();
+// Returns the number of set bits in the wave-sized `mask` that belong to lanes
+// lower than the current one.
+Value genMbcnt(RewriterBase &rewriter, Value mask) {
+  auto loc = mask.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-
-  auto v0Ty = v0.getType();
-  assert(v0Ty.getIntOrFloatBitWidth() == i32_ty.getIntOrFloatBitWidth());
-
-  Value v1 = v0;
-  // v_add_f32 v1, v0, v0 row_shr:1 bound_ctrl:0
-  Value tmp = generateI32DppMove(rewriter, v0, 0x111);
-  v1 = b.add(v1, tmp);
-
-  // v_add_f32 v1, v0, v1 row_shr:2 bound_ctrl:0
-  tmp = generateI32DppMove(rewriter, v0, 0x112);
-  v1 = b.add(v1, tmp);
-
-  // v_add_f32 v1, v0, v1 row_shr:3 bound_ctrl:0
-  tmp = generateI32DppMove(rewriter, v0, 0x113);
-  v1 = b.add(v1, tmp);
-
-  // v_add_f32 v1, v1, v1 row_shr:4 bank_mask:0xe
-  tmp = generateI32DppMove(rewriter, v1, 0x114, 0xF, 0xE, true);
-  v1 = b.add(v1, tmp);
-
-  // v_add_f32 v1, v1, v1 row_shr:8 bank_mask:0xc
-  tmp = generateI32DppMove(rewriter, v1, 0x118, 0xF, 0xC, true);
-  v1 = b.add(v1, tmp);
-
-  // v_add_f32 v1, v1, v1 row_bcast:15 row_mask:0xa
-  tmp = generateI32DppMove(rewriter, v1, 0x142, 0xA, 0xF, true);
-  v1 = b.add(v1, tmp);
-
-  // v_add_f32 v1, v1, v1 row_bcast:31 row_mask:0xc
-  tmp = generateI32DppMove(rewriter, v1, 0x143, 0xC, 0xF, true);
-  v1 = b.add(v1, tmp);
-
-  return v1;
+  bool isWave32 = mask.getType().isInteger(32);
+  Value maskLo = isWave32 ? mask : b.trunc(i32_ty, mask);
+  Value mbcntLoRes =
+      ROCDL::MbcntLoOp::create(rewriter, loc, i32_ty, maskLo, b.i32_val(0),
+                               /*arg_attrs=*/{}, /*res_attrs=*/{});
+  if (isWave32)
+    return mbcntLoRes;
+  Value maskHi = b.trunc(i32_ty, b.lshr(mask, b.i64_val(32)));
+  return ROCDL::MbcntHiOp::create(rewriter, loc, i32_ty, maskHi, mbcntLoRes,
+                                  /*arg_attrs=*/{}, /*res_attrs=*/{});
 }
 } // namespace
 
@@ -153,21 +126,17 @@ Value AtomicRMWEmitter::emitAtomicRMW(RewriterBase &rewriter, Value rmwPtr,
 
   // intraWave reduce optimization for atomic ops needs all active threads
   // at the beginning of a wave. This is achieved as:
-  // 1. Compute the prefix sum of the mask, then each active lane gets a
-  //    different value (offset) from its previous lane.
-  // 2. Multiply the mask and the offset, so only active lanes have a
-  //    non-zero offset, and the offset is different in each active lane
-  // 3. Sub 1 from offset to get the idx each active lane is moved to
-  // 4. Call ds_permute to move active lanes to the beginning of a wave
-  // 5. Update mask of each lane
+  // 1. Ballot the mask; each active lane's destination is the number of
+  //    active lanes below it (mbcnt), and inactive lanes go to the last lane.
+  // 2. Call ds_permute to move active lanes to the beginning of a wave.
+  // 3. Update mask of each lane: lane < number of active lanes.
   if (enableIntraWaveReduce) {
-    Value maskI32 = b.zext(i32_ty, rmwMask);
-    Value offset = genPrefixSum(rewriter, maskI32);
-    offset = b.mul(offset, maskI32);
+    Value maskFlag =
+        targetInfo.ballot(rewriter, loc, getBallotType(rewriter), rmwMask);
     Value waveSize =
         b.i32_val(mlir::triton::gpu::lookupThreadsPerWarp(rewriter));
-    offset = b.select(b.icmp_eq(offset, b.i32_val(0)), waveSize, offset);
-    Value idx = b.sub(offset, b.i32_val(1));
+    Value idx = b.select(rmwMask, genMbcnt(rewriter, maskFlag),
+                         b.sub(waveSize, b.i32_val(1)));
     idx = b.mul(idx, b.i32_val(4));
     valElem = genI32TiledOp(rewriter, genPermute, valElem, idx);
     Value castedAddr = b.ptrtoint(i64_ty, rmwPtr);
@@ -175,9 +144,7 @@ Value AtomicRMWEmitter::emitAtomicRMW(RewriterBase &rewriter, Value rmwPtr,
     rmwPtr = b.inttoptr(rmwPtr.getType(), castedAddr);
 
     // update mask
-    Value maskFlag = targetInfo.ballot(rewriter, loc, i64_ty, rmwMask);
-    Value numActiveLanes =
-        b.trunc(i32_ty, generatePopcount64(rewriter, maskFlag));
+    Value numActiveLanes = genPopcount(rewriter, maskFlag);
 
     Value laneID = b.urem(getThreadId(rewriter, loc), waveSize);
     rmwMask = b.icmp_ult(laneID, numActiveLanes);
@@ -354,18 +321,31 @@ Value AtomicRMWEmitter::atomicIntraWaveReduce(RewriterBase &rewriter,
 
   rewriter.setInsertionPointToEnd(curBlock);
 
+  int waveSize = mlir::triton::gpu::lookupThreadsPerWarp(rewriter);
+
   // check how many adjacent address are in the wave
-  Value rightNeighbourAddr = genI32TiledOp(rewriter, generateI32DppMove, rmwPtr,
-                                           0x130, 0xF, 0xF, false);
   Value elemSize = b.i64_val(operandElemType.getIntOrFloatBitWidth() / 8);
+  Type ballotTy = getBallotType(rewriter);
+  Value rightNeighbourAddr;
+  if (targetInfo.supportDppCrossRow()) {
+    // wave_shl:1. generateI32DppMove passes 0 as the DPP `old` operand, and
+    // with boundCtrl=false a lane whose right neighbour is out of range or
+    // inactive gets that 0, so it never matches.
+    rightNeighbourAddr = genI32TiledOp(rewriter, generateI32DppMove, rmwPtr,
+                                       0x130, 0xF, 0xF, false);
+  } else {
+    // shuffleDown makes the last lane read itself, so it never matches; the
+    // last active lane may read an inactive lane, which can only change this
+    // heuristic count by one.
+    rightNeighbourAddr = targetInfo.shuffleDown(rewriter, loc, rmwPtr, 1).first;
+  }
   Value isNeighbour = b.icmp_eq(rightNeighbourAddr, b.add(rmwPtr, elemSize));
-  Value neighbourFlag = targetInfo.ballot(rewriter, loc, i64_ty, isNeighbour);
-  Value numNeighbours =
-      b.trunc(i32_ty, generatePopcount64(rewriter, neighbourFlag));
+  Value neighbourFlag = targetInfo.ballot(rewriter, loc, ballotTy, isNeighbour);
+  Value numNeighbours = genPopcount(rewriter, neighbourFlag);
   // Heuristic that atomic_add is optimizated only if the number of
-  // neighbouring addresses in a wave is less than 32.
+  // neighbouring addresses in a wave is less than half the wave size.
   // TODO: Calculate actual number of difference addresses in a wave.
-  Value optAtomic = b.icmp_ult(numNeighbours, b.i32_val(32));
+  Value optAtomic = b.icmp_ult(numNeighbours, b.i32_val(waveSize / 2));
 
   LLVM::CondBrOp::create(rewriter, loc, optAtomic, initLoop, atomicBlock,
                          ValueRange({rmwPtr, operand}));
@@ -396,17 +376,10 @@ Value AtomicRMWEmitter::atomicIntraWaveReduce(RewriterBase &rewriter,
   // this flag is required to disable thread if we have already checked its
   // pointer
   Value done = b.icmp_eq(chosen, rmwPtr);
-  Value mask = targetInfo.ballot(rewriter, loc, i64_ty, done);
+  Value mask = targetInfo.ballot(rewriter, loc, ballotTy, done);
   Value start = loopBody->getArgument(0);
-  Value cnt = b.trunc(i32_ty, generatePopcount64(rewriter, mask));
-  Value maskLo = b.trunc(i32_ty, mask);
-  Value mbcntLoRes =
-      ROCDL::MbcntLoOp::create(rewriter, loc, i32_ty, maskLo, b.i32_val(0),
-                               /*arg_attrs=*/{}, /*res_attrs=*/{});
-  Value maskHi = b.trunc(i32_ty, b.lshr(mask, b.i64_val(32)));
-  Value idx =
-      ROCDL::MbcntHiOp::create(rewriter, loc, i32_ty, maskHi, mbcntLoRes,
-                               /*arg_attrs=*/{}, /*res_attrs=*/{});
+  Value cnt = genPopcount(rewriter, mask);
+  Value idx = genMbcnt(rewriter, mask);
   Value base = b.add(start, cnt);
   Value leader = b.icmp_eq(idx, b.i32_val(0));
   cnt = b.sub(cnt, idx);
@@ -441,9 +414,10 @@ Value AtomicRMWEmitter::atomicIntraWaveReduce(RewriterBase &rewriter,
   auto *partialReductionBlock = rewriter.createBlock(
       afterLoopBlock->getParent(), std::next(Region::iterator(afterLoopBlock)));
   rewriter.setInsertionPointToEnd(afterLoopBlock);
-  Value reductionCond = b.icmp_ne(
-      targetInfo.ballot(rewriter, loc, i64_ty, b.icmp_ne(cntRes, b.i32_val(1))),
-      b.i64_val(0));
+  Value reductionCond =
+      b.icmp_ne(targetInfo.ballot(rewriter, loc, ballotTy,
+                                  b.icmp_ne(cntRes, b.i32_val(1))),
+                b.int_val(ballotTy.getIntOrFloatBitWidth(), 0));
   LLVM::CondBrOp::create(rewriter, loc, reductionCond, partialReductionBlock,
                          afterRedBlock, operand);
   rewriter.setInsertionPointToEnd(partialReductionBlock);
@@ -476,7 +450,7 @@ Value AtomicRMWEmitter::atomicIntraWaveReduce(RewriterBase &rewriter,
   };
   Value acc = operand;
   // Reduce to leader thread
-  for (int i = 32; i != 0; i /= 2) {
+  for (int i = waveSize / 2; i != 0; i /= 2) {
     Value tmp = genI32TiledOp(rewriter, genBPermute, acc,
                               b.add(idxScaledForPermute, b.i32_val(i * 4)));
     acc = b.select(b.icmp_ult(b.i32_val(i), cntRes), performOp(acc, tmp), acc);

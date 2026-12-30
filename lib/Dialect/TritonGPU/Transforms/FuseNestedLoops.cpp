@@ -1008,6 +1008,12 @@ static void fuseOneLevel(LoopNestNode *parent, mlir::DominanceInfo &domInfo) {
   if (disallowAccMultiBuffer)
     fused->setAttr(kDisallowAccMultiBufferAttrName, b.getUnitAttr());
 
+  if (auto annotation = outer->getAttr(LLVM::LoopAnnotationAttr::name))
+    fused->setAttr(LLVM::LoopAnnotationAttr::name, annotation);
+  for (InnerLoop &loop : innerLoops)
+    if (auto annotation = loop.op->getAttr(LLVM::LoopAnnotationAttr::name))
+      fused->setAttr(LLVM::LoopAnnotationAttr::name, annotation);
+
   // Update the parent's loop to the fused loop. Set the new stage count to the
   // max stage count of the inner loops.
   int numStages = 1;

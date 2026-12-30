@@ -593,6 +593,9 @@ LogicalResult impl::verifyMMAv5Op(Operation *op) {
                            "and a tensor-memory accumulator");
   if (encoding.getFp4Padded())
     return op->emitOpError("accumulator layout must not be fp4_padded");
+  if (failed(verifyLocalSharedSubview(op, aType, "A")) ||
+      failed(verifyLocalSharedSubview(op, bType, "B")))
+    return failure();
 
   if (aType.getElementType().isF32()) {
     auto aAttrs = isa<NVMMASharedEncodingAttr, SharedLinearEncodingAttr>(

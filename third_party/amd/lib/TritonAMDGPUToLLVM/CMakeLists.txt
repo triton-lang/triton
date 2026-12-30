@@ -15,6 +15,7 @@ add_triton_library(TritonAMDGPUToLLVM
     DotOpToLLVM.cpp
     ElementwiseOpToLLVM.cpp
     FuncOpToLLVM.cpp
+    GSanTargetHooks.cpp
     LoadStoreOpToLLVM.cpp
     HistogramOpToLLVM.cpp
     Membar.cpp

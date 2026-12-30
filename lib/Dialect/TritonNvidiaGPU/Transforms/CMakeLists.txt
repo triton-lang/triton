@@ -6,6 +6,7 @@ add_triton_library(TritonNvidiaGPUTransforms
   ConSanNVIDIA.cpp
   FuseTMemLoadReduce.cpp
   HoistMBarrierLifecycle.cpp
+  InsertRemoteSharedStoreBarriers.cpp
   InterleaveTMem.cpp
   MBarrierUtilities.cpp
   MMALowering.cpp
