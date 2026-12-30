@@ -11,6 +11,32 @@ from triton._internal_testing import is_cuda, is_hopper_or_newer, is_hip_cdna, i
 
 
 @pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] != 9, reason="Requires Hopper")
+@pytest.mark.parametrize("limit, expected_increment", [(64, 0), (128, 4)])
+def test_wgmma_register_partial_accumulation(limit, expected_increment, device):
+
+    @triton.jit
+    def kernel(A, B, Out, LIMIT: tl.constexpr):
+        m = tl.arange(0, 64)
+        n = tl.arange(0, 128)
+        k = tl.arange(0, 128)
+        acc = tl.full((64, 128), 2**24, tl.float32)
+        for i in range(2):
+            # Convert A in registers so the pipeliner sees a register/shared WGMMA.
+            a = tl.load(A + m[:, None] * 256 + i * 128 + k[None, :]).to(tl.float8e4nv)
+            b = tl.load(B + n[None, :] * 256 + i * 128 + k[:, None])
+            acc = tl.dot(a, b, acc, max_num_imprecise_acc=LIMIT)
+        tl.store(Out + m[:, None] * 128 + n[None, :], acc)
+
+    # At 2**24, adding 1 rounds back down, but adding 2 is exact.
+    # Each group of 64 products sums to 1. Each group of 128 sums to 2.
+    a = torch.ones((64, 256), device=device, dtype=torch.float16)
+    b = torch.full((128, 256), 1 / 64, device=device, dtype=torch.float16).to(torch.float8_e4m3fn)
+    out = torch.empty((64, 128), device=device, dtype=torch.float32)
+    kernel[(1, )](a, b, out, limit, num_warps=4, num_stages=3)
+    torch.testing.assert_close(out, torch.full_like(out, 2**24 + expected_increment), rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] != 9, reason="Requires Hopper")
 def test_wgmma_register_operand_lifetime(device):
     """Regression test for #9433: RS WGMMA inputs stay live until their group completes.
 

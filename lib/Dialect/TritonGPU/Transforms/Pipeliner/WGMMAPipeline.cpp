@@ -19,6 +19,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetVector.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
 #define DEBUG_TYPE "triton-wgmma-pipeline"
 #define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
@@ -344,6 +345,14 @@ std::vector<ttng::WarpGroupDotOp> splitRSDot(ttng::WarpGroupDotOp dotOp) {
   constexpr int numSplits = 2;
   uint32_t newK = origK / numSplits;
 
+  // Split only where the original dot already adds a partial sum in FP32.
+  // The lowering checks the limit after each whole MMA instruction.
+  if (dotOp.needsPartialAccumulator()) {
+    auto partialK = llvm::alignTo(dotOp.getMaxNumImpreciseAcc(), instrK);
+    if (newK % partialK != 0)
+      return {dotOp};
+  }
+
   assert(origK % newK == 0 && "origK must be divisible by newK");
   auto builder = OpBuilder(dotOp);
   auto loc = dotOp.getLoc();
@@ -354,18 +363,12 @@ std::vector<ttng::WarpGroupDotOp> splitRSDot(ttng::WarpGroupDotOp dotOp) {
 
   Value useC = dotOp.getUseC();
   Value C = dotOp.getC();
-  uint32_t numImpreciseAccLeft = dotOp.getMaxNumImpreciseAcc();
   std::vector<ttng::WarpGroupDotOp> dots;
   for (int i = 0; i < numSplits; i++) {
-    //  2**30 is to prevent the subtile from adding
-    // extra imprecise accumulator, See WGMMA.cpp
-    auto take = std::min(numImpreciseAccLeft, newK);
-    uint32_t numImpreciseAcc = (take == newK) ? (1u << 30) : take;
-    numImpreciseAccLeft -= take;
-
     auto dot = ttng::WarpGroupDotOp::create(
         builder, loc, dotOp.getType(), lhss[i], rhss[i], C, useC,
-        dotOp.getInputPrecision(), numImpreciseAcc, dotOp.getIsAsync());
+        dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc(),
+        dotOp.getIsAsync());
     dots.push_back(dot);
     C = dot.getResult();
     useC = {};

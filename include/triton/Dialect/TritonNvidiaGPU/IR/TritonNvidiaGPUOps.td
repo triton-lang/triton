@@ -78,6 +78,16 @@ def TTNG_PackedArithOp : TTNG_Op<"packed_arith", [Pure]> {
   let hasVerifier = 1;
 }
 
+def TTNG_FenceAsyncGlobalOp : TTNG_Op<"fence_async_global"> {
+  let summary = "Order generic and async proxy accesses to global memory";
+  let assemblyFormat = "attr-dict";
+  let extraClassDeclaration = [{
+    static bool isSupported(int computeCapability) {
+      return computeCapability >= 90;
+    }
+  }];
+}
+
 def TTNG_FenceAsyncSharedOp : TTNG_Op<"fence_async_shared"> {
   let arguments = (ins BoolAttr:$bCluster);
 
@@ -90,6 +100,19 @@ def TTNG_FenceAsyncSharedOp : TTNG_Op<"fence_async_shared"> {
       return computeCapability >= 90;
     }
   }];
+}
+
+def TTNG_FenceSyncRestrictOp : TTNG_Op<"fence_sync_restrict"> {
+  let summary = "Cluster-scope acquire or release restricted to shared memory";
+  let description = [{
+    Each thread releases CTA shared memory or acquires cluster shared memory.
+    The async variants order the generic proxy before the async proxy.
+    The read-only release covers only this thread's cluster shared reads.
+    These fences require a matching synchronization pattern and do not
+    rendezvous threads or wait for asynchronous operations.
+  }];
+  let arguments = (ins TTNG_FenceSyncRestrictKindAttr:$kind);
+  let assemblyFormat = "$kind attr-dict";
 }
 
 def TTNG_FenceMBarrierInitReleaseClusterOp : TTNG_Op<
@@ -366,13 +389,19 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
     FoldTruePredicate, DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
   let summary = "wait until the mbarrier phase completes.";
   let hasCanonicalizeMethod = 1;
+  let hasVerifier = 1;
 
   let description = [{
     Blocks the program progress until the mbarrier object in `alloc` completes
-    its current phase.
+    the requested phase.
 
-    This lowers a waitloop using PTX instruction
-    mbarrier.try_wait.parity.shared::cta.b64.
+    The optional `sem` selects acquire or relaxed ordering. The optional
+    `scope` selects CTA (default) or cluster synchronization. A wait
+    always polls a local shared-memory address, regardless of scope.
+
+    `phase` is the phase/parity value to wait for. `phaseType` selects either
+    the barrier's primary phase or its conditional phase. In particular, the latter
+    is used by TMA report-validity operations.
 
     Accepts an optional list of memory dependencies. If present, it is assumed
     that any of the dependencies may be accessed until the barrier completes.
@@ -385,28 +414,69 @@ def TTNG_WaitBarrierOp : TTNG_Op<"wait_barrier", [AttrSizedOperandSegments,
     Arg<TTG_MemDescType, "", BarrierSharedReadWrite>:$alloc,
     I32:$phase,
     Optional<I1>:$pred,
-    Variadic<TTG_MemDescType>:$deps
+    DefaultValuedAttr<TTNG_MBarrierPhaseTypeAttr,
+                      "::mlir::triton::nvidia_gpu::MBarrierPhaseType::PRIMARY">:$phaseType,
+    Variadic<TTG_MemDescType>:$deps,
+    OptionalAttr<TT_MemSemanticAttr>:$sem,
+    OptionalAttr<TTNG_MBarrierScopeAttr>:$scope
   );
 
   let builders = [
     OpBuilder<(ins "Value":$alloc, "Value":$phase),
     [{
-    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr), /*deps=*/{});
+    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr),
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, /*deps=*/{},
+          /*sem=*/MemSemanticAttr(), /*scope=*/MBarrierScopeAttr());
     }]>,
     OpBuilder<(ins "Value":$alloc, "Value":$phase, "Value":$pred),
     [{
-    build($_builder, $_state, alloc, phase, pred, /*deps=*/{});
+    build($_builder, $_state, alloc, phase, pred,
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, /*deps=*/{},
+          /*sem=*/MemSemanticAttr(), /*scope=*/MBarrierScopeAttr());
     }]>,
     OpBuilder<(ins "Value":$alloc, "Value":$phase, "ValueRange":$deps),
     [{
-    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr), deps);
+    build($_builder, $_state, alloc, phase, /*pred=*/static_cast<mlir::Value>(nullptr),
+          /*phaseType=*/MBarrierPhaseType::PRIMARY, deps,
+          /*sem=*/MemSemanticAttr(), /*scope=*/MBarrierScopeAttr());
     }]>,
   ];
 
   let assemblyFormat = [{
-    $alloc `,` $phase (`,` $pred^)? (`deps` $deps^)?
-    attr-dict `:` qualified(type($alloc)) (`,` type($deps)^)?
+    $alloc `,` $phase (`,` $pred^)? (`,` $phaseType^)? (`deps` $deps^)?
+    (`sem` $sem^)? (`scope` $scope^)? attr-dict `:` qualified(type($alloc)) (`,` type($deps)^)?
   }];
+}
+
+def TTNG_BarrierTestWaitReportOp : TTNG_Op<"barrier_test_wait_report", [
+    DeclareOpInterfaceMethods<MBarrierOpInterface, ["getBarrier"]>,
+    DeclareOpInterfaceMethods<PredicatedOpInterface>]> {
+  let summary = "test primary mbarrier completion and retrieve its report";
+
+  let description = [{
+    Performs a single non-blocking test of the requested primary mbarrier phase
+    and returns both its completion predicate and report predicate as scalar
+    `i1` values.
+
+    This operation is supported only when `ttg.num-ctas` is 1. Its predicate
+    must be uniform among the participating threads. Completion is reduced
+    across the execution region and is true only when every participating
+    thread observes completion. The report predicate is zero unless completion
+    is true. Participating warps must execute convergently.
+  }];
+
+  let arguments = (ins
+    Arg<TTG_MemDescType, "", BarrierSharedReadWrite>:$alloc,
+    I32:$phase,
+    Optional<I1>:$pred
+  );
+  let results = (outs I1:$waitComplete, I1:$reportPredicate);
+
+  let assemblyFormat = [{
+    $alloc `,` $phase (`,` $pred^)? attr-dict `:` qualified(type($alloc))
+    `->` `(` type($waitComplete) `,` type($reportPredicate) `)`
+  }];
+  let hasVerifier = 1;
 }
 
 def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
@@ -418,6 +488,10 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     mbarrier object in shared memory. The operation requires a `count` attribute
     of at least 1 and decreases the pending arrival count of the mbarrier by
     the specified count.
+
+    The optional `sem` selects release or relaxed ordering. The optional
+    `scope` selects CTA (default) or cluster synchronization independently
+    of the address space used for routing the arrival.
 
     The compiler-owned `per_warp` flag selects an arrival from each of the
     execution region's warps. The count is the total decrement per source CTA
@@ -454,18 +528,22 @@ def TTNG_ArriveBarrierOp : TTNG_Op<"arrive_barrier", [
     Optional<I1>:$pred,
     OptionalAttr<I32Attr>:$fromCTA,
     DefaultValuedOptionalAttr<I32Attr, "0">:$multicastCTA,
-    UnitAttr:$per_warp
+    UnitAttr:$per_warp,
+    OptionalAttr<TT_MemSemanticAttr>:$sem,
+    OptionalAttr<TTNG_MBarrierScopeAttr>:$scope
   );
 
   let assemblyFormat = [{
-    $alloc `,` $count (`,` $pred^)? attr-dict `:` qualified(type($alloc))
+    $alloc `,` $count (`,` $pred^)? (`sem` $sem^)? (`scope` $scope^)?
+    attr-dict `:` qualified(type($alloc))
   }];
 
   let builders = [
     OpBuilder<(ins "Value":$alloc, "uint32_t":$count,
                    CArg<"Value", "Value()">:$pred), [{
       build($_builder, $_state, alloc, count, pred, /*fromCTA=*/IntegerAttr(),
-            /*multicastCTA=*/0u, /*per_warp=*/false);
+            /*multicastCTA=*/0u, /*per_warp=*/false, /*sem=*/MemSemanticAttr(),
+            /*scope=*/MBarrierScopeAttr());
     }]>
   ];
 
@@ -657,6 +735,20 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
         - General rule: number of offsets = coord.size() - 2
       - See: https://docs.nvidia.com/cuda/parallel-thread-execution/#tensor-im2col-mode
 
+    `reportValidity` selects an optional TMA validity-reporting mechanism and
+    does not support two-CTA TMA mode. The conditonal phase in the provided barrier is
+    flipped when the loaded data is deemed to be valid - when a bit pattern encoding an
+    invalid value does not match none of sampled elements in the loaded data.
+    The supported modes inspect:
+    - `per_16B_fp32`: one sampled FP32 element per aligned 16-byte chunk,
+      matching the `-0` bit pattern `0x80000000`.
+    - `per_16B_fp16`: one sampled FP16 element per aligned 16-byte chunk,
+      matching the `-0` bit pattern `0x8000`.
+    - `per_16B_fp8`: one sampled FP8 element per aligned 16-byte chunk,
+      matching `0x80`.
+    - `per_16B_fp4`: one sampled FP4 element per aligned 16-byte chunk,
+      matching `0x8`.
+    - `per_elem_1B`: every byte, matching `0xff`.
   }];
 
   let hasVerifier = 1;
@@ -669,7 +761,8 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
     I1:$pred,
     UnitAttr:$multicast,
     OptionalAttr<AnyAttr>:$cachePolicy,
-    DefaultValuedAttr<BoolAttr, "false">:$isVolatile
+    DefaultValuedAttr<BoolAttr, "false">:$isVolatile,
+    DefaultValuedAttr<TT_ReportValidityAttr, "triton::ReportValidity::NONE">:$reportValidity
   );
 
   let builders = [
@@ -678,17 +771,19 @@ def TTNG_AsyncTMACopyGlobalToLocalOp : TTNG_Op<"async_tma_copy_global_to_local",
                    "Value":$result, "Value":$pred,
                    CArg<"bool", "false">:$multicast,
                    CArg<"Attribute", "{}">:$cachePolicy,
-                   CArg<"bool", "false">:$isVolatile), [{
+                   CArg<"bool", "false">:$isVolatile,
+                   CArg<"triton::ReportValidity", "triton::ReportValidity::NONE">:$reportValidity), [{
       multicast &= ::mlir::triton::nvidia_gpu::hasCGABroadcast(
                                    ::mlir::cast<::mlir::triton::gpu::MemDescType>(
                                        result.getType()));
       build($_builder, $_state, desc, coord, /*offsets=*/ValueRange{}, barrier,
-            result, pred, multicast, cachePolicy, isVolatile);
+            result, pred, multicast, cachePolicy, isVolatile, reportValidity);
     }]>
   ];
 
   let assemblyFormat = [{
     $desc `[` $coord `]` (`offsets` `=` `[` $offsets^ `]`)? $result `,` $barrier `,` $pred
+    oilist(`reportValidity` `=` $reportValidity)
     attr-dict `:` qualified(type($desc)) `,` qualified(type($barrier)) `->` qualified(type($result))
   }];
 
@@ -1064,6 +1159,20 @@ def TTNG_TCGen5CommitOp : TTNG_Op<"tc_gen5_commit", [AttrSizedOperandSegments,
     qualified(type($barrier)) (`,` qualified(type($descs))^)?
   }];
 
+  let hasVerifier = 1;
+}
+
+// Give the fence resource-wide TMEM effects so descriptor accesses stay
+// ordered while unrelated global reads remain eligible for CSE.
+def TTNG_TCGen5FenceOp : TTNG_Op<"tc_gen5_fence",
+    [MemoryEffects<[MemRead<TensorMemory>, MemWrite<TensorMemory>]>]> {
+  let summary = "Order tcgen05 operations across an explicit thread handoff";
+  let description = [{
+    A before fence precedes the signal. An after fence follows the wait.
+    Neither fence completes transfers or synchronizes participating threads.
+  }];
+  let arguments = (ins BoolAttr:$before);
+  let assemblyFormat = "attr-dict";
   let hasVerifier = 1;
 }
 

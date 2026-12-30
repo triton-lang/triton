@@ -113,25 +113,21 @@ def TTI_ExperimentalGatherScatterCTAMasksOp
   }];
 }
 
-def TTI_ExperimentalLocalGatherOp
-    : TTI_Op<"experimental_local_gather"> {
-  let summary = "Gather elements from shared memory with logical base offsets";
+def TTI_ExperimentalLocalLoadTileOp
+    : TTI_Op<"experimental_local_load_tile"> {
+  let summary = "Load an aligned tile from shared memory";
   let description = [{
-    Gather elements from a shared memory descriptor using an index tensor along
-    one axis, after shifting the logical source coordinates by rank-sized scalar
-    offsets. This is intentionally private to instrumentation passes.
+    Load the tile at the given tile indices. In dimension d, result coordinate
+    i reads source coordinate tiles[d] * resultShape[d] + i. The caller must
+    supply in-bounds tile indices. Private to MMA instrumentation.
   }];
   let arguments = (ins
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
-    TT_IntTensor:$indices,
-    Variadic<I32>:$offsets,
-    I32Attr:$axis
+    Variadic<I32>:$tiles
   );
   let results = (outs TT_Tensor:$result);
-
   let assemblyFormat = [{
-    $src `[` $indices `]` `offsets` `=` `[` $offsets `]`
-    attr-dict `:` qualified(type($src)) `,` type($indices) `->` type($result)
+    $src `[` $tiles `]` attr-dict `:` qualified(type($src)) `->` type($result)
   }];
   let hasVerifier = 1;
 }
@@ -147,6 +143,13 @@ def TTI_ExperimentalGSanKernelExitOp
     : TTI_Op<"experimental_gsan_kernel_exit", [MemoryEffects<[MemWrite<GlobalMemory>]>]> {
   let summary = "Publish a completed GSan thread clock to its launch";
   let arguments = (ins);
+  let assemblyFormat = "attr-dict";
+}
+
+def TTI_ExperimentalGSanFenceAsyncGlobalOp
+    : TTI_Op<"experimental_gsan_fence_async_global",
+             [MemoryEffects<[MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>]> {
+  let summary = "Copy the generic vector clock into this CTA's async proxy vector clock";
   let assemblyFormat = "attr-dict";
 }
 
@@ -243,15 +246,17 @@ def TTI_ExperimentalGSanMBarrierWaitOp
     : TTI_Op<"experimental_gsan_mbarrier_wait",
              [MemoryEffects<[MemRead<GlobalMemory>,
                              MemWrite<GlobalMemory>]>]> {
-  let summary = "Acquire GSan clocks after an mbarrier wait";
+  let summary = "Check the completed mbarrier phase and optionally acquire GSan clocks";
   let description = [{
-    Acquires the clocks published to the completed mbarrier phase, excluding
+    Relaxed waits only check phase completion. Acquire waits also import
+    the clocks published to the completed mbarrier phase, excluding
     each publisher's current epoch. Global-memory handoffs that rely solely on
     an mbarrier may therefore be conservatively reported as races.
     This operation is internal to GSan instrumentation.
   }];
   let arguments = (ins TT_Ptr:$scratch, TTG_MemDescType:$barrier,
-                       I32:$phase, I1:$pred);
+                       I32:$phase, I1:$pred,
+                       DefaultValuedAttr<BoolAttr, "true">:$acquireClock);
   let assemblyFormat = [{
     $scratch `,` $barrier `,` $phase `,` $pred attr-dict `:` type($scratch) `,`
     qualified(type($barrier))
@@ -464,19 +469,28 @@ def TTI_ExperimentalGSanAtomicCASOp : TTI_Op<"experimental_gsan_atomic_cas", [
   TypesMatchWith<"ptr type matches cmp type", "cmp", "ptr",
                  "getPointerTypeSameShape($_self)">,
   TypesMatchWith<"ptr type matches value type", "val", "ptr",
-                 "getPointerTypeSameShape($_self)">
+                 "getPointerTypeSameShape($_self)">,
+  TypesMatchWith<"mask type matches value type",
+                 "val", "mask", "getI1SameShape($_self)",
+                 "($_op.getOperands().size() <= 3) || std::equal_to<>()">
 ]> {
   let summary = "Lower a GSan-instrumented atomic cas";
+  let description = [{
+    Lanes whose `mask` is false run neither the check nor the compare-exchange
+    (e.g. out-of-bounds lanes of an AMD buffer CAS, which the hardware
+    suppresses); their results are undefined.
+  }];
   let arguments = (ins
     Arg<TT_PtrLike, "", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$ptr,
     TT_Type:$cmp,
     TT_Type:$val,
+    Optional<TT_BoolLike>:$mask,
     TT_MemSemanticAttr:$sem,
     TT_MemSyncScopeAttr:$scope
   );
   let results = (outs TT_Type:$result);
   let assemblyFormat = [{
-    $sem `,` $scope `,` $ptr `,` $cmp `,` $val attr-dict `:`
+    $sem `,` $scope `,` $ptr `,` $cmp `,` $val (`,` $mask^)? attr-dict `:`
     functional-type(operands, $result)
   }];
 }

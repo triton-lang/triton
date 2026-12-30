@@ -72,6 +72,31 @@ We can model this by considering two different vector clock values: the value up
 
 In order to do this, we will need to instrument the async wait/mbarrier wait op that forms the actual completion, and do the shadow memory update then. For this we will need to record, for every asynchronous memory access: the associated `VC_access`, as well as metadata that allows us to map the async wait/mbarrier wait ops back to the operation.
 
+### Generic-to-async proxy visibility
+
+The runtime separately tracks a generic vector clock and an async proxy vector
+clock for each logical CTA. A global async proxy fence copies the generic vector
+clock into the async proxy vector clock, then advances the CTA's generic epoch
+so later accesses need a new fence. Gluon exposes this operation as
+`hopper.fence_async_global()` (also exported by Blackwell and Rubin). A
+shared-memory proxy fence does not update this global-memory clock.
+
+Release/acquire atomics exchange only generic clock snapshots. A consumer that
+acquires a producer's generic stores must execute its own global proxy fence
+before accessing those stores through TMA; a producer-side fence is insufficient
+across CTAs. Completed launch dependencies initialize both clocks.
+
+Shadow scalar clocks carry a TMA bit without increasing the shadow-cell size.
+TMA accesses check generic predecessors against the async proxy vector clock,
+while accesses within the same CTA's async proxy use the generic clock. Generic
+and TMA readers retain separate shadow entries, so a TMA read cannot hide an
+earlier generic read from a later TMA write. Accesses are stamped with the current
+generic epoch, not the older epoch captured in the async proxy vector clock.
+
+This checks proxy visibility within GSan's existing synchronous-CTA model. The
+issue/completion tracking described above is still separate work; this clock
+does not make missing async waits detectable.
+
 ## **2.6 Limitations**
 
 False Negatives:
@@ -119,3 +144,21 @@ We may want to consider adding more memory primitives:
 3. Atomic reduce operations e.g. `tl.reduce_add(ptr, 1, sem=”release”, scope=”sys”)`
 
 These would allow more efficient communication patterns by minimizing the synchronization effects of operations. For example, fence \+ relaxed atomic store allows more memory ops to be placed in-between without causing over-synchronization.
+
+# **5\. AMD support**
+
+GSan also runs on AMD gfx1250 (wave32) with a single GPU and HIP runtime 7.16 or newer.
+Enable it the same way as on NVIDIA: set `triton.knobs.compilation.instrumentation_mode = "gsan"` and allocate tensors from `create_mem_pool()`.
+Kernels using operations GSan cannot check fail to compile; the AMD GSan passes in `third_party/amd/include/TritonAMDGPUTransforms/Passes.td` list the supported operations and their restrictions.
+
+Differences from NVIDIA:
+
+* Workgroups can be preempted and resumed on another CU, so CU ids cannot identify participants.
+  Each block instead acquires a slot from a fixed table at kernel entry (see `num_slots` in `configure()`).
+  A block that reuses a slot inherits its predecessor's epoch, so a race between two blocks that never run concurrently can be missed.
+* Instrumented kernels reserve the maximum LDS, which limits occupancy.
+
+Limitations:
+
+* Event waits and host synchronization between streams are not tracked; same-stream order is. Graphs are not yet supported (TODO).
+* TDM copies, warp specialization, local barriers, and multi-CTA launches are not supported yet.

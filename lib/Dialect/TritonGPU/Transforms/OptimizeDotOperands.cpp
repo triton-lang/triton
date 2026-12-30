@@ -8,19 +8,21 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
-#include "triton/Tools/LayoutUtils.h"
-#include "triton/Tools/LinearLayout.h"
 #include <algorithm>
 #include <cassert>
 
 namespace mlir::triton::gpu {
 
 namespace {
-// Given
-//   dot(convert(trans(src)) #dot_operand) ->
-//   dot(convert(local_load(trans(alloc(src)))))
-// change the encoding of the inner convert to a special, swizzled shared
-// encoding.
+// Expose the dot operand's shared layout for a later async copy.
+//   dot(convert_layout(trans(src))) ->
+//   dot(local_load(memdesc_trans(local_alloc(src))))
+// If the pipeliner converts the load producing src to cp.async, it can use
+// local_alloc's layout for the pipeline buffer. Once the copy completes,
+// the dot operand is read directly from the slot:
+//   dot(local_load(memdesc_trans(ready_pipeline_slot)))
+// This avoids the extra local_store and local_load that convert_layout would
+// need if it went through shared memory.
 class SwizzleShmemConvert : public OpRewritePattern<ConvertLayoutOp> {
 public:
   using OpRewritePattern::OpRewritePattern;
@@ -30,47 +32,39 @@ public:
     if (!cvtOp->hasOneUse() ||
         !isa<triton::DotOp>(cvtOp->use_begin()->getOwner()))
       return failure();
-    // Match outerCvt(trans(innerCvt(x))).
     auto trans = cvtOp.getSrc().getDefiningOp<TransOp>();
     if (!trans || trans.getOrder() != ArrayRef<int32_t>{1, 0})
       return failure();
 
-    RankedTensorType srcTy = trans.getSrc().getType();
-
-    if (auto srcCvt = trans.getSrc().getDefiningOp<ConvertLayoutOp>()) {
-      srcTy = srcCvt.getSrc().getType();
-    }
+    Value src = trans.getSrc();
+    if (auto srcCvt = src.getDefiningOp<ConvertLayoutOp>())
+      src = srcCvt.getSrc();
+    auto srcTy = cast<RankedTensorType>(src.getType());
     RankedTensorType sharedLoadTy = cvtOp.getType();
     auto cvtEncoding =
         dyn_cast<DotOperandEncodingAttr>(sharedLoadTy.getEncoding());
     if (!cvtEncoding)
       return failure();
 
-    // Set needTrans to true here. newInnerCvtEnc is computed based on
-    // argEncoding which is before the transpose. Without needTrans we will
-    // compute vec and maxPhase based on incorrect m, n and k size of mma. The
-    // type inference of MemDescTransOp simply swap the order but doesn't fix
-    // the vec and maxPhase for the YType, hence it would causing incorrect
-    // swizzling code.
     auto ctx = getContext();
-    auto oldCGALayout = triton::gpu::getCGALayout(srcTy.getEncoding());
-    auto newLl =
-        transposeLinearLayout(oldCGALayout.getLinearLayout(), trans.getOrder());
-    auto newCGALayout = CGAEncodingAttr::get(ctx, std::move(newLl));
-    auto newInnerCvtEnc =
-        SwizzledSharedEncodingAttr::get(ctx, cvtEncoding, srcTy.getShape(),
-                                        /*order=*/getOrderForMemory(srcTy),
-                                        newCGALayout, srcTy.getElementType(),
-                                        /*needTrans=*/true);
-    if (newInnerCvtEnc == cvtEncoding)
+    // local_alloc stores src, so it keeps src's CGA layout. memdesc_trans
+    // permutes the CTA split when it swaps the logical axes. Its type
+    // inference preserves vec and maxPhase, so set needTrans here to compute
+    // those swizzle parameters for the dot's transposed read.
+    auto cgaLayout = triton::gpu::getCGALayout(srcTy.getEncoding());
+    auto newCvtEnc = SwizzledSharedEncodingAttr::get(
+        ctx, cvtEncoding, srcTy.getShape(),
+        /*order=*/getOrderForMemory(srcTy), cgaLayout, srcTy.getElementType(),
+        /*needTrans=*/true);
+    if (newCvtEnc == cvtEncoding)
       return failure();
     rewriter.setInsertionPoint(trans);
     auto sharedMemorySpace = SharedMemorySpaceAttr::get(getContext());
     auto alloc = LocalAllocOp::create(
         rewriter, trans.getLoc(),
-        MemDescType::get(srcTy.getShape(), srcTy.getElementType(),
-                         newInnerCvtEnc, sharedMemorySpace),
-        trans.getSrc());
+        MemDescType::get(srcTy.getShape(), srcTy.getElementType(), newCvtEnc,
+                         sharedMemorySpace),
+        src);
     auto newTrans = MemDescTransOp::create(rewriter, trans.getLoc(), alloc,
                                            ArrayRef<int32_t>({1, 0}));
     auto localLoadOp =

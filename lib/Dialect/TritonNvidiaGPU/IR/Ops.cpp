@@ -305,6 +305,9 @@ LogicalResult WarpGroupDotOp::verify() {
   if (!isa<NVMMASharedEncodingAttr, SharedLinearEncodingAttr>(
           getB().getType().getEncoding()))
     return emitOpError("WGMMA B operand must have NVMMA shared layout");
+  if (failed(verifyLocalSharedSubview(*this, getA().getType(), "A")) ||
+      failed(verifyLocalSharedSubview(*this, getB().getType(), "B")))
+    return failure();
 
   auto numWarps = gpu::lookupNumWarps(getOperation());
   if (numWarps % 4)
@@ -467,6 +470,13 @@ Type BarrierExpectOp::getPredicateOperandTypeLike() {
 }
 
 // -- WaitBarrierOp --
+LogicalResult WaitBarrierOp::verify() {
+  if (getSem() && getSem() != MemSemantic::ACQUIRE &&
+      getSem() != MemSemantic::RELAXED)
+    return emitOpError("wait semantics must be acquire or relaxed");
+  return success();
+}
+
 LogicalResult WaitBarrierOp::canonicalize(WaitBarrierOp op,
                                           PatternRewriter &rewriter) {
   // Dependencies keep allocations live even when the wait is predicated off.
@@ -487,12 +497,38 @@ Type WaitBarrierOp::getPredicateOperandTypeLike() {
   return IntegerType::get(getContext(), 1);
 }
 
+// -- BarrierTestWaitReportOp --
+LogicalResult BarrierTestWaitReportOp::verify() {
+  if (gpu::lookupNumCTAs(*this) != 1)
+    return emitOpError("is only supported when ttg.num-ctas is 1");
+  return success();
+}
+
+TypedValue<MemDescType> BarrierTestWaitReportOp::getBarrier() {
+  return getAlloc();
+}
+
+Value BarrierTestWaitReportOp::getPredicateOperand() { return getPred(); }
+
+void BarrierTestWaitReportOp::setPredicateOperand(Value pred) {
+  getPredMutable().assign(pred);
+}
+
+Type BarrierTestWaitReportOp::getPredicateOperandTypeLike() {
+  return IntegerType::get(getContext(), 1);
+}
+
 static LogicalResult verifyBarrierCGALayout(Operation *op, Value barrier,
                                             CGAEncodingAttr expectedCGALayout,
                                             StringRef barrierName);
 
 // -- ArriveBarrierOp --
 LogicalResult ArriveBarrierOp::verify() {
+  if (getSem() && getSem() != MemSemantic::RELEASE &&
+      getSem() != MemSemantic::RELAXED)
+    return emitOpError("arrival semantics must be release or relaxed");
+  if (getSem() == MemSemantic::RELAXED && (isMulticast() || getFromCTA()))
+    return emitOpError("relaxed arrivals require direct routing");
   if (getCount() < 1)
     return emitOpError("count must be greater than or equal to 1");
   if (getPerWarp() && gpu::lookupNumWarps(*this) <= 1)
@@ -719,19 +755,6 @@ static LogicalResult verifyTMAEncoding(Operation *op, TensorDescInterface desc,
   return success();
 }
 
-bool hasCrossCTAAsyncSharedAccess(Operation *op) {
-  if (auto bulk = dyn_cast<AsyncBulkCopyGlobalToLocalOp>(op))
-    return bulk.getMulticast();
-  if (auto tma = dyn_cast<TMALoadLikeOpInterface>(op))
-    return tma.getMulticast() ||
-           getTMASubviewCTAMask(cast<MemDescType>(tma.getResult().getType()));
-  if (auto mma = dyn_cast<MMAv5OpInterface>(op))
-    return mma.getTwoCtas();
-  if (isa<TMEMCopyOp>(op))
-    return getModuleTwoCTAs(op);
-  return isa<CLCTryCancelOp>(op) && gpu::lookupNumCTAs(op) > 1;
-}
-
 static LogicalResult verifyAsyncTMALoadOp(Operation *op,
                                           TensorDescInterface desc,
                                           TypedValue<MemDescType> barrier,
@@ -742,7 +765,7 @@ static LogicalResult verifyAsyncTMALoadOp(Operation *op,
     return op->emitOpError("cannot store into immutable memory");
   if (failed(verifyTMAEncoding(op, desc, resultType)))
     return failure();
-  uint32_t subviewMask = getTMASubviewCTAMask(resultType);
+  uint32_t subviewMask = getSharedSubviewMasks(resultType).block;
   if (!subviewMask)
     return success();
   auto block = StringAttr::get(op->getContext(), "block");
@@ -763,9 +786,9 @@ static LogicalResult verifyAsyncTMAStoreOp(Operation *op,
   // do not support fp4_padded operands.
   if (isFp4Padded(srcEnc))
     return op->emitOpError("does not support fp4_padded operands");
-  if (getTMASubviewCTAMask(srcType))
-    return op->emitOpError("source subview may have an origin in another CTA");
-  return verifyTMAEncoding(op, desc.getType(), srcType);
+  if (failed(verifyTMAEncoding(op, desc.getType(), srcType)))
+    return failure();
+  return verifyLocalSharedSubview(op, srcType, "source");
 }
 
 static LogicalResult verifyAsyncTMAGatherScatterOp(Operation *op,
@@ -977,6 +1000,8 @@ static LogicalResult verifyBulkCopy(Operation *op, gpu::MemDescType sharedTy,
   auto block = StringAttr::get(op->getContext(), "block");
   if (!llvm::all_of(linear.getBases().lookup(block), withinView))
     return emitOpError(role + " view must not slice across CTAs");
+  if (failed(verifyLocalSharedSubview(op, sharedTy, role)))
+    return failure();
   auto layout = getBulkCopyLayout(sharedTy);
   unsigned elements = layout.bytesPerCTA / elementBytes;
   auto offset = StringAttr::get(op->getContext(), "offset");
@@ -1070,6 +1095,10 @@ AsyncTMACopyGlobalToLocalOp::canonicalize(AsyncTMACopyGlobalToLocalOp op,
 }
 
 LogicalResult AsyncTMACopyGlobalToLocalOp::verify() {
+  if (getReportValidity() != triton::ReportValidity::NONE &&
+      getModuleTwoCTAs(getOperation()))
+    return emitOpError("reportValidity does not support two-CTA TMA mode");
+
   // Do not silently accept obsolete attributes in generic textual IR.
   if ((*this)->hasAttr("cache") || (*this)->hasAttr("evict"))
     return emitOpError(
@@ -1887,6 +1916,11 @@ void TCGen5MMAScaledOp::build(OpBuilder &builder, OperationState &state,
 
 bool TCGen5MMAScaledOp::isAsync() { return getIsAsync(); }
 
+// -- TCGen5FenceOp --
+LogicalResult TCGen5FenceOp::verify() {
+  return verifyTcgen05Target(getOperation());
+}
+
 // -- TMEMWaitOp --
 LogicalResult TMEMWaitOp::verify() {
   return verifyTcgen05Target(getOperation());
@@ -2045,6 +2079,8 @@ LogicalResult TMEMCopyOp::verify() {
     return emitOpError("The source must be a shared memory buffer");
 
   auto srcTy = cast<triton::gpu::MemDescType>(getSrc().getType());
+  if (failed(verifyLocalSharedSubview(*this, srcTy, "source")))
+    return failure();
   auto dstTy = cast<triton::gpu::MemDescType>(getDst().getType());
   if (srcTy.getShape() != dstTy.getShape())
     return emitOpError("source shape ")

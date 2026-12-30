@@ -11,11 +11,27 @@ from __future__ import annotations
 
 from ..._core import builtin
 from .. import _buffer
-from .._buffer import buffer_descriptor, buffer_descriptor_type
-from ..cdna3.buffer import _format_doc
+from .._buffer import (
+    _format_doc,
+    atomic_add,
+    atomic_and,
+    atomic_cas,
+    atomic_max,
+    atomic_min,
+    atomic_or,
+    atomic_xchg,
+    atomic_xor,
+    buffer_descriptor,
+    buffer_descriptor_type,
+)
+from ..cdna3.buffer import atomic_load, atomic_store
 from ._cache_policy import CachePolicy as _CachePolicy
 
-__all__ = ["buffer_descriptor", "buffer_descriptor_type", "make_buffer_descriptor", "load", "store"]
+__all__ = [
+    "buffer_descriptor", "buffer_descriptor_type", "make_buffer_descriptor", "load", "store", "atomic_load",
+    "atomic_store", "atomic_add", "atomic_min", "atomic_max", "atomic_and", "atomic_or", "atomic_xor", "atomic_xchg",
+    "atomic_cas"
+]
 
 
 @builtin

@@ -323,12 +323,13 @@ mlir::triton::getDefiningOpAndDistance(scf::ForOp forOp, Value value) {
 
 int mlir::triton::getCopyVecBytes(RankedTensorType registerTy,
                                   ttg::SharedEncodingTrait sharedEnc) {
-  auto shape = registerTy.getShape();
-  auto regLayout = triton::gpu::toLinearLayout(shape, registerTy.getEncoding());
-  // FIXME: Here we should pass a MemDescType instead of a SharedEncodingTrait!!
-  // This is currently broken for memdesc_subslice!
-  auto sharedLayout = triton::gpu::toLinearLayout(shape, sharedEnc);
+  auto regLayout = ttg::toLinearLayout(registerTy);
+  // The pipeliner allocates a full buffer of this shape for each stage.
+  auto sharedLayout = ttg::toLinearLayout(registerTy.getShape(), sharedEnc);
   auto regToSharedLayout = regLayout.invertAndCompose(sharedLayout);
+  auto kBlock = StringAttr::get(registerTy.getContext(), "block");
+  if (!regToSharedLayout.isTrivialOver(kBlock))
+    return 0;
   const int vecElems = regToSharedLayout.getNumConsecutiveInOut();
   return vecElems * getIntOrFloatOrPtrBitWidth(registerTy.getElementType()) / 8;
 }

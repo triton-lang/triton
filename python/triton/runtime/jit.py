@@ -717,7 +717,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
         binder = create_function_from_signature(self.signature, self.params, backend)
         return {}, {}, target, backend, binder
 
-    def _pack_args(self, backend, kwargs, bound_args, specialization, options):
+    def _pack_args(self, backend, kwargs, bound_args, specialization):
         # options
         options = backend.parse_options(kwargs)
         # signature
@@ -732,8 +732,9 @@ class JITFunction(JITCallable, KernelInterface[T]):
             if k not in options.__dict__ and k not in sigkeys:
                 raise KeyError("Keyword argument %s was specified but unrecognised" % k)
         # constexprs
-        constexprs = find_paths_if(sigvals, lambda _, val: val == "constexpr")
-        constexprs = {path: get_iterable_path(list(bound_args.values()), path) for path in constexprs}
+        constexpr_paths = find_paths_if(sigvals, lambda _, val: val == "constexpr")
+        bound_values = tuple(bound_args.values()) if constexpr_paths else ()
+        constexprs = {path: get_iterable_path(bound_values, path) for path in constexpr_paths}
         # attributes
         attrvals = ['' if x[0] == 'constexpr' else x[1] for x in specialization]
         attrs = find_paths_if(attrvals, lambda _, x: isinstance(x, str))
@@ -770,8 +771,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
 
         # Kernel is not cached; we have to compile.
         if kernel is None:
-            options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization,
-                                                                    options)
+            options, signature, constexprs, attrs = self._pack_args(backend, kwargs, bound_args, specialization)
 
             kernel = self._do_compile(key, signature, device, constexprs, options, attrs, warmup)
             if kernel is None:

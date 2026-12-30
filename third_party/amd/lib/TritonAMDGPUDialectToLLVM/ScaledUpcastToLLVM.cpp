@@ -314,7 +314,7 @@ struct ScaledUpcastFp4OpPattern
 
         results.append(converted.begin(), converted.end());
       }
-    } else if (targetInfo.supportsHwScaledUpcast()) {
+    } else if (targetInfo.supportsCvtPkScalePk2()) {
       for (int i = 0; i < inputVals.size(); i += 4) {
         int scaleIdx = groupScaleReg[i / 4];
         SmallVector<Value> converted =
@@ -329,7 +329,6 @@ struct ScaledUpcastFp4OpPattern
     } else {
       // Software emulation: upcast fp4 via LUT, then multiply by scale.
       bool toFp16 = elemType.isF16();
-      auto isaFamily = targetInfo.getISAFamily();
       for (size_t i = 0; i < inputVals.size(); i += 4) {
         Value packedVec = b.undef(vec_ty(i8_ty, 4));
         for (int j : llvm::seq(4))
@@ -337,7 +336,7 @@ struct ScaledUpcastFp4OpPattern
               b.insert_element(packedVec, inputVals[i + j], b.i32_val(j));
 
         SmallVector<Value> v8vals =
-            upcast8xMxfp4_SW(rewriter, upcastOp, toFp16, packedVec, isaFamily);
+            upcast8xMxfp4_SW(rewriter, upcastOp, toFp16, packedVec, targetInfo);
 
         Value scaleF32 = scaleToF32(
             rewriter, loc, scaleVals[groupScaleReg[i / 4]], preShifted);
@@ -356,6 +355,8 @@ struct ScaledUpcastFp4OpPattern
           if (toFp16) {
             results.push_back(b.fptrunc(f16_ty, mulF32));
           } else {
+            // Truncation is exact: every e2m1 value times 2^k is representable
+            // in bf16, subnormals included.
             Value mulI16 = b.trunc(
                 i16_ty, b.lshr(b.bitcast(mulF32, i32_ty), b.i32_val(16)));
             results.push_back(b.bitcast(mulI16, bf16_ty));
@@ -408,8 +409,7 @@ struct ScaledUpcastFp8OpPattern
     // hardware conversion paths.
     if (usePk8)
       assert(inputVals.size() % 8 == 0);
-    else if (targetInfo.supportsHwScaledUpcast() &&
-             !targetInfo.supportsCvtPkScalePk8())
+    else if (targetInfo.supportsCvtPkScalePk2())
       assert(inputVals.size() % 4 == 0);
 
     if (usePk8) {
@@ -445,8 +445,7 @@ struct ScaledUpcastFp8OpPattern
 
         results.append(converted.begin(), converted.end());
       }
-    } else if (targetInfo.supportsHwScaledUpcast() &&
-               !targetInfo.supportsCvtPkScalePk8()) {
+    } else if (targetInfo.supportsCvtPkScalePk2()) {
       for (int i = 0; i < inputVals.size(); i += 4) {
         SmallVector<Value> converted =
             elemType.isF16()
@@ -477,8 +476,13 @@ struct ScaledUpcastFp8OpPattern
         if (toFp16) {
           results.push_back(b.fptrunc(f16_ty, mulF32));
         } else {
-          Value mulI16 =
-              b.trunc(i16_ty, b.lshr(b.bitcast(mulF32, i32_ty), b.i32_val(16)));
+          // Round to nearest even. Only f32 subnormal products can have nonzero
+          // low 16 bits. All possible NaN results have zero low 16 bits, so
+          // rounding cannot turn a NaN into a number.
+          Value bits = b.bitcast(mulF32, i32_ty);
+          Value lsb = b.and_(b.lshr(bits, b.i32_val(16)), b.i32_val(1));
+          Value rounded = b.add(b.add(bits, b.i32_val(0x7FFF)), lsb);
+          Value mulI16 = b.trunc(i16_ty, b.lshr(rounded, b.i32_val(16)));
           results.push_back(b.bitcast(mulI16, bf16_ty));
         }
       }

@@ -11,28 +11,18 @@ namespace {
 using FenceCFG = MembarCFG<AsyncFenceFacts>;
 using Event = AsyncFenceFacts::Event;
 
+// A new counter can reuse an old counter's bytes. Waiting on the new counter
+// cannot observe a copy that signaled the old one.
 bool mayObserveBarrier(const AsyncFenceFacts &facts,
                        ArrayRef<const BufferRegionFootprint *> barriers) {
   return facts.event == Event::WaitBarrier &&
          llvm::any_of(barriers, [&](const auto *barrier) {
-           return mayOverlap(barrier, facts.completionBarrier);
+           return mayOverlap(barrier, facts.completionBarrier,
+                             BufferRegionView::sameAllocation);
          });
 }
 
 } // namespace
-
-void AsyncFenceModel::describeThreadPredicate(Node<AsyncFenceFacts> &node,
-                                              Block &block) {
-  // The guarded accesses may execute. Fences inside the block cover only
-  // the participating threads.
-  block.walk([&](Operation *op) {
-    Node<Facts> nested{.op = op};
-    describe(nested);
-    assert(nested.effects.async.empty() &&
-           "unexpected async payload in compiler-generated thread guard");
-    llvm::append_range(node.effects.generic, nested.effects.generic);
-  });
-}
 
 void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
   Operation *op = node.op;
@@ -45,6 +35,9 @@ void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
   }
   fixed = FixedSync::fromStages(nvidia_gpu::getClusterBarrierStages(op),
                                 bit(SyncKind::ClusterBarrier));
+  auto getFootprint = [&](Value value) {
+    return regions.getKernelFootprint(regions.getFootprint(value));
+  };
   if (isa<gpu::AsyncCopyGlobalToLocalOp>(op))
     facts.event = Event::Copy;
   else if (isa<gpu::AsyncCommitGroupOp>(op))
@@ -58,19 +51,22 @@ void AsyncFenceModel::describe(Node<AsyncFenceFacts> &node) {
                  dyn_cast<nvidia_gpu::AsyncCopyMbarrierArriveOp>(op)) {
     facts.event = Event::CopyArrival;
     facts.completionBarrier = getFootprint(arrive.getBarrier());
-  } else if (auto wait = dyn_cast<nvidia_gpu::WaitBarrierOp>(op)) {
+  } else if (isa<nvidia_gpu::WaitBarrierOp,
+                 nvidia_gpu::BarrierTestWaitReportOp>(op)) {
     facts.event = Event::WaitBarrier;
-    facts.completionBarrier = getFootprint(wait.getBarrier());
+    facts.completionBarrier =
+        getFootprint(cast<gpu::MBarrierOpInterface>(op).getBarrier());
   }
   for (const MemoryAccess &access : getMemoryAccesses(op)) {
     if (!access.isShared() || access.isShared(gpu::SharedKind::Barrier))
       continue;
     auto &payload =
         access.isShared(gpu::SharedKind::Async) ? facts.async : facts.generic;
-    payload.push_back(getSharedAccess(op, access));
+    payload.push_back(
+        {getFootprint(access.value), access.isWrite, mayCrossCTA(op, access)});
   }
   if (op->hasAttr("allocation.size")) {
-    auto *scratch = getScratchFootprint(op);
+    auto *scratch = regions.getKernelFootprint(regions.getScratchFootprint(op));
     // Each CTA writes its own scratch. A distributed layout can read a peer's.
     facts.generic.push_back({scratch, /*isWrite=*/true});
     if (fixed.inside)
@@ -91,7 +87,7 @@ static void recordCompletedWrites(FenceCFG &cfg) {
     // st.async names its barrier. A cp.async may signal any copy barrier.
     auto barriers = copy ? copyBarriers.getArrayRef()
                          : ArrayRef(producer.effects.completionBarrier);
-    const SharedAccess &write = producer.effects.generic.front();
+    const auto &write = producer.effects.generic.front();
     walkEdges(
         cfg, producer, /*committed=*/0u,
         [&](unsigned point, bool committed, bool) -> std::optional<unsigned> {

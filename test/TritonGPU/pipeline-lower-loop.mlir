@@ -2344,3 +2344,33 @@ module attributes {"ttng.two-ctas" = true, "ttg.num-ctas" = 2 : i32, "ttg.num-wa
     tt.return %value : tensor<256x128xf32, #blocked>
   }
 }
+
+// -----
+
+#rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#cols = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
+  // K would have to write into another CTA's shared memory. V stays local.
+  // CHECK-LABEL: @pipeline_cta_local_copy(
+  // CHECK-SAME: %[[K:[^:]+]]: tensor<16x16x!tt.ptr<f32>, #{{[^>]+}}>, %[[V:[^:]+]]: tensor<16x16x!tt.ptr<f32>
+  // CHECK: scf.for
+  // CHECK-NOT: ttg.async_copy_global_to_local %[[K]],
+  // CHECK: tt.load %[[K]]
+  // CHECK-NOT: ttg.async_copy_global_to_local %[[K]],
+  // CHECK: ttg.async_copy_global_to_local %[[V]],
+  // CHECK-NOT: ttg.async_copy_global_to_local %[[K]],
+  // CHECK: tt.return
+  tt.func @pipeline_cta_local_copy(%k: tensor<16x16x!tt.ptr<f32>, #rows>, %v: tensor<16x16x!tt.ptr<f32>, #cols>, %out: tensor<16x16x!tt.ptr<f32>, #cols>, %lb: i32, %ub: i32, %step: i32) {
+    scf.for %i = %lb to %ub step %step : i32 {
+      %key = tt.load %k {loop.cluster = 1 : i32, loop.stage = 0 : i32} : tensor<16x16x!tt.ptr<f32>, #rows>
+      %val = tt.load %v {loop.cluster = 1 : i32, loop.stage = 0 : i32} : tensor<16x16x!tt.ptr<f32>, #cols>
+      %alloc = ttg.local_alloc %key {loop.cluster = 0 : i32, loop.stage = 1 : i32} : (tensor<16x16xf32, #rows>) -> !ttg.memdesc<16x16xf32, #shared, #smem>
+      %kcols = ttg.local_load %alloc {loop.cluster = 0 : i32, loop.stage = 1 : i32} : !ttg.memdesc<16x16xf32, #shared, #smem> -> tensor<16x16xf32, #cols>
+      %sum = arith.addf %kcols, %val {loop.cluster = 0 : i32, loop.stage = 1 : i32} : tensor<16x16xf32, #cols>
+      tt.store %out, %sum {loop.cluster = 0 : i32, loop.stage = 1 : i32} : tensor<16x16x!tt.ptr<f32>, #cols>
+    } {tt.scheduled_max_stage = 1 : i32}
+    tt.return
+  }
+}
