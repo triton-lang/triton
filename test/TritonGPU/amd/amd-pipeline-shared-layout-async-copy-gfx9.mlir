@@ -118,3 +118,35 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.targ
     tt.return %result : tensor<16x16xf32, #mma>
   }
 }
+
+// -----
+
+// LDS stays unswizzled only if the MFMA operand is read without bank conflicts.
+// CHECK: #shared = #ttg.swizzled_shared<{vec = 16, perPhase = 1, maxPhase = 1, order = [0, 1]}>
+// CHECK: #shared1 = #ttg.swizzled_shared<{vec = 16, perPhase = 2, maxPhase = 8, order = [0, 1]}>
+#blocked = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [8, 8], warpsPerCTA = [1, 2], order = [0, 1]}>
+#free = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 8]], lane = [[16, 0], [32, 0], [64, 0], [0, 1], [0, 2], [0, 4]], warp = [[0, 0]], block = []}>
+#conflict = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [8, 0], [64, 0]], lane = [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0], [32, 0]], warp = [[0, 0]], block = []}>
+#mma = #ttg.amd_mfma<{version = 4, warpsPerCTA = [2, 1], instrShape = [16, 16, 128], isTransposed = true}>
+#dotA = #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 16}>
+#dotB = #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 16}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: unswizzled_if_conflict_free
+  tt.func @unswizzled_if_conflict_free(%ptr: tensor<128x16x!tt.ptr<i8>, #blocked> {tt.contiguity = dense<[16, 1]> : tensor<2xi32>, tt.divisibility = dense<16> : tensor<2xi32>},
+                %a: tensor<32x128xi8, #dotA>, %acc: tensor<32x16xf32, #mma>, %lb: i32, %ub: i32, %step: i32) {
+    // CHECK: ttg.async_copy_global_to_local {{.*}} -> <128x16xi8, #shared, #smem, mutable>
+    // CHECK: ttg.async_copy_global_to_local {{.*}} -> <128x16xi8, #shared1, #smem, mutable>
+    %res = scf.for %iv = %lb to %ub step %step iter_args(%arg = %acc) -> (tensor<32x16xf32, #mma>) : i32 {
+      %0 = tt.load %ptr : tensor<128x16x!tt.ptr<i8>, #blocked>
+      %1 = ttg.convert_layout %0 : tensor<128x16xi8, #blocked> -> tensor<128x16xi8, #free>
+      %b0 = ttg.convert_layout %1 : tensor<128x16xi8, #free> -> tensor<128x16xi8, #dotB>
+      %2 = tt.load %ptr : tensor<128x16x!tt.ptr<i8>, #blocked>
+      %3 = ttg.convert_layout %2 : tensor<128x16xi8, #blocked> -> tensor<128x16xi8, #conflict>
+      %b1 = ttg.convert_layout %3 : tensor<128x16xi8, #conflict> -> tensor<128x16xi8, #dotB>
+      %dot0 = tt.dot_scaled %a, %b0, %arg lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<32x128xi8, #dotA> * tensor<128x16xi8, #dotB> -> tensor<32x16xf32, #mma>
+      %dot1 = tt.dot_scaled %a, %b1, %dot0 lhs = e2m1 rhs = e2m1 {fastMath = false} : tensor<32x128xi8, #dotA> * tensor<128x16xi8, #dotB> -> tensor<32x16xf32, #mma>
+      scf.yield %dot1 : tensor<32x16xf32, #mma>
+    }
+    tt.return
+  }
+}
