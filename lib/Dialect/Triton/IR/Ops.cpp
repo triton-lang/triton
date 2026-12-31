@@ -14,6 +14,7 @@
 #include "mlir/Interfaces/Utils/InferIntRangeCommon.h"
 #include "mlir/Support/LLVM.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
+#include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/Triton/IR/Types.h"
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "llvm/ADT/DenseMap.h"
@@ -1391,6 +1392,9 @@ struct CanonicalizeIntToPtrOfPtrToInt : public OpRewritePattern<IntToPtrOp> {
   }
 };
 
+static const StringRef kAxisHintAttrs[] = {"tt.divisibility", "tt.contiguity",
+                                           "tt.constancy"};
+
 // Pattern 2: int_to_ptr(addi(val, constant_offset)) -> addptr(int_to_ptr(val),
 // element_offset). Only when offset is constant and divisible by element size
 struct CanonicalizeIntToPtrWithAdd : public OpRewritePattern<IntToPtrOp> {
@@ -1402,6 +1406,20 @@ struct CanonicalizeIntToPtrWithAdd : public OpRewritePattern<IntToPtrOp> {
     // Match: int_to_ptr(addi(val, constant_offset))
     auto addOp = intToPtrOp.getSrc().getDefiningOp<arith::AddIOp>();
     if (!addOp)
+      return failure();
+
+    // The rewrite takes the add off the path to the result, so a hint on the
+    // add would be lost. Keep the original form; AxisInfo carries the hint
+    // through int_to_ptr.
+    if (!filterDiscardableAttrs(addOp, kAxisHintAttrs).empty())
+      return failure();
+
+    // A contiguity hint without a divisibility hint is not copied. The
+    // addptr can inherit a stronger divisibility from the base pointer,
+    // and shrinking its contiguity group would then overstate the
+    // alignment of the elements inside the group.
+    if (intToPtrOp->getDiscardableAttr("tt.contiguity") &&
+        !intToPtrOp->getDiscardableAttr("tt.divisibility"))
       return failure();
 
     Value intValue = addOp.getLhs();
@@ -1426,8 +1444,10 @@ struct CanonicalizeIntToPtrWithAdd : public OpRewritePattern<IntToPtrOp> {
       }
     }
 
-    if (!constantByteOffset.has_value())
-      return failure(); // Only handle constant offsets
+    // Leave a zero offset to the add folder: addptr(ptr, 0) would fold away
+    // together with the copied hints.
+    if (!constantByteOffset.has_value() || constantByteOffset.value() == 0)
+      return failure();
 
     // Check if the byte offset is divisible by element size
     if (constantByteOffset.value() % elemSizeBytes != 0)
@@ -1465,9 +1485,14 @@ struct CanonicalizeIntToPtrWithAdd : public OpRewritePattern<IntToPtrOp> {
           rewriter.getIntegerAttr(offsetElemType, elementOffset));
     }
 
-    // Replace with addptr(int_to_ptr(val), element_offset)
-    rewriter.replaceOpWithNewOp<AddPtrOp>(intToPtrOp, resultType, basePtr,
-                                          elementOffsetValue);
+    // Replace with addptr(int_to_ptr(val), element_offset). The addptr
+    // computes the same addresses as the original cast, so it keeps the
+    // cast's alignment hints.
+    auto addPtrOp = AddPtrOp::create(rewriter, loc, resultType, basePtr,
+                                     elementOffsetValue);
+    addPtrOp->setDiscardableAttrs(
+        filterDiscardableAttrs(intToPtrOp, kAxisHintAttrs));
+    rewriter.replaceOp(intToPtrOp, addPtrOp);
     return success();
   }
 };

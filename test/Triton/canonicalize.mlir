@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file -canonicalize | FileCheck %s
+// RUN: triton-opt %s -split-input-file -gluon-canonicalize | FileCheck %s --check-prefix=GLUON
 
 // CHECK-LABEL: @false_store_predicates
 // CHECK-NEXT: tt.store %arg0, %arg1, %arg2 :
@@ -390,4 +391,90 @@ tt.func @split_join_folds_through_discardable_attr(%a: tensor<8x4xf32>, %b: tens
   %j = tt.join %a, %b : tensor<8x4xf32> -> tensor<8x4x2xf32>
   %o:2 = tt.split %j {async_task_id = array<i32: 0>} : tensor<8x4x2xf32> -> tensor<8x4xf32>
   tt.return %o#0, %o#1 : tensor<8x4xf32>, tensor<8x4xf32>
+}
+
+// -----
+
+// CHECK-LABEL: @canonicalize_int_to_ptr_preserves_hint
+// Test: the alignment hint on int_to_ptr(addi(...)) moves to the addptr result
+tt.func @canonicalize_int_to_ptr_preserves_hint(%base: tensor<128x!tt.ptr<f32>>) -> tensor<128x!tt.ptr<f32>> {
+  // CHECK: tt.addptr %{{.*}}, %{{.*}} {tt.divisibility = 16 : i32} : tensor<128x!tt.ptr<f32>>, tensor<128xi64>
+  %byte_offset = arith.constant dense<16> : tensor<128xi64>
+  %ptr_as_int = tt.ptr_to_int %base : tensor<128x!tt.ptr<f32>> -> tensor<128xi64>
+  %offset_ptr_int = arith.addi %ptr_as_int, %byte_offset : tensor<128xi64>
+  %result = tt.int_to_ptr %offset_ptr_int {tt.divisibility = 16 : i32} : tensor<128xi64> -> tensor<128x!tt.ptr<f32>>
+  tt.return %result : tensor<128x!tt.ptr<f32>>
+}
+
+// -----
+
+// CHECK-LABEL: @canonicalize_int_to_ptr_preserves_hint_scalar
+// Test: same as above for a scalar pointer
+tt.func @canonicalize_int_to_ptr_preserves_hint_scalar(%base: !tt.ptr<f32>) -> !tt.ptr<f32> {
+  // CHECK: tt.addptr %{{.*}}, %{{.*}} {tt.divisibility = 16 : i32} : !tt.ptr<f32>, i64
+  %byte_offset = arith.constant 16 : i64
+  %ptr_as_int = tt.ptr_to_int %base : !tt.ptr<f32> -> i64
+  %offset_ptr_int = arith.addi %ptr_as_int, %byte_offset : i64
+  %result = tt.int_to_ptr %offset_ptr_int {tt.divisibility = 16 : i32} : i64 -> !tt.ptr<f32>
+  tt.return %result : !tt.ptr<f32>
+}
+
+// -----
+
+// CHECK-LABEL: @canonicalize_int_to_ptr_skips_hinted_addi
+// Test: a hint on the addi itself blocks the rewrite, so the hint is kept
+tt.func @canonicalize_int_to_ptr_skips_hinted_addi(%base: tensor<128x!tt.ptr<f32>>) -> tensor<128x!tt.ptr<f32>> {
+  // CHECK: tt.int_to_ptr
+  // CHECK-NOT: tt.addptr
+  %byte_offset = arith.constant dense<16> : tensor<128xi64>
+  %ptr_as_int = tt.ptr_to_int %base : tensor<128x!tt.ptr<f32>> -> tensor<128xi64>
+  %offset_ptr_int = arith.addi %ptr_as_int, %byte_offset {tt.divisibility = 16 : i32} : tensor<128xi64>
+  %result = tt.int_to_ptr %offset_ptr_int : tensor<128xi64> -> tensor<128x!tt.ptr<f32>>
+  tt.return %result : tensor<128x!tt.ptr<f32>>
+}
+
+// -----
+
+// CHECK-LABEL: @canonicalize_int_to_ptr_skips_contiguity_only_hint
+// Test: a contiguity hint without divisibility blocks the rewrite. The
+// base pointer carries contiguity 16 and divisibility 64. Copying only
+// the contiguity hint onto an addptr over that base would shrink the
+// group to 1 and claim every element is 64-byte aligned.
+tt.func @canonicalize_int_to_ptr_skips_contiguity_only_hint(%base: tensor<128x!tt.ptr<f32>> {tt.contiguity = 16 : i32, tt.divisibility = 64 : i32}) -> tensor<128x!tt.ptr<f32>> {
+  // CHECK: tt.int_to_ptr
+  // CHECK-NOT: tt.addptr
+  %byte_offset = arith.constant dense<64> : tensor<128xi64>
+  %ptr_as_int = tt.ptr_to_int %base : tensor<128x!tt.ptr<f32>> -> tensor<128xi64>
+  %offset_ptr_int = arith.addi %ptr_as_int, %byte_offset : tensor<128xi64>
+  %result = tt.int_to_ptr %offset_ptr_int {tt.contiguity = 1 : i32} : tensor<128xi64> -> tensor<128x!tt.ptr<f32>>
+  tt.return %result : tensor<128x!tt.ptr<f32>>
+}
+
+// -----
+
+// CHECK-LABEL: @canonicalize_int_to_ptr_loaded_base_header
+// Test: the pointer-table pattern (loaded i64 base + 128-byte header, cast to
+// i16*) keeps a post-cast hint
+tt.func @canonicalize_int_to_ptr_loaded_base_header(%table: !tt.ptr<i64>) -> !tt.ptr<i16> {
+  // CHECK: tt.addptr %{{.*}}, %{{.*}} {tt.divisibility = 16 : i32} : !tt.ptr<i16>, i64
+  %c128 = arith.constant 128 : i64
+  %base = tt.load %table : !tt.ptr<i64>
+  %a = arith.addi %base, %c128 : i64
+  %r = tt.int_to_ptr %a {tt.divisibility = 16 : i32} : i64 -> !tt.ptr<i16>
+  tt.return %r : !tt.ptr<i16>
+}
+
+// -----
+
+// CHECK-LABEL: @canonicalize_int_to_ptr_zero_offset_keeps_hint
+// GLUON-LABEL: @canonicalize_int_to_ptr_zero_offset_keeps_hint
+// Test: a zero offset is not rewritten. The Gluon canonicalizer reaches the
+// cast before the add folds, and addptr(ptr, 0) would fold away with the hint.
+tt.func @canonicalize_int_to_ptr_zero_offset_keeps_hint(%x: i64) -> !tt.ptr<f32> {
+  // CHECK: tt.int_to_ptr %{{.*}} {tt.divisibility = 16 : i32} : i64 -> !tt.ptr<f32>
+  // GLUON: tt.int_to_ptr %{{.*}} {tt.divisibility = 16 : i32} : i64 -> !tt.ptr<f32>
+  %c0 = arith.constant 0 : i64
+  %a = arith.addi %x, %c0 : i64
+  %r = tt.int_to_ptr %a {tt.divisibility = 16 : i32} : i64 -> !tt.ptr<f32>
+  tt.return %r : !tt.ptr<f32>
 }
