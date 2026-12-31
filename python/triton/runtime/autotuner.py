@@ -56,6 +56,22 @@ class Autotuner(KernelInterface):
                 raise ValueError(f"{param} contains names that are not kernel arguments: "
                                  f"{', '.join(unknown)}. Valid argument names are: {', '.join(self.arg_names)}.")
 
+        # Inner @triton.heuristics run inside `self.fn.run()`, after `Autotuner.run()`
+        # has built the tuning key, so any key name computed by one is absent from
+        # launch arguments and silently dropped from the tuning key.
+        heuristic_keys: set[str] = set()
+        cur = fn
+        while not inspect.isfunction(cur):
+            if isinstance(cur, Heuristics):
+                heuristic_keys.update(cur.values.keys())
+            cur = cur.fn
+        invalid_heuristic_keys = [name for name in self.keys if name in heuristic_keys]
+        if invalid_heuristic_keys:
+            raise ValueError(f"key contains names computed by an inner @triton.heuristics: "
+                             f"{', '.join(invalid_heuristic_keys)}. Heuristics run after autotune builds "
+                             f"the tuning key, so these names would be ignored. Key on the underlying "
+                             f"launch arguments instead, or place @triton.heuristics outside @triton.autotune.")
+
         # Populated by the default pre_hook when `restore_value` is set. Initialized here
         # because a user-supplied pre_hook replaces that default while the default
         # post_hook, which reads this, stays installed.

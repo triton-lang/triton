@@ -333,6 +333,127 @@ def test_unknown_key_name_is_rejected():
             )
 
 
+def test_inner_heuristics_key_is_rejected():
+    # Inner @triton.heuristics run inside fn.run(), after Autotuner.run() builds
+    # the tuning key, so a key computed by an inner heuristic would be silently
+    # dropped from the tuning cache key.
+    class Kernel:
+
+        def __init__(self):
+            self.fn = lambda: None
+
+        def run(self, *args, **kwargs):
+            pass
+
+    def _do_bench(kernel_call, quantiles):
+        kernel_call()
+        return [1.0, 1.0, 1.0]
+
+    arg_names = ["n", "BLOCK", "EVEN", "CHUNK"]
+    configs = [triton.Config(kwargs={"CHUNK": 8}), triton.Config(kwargs={"CHUNK": 64})]
+
+    # Direct inner Heuristics computing a tuning key must raise ValueError.
+    inner = triton.runtime.Heuristics(
+        Kernel(),
+        arg_names=arg_names,
+        values={"BLOCK": lambda args: triton.next_power_of_2(args["n"])},
+    )
+    with pytest.raises(ValueError, match="inner @triton.heuristics"):
+        triton.runtime.Autotuner(
+            inner,
+            arg_names=arg_names,
+            configs=configs,
+            key=["BLOCK"],
+            reset_to_zero=None,
+            restore_value=None,
+            do_bench=_do_bench,
+        )
+
+    # Stacked inner Heuristics computing a tuning key must also raise ValueError.
+    stacked = triton.runtime.Heuristics(
+        inner,
+        arg_names=arg_names,
+        values={"EVEN": lambda args: args["n"] % 2 == 0},
+    )
+    with pytest.raises(ValueError, match="BLOCK"):
+        triton.runtime.Autotuner(
+            stacked,
+            arg_names=arg_names,
+            configs=configs,
+            key=["BLOCK"],
+            reset_to_zero=None,
+            restore_value=None,
+            do_bench=_do_bench,
+        )
+
+    # Keying on a launch argument (not computed by the inner heuristic) is valid.
+    tuner = triton.runtime.Autotuner(
+        stacked,
+        arg_names=arg_names,
+        configs=configs,
+        key=["n"],
+        reset_to_zero=None,
+        restore_value=None,
+        do_bench=_do_bench,
+    )
+    tuner.run(64)
+    tuner.run(8)
+    assert list(tuner.cache) == [(64, ), (8, )]
+
+    # Placing Heuristics outside Autotuner computes BLOCK before Autotuner.run().
+    outer_tuner = triton.runtime.Autotuner(
+        Kernel(),
+        arg_names=arg_names,
+        configs=configs,
+        key=["BLOCK"],
+        reset_to_zero=None,
+        restore_value=None,
+        do_bench=_do_bench,
+    )
+    outer = triton.runtime.Heuristics(
+        outer_tuner,
+        arg_names=arg_names,
+        values={"BLOCK": lambda args: triton.next_power_of_2(args["n"])},
+    )
+    outer.run(64)
+    outer.run(8)
+    outer.run(7)
+    assert list(outer_tuner.cache) == [(64, ), (8, )]
+
+
+@pytest.mark.interpreter
+def test_heuristics_autotune_key_with_jit(device: str):
+
+    def _do_bench(kernel_call, quantiles):
+        kernel_call()
+        return [1.0, 1.0, 1.0]
+
+    configs = [triton.Config({"CHUNK": 8}), triton.Config({"CHUNK": 64})]
+
+    with pytest.raises(ValueError, match="inner @triton.heuristics"):
+
+        @triton.autotune(configs=configs, key=["BLOCK"], do_bench=_do_bench)
+        @triton.heuristics({"BLOCK": lambda args: triton.next_power_of_2(args["n"])})
+        @triton.jit
+        def _bad_kernel(x_ptr, n, BLOCK: tl.constexpr, CHUNK: tl.constexpr):
+            i = tl.arange(0, BLOCK)
+            tl.store(x_ptr + i, i, mask=i < n)
+
+    @triton.heuristics({"BLOCK": lambda args: triton.next_power_of_2(args["n"])})
+    @triton.autotune(configs=configs, key=["BLOCK"], do_bench=_do_bench)
+    @triton.jit
+    def _good_kernel(x_ptr, n, BLOCK: tl.constexpr, CHUNK: tl.constexpr):
+        i = tl.arange(0, BLOCK)
+        tl.store(x_ptr + i, i, mask=i < n)
+
+    x = torch.zeros(64, dtype=torch.int32, device=device)
+    _good_kernel[(1, )](x, 64)
+    _good_kernel[(1, )](x, 8)
+    _good_kernel[(1, )](x, 7)
+    assert list(_good_kernel.fn.cache) == [(64, "torch.int32"), (8, "torch.int32")]
+    torch.testing.assert_close(x[:7], torch.arange(7, dtype=torch.int32, device=device))
+
+
 def test_restore_value_with_user_pre_hook():
     # A user-supplied pre_hook replaces the default one that populates restore_copies,
     # but the default post_hook that reads it stays installed, so running the autotuner
