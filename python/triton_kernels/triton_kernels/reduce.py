@@ -469,6 +469,9 @@ def _reduce_forward_inner(pid_s0, pid_s1,
                 xmx = tl.load(xmx_ptrs, mask=valid_s0[:, None] & valid_in_smx1[None, :], other=0.0)
                 xmx = upcast_ue8m0_scale(xmx, tl.float32)
                 x = (xmx[:, :, None] * x.reshape([BLOCK_S0, BLOCK_X_S1 // 32, 32])).reshape([BLOCK_S0, BLOCK_X_S1])
+                if Mask is not None:
+                    # The scale of a masked-out block can be NaN, and 0 * NaN is NaN.
+                    x = tl.where(mask, x, 0.0)
             x = x * x_flex_scale
             if not IS_SCALE_NONE:
                 k_term_s = 0 if SCALE_BROADCAST_R else (offs_r * stride_sr)
