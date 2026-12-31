@@ -922,7 +922,8 @@ tt.func @shift(%arg0: i32 {tt.divisibility = 4 : i32}) {
   %2 = arith.constant dense<4> : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [256], constancy = [1], constant_value = <none>}}
   %3 = arith.shli %0, %1 : tensor<128xi32>
-  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  // Shifting a contiguous range right by k gives runs of 2^k equal elements.
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [16], constant_value = <none>}}
   %4 = arith.shrsi %0, %2 : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [128], constancy = [128], constant_value = 128}}
   %5 = arith.shli %1, %2 : tensor<128xi32>
@@ -933,6 +934,11 @@ tt.func @shift(%arg0: i32 {tt.divisibility = 4 : i32}) {
   %unknown_left = arith.shli %0, %s : tensor<128xi32>
   // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
   %7 = arith.shrsi %0, %s : tensor<128xi32>
+  // The alignment of the first element limits the constancy.
+  // expected-remark @below {{contiguity = [128], divisibility = [2], constancy = [1], constant_value = <none>}}
+  %8 = tt.make_range {end = 130 : i32, start = 2 : i32} : tensor<128xi32>
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [2], constant_value = <none>}}
+  %9 = arith.shrui %8, %2 : tensor<128xi32>
   tt.return
 }
 

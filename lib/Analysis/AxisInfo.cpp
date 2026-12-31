@@ -1162,6 +1162,26 @@ private:
       return 1;
   }
 
+  int64_t getConstancy(OpTy op, const AxisInfo &lhs, const AxisInfo &rhs,
+                       int dim) override {
+    auto constancy = BinaryOpVisitorImpl<OpTy>::getConstancy(op, lhs, rhs, dim);
+    auto resTy = dyn_cast<RankedTensorType>(op.getType());
+    const auto &amount = rhs.getConstantValue();
+    if (!resTy || !amount || amount->uge(getIntegerBitWidth(resTy)))
+      return constancy;
+    auto shape = resTy.getShape();
+    // lhs >> k maps each aligned block of 2^k integers to one value. Runs of
+    // gcd(contiguity, divisibility, 2^k) elements never cross a block boundary.
+    if (AxisInfoVisitor::isContiguousDim(lhs, shape, dim) &&
+        AxisInfoVisitor::isConstantDim(rhs, shape, dim)) {
+      unsigned shift = amount->getLimitedValue(kMaxDivisorLog2);
+      constancy = std::max(constancy,
+                           gcd(lhs.getContiguity(dim), lhs.getDivisibility(dim),
+                               int64_t{1} << shift));
+    }
+    return constancy;
+  }
+
   int64_t getDivisibility(OpTy op, const AxisInfo &lhs, const AxisInfo &rhs,
                           int dim) override {
     const auto &amount = rhs.getConstantValue();
