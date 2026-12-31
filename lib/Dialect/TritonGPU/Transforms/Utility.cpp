@@ -529,6 +529,9 @@ static Attribute inferReshapeOpDstEncoding(ArrayRef<int64_t> srcShape,
           ->inferReshapeOpEncoding(srcShape, srcEnc, dstShape, dstEnc,
                                    /*loc=*/std::nullopt);
   assert(succeeded(result));
+  if (auto linear = dyn_cast<ttg::LinearEncodingAttr>(dstEnc))
+    if (failed(ttg::maybeLinearToCGAEncodingAttr(linear.getLinearLayout())))
+      return {};
   return dstEnc;
 }
 
