@@ -146,60 +146,60 @@ to download the full example code.</p>
 </ul>
 <div class="sphx-glr-script-out highlight-none notranslate"><div class="highlight"><pre><span></span>fused-attention-batch4-head32-d64-fwd-causal=True-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0              112.505832              80.526244
-1   2048.0              139.493771             102.288500
-2   4096.0              152.673998             114.385110
-3   8192.0              159.989345             120.385686
-4  16384.0              166.379168             124.158916
+0   1024.0              112.403784              80.380198
+1   2048.0              139.000780             103.651037
+2   4096.0              153.447940             115.076646
+3   8192.0              161.127335             120.040653
+4  16384.0              166.351241             122.627514
 fused-attention-batch4-head32-d64-fwd-causal=False-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0              142.342944             105.972089
-1   2048.0              151.632749             121.116917
-2   4096.0              163.936506             121.669084
-3   8192.0              157.722624             123.921405
-4  16384.0              155.849096             124.569434
+0   1024.0              142.256646             106.299818
+1   2048.0              152.516683             122.063672
+2   4096.0              154.700330             122.157708
+3   8192.0              157.408827             122.950821
+4  16384.0              159.005134             123.615742
 fused-attention-batch4-head32-d64-bwd-causal=True-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0               54.736117              54.097871
-1   2048.0               70.576905              70.398318
-2   4096.0               82.475560              82.362376
-3   8192.0               88.663764              89.505338
-4  16384.0               92.619045              92.988009
+0   1024.0               54.750429              54.481399
+1   2048.0               70.442416              70.366461
+2   4096.0               82.482932              81.673471
+3   8192.0               89.105234              89.269198
+4  16384.0               92.807171              92.663007
 fused-attention-batch4-head32-d64-bwd-causal=False-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0               74.824353              74.473077
-1   2048.0               84.083493              84.137578
-2   4096.0               90.884160              86.897625
-3   8192.0               93.766754              93.336392
-4  16384.0               94.488751              94.141223
+0   1024.0               75.129712              74.345413
+1   2048.0               84.259755              84.102737
+2   4096.0               90.867753              89.289985
+3   8192.0               93.441984              92.794335
+4  16384.0               94.554484              94.596135
 fused-attention-batch4-head32-d128-fwd-causal=True-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0              113.288361              95.865506
-1   2048.0              138.729592             116.675418
-2   4096.0              154.429389             128.540053
-3   8192.0              162.901478             135.291602
-4  16384.0              167.239741             136.229235
+0   1024.0              113.298546              95.912626
+1   2048.0              136.860060             116.674047
+2   4096.0              153.074202             128.301289
+3   8192.0              160.569815             133.832958
+4  16384.0              165.995489             136.484655
 fused-attention-batch4-head32-d128-fwd-causal=False-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0              142.914580             119.049246
-1   2048.0              159.716801             128.777659
-2   4096.0              159.153706             133.619228
-3   8192.0              165.313974             134.940220
-4  16384.0              164.356620             135.945733
+0   1024.0              142.339224             119.085779
+1   2048.0              158.887913             127.893251
+2   4096.0              162.721027             132.167751
+3   8192.0              161.864527             133.862158
+4  16384.0              164.373925             133.024656
 fused-attention-batch4-head32-d128-bwd-causal=True-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0                2.324873               2.326421
-1   2048.0                2.458038               2.455053
-2   4096.0                2.527979               2.527798
-3   8192.0                2.562800               2.563984
-4  16384.0                2.582066               2.582361
+0   1024.0                2.325905               2.326582
+1   2048.0                2.455699               2.456491
+2   4096.0                2.529151               2.528255
+3   8192.0                2.564511               2.564594
+4  16384.0                2.582893               2.582800
 fused-attention-batch4-head32-d128-bwd-causal=False-warp_specialize=False:
      N_CTX  Triton [FP16] (TFLOPS)  Triton [FP8] (TFLOPS)
-0   1024.0                2.477512               2.481029
-1   2048.0                2.540530               2.539982
-2   4096.0                2.570233               2.570219
-3   8192.0                2.582921               2.583088
-4  16384.0                2.590834               2.590931
+0   1024.0                2.479306               2.481653
+1   2048.0                2.541300               2.539165
+2   4096.0                2.569963               2.569808
+3   8192.0                2.583472               2.583613
+4  16384.0                2.591497               2.591500
 </pre></div>
 </div>
 <div class="line-block">
@@ -986,7 +986,7 @@ fused-attention-batch4-head32-d128-bwd-causal=False-warp_specialize=False:
 </span>    <span class="c1"># only works on post-Ampere GPUs right now</span><span class="w">
 </span>    <span class="n">bench_flash_attention</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">save_path</span><span class="o">=</span><span class="s2">&quot;</span><span class="s2">.</span><span class="s2">&quot;</span><span class="p">,</span> <span class="n">print_data</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span><span class="w">
 </span></pre></div></div>
-<p class="sphx-glr-timing"><strong>Total running time of the script:</strong> (14 minutes 55.783 seconds)</p>
+<p class="sphx-glr-timing"><strong>Total running time of the script:</strong> (14 minutes 55.964 seconds)</p>
 <div class="sphx-glr-footer sphx-glr-footer-example docutils container" id="sphx-glr-download-getting-started-tutorials-06-fused-attention-py">
 <div class="sphx-glr-download sphx-glr-download-jupyter docutils container">
 <p><a class="reference download internal" download="" href="../../_downloads/3176accb6c7288b0e45f41d94eebacb9/06-fused-attention.ipynb"><code class="xref download docutils literal notranslate"><span class="pre">Download</span> <span class="pre">Jupyter</span> <span class="pre">notebook:</span> <span class="pre">06-fused-attention.ipynb</span></code></a></p>
