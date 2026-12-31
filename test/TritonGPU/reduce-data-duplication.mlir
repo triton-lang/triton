@@ -115,3 +115,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+// CHECK-DAG: #[[$SHARED_CGA:[a-zA-Z0-9_]+]] = #ttg.swizzled_shared<{{.*}}CGALayout = {{\[\[0, 1\]\]}}}>
+// CHECK-LABEL: @dot_operand_cga_layout_two_ctas
+// CHECK: %[[ALLOC:.*]] = ttg.local_alloc %arg0 : (tensor<64x128xf16, #{{.*}}>) -> !ttg.memdesc<64x128xf16, #[[$SHARED_CGA]], #smem>
+// CHECK: ttg.local_load %[[ALLOC]] : !ttg.memdesc<64x128xf16, #[[$SHARED_CGA]], #smem> -> tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[1, 0]]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 2, versionMinor = 0, warpsPerCTA = [1, 4], instrShape = [16, 8], CGALayout = [[0, 1]]}>
+module attributes {"ttg.target" = "cuda:100", "ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @dot_operand_cga_layout_two_ctas(%arg0: tensor<64x128xf16, #blocked>) {
+    %0 = ttg.convert_layout %arg0 : tensor<64x128xf16, #blocked> -> tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 4}>>
+    tt.return
+  }
+}

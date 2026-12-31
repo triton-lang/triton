@@ -8,6 +8,7 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
+#include "triton/Tools/LayoutUtils.h"
 #include <algorithm>
 #include <cassert>
 
@@ -47,11 +48,15 @@ public:
       return failure();
 
     auto ctx = getContext();
-    // local_alloc stores src, so it keeps src's CGA layout. memdesc_trans
-    // permutes the CTA split when it swaps the logical axes. Its type
-    // inference preserves vec and maxPhase, so set needTrans here to compute
-    // those swizzle parameters for the dot's transposed read.
-    auto cgaLayout = triton::gpu::getCGALayout(srcTy.getEncoding());
+    // memdesc_trans permutes the CTA split when it swaps the logical axes, so
+    // derive local_alloc's CGA layout from the destination dot operand
+    // (transposed back by {1, 0}) rather than the pre-conversion source. Its
+    // type inference preserves vec and maxPhase, so set needTrans here to
+    // compute those swizzle parameters for the dot's transposed read.
+    auto dstCGALayout = triton::gpu::getCGALayout(cvtEncoding);
+    auto cgaLayout = CGAEncodingAttr::get(
+        ctx, transposeLinearLayout(dstCGALayout.getLinearLayout(),
+                                   ArrayRef<int>{1, 0}));
     auto newCvtEnc = SwizzledSharedEncodingAttr::get(
         ctx, cvtEncoding, srcTy.getShape(),
         /*order=*/getOrderForMemory(srcTy), cgaLayout, srcTy.getElementType(),
