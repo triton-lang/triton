@@ -93,25 +93,41 @@ def TTI_ExperimentalClusterCTAIdOp
   let assemblyFormat = "attr-dict `:` type($result)";
 }
 
-def TTI_ExperimentalLocalGatherOp
-    : TTI_Op<"experimental_local_gather"> {
-  let summary = "Gather elements from shared memory with logical base offsets";
+def TTI_ExperimentalGatherScatterCTAMasksOp
+    : TTI_Op<"experimental_gather_scatter_cta_masks", [Pure]> {
+  let summary = "Compute per-thread CTA masks for a shared-memory gather or scatter";
   let description = [{
-    Gather elements from a shared memory descriptor using an index tensor along
-    one axis, after shifting the logical source coordinates by rank-sized scalar
-    offsets. This is intentionally private to instrumentation passes.
+    For each element of `indices`, replace its coordinate along `axis` with
+    the index value. The shared layout in `memdesc` gives the target CTA
+    for those coordinates. Skip elements where the optional `mask` is false.
+
+    The result is an i32 tensor indexed by [warp, lane] in the issuing
+    partition. Bit k is set if any active element of that thread targets
+    CTA k, before applying the descriptor's affine CTA offset.
+  }];
+  let arguments = (ins TypeAttrOf<TTG_MemDescType>:$memdesc, TT_IntTensor:$indices,
+                       Optional<TT_BoolTensor>:$mask, I32Attr:$axis);
+  let results = (outs I32Tensor:$result);
+  let assemblyFormat = [{
+    $indices (`,` $mask^)? attr-dict `:` type($indices) (`,` type($mask)^)? `->` type($result)
+  }];
+}
+
+def TTI_ExperimentalLocalLoadTileOp
+    : TTI_Op<"experimental_local_load_tile"> {
+  let summary = "Load an aligned tile from shared memory";
+  let description = [{
+    Load the tile at the given tile indices. In dimension d, result coordinate
+    i reads source coordinate tiles[d] * resultShape[d] + i. The caller must
+    supply in-bounds tile indices. Private to MMA instrumentation.
   }];
   let arguments = (ins
     Arg<TTG_MemDescType, "", GenericSharedRead>:$src,
-    TT_IntTensor:$indices,
-    Variadic<I32>:$offsets,
-    I32Attr:$axis
+    Variadic<I32>:$tiles
   );
   let results = (outs TT_Tensor:$result);
-
   let assemblyFormat = [{
-    $src `[` $indices `]` `offsets` `=` `[` $offsets `]`
-    attr-dict `:` qualified(type($src)) `,` type($indices) `->` type($result)
+    $src `[` $tiles `]` attr-dict `:` qualified(type($src)) `->` type($result)
   }];
   let hasVerifier = 1;
 }
@@ -127,6 +143,13 @@ def TTI_ExperimentalGSanKernelExitOp
     : TTI_Op<"experimental_gsan_kernel_exit", [MemoryEffects<[MemWrite<GlobalMemory>]>]> {
   let summary = "Publish a completed GSan thread clock to its launch";
   let arguments = (ins);
+  let assemblyFormat = "attr-dict";
+}
+
+def TTI_ExperimentalGSanFenceAsyncGlobalOp
+    : TTI_Op<"experimental_gsan_fence_async_global",
+             [MemoryEffects<[MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>]> {
+  let summary = "Copy the generic vector clock into this CTA's async proxy vector clock";
   let assemblyFormat = "attr-dict";
 }
 
@@ -223,15 +246,17 @@ def TTI_ExperimentalGSanMBarrierWaitOp
     : TTI_Op<"experimental_gsan_mbarrier_wait",
              [MemoryEffects<[MemRead<GlobalMemory>,
                              MemWrite<GlobalMemory>]>]> {
-  let summary = "Acquire GSan clocks after an mbarrier wait";
+  let summary = "Check the completed mbarrier phase and optionally acquire GSan clocks";
   let description = [{
-    Acquires the clocks published to the completed mbarrier phase, excluding
+    Relaxed waits only check phase completion. Acquire waits also import
+    the clocks published to the completed mbarrier phase, excluding
     each publisher's current epoch. Global-memory handoffs that rely solely on
     an mbarrier may therefore be conservatively reported as races.
     This operation is internal to GSan instrumentation.
   }];
   let arguments = (ins TT_Ptr:$scratch, TTG_MemDescType:$barrier,
-                       I32:$phase, I1:$pred);
+                       I32:$phase, I1:$pred,
+                       DefaultValuedAttr<BoolAttr, "true">:$acquireClock);
   let assemblyFormat = [{
     $scratch `,` $barrier `,` $phase `,` $pred attr-dict `:` type($scratch) `,`
     qualified(type($barrier))
@@ -245,11 +270,15 @@ def TTI_ExperimentalGSanTensorDescAccessOp
   let description = [{
     Passes the native tensor descriptor and its coordinates directly to the
     GSan runtime, which decodes the descriptor and iterates over the tile.
+    Im2col loads also carry the spatial offsets and destination memdesc.
   }];
   let arguments = (ins TT_AnyTensorDescType:$desc, Variadic<I32>:$coords,
+                   Variadic<I16>:$offsets, Optional<TTG_MemDescType>:$result,
                    Optional<I1>:$pred, BoolAttr:$isStore);
   let assemblyFormat = [{
-    $desc `[` $coords `]` `,` $isStore (`,` $pred^)? attr-dict `:`
+    $desc `[` $coords `]` (`offsets` `=` `[` $offsets^ `]`)?
+    `,` $isStore (`,` $pred^)? (`into` $result^ `:` qualified(type($result)))?
+    attr-dict `:`
     qualified(type($desc))
   }];
 }
@@ -282,6 +311,36 @@ def TTI_ExperimentalGSanAtomicTensorDescAccessOp
   let assemblyFormat = [{
     $desc `[` $coords `]` `,` $sem `,` $scope attr-dict `:`
     qualified(type($desc))
+  }];
+}
+
+def TTI_ExperimentalGSanLoadRangeOp
+    : TTI_Op<"experimental_gsan_load_range", [FoldTruePredicate]> {
+  let summary = "Instrument a contiguous global-memory read for GSan";
+  let description = [{
+    Checks numBytes bytes starting at ptr, guarded by the optional predicate.
+    The runtime processes the range as one row using the TMA shadow walker.
+  }];
+  let arguments = (ins
+    Arg<TT_Ptr, "", [MemWrite<GlobalMemory>, MemRead<GlobalMemory>]>:$ptr,
+    I32Attr:$numBytes, Optional<I1>:$pred);
+  let assemblyFormat = [{
+    $ptr `,` $numBytes (`,` $pred^)? attr-dict `:` type($ptr)
+  }];
+}
+
+def TTI_ExperimentalGSanStoreRangeOp
+    : TTI_Op<"experimental_gsan_store_range", [FoldTruePredicate]> {
+  let summary = "Instrument a contiguous global-memory write for GSan";
+  let description = [{
+    Checks numBytes bytes starting at ptr, guarded by the optional predicate.
+    The runtime processes the range as one row using the TMA shadow walker.
+  }];
+  let arguments = (ins
+    Arg<TT_Ptr, "", [MemWrite<GlobalMemory>, MemRead<GlobalMemory>]>:$ptr,
+    I32Attr:$numBytes, Optional<I1>:$pred);
+  let assemblyFormat = [{
+    $ptr `,` $numBytes (`,` $pred^)? attr-dict `:` type($ptr)
   }];
 }
 
@@ -410,19 +469,28 @@ def TTI_ExperimentalGSanAtomicCASOp : TTI_Op<"experimental_gsan_atomic_cas", [
   TypesMatchWith<"ptr type matches cmp type", "cmp", "ptr",
                  "getPointerTypeSameShape($_self)">,
   TypesMatchWith<"ptr type matches value type", "val", "ptr",
-                 "getPointerTypeSameShape($_self)">
+                 "getPointerTypeSameShape($_self)">,
+  TypesMatchWith<"mask type matches value type",
+                 "val", "mask", "getI1SameShape($_self)",
+                 "($_op.getOperands().size() <= 3) || std::equal_to<>()">
 ]> {
   let summary = "Lower a GSan-instrumented atomic cas";
+  let description = [{
+    Lanes whose `mask` is false run neither the check nor the compare-exchange
+    (e.g. out-of-bounds lanes of an AMD buffer CAS, which the hardware
+    suppresses); their results are undefined.
+  }];
   let arguments = (ins
     Arg<TT_PtrLike, "", [MemRead<GlobalMemory>, MemWrite<GlobalMemory>]>:$ptr,
     TT_Type:$cmp,
     TT_Type:$val,
+    Optional<TT_BoolLike>:$mask,
     TT_MemSemanticAttr:$sem,
     TT_MemSyncScopeAttr:$scope
   );
   let results = (outs TT_Type:$result);
   let assemblyFormat = [{
-    $sem `,` $scope `,` $ptr `,` $cmp `,` $val attr-dict `:`
+    $sem `,` $scope `,` $ptr `,` $cmp `,` $val (`,` $mask^)? attr-dict `:`
     functional-type(operands, $result)
   }];
 }
@@ -436,8 +504,12 @@ def TTI_ExperimentalLockAcquireOp : TTI_Op<"experimental_lock_acquire",
   let summary = "Acquire a lock.";
   let description = [{
     Enter a critical section by acquiring a lock with single thread.
+    `uncontended` records that only one software group can enter the critical
+    section. Collective synchronization still orders its memory accesses.
+    `ctaLocal` records that every contender for this lock is in the same CTA.
   }];
-  let arguments = (ins TT_PtrLike:$lock, Optional<I1>:$pred);
+  let arguments = (ins TT_PtrLike:$lock, Optional<I1>:$pred,
+                       UnitAttr:$uncontended, UnitAttr:$ctaLocal);
   let assemblyFormat = [{
     $lock (`,` $pred^)? attr-dict `:` type($lock)
   }];
@@ -449,8 +521,12 @@ def TTI_ExperimentalLockReleaseOp : TTI_Op<"experimental_lock_release",
   let summary = "Release a lock.";
   let description = [{
     Leave a critical section by releasing a lock with single thread.
+    `uncontended` records that only one software group can enter the critical
+    section. Collective synchronization still orders its memory accesses.
+    `ctaLocal` records that every contender for this lock is in the same CTA.
   }];
-  let arguments = (ins TT_PtrLike:$lock, Optional<I1>:$pred);
+  let arguments = (ins TT_PtrLike:$lock, Optional<I1>:$pred,
+                       UnitAttr:$uncontended, UnitAttr:$ctaLocal);
   let assemblyFormat = [{
     $lock (`,` $pred^)? attr-dict `:` type($lock)
   }];
@@ -483,6 +559,16 @@ def TTI_DotI8Op : TTI_Op<"dot_i8", [
     $a `,` $b `,` $c `,` `aSigned` `=` $aSigned `,` `bSigned` `=` $bSigned
     attr-dict `:` type($a) `*` type($b) `->` type($d)
   }];
+  let hasVerifier = 1;
+}
+
+def TTI_ExperimentalFPSanProbabilityCastOp : TTI_Op<"experimental_fpsan_probability_cast", [
+  Pure, Elementwise, SameOperandsAndResultShape, SameOperandsAndResultEncoding
+]> {
+  let summary = "Pack or expand compact FPSan probability payloads";
+  let arguments = (ins RankedTensorOf<[F32, F8E4M3FN, F8E5M2]>:$src);
+  let results = (outs RankedTensorOf<[F32, F8E4M3FN, F8E5M2]>:$result);
+  let assemblyFormat = "$src attr-dict `:` functional-type(operands, results)";
   let hasVerifier = 1;
 }
 

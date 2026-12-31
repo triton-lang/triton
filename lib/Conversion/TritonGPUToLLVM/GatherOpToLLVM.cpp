@@ -84,6 +84,12 @@ void GatherOpConversion::emitGatherInShared(
   SmallVector<SmallVector<Value>> srcIndices = emitIndices(
       loc, rewriter, targetInfo, srcLayout, srcType, /*withCTAOffset=*/true);
 
+  // Each CTA has its own scratch allocation.
+  auto local = srcLayout.sublayout(
+      {str_attr("register"), str_attr("lane"), str_attr("warp")},
+      llvm::to_vector(srcLayout.getOutDimNames()));
+  bool mayBeRedundant = mayHaveRedundantWriters(local);
+
   // Store the src values owned by the thread into their respective location in
   // the scratch memory.
   assert(srcValues.size() == srcIndices.size());
@@ -100,7 +106,8 @@ void GatherOpConversion::emitGatherInShared(
     Value offset = LLVM::linearize(rewriter, loc, indices, srcShapePerCTA);
     // Emit the offset into the shared memory and then store the value.
     Value ptr = b.gep(smemBase.getType(), elemType, smemBase, offset);
-    targetInfo.storeShared(rewriter, loc, ptr, value, b.true_val());
+    targetInfo.storeShared(rewriter, loc, ptr, value, b.true_val(),
+                           mayBeRedundant);
   }
 
   // Synchronize the whole CTA.

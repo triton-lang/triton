@@ -628,9 +628,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %1 = amdg.async_tdm_copy_global_to_local %tensorDesc into %memDesc : !tt.tensordesc<64x128xf16> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
     amdg.async_tdm_copy_local_to_global %tensorDesc from %memDesc : !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
 
-    // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "all", count = 0
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 0 : i32, ttg.num_tdm_ops
     amdg.async_tdm_wait {num = 0 : i32}
-    // CHECK: amdg.async_tdm_intrinsic_wait {amdg.completion_scope = "shared", count = 1
+    // CHECK: amdg.async_tdm_intrinsic_wait {count = 1 : i32, may_complete_global_writes = false
     amdg.async_tdm_wait {num = 1 : i32}
     // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 2
     amdg.async_tdm_wait {num = 2 : i32}

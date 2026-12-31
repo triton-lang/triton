@@ -1,5 +1,35 @@
 // RUN: triton-opt --split-input-file %s --verify-diagnostics
 
+#shared_mbarrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @barrier_test_wait_report_multicta(
+      %barrier: !ttg.memdesc<1xi64, #shared_mbarrier, #smem>, %phase: i32) {
+    // expected-error @below {{is only supported when ttg.num-ctas is 1}}
+    %done, %reported = ttng.barrier_test_wait_report %barrier, %phase : !ttg.memdesc<1xi64, #shared_mbarrier, #smem> -> (i1, i1)
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, CGALayout = [[0, 0]]}>
+#shared_mbarrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttng.two-ctas" = true} {
+  tt.func @tma_report_validity_two_ctas(
+      %desc: !tt.tensordesc<128x128xf16, #shared>,
+      %result: !ttg.memdesc<128x128xf16, #shared, #smem, mutable>,
+      %barrier: !ttg.memdesc<1xi64, #shared_mbarrier, #smem>, %coord: i32,
+      %pred: i1) {
+    // expected-error @below {{reportValidity does not support two-CTA TMA mode}}
+    ttng.async_tma_copy_global_to_local %desc[%coord, %coord] %result, %barrier, %pred reportValidity = per_16B_fp16 : !tt.tensordesc<128x128xf16, #shared>, !ttg.memdesc<1xi64, #shared_mbarrier, #smem> -> !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 // expected-error @below {{twoCTAs layout requires the first CGALayout block basis to be [1, 0]}}
 #tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1, twoCTAs = true>
 
@@ -12,6 +42,11 @@
 
 // expected-error @below {{twoCTAs layout requires the first CGALayout block basis to be [1, 0]}}
 #tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1, CGALayout = [[0, 1]], twoCTAs = true>
+
+// -----
+
+// expected-error @below {{two-CTA tensor memory with blockM=64 requires blockN >= 2}}
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 1, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
 
 // -----
 
@@ -291,6 +326,88 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func @mma_requires_matching_accumulator_rows(%a: !a, %b: !b, %d: !d, %p: i1) {
     // expected-error @below {{accumulator layout does not match MMA instruction N = 16}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p {two_ctas} : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 256, colStride = 1>
+!a = !ttg.memdesc<64x32xbf16, #a, #ttng.tensor_memory>
+!b = !ttg.memdesc<32x512xbf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<64x512xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_interleaved_n(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 128, colStride = 1>
+!a = !ttg.memdesc<64x64xbf16, #a, #ttng.tensor_memory>
+!b = !ttg.memdesc<64x128xbf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<64x128xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_interleaved_k(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#tmem = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16}>
+!a = !ttg.memdesc<64x64xbf16, #tmem, #ttng.tensor_memory>
+!b = !ttg.memdesc<64x64xbf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<64x64xf32, #tmem, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_interleaved_k_and_n(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // K and N advance independently even when the row bases are equal.
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16, CGALayout = [[0, 1]]}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+!a = !ttg.memdesc<128x16xf16, #a, #ttng.tensor_memory, 128x32>
+!b = !ttg.memdesc<16x64xf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<128x64xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_two_ctas_sliced_k(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // Row 64 selects K=16 in the allocation even though the slice hides it.
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
+    ttng.tc_gen5_mma %a, %b, %d, %p, %p {two_ctas} : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttng.tensor_memory_encoding<blockM = 128, blockN = 16, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 32, transposed = true, elementBitWidth = 16, CGALayout = [[0, 1]]}>
+#d = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
+!a = !ttg.memdesc<256x16xf16, #a, #ttng.tensor_memory>
+!b = !ttg.memdesc<16x64xf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<256x64xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @mma_two_ctas_mismatched_rows(%a: !a, %b: !b, %d: !d, %p: i1) {
+    // Row 64 selects a different M in A and a different N in D.
+    // expected-error @below {{requires compatible TMEM row layouts for the LHS and accumulator}}
     ttng.tc_gen5_mma %a, %b, %d, %p, %p {two_ctas} : !a, !b, !d
     tt.return
   }
@@ -1021,21 +1138,6 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
   tt.func @cluster_barrier_invalid() {
     // expected-error @below {{requires ttg.num-ctas > 1}}
-    ttng.cluster_barrier
-    tt.return
-  }
-}
-
-// -----
-
-module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
-  tt.func public @cluster_barrier_in_noinline_kernel_valid() attributes {noinline = true} {
-    ttng.cluster_barrier
-    tt.return
-  }
-
-  tt.func private @cluster_barrier_in_non_kernel_function_invalid() attributes {noinline = true} {
-    // expected-error @below {{must be inside a kernel function}}
     ttng.cluster_barrier
     tt.return
   }
@@ -2043,6 +2145,39 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+#tma_rank3 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, rank = 3}>
+#tma_rank2 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+#tma_rank3_i32 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32, rank = 3}>
+#tma_rank2_i32 = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 32}>
+#barrier = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @tma_load_rejects_merged_leading_dims(%desc: !tt.tensordesc<2x128x64xf16, #tma_rank3>, %dst: !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>, %bar: !ttg.memdesc<1xi64, #barrier, #smem, mutable>, %x: i32, %pred: i1) {
+    // expected-error @below {{descriptor block shape [2, 128, 64] and tensor shape [256, 64] must match up to leading unit dimensions}}
+    ttng.async_tma_copy_global_to_local %desc[%x, %x, %x] %dst, %bar, %pred : !tt.tensordesc<2x128x64xf16, #tma_rank3>, !ttg.memdesc<1xi64, #barrier, #smem, mutable> -> !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>
+    tt.return
+  }
+
+  tt.func @tma_store_rejects_merged_leading_dims(%desc: !tt.tensordesc<2x128x64xf16, #tma_rank3>, %src: !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>, %x: i32) {
+    // expected-error @below {{descriptor block shape [2, 128, 64] and tensor shape [256, 64] must match up to leading unit dimensions}}
+    ttng.async_tma_copy_local_to_global %desc[%x, %x, %x] %src : !tt.tensordesc<2x128x64xf16, #tma_rank3>, !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>
+    tt.return
+  }
+
+  tt.func @tma_reduce_rejects_merged_leading_dims(%desc: !tt.tensordesc<2x128x32xi32, #tma_rank3_i32>, %src: !ttg.memdesc<256x32xi32, #tma_rank2_i32, #smem, mutable>, %x: i32) {
+    // expected-error @below {{descriptor block shape [2, 128, 32] and tensor shape [256, 32] must match up to leading unit dimensions}}
+    ttng.async_tma_reduce add, %desc[%x, %x, %x] %src : !tt.tensordesc<2x128x32xi32, #tma_rank3_i32>, !ttg.memdesc<256x32xi32, #tma_rank2_i32, #smem, mutable>
+    tt.return
+  }
+
+  tt.func @tma_load_drops_leading_unit_dim(%desc: !tt.tensordesc<1x256x64xf16, #tma_rank3>, %dst: !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>, %bar: !ttg.memdesc<1xi64, #barrier, #smem, mutable>, %x: i32, %pred: i1) {
+    ttng.async_tma_copy_global_to_local %desc[%x, %x, %x] %dst, %bar, %pred : !tt.tensordesc<1x256x64xf16, #tma_rank3>, !ttg.memdesc<1xi64, #barrier, #smem, mutable> -> !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
 #padded = #ttg.padded_shared<[1:+1] {order = [0], shape = [2]}>
 #smem = #ttg.shared_memory
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
@@ -2327,6 +2462,292 @@ module attributes {ttg.target = "cuda:103"} {
   tt.func @fp6_load_box64(%desc: !desc, %coord: i32, %dst: !dst, %bar: !mbar, %pred: i1) {
     // expected-error @below {{64-value FP6 TMA requires a matching unswizzled rank-2 to rank-5 store}}
     ttng.async_tma_copy_global_to_local %desc[%coord, %coord] %dst, %bar, %pred : !desc, !mbar -> !dst
+    tt.return
+  }
+}
+
+// -----
+
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @early_a_release_requires_rubin(%bar: !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>) {
+    // expected-error @below {{Early A release requires Rubin}}
+    ttng.tc_gen5_commit %bar {early_a_release} : !ttg.memdesc<1xi64, #bar, #ttg.shared_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!bar = !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+!dst = !ttg.memdesc<16xi32, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  tt.func @bulk_unaligned_count(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{total byte count must be a positive multiple of 16 times the number of distinct CTA tiles}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 17, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!bar = !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+!dst = !ttg.memdesc<16xi32, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  tt.func @bulk_oversized_count(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{total byte count exceeds the destination view capacity}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 80, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!bar = !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+!dst = !ttg.memdesc<16xi32, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  tt.func @bulk_zero_count(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{total byte count must be a positive multiple of 16 times the number of distinct CTA tiles}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 0, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#bar_layout = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!dst = !ttg.memdesc<16x16xi32, #shared, #ttg.shared_memory, mutable, 16x32>
+!bar = !ttg.memdesc<1xi64, #bar_layout, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_strided_view(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{destination view must be contiguous in physical shared memory}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 16, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.padded_shared<[16:+4] {offset = [[1], [2], [4], [8], [16], [32]], block = []}>
+#bar_layout = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!dst = !ttg.memdesc<64xi32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<1xi64, #bar_layout, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_padded_view(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{does not support padded shared-memory layouts}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 16, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!dst = !ttg.memdesc<256xi32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<2xi64, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_total_capacity(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{total byte count exceeds the destination view capacity}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 1056, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+!dst = !ttg.memdesc<128xi32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<1xi64, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_shared_completion_barrier(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{requires a separate completion barrier in each CTA}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 512, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!dst = !ttg.memdesc<256xi32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<2xi64, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_unaligned_per_cta_count(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // A total aligned to 16 bytes is insufficient: each CTA would copy 24.
+    // expected-error @below {{total byte count must be a positive multiple of 16 times the number of distinct CTA tiles}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 48, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+  tt.func @bulk_partial_total_count(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // Aligned partial copies are unsupported when the destination spans CTAs.
+    // expected-error @below {{multi-CTA copies must fill the entire destination view}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 768, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#bar_layout = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!dst = !ttg.memdesc<128xi32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<2xi64, #bar_layout, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_partial_replicated_count(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // Replicated destinations also require a full-view copy.
+    // expected-error @below {{multi-CTA copies must fill the entire destination view}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 48, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!dst = !ttg.memdesc<128xi32, #shared, #ttg.shared_memory, mutable, 256>
+!bar = !ttg.memdesc<2xi64, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_cross_cta_view(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{destination view must not slice across CTAs}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 32, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.shared_linear<{offset = [[1], [2], [4], [8]], block = []}, alignment = 8>
+#bar_layout = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!dst = !ttg.memdesc<16xi32, #shared, #ttg.shared_memory, mutable>
+!bar = !ttg.memdesc<1xi64, #bar_layout, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_unaligned_layout(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{destination layout must guarantee 16-byte alignment}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 16, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 4, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#bar_layout = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+!dst = !ttg.memdesc<16x16xi32, #shared, #ttg.shared_memory, mutable, 16x32>
+!bar = !ttg.memdesc<1xi64, #bar_layout, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_swizzled_view_with_holes(%src: !tt.ptr<i32>, %dst: !dst, %bar: !bar, %pred: i1) {
+    // expected-error @below {{destination view must be contiguous in physical shared memory}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 16, %bar, %pred : !tt.ptr<i32>, !dst, !bar
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+!src = !ttg.memdesc<16x16xi32, #shared, #ttg.shared_memory, mutable, 16x32>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_store_strided_view(%ptr: !tt.ptr<i32>, %smem: !src, %pred: i1) {
+    // expected-error @below {{source view must be contiguous in physical shared memory}}
+    ttng.async_bulk_copy_local_to_global %ptr, %smem, 16, %pred : !tt.ptr<i32>, !src
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.padded_shared<[16:+4] {offset = [[1], [2], [4], [8], [16], [32]], block = []}>
+!src = !ttg.memdesc<64xi32, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @bulk_store_padded_view(%ptr: !tt.ptr<i32>, %smem: !src, %pred: i1) {
+    // expected-error @below {{does not support padded shared-memory layouts}}
+    ttng.async_bulk_copy_local_to_global %ptr, %smem, 16, %pred : !tt.ptr<i32>, !src
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [3, 0]], block = [[1, 0]]}, alignment = 16>
+#bar = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[1]]}>
+!tile = !ttg.memdesc<2x32xi32, #shared, #ttg.shared_memory, mutable, 4x32>
+!bar = !ttg.memdesc<2xi64, #bar, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
+  tt.func @bulk_load_remote_origin(%src: !tt.ptr<i32>, %dst: !tile, %bar: !bar, %pred: i1) {
+    // expected-error @below {{destination subview may have an origin in another CTA}}
+    ttng.async_bulk_copy_global_to_local %src, %dst, 256, %bar, %pred : !tt.ptr<i32>, !tile, !bar
+    tt.return
+  }
+  tt.func @bulk_store_remote_origin(%dst: !tt.ptr<i32>, %src: !tile, %pred: i1) {
+    // expected-error @below {{source subview may have an origin in another CTA}}
+    ttng.async_bulk_copy_local_to_global %dst, %src, 256, %pred : !tt.ptr<i32>, !tile
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [32, 0], [64, 0], [1, 0], [2, 0], [4, 0], [8, 0], [16, 0], [0, 4], [0, 8], [0, 16], [384, 0]], block = [[128, 0]]}, alignment = 16>
+#scales = #ttng.tensor_memory_scales_encoding<CGALayout = [[1, 0]]>
+!src = !ttg.memdesc<256x32xi8, #shared, #ttg.shared_memory, mutable, 512x32>
+!dst = !ttg.memdesc<256x32xi8, #scales, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @tmem_copy_remote_origin(%src: !src, %dst: !dst) {
+    // expected-error @below {{source subview may have an origin in another CTA}}
+    ttng.tmem_copy %src, %dst : !src, !dst
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 16, CGALayout = [[0, 1]]}>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 16, CGALayout = [[0, 0]]}>
+#mma = #ttg.nvidia_mma<{versionMajor = 3, versionMinor = 0, warpsPerCTA = [4, 1], instrShape = [16, 64, 16], CGALayout = [[0, 0]]}>
+!a = !ttg.memdesc<128x32xf16, #a, #ttg.shared_memory, mutable, 128x64>
+!b = !ttg.memdesc<32x64xf16, #b, #ttg.shared_memory>
+!d = tensor<128x64xf32, #mma>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90"} {
+  tt.func @wgmma_remote_origin(%a: !a, %b: !b, %acc: !d) {
+    // expected-error @below {{A subview may have an origin in another CTA}}
+    %out = ttng.warp_group_dot %a, %b, %acc {inputPrecision = 0 : i32} : !a * !b -> !d
+    tt.return
+  }
+}
+
+// -----
+
+#a = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [1, 0], [2, 8], [4, 16], [8, 0], [16, 0], [32, 0], [64, 0], [384, 0]], block = [[128, 0]]}, alignment = 128>
+#b = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = true, elementBitWidth = 16, CGALayout = [[0, 0]]}>
+#d = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1, CGALayout = [[1, 0]]>
+!a = !ttg.memdesc<256x32xf16, #a, #ttg.shared_memory, mutable, 512x32>
+!b = !ttg.memdesc<32x64xf16, #b, #ttg.shared_memory>
+!d = !ttg.memdesc<256x64xf32, #d, #ttng.tensor_memory, mutable>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @tcgen5_mma_remote_origin(%a: !a, %b: !b, %acc: !d, %pred: i1) {
+    // expected-error @below {{A subview may have an origin in another CTA}}
+    ttng.tc_gen5_mma %a, %b, %acc, %pred, %pred : !a, !b, !d
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 64, transposed = false, elementBitWidth = 8, CGALayout = [[1, 0]]}>
+#tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1, CGALayout = [[0, 0]]>
+#scales = #ttng.tensor_memory_scales_encoding<CGALayout = [[0, 0]]>
+!a = !ttg.memdesc<128x256xf8E5M2, #tmem, #ttng.tensor_memory>
+!b = !ttg.memdesc<256x128xf8E5M2, #shared, #ttg.shared_memory, 512x128>
+!d = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!scale = !ttg.memdesc<128x8xi8, #scales, #ttng.tensor_memory>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
+  tt.func @tcgen5_mma_scaled_remote_origin(%a: !a, %b: !b, %acc: !d, %sa: !scale, %sb: !scale, %pred: i1) {
+    // expected-error @below {{B subview may have an origin in another CTA}}
+    ttng.tc_gen5_mma_scaled %a, %b, %acc, %sa, %sb, %pred, %pred lhs = e5m2 rhs = e5m2 : !a, !b, !d, !scale, !scale
     tt.return
   }
 }

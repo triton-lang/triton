@@ -494,6 +494,32 @@ def test_no_scope_zero_scratch(device, tmp_path: pathlib.Path):
         assert proton.hooks.InstrumentationHook.host_buffer is not None
 
 
+def test_scoped_then_unscoped(device, tmp_path: pathlib.Path, monkeypatch):
+
+    @triton.jit
+    def scoped_kernel(x):
+        with pl.scope("scoped"):
+            tl.store(x, tl.load(x) + 1)
+
+    @triton.jit
+    def unscoped_kernel(x):
+        tl.store(x, tl.load(x) + 1)
+
+    def payload_size():
+        return proton.hooks.InstrumentationHook.host_buffer.view(torch.int32)[4].item()
+
+    x = torch.zeros(1, device=device)
+    monkeypatch.setattr(proton.hooks.InstrumentationHook, "enable_host_buffer", True)
+    proton.start(str(tmp_path / "test_scoped_then_unscoped"), backend="instrumentation")
+    try:
+        scoped_kernel[(1, )](x, num_warps=1)
+        assert payload_size() > 0
+        unscoped_kernel[(1, )](x, num_warps=1)
+        assert payload_size() == 0
+    finally:
+        proton.finalize()
+
+
 @pytest.mark.parametrize("hook", ["triton", None])
 def test_tree(device, tmp_path: pathlib.Path, hook):
 

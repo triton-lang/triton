@@ -1626,6 +1626,49 @@ tt.func @ring_distinct_slots_flat(%input: tensor<128xi32, #ring_blocked>) -> ten
   tt.return %loaded : tensor<128xi32, #ring_blocked>
 }
 
+// The loop reads slot 0 and the flat pipeline writes slot 1. They can
+// share the phase shift without a local barrier between the pipelines.
+// CHECK-LABEL: tt.func @ring_distinct_slots_across_pipelines
+// CHECK: amdg.cond_barrier
+// CHECK: scf.for
+// CHECK: ttg.local_load
+// CHECK-NOT: amdg.cond_barrier
+// CHECK-NOT: ttg.barrier local
+// CHECK: ttg.local_store
+// CHECK: amdg.cond_barrier
+// SYNC-LABEL: tt.func @ring_distinct_slots_across_pipelines
+// SYNC: ttg.local_load
+// SYNC-NOT: ttg.barrier local
+// SYNC: ttg.local_store
+tt.func @ring_distinct_slots_across_pipelines(%n: i32, %input: tensor<128xi32, #ring_blocked>) -> tensor<128xi32, #ring_blocked> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %ring = ttg.local_alloc : () -> !ring
+  %src = ttg.memdesc_index %ring[%c0] : !ring -> !ring_slot
+  %dst = ttg.memdesc_index %ring[%c1] : !ring -> !ring_slot
+  ttg.local_store %input, %src : tensor<128xi32, #ring_blocked> -> !ring_slot
+  %sum = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %input) -> (tensor<128xi32, #ring_blocked>) : i32 {
+    %v = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %loaded = ttg.local_load %src : !ring_slot -> tensor<128xi32, #ring_blocked>
+      scf.yield %loaded : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "read"}
+    %next = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+      %s = arith.addi %acc, %v : tensor<128xi32, #ring_blocked>
+      scf.yield %s : tensor<128xi32, #ring_blocked>
+    } {triton.warp_pipeline.stage = "accumulate"}
+    scf.yield %next : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.pipelined_for}
+  %result = scf.execute_region -> tensor<128xi32, #ring_blocked> no_inline {
+    %s = arith.addi %sum, %input : tensor<128xi32, #ring_blocked>
+    scf.yield %s : tensor<128xi32, #ring_blocked>
+  } {triton.warp_pipeline.stage = "compute"}
+  scf.execute_region no_inline {
+    ttg.local_store %result, %dst : tensor<128xi32, #ring_blocked> -> !ring_slot
+    scf.yield
+  } {triton.warp_pipeline.stage = "write"}
+  tt.return %result : tensor<128xi32, #ring_blocked>
+}
+
 // Same-slot WAR must keep the local fence.
 // CHECK-LABEL: tt.func @ring_same_slot_war
 // CHECK: scf.for

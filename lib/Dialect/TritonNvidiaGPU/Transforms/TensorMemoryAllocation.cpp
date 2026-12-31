@@ -1,5 +1,6 @@
 #include "mlir/Analysis/Liveness.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
@@ -13,6 +14,7 @@
 #include "triton/Dialect/TritonNvidiaGPU/Transforms/Passes.h"
 #include "llvm/ADT/EquivalenceClasses.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/Support/MathExtras.h"
 
 namespace mlir {
 namespace triton {
@@ -311,23 +313,13 @@ allocateTMem(Operation *parentOp,
       if (isa<TensorMemoryEncodingAttr>(mmaOp.getA().getType().getEncoding())) {
         TMemAllocation allocSize = getTmemAllocSizes(mmaOp.getA().getType());
         if (allocSize.numRows == 64) {
-          // HW restriction, the A alloc and accumulator needs to be in the same
-          // rows.
+          // 64-row allocations must occupy the same half of each warp.
+          // 128-row allocations always start at row 0.
           SmallVector<Operation *> lhsAllocs = getAlloc(mmaOp.getA());
           SmallVector<Operation *> accAllocs = getAlloc(mmaOp.getAccumulator());
           for (Operation *lhsAlloc : lhsAllocs)
             for (Operation *accAlloc : accAllocs)
               rowIdConstraints.joinOps(lhsAlloc, accAlloc);
-        } else {
-          // TODO: we need to handle cases where the format is blockM and we
-          // have multiple blocks.
-          assert((cast<TensorMemoryEncodingAttr>(
-                      mmaOp.getA().getType().getEncoding())
-                          .getBlockM() != 64 &&
-                  cast<TensorMemoryEncodingAttr>(
-                      mmaOp.getAccumulator().getType().getEncoding())
-                          .getBlockM() != 64) &&
-                 "interleaved layout with TMEM operand is not supported yet.");
         }
       }
     }
@@ -420,15 +412,17 @@ public:
       }
     }
     if (totalMemorySize > 0) {
-      // We use a small smem allocation to get the tensor memory base address
-      // from tcgen05.alloc, ensure the block has at least 4 bytes of smem
+      // tcgen05.alloc writes the tensor memory base address to shared memory.
+      // Give it a dedicated 4-byte slot after all other shared memory buffers,
+      // so that no buffer ever overlaps it.
       int shared = 0;
       if (auto sharedAttr = mod->getAttr("ttg.shared")) {
         shared = cast<IntegerAttr>(sharedAttr).getInt();
       }
-      if (shared < 4) {
-        mod->setAttr("ttg.shared", getI32Attr(4));
-      }
+      int baseAddressOffset = llvm::alignTo(shared, 4);
+      mod->setAttr(kTensorMemoryBaseSmemOffsetAttrName,
+                   getI32Attr(baseAddressOffset));
+      mod->setAttr("ttg.shared", getI32Attr(baseAddressOffset + 4));
     }
     mod->setAttr("ttg.tensor_memory_size", getI32Attr(totalMemorySize));
   }

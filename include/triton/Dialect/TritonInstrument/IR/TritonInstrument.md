@@ -148,6 +148,13 @@ can see that read. After a barrier-tracked write, ConSan records the current
 peer thread mask as the new write frontier for the buffer and clears prior read
 state that the write supersedes.
 
+For bulk and TMA loads in a cluster, each region has a second write slot.
+Before the first load, all threads satisfy this slot. Issuing a load clears
+both slots and their barrier snapshots in every observer CTA. A wait on the
+completion barrier grants the waiting thread and its peers access to the
+payload. Ordinary writes preserve the load slot so each CTA contributing to
+a scatter can independently acquire the preceding load.
+
 All normal instrumentation emitted around one IR operation is wrapped in the
 ConSan lock. Barrier waits are split into a locked pre-wait section and a locked
 post-wait section.
@@ -229,22 +236,27 @@ multiCTA kernel those roles can differ:
 - The barrier-recipient CTA bitset selects the live barrier rows that arrivals,
   expectations, and completion signals update.
 
-For example, a multicast TMA load is issued by the multicast-group leader,
-writes every result-recipient CTA row, and signals the leader barrier row. A
-two-CTA Tensor Core operation is issued by the even CTA in the pair, but its
-memory effects cover both CTA rows in that pair. CLC try-cancel is issued once
-for the cluster and touches all CTA rows.
+The multicast-group leader issues a bulk or TMA load. Each destination CTA
+receives a replica and signals its local mbarrier. For `cta_group::2`, the
+barrier address selects the receiving member of each CTA pair. ConSan records
+the destination rows tracked by each barrier. A wait acquires those rows,
+and a cluster barrier can share the acquired writes with peer CTAs.
+
+The even CTA issues a two-CTA Tensor Core operation whose memory effects
+cover both rows in the pair. CLC try-cancel is issued once for the cluster
+and touches all CTA rows.
 
 For direct memdesc accesses, ConSan derives the possible recipient CTA rows
 from the same block-local register-to-shared layout conversion used by
 lowering. This covers `ttg.local_load`, `ttg.local_store`, and source-backed
 `ttg.local_alloc`. For `ttg.local_gather`, `ttg.local_scatter`, and
 `ttg.local_atomic_scatter_rmw`, the runtime index replaces one logical
-coordinate, so ConSan additionally spans that index's layout bases. In each
-case the issuing CTA is fixed while the other input bases are spanned,
-producing a static conservative recipient set for the full buffer without
-defaulting every access to the whole cluster. Cross-CTA affine subslices are
-rejected as unsupported by BufferRegion analysis.
+coordinate. For unmasked accesses, the layout gives the exact recipient set
+when the index cannot affect the target CTA. Otherwise, each warp ORs the
+CTA bits reached by its active indices. Warps in the same partition exchange
+these masks through CTA-private global scratch and compute the final OR
+within each warp. The descriptor's affine CTA offset maps the resulting set
+to physical CTA rows.
 
 ## Barrier Synchronization
 
@@ -281,6 +293,24 @@ On a barrier wait, ConSan:
 8. Transfers the requested phase's tracked generic-to-async proxy frontier to
    the current base thread.
 9. Clears the current base thread's waiting bits.
+
+A nonblocking mbarrier query verifies initialization when its predicate is
+true, but never marks the caller as waiting or checks for deadlock. It transfers
+visibility and the proxy frontier only when the query reports completion.
+Incomplete and predicated-off queries do not acquire any publications.
+
+When validity-reporting TMA loads are consumed by conditional waits, ConSan
+keeps separate primary and conditional barrier columns, each with its own
+parity and publication slots. Contributions update both columns. Completing an
+invalid attempt advances only primary parity; a successful retry also advances
+conditional parity. Thus conditional parity 0 can acquire a successful retry
+from primary parity 1. This model currently requires one CTA.
+
+ConSan issues the real contribution before resolving its hardware report. In
+warp-specialized code it reserves the affected columns and releases the lock
+while resolving completion, so other partitions can progress. Operations on
+those columns wait for publication before reading or updating their shadow
+state; independent columns remain available.
 
 Write transfers also consult the recorded effect-recipient CTA rows, which lets
 TMA-style and CLC cross-CTA writes become visible in the CTA rows reached by the
@@ -343,7 +373,8 @@ The common hook implementation covers these TritonGPU operations:
   `AsyncCp` commit counts and recorded as a generic-side proxy access.
 - `ttg.async_commit_group`: commits staged `AsyncCp` accesses.
 - `ttg.async_wait`: clears `AsyncCp` entries beyond the pending-count threshold
-  and transfers write visibility.
+  and transfers write visibility. A proxy fence covers a copy only after its
+  write is visible to the fencing thread.
 - `ttg.local_load` and `ttg.local_gather`: barrier-tracked shared-memory
   reads. A gather conservatively covers its full source descriptor because its
   indices are runtime values.

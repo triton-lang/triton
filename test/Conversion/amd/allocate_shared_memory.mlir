@@ -84,3 +84,22 @@ tt.func @ws_tensordesc_5d_capture(%desc: !tt.tensordesc<8x8x8x16x16xf16>) {
 }
 
 }
+
+// -----
+
+// Four shared pointers and a dimension offset precede the worker state.
+#piece = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#layout = #ttg.partitioned_shared<{numPartitions = 4, numGroups = 1, partitionDim = 0, partitionLayout = #piece}>
+!view = !ttg.memdesc<128xi32, #layout, #ttg.shared_memory, mutable>
+
+// CHECK: ttg.shared = 24 : i32
+module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32, "ttg.total-num-warps" = 8 : i32} {
+  // CHECK-LABEL: @ws_partitioned_capture
+  // CHECK-SAME: allocation.offset = 20 : i32
+  tt.func @ws_partitioned_capture(%tile: !view) {
+    ttg.warp_specialize(%tile) attributes {warpGroupStartIds = array<i32: 4>}
+    default { ttg.warp_yield }
+    partition0(%arg0: !view) num_warps(4) { ttg.warp_return } : (!view) -> ()
+    tt.return
+  }
+}

@@ -1,6 +1,6 @@
 // RUN: triton-opt %s --tritonamdgpu-block-pingpong=num-stages=3 | FileCheck %s
-// RUN: triton-opt %s --tritonamdgpu-block-pingpong=num-stages=3 --tritonamdgpu-update-async-wait-count=gfx-arch=gfx950 | FileCheck %s --check-prefixes=CHECK,SCOPE
-// RUN: sed 's/gfx950/gfx942/g' %s | triton-opt --tritonamdgpu-block-pingpong=num-stages=3 --tritonamdgpu-update-async-wait-count=gfx-arch=gfx942 | FileCheck %s --check-prefixes=CHECK,SCOPE
+// RUN: triton-opt %s --tritonamdgpu-block-pingpong=num-stages=3 --tritonamdgpu-update-async-wait-count=gfx-arch=gfx950 | FileCheck %s
+// RUN: sed 's/gfx950/gfx942/g' %s | triton-opt --tritonamdgpu-block-pingpong=num-stages=3 --tritonamdgpu-update-async-wait-count=gfx-arch=gfx942 | FileCheck %s
 
 // BlockPingpong's transformTwoClusterWithLocalLoadAndAll combines per-operand
 // ttg.async_waits into a single multi-token wait, then reorders async copies
@@ -30,8 +30,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
   // gfx950 simple_persistent_matmul kernel).
   // CHECK: scf.for
   // CHECK: ttg.async_wait %{{[^,]+}}, %{{[^, ]+}}
-  // SCOPE-SAME: {amdg.completion_scope = "shared",
-  // CHECK-SAME: num = 0 : i32}
+  // CHECK-SAME: {num = 0 : i32}
   tt.func public @async_ns3_gemm_pingpong_multi_token(
       %arg0: i32,
       %arg1: tensor<256x32x!tt.ptr<bf16>, #blocked>,

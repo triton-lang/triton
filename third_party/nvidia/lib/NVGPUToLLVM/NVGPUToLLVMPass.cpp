@@ -2,6 +2,7 @@
 #include "NVGPUToLLVM/Passes.h"
 
 #include "Dialect/NVGPU/IR/Dialect.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/PatternMatch.h"
@@ -206,18 +207,12 @@ public:
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
 
-    int numWarps = triton::gpu::lookupNumWarps(op);
-    if (numWarps == 1) {
-      // If there is only one warp, the warp ID is always 0.
-      rewriter.replaceOp(op, b.i32_val(0));
-      return success();
-    }
-
     Value tid = NVVM::ThreadIdXOp::create(rewriter, loc, i32_ty);
     Value warpId = b.udiv(tid, b.i32_val(32));
     auto func = op->getParentOfType<FunctionOpInterface>();
     if (auto offset = func->getAttrOfType<IntegerAttr>(
             triton::gpu::AttrWarpIdOffsetName)) {
+      int numWarps = triton::gpu::lookupNumWarps(op);
       warpId = b.sub(warpId, b.i32_val(offset.getInt()));
       warpId = b.and_(warpId, b.i32_val(numWarps - 1));
     }
@@ -528,11 +523,13 @@ public:
 
 static Value createTMAlloc(IRRewriter &rewriter, LLVM::LLVMFuncOp func,
                            std::string exclusive, size_t size, Value pred,
-                           bool twoCTAs) {
+                           bool twoCTAs, int64_t baseAddressOffset) {
   PTXBuilder ptxBuilder;
   Location loc = func.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
-  Value sharedMem = mlir::LLVM::getStackPointer(rewriter, func);
+  Value sharedMem = b.gep(ptr_ty(func.getContext(), 3), i8_ty,
+                          mlir::LLVM::getStackPointer(rewriter, func),
+                          b.i32_val(baseAddressOffset));
   if (twoCTAs) {
     auto ctx = func->getContext();
     NVVM::ClusterArriveOp::create(rewriter, loc, UnitAttr::get(ctx));
@@ -557,9 +554,6 @@ static Value createTMAlloc(IRRewriter &rewriter, LLVM::LLVMFuncOp func,
     address = b.i32_val(0);
   } else {
     address = b.load(i32_ty, sharedMem);
-    // Do not let another shared-memory use overwrite the allocation result
-    // until every thread has read it.
-    NVVM::BarrierOp::create(rewriter, loc);
   }
   address = b.inttoptr(ptr_ty(func.getContext(), 6), address);
   return address;
@@ -581,7 +575,7 @@ void freeTMAlloc(LLVM::LLVMFuncOp func, Value alloc, std::string exclusive,
     OpBuilder b(ret);
     auto ctx = ret->getContext();
     auto loc = ret.getLoc();
-    // Multi-CTA kernels already synchronize the cluster before every return.
+    // Membar orders paired TMEM accesses before deallocation.
     if (!twoCTAs) {
       auto threads = func->getAttrOfType<DenseI32ArrayAttr>(
           NVVM::NVVMDialect::getReqntidAttrName());
@@ -639,11 +633,16 @@ static Value initTensorMemory(LLVM::LLVMFuncOp func) {
           ? ".exclusive"
           : "";
   bool useTwoCTAs = mlir::triton::nvidia_gpu::getModuleTwoCTAs(mod);
+  // The tensor memory allocation pass reserves the shared memory slot that
+  // tcgen05.alloc writes the base address to.
+  auto baseAddressOffset = mod->getAttrOfType<IntegerAttr>(
+      mlir::triton::nvidia_gpu::kTensorMemoryBaseSmemOffsetAttrName);
+  assert(baseAddressOffset && "missing ttg.tensor_memory_base_smem_offset");
   // This code is only executed by the default warp group.
   Value threadId = NVVM::ThreadIdXOp::create(rewriter, loc, i32_ty);
   Value pred = b.icmp_ult(threadId, b.i32_val(32));
-  Value alloc =
-      createTMAlloc(rewriter, func, exclusive, size, pred, useTwoCTAs);
+  Value alloc = createTMAlloc(rewriter, func, exclusive, size, pred, useTwoCTAs,
+                              baseAddressOffset.getInt());
   createRelinquishAlloc(rewriter, loc, pred, useTwoCTAs);
   // TODO: pred will have a long liverange, we need to check if this is a
   // problem and how it can be fixed.
@@ -690,7 +689,10 @@ public:
     patterns.add<ClusterCTAIdOpPattern, WGMMAOpPattern, LoadAcquireOpPattern,
                  WGMMAWaitGroupOpPattern, WarpIdOpPattern>(context);
 
-    if (applyPatternsGreedily(mod, std::move(patterns)).failed())
+    GreedyRewriteConfig config;
+    if (conSan)
+      config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    if (applyPatternsGreedily(mod, std::move(patterns), config).failed())
       signalPassFailure();
 
     lowerTensorMemoryAlloc(mod);

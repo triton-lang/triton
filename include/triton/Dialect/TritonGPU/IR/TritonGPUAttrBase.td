@@ -14,7 +14,6 @@ include "triton/Dialect/TritonGPU/IR/TritonGPUDialect.td"
 // Traits used across several attrs.
 def MemDescViewTrait : NativeOpTrait<"MemDescViewTrait">;
 def LocalLoadTrait : NativeOpTrait<"LocalLoadTrait">;
-def MemWaitOpTrait : NativeOpTrait<"MemWaitOpTrait">;
 def GlobalToLocalCopyTrait : NativeOpTrait<"GlobalToLocalCopyTrait">;
 
 // Common parameter helpers.

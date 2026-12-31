@@ -18,7 +18,6 @@
 #include "triton/Dialect/TritonInstrument/IR/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "llvm/Support/MathExtras.h"
-#include "llvm/Support/xxhash.h"
 
 namespace mlir::triton::instrument {
 
@@ -80,9 +79,18 @@ namespace ProxyAccessBits {
 constexpr unsigned readOffset = MAX_NUM_BASE_THREADS;
 constexpr unsigned fencedOffset = 2 * MAX_NUM_BASE_THREADS;
 constexpr uint64_t writeMask = (1ull << MAX_NUM_BASE_THREADS) - 1;
-constexpr uint64_t seenMask = writeMask | (writeMask << readOffset);
+constexpr uint64_t readMask = writeMask << readOffset;
+constexpr uint64_t seenMask = writeMask | readMask;
 static_assert(2 * fencedOffset <= 64);
 } // namespace ProxyAccessBits
+
+// Released bits occupy the low positions so the existing arrival helper
+// can test the arriving partition's bit unchanged. Waits set a different
+// bit: returning from a relaxed wait doesn't itself fence an async read.
+constexpr unsigned waitedOffset = MAX_NUM_BASE_THREADS;
+constexpr unsigned writerOffset = 2 * MAX_NUM_BASE_THREADS;
+constexpr unsigned acquiredOffset = 3 * MAX_NUM_BASE_THREADS;
+static_assert(acquiredOffset + MAX_NUM_BASE_THREADS <= 64);
 
 // Information about the optional assert message and tensor type to check.
 struct AssertInfo {
@@ -199,33 +207,33 @@ Value reduceAll(ImplicitLocOpBuilder &b, Value tensor) {
 }
 
 FuncOp getOrCreateFunction(
-    ModuleOp module, const std::string &name, llvm::ArrayRef<Type> argTypes,
-    ManglingArgs specializationArgs, int numWarps, Type assertType,
+    ModuleOp module, const std::string &name, FunctionType funcType,
+    ManglingArgs specializationArgs, int numWarps,
     std::function<void(ImplicitLocOpBuilder &b, Block *entryBlock)> buildBody) {
   ManglingArgs manglingArgs;
-  manglingArgs.append(argTypes);
+  manglingArgs.append(funcType.getInputs());
   manglingArgs.append(specializationArgs);
-  if (assertType) {
-    manglingArgs.append(assertType);
-  }
-  std::string funcName = manglingArgs.mangle(name, numWarps);
-  if (auto existing = module.lookupSymbol<FuncOp>(funcName)) {
-    return existing;
+  manglingArgs.append(funcType.getResults());
+
+  // Tensor layouts are omitted from the mangled name. Give each distinct
+  // signature its own symbol.
+  std::string baseName = manglingArgs.mangle(name, numWarps);
+  std::string funcName = baseName;
+  unsigned suffix = 0;
+  while (auto existing = module.lookupSymbol<FuncOp>(funcName)) {
+    if (existing.getFunctionType() == funcType)
+      return existing;
+    funcName = baseName + "_" + std::to_string(++suffix);
   }
 
   OpBuilder moduleBuilder(module.getContext());
   moduleBuilder.setInsertionPointToStart(module.getBody());
   Location loc = module.getLoc();
-  SmallVector<Type> resultTypes = {};
-  if (assertType) {
-    resultTypes.push_back(assertType);
-  }
-  auto funcType = moduleBuilder.getFunctionType(argTypes, resultTypes);
   FuncOp func = FuncOp::create(moduleBuilder, loc, funcName, funcType);
   func.setVisibility(SymbolTable::Visibility::Private);
   func->setAttr(ttg::AttrNumWarpsName,
                 moduleBuilder.getI32IntegerAttr(numWarps));
-  for (auto [i, argType] : llvm::enumerate(argTypes)) {
+  for (auto [i, argType] : llvm::enumerate(funcType.getInputs())) {
     if (isa<PointerType>(argType)) {
       func.setArgAttr(i, "tt.divisibility",
                       moduleBuilder.getI32IntegerAttr(16));
@@ -254,16 +262,13 @@ Value createCallToCachedFunction(
   Region *region = b.getInsertionBlock()->getParent();
   ModuleOp module = region->getParentOp()->getParentOfType<ModuleOp>();
   int numWarps = ttg::lookupNumWarps(region);
-  SmallVector<Type> argTypes = llvm::to_vector(
-      llvm::map_range(args, [](Value v) { return v.getType(); }));
-  Type assertType = assertInfo ? assertInfo->type : nullptr;
-  triton::FuncOp func =
-      getOrCreateFunction(module, name, argTypes, specializationArgs, numWarps,
-                          assertType, buildBody);
   SmallVector<Type> resultTypes = {};
   if (assertInfo) {
     resultTypes.push_back(assertInfo->type);
   }
+  auto funcType = b.getFunctionType(ValueRange(args).getTypes(), resultTypes);
+  triton::FuncOp func = getOrCreateFunction(
+      module, name, funcType, specializationArgs, numWarps, buildBody);
   auto callOp = triton::CallOp::create(b, func.getName(), resultTypes, args);
   if (assertInfo) {
     Value result = callOp->getResult(0);
@@ -392,6 +397,47 @@ Value createDimIndices(ImplicitLocOpBuilder &b, RankedTensorType tensorType,
   return convertAndBroadcast(b, range, {dim}, fullIndexType);
 }
 
+Value primarySlots(ImplicitLocOpBuilder &b, RankedTensorType ty) {
+  Value indices = createDimIndices(b, ty, ty.getRank() - 1);
+  Value half = arith::ConstantIntOp::create(b, ty.getShape().back() / 2, 32);
+  return createCmpIntTensorScalar(b, indices, half, arith::CmpIPredicate::ult);
+}
+
+ValueType waitBarriers(ImplicitLocOpBuilder &b, AuxDataMap &aux,
+                       Operation *op) {
+  auto bars = aux.barriers.at(op);
+  if (!aux.conditionalWaits.empty()) {
+    auto ty = cast<RankedTensorType>(bars.type);
+    Value other = tti::createConstIntTensor(b, b.getLoc(), 0, ty);
+    if (aux.conditionalWaits.contains(op))
+      std::swap(bars.value, other);
+    bars.value =
+        arith::SelectOp::create(b, primarySlots(b, ty), bars.value, other);
+  }
+  return bars;
+}
+
+// Keep the optional load slot when broadcasting [Cbuf, B, slot].
+Value broadcastWriteRows(ImplicitLocOpBuilder &b, Value value,
+                         RankedTensorType type, int slotDim) {
+  if (cast<RankedTensorType>(value.getType()).getRank() == 3)
+    return convertAndBroadcast(b, value, {0, 1, slotDim}, type);
+  return convertAndBroadcast(b, value, {0, 1}, type);
+}
+
+enum class WriteSlot { Ordinary, AsyncLoad };
+
+// Visibility has shape [Cbuf, B, Cmask, slot], and barrier tracking has
+// shape [Cbuf, B, Cbar, K, slot, phase] when the load slot is present.
+Value selectWriteSlot(ImplicitLocOpBuilder &b, Value mask, WriteSlot slot) {
+  auto type = cast<RankedTensorType>(mask.getType());
+  if (type.getRank() != 4 && type.getRank() != 6)
+    return mask;
+  int dim = type.getRank() == 4 ? 3 : 4;
+  Value index = arith::ConstantIntOp::create(b, static_cast<int>(slot), 32);
+  return arith::AndIOp::create(b, mask, createDimMask(b, index, type, dim));
+}
+
 Value createLoadTrackingPhase(ImplicitLocOpBuilder &b, Value trackingPtr,
                               RankedTensorType trackingType, Value phase,
                               Value barrierIndex = {}) {
@@ -468,7 +514,7 @@ Value createCTASetMask(ImplicitLocOpBuilder &b, RankedTensorType tensorType,
                        int dim, Value ctas) {
   int numCTAs = ttg::lookupNumCTAs(b);
 
-  // Turn the scalar recipient bitset into a tensor mask over logical CTA rows:
+  // Turn recipient bitsets into a tensor mask over logical CTA rows:
   // build a [0, numCTAs) row-index vector on `dim`, broadcast it to the state
   // tensor shape, and test one bit of `recipientCTAs` per row.
   auto loc = b.getLoc();
@@ -479,7 +525,12 @@ Value createCTASetMask(ImplicitLocOpBuilder &b, RankedTensorType tensorType,
       tensorType.cloneWith(std::nullopt, b.getI32Type()));
   rowIdx = convertAndBroadcast(b, rowIdx, {dim}, indexType);
 
-  Value recipientBitsTensor = triton::SplatOp::create(b, indexType, ctas);
+  // Multicast tracking selects a separate barrier bitset per physical buffer
+  // CTA (dimension 0).
+  Value recipientBitsTensor =
+      isa<RankedTensorType>(ctas.getType())
+          ? convertAndBroadcast(b, ctas, {0}, indexType)
+          : triton::SplatOp::create(b, indexType, ctas).getResult();
   Value shifted = arith::ShRUIOp::create(b, recipientBitsTensor, rowIdx);
   Value one = tti::createConstIntTensor(b, loc, 1, indexType);
   Value selectedBit = arith::AndIOp::create(b, shifted, one);
@@ -646,13 +697,47 @@ Value updateWaitingBits(ImplicitLocOpBuilder &b, Value waiting,
 
 } // namespace
 
+Value FunctionBuilder::createGatherScatterCTAMask(ImplicitLocOpBuilder &b,
+                                                  gpu::MemDescType memDesc,
+                                                  Value indices, Value mask,
+                                                  unsigned axis) {
+  auto *ctx = b.getContext();
+  unsigned lanes = ttg::lookupThreadsPerWarp(b);
+  unsigned warps = ttg::lookupNumWarps(b.getInsertionBlock()->getParent());
+  unsigned ctas = ttg::lookupNumCTAs(b);
+  // Each CTA has its own [warp, lane] tensor of target masks.
+  auto cga =
+      ttg::CGAEncodingAttr::fromSplitParams(ctx, {ctas, 1}, {1, 1}, {1, 0});
+  auto enc = ttg::BlockedEncodingAttr::get(ctx, {1, 1}, {1, lanes}, {warps, 1},
+                                           {1, 0}, cga);
+  auto targetsTy = RankedTensorType::get({warps, lanes}, b.getI32Type(), enc);
+  auto laneMasks = ExperimentalGatherScatterCTAMasksOp::create(
+      b, targetsTy, memDesc, indices, mask, axis);
+  if (warps == 1)
+    return reduceAll<arith::OrIOp>(b, laneMasks);
+
+  Region *group = getClusterBarrierGroupRegion(laneMasks);
+  Value &scratch = gatherScatterScratch[group];
+  if (!scratch) {
+    OpBuilder init(&group->front(), group->front().begin());
+    scratch = createThirdPartyScratchAlloc(
+        init, b.getLoc(), triton::getPointerType(b.getI32Type()), warps * 4, 4);
+  }
+  // Store one mask per warp. Reload all masks in each warp so the final
+  // reduction also stays warp-local.
+  Value warpMasks = reduceLastDim<arith::OrIOp>(b, laneMasks);
+  createStoreScratchMemory(b, b.getLoc(), scratch, warpMasks,
+                           cast<RankedTensorType>(warpMasks.getType()));
+  ttg::BarrierOp::create(b, b.getLoc(), ttg::AddrSpace::GlobalWrite);
+  Value masks = createLoadScratchMemory(b, b.getLoc(), scratch,
+                                        getIntTensorType(group, {warps}, 32));
+  return reduceLastDim<arith::OrIOp>(b, masks);
+}
+
 void FunctionBuilder::createFillGlobalTensorCall(ImplicitLocOpBuilder &b,
                                                  Value ptr,
                                                  RankedTensorType type,
                                                  Value scalar) {
-  type = tti::getIntTensorType(b.getInsertionBlock()->getParent(),
-                               {type.getNumElements()},
-                               type.getElementType().getIntOrFloatBitWidth());
   createCallToCachedFunction(
       b, "fill_global_tensor", {ptr, scalar}, /*assertInfo=*/std::nullopt,
       {type}, [type](ImplicitLocOpBuilder &fb, Block *entryBlock) {
@@ -668,14 +753,9 @@ void FunctionBuilder::createFillGlobalTensorCall(ImplicitLocOpBuilder &b,
 void FunctionBuilder::createVerifyLocalScatterDestinationsCall(
     ImplicitLocOpBuilder &b, Value destination, Value indices, Value values,
     unsigned axis) {
-  auto indicesType = cast<RankedTensorType>(indices.getType());
-  ManglingArgs specializationArgs{static_cast<uint64_t>(axis)};
-  specializationArgs.append(
-      llvm::xxh3_64bits(mlir::debugString(indicesType.getEncoding())));
-
   createCallToCachedFunction(
       b, "verify_local_scatter_destinations", {destination, indices, values},
-      /*assertInfo=*/std::nullopt, std::move(specializationArgs),
+      /*assertInfo=*/std::nullopt, {static_cast<uint64_t>(axis)},
       [axis](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value destination = entryBlock->getArgument(0);
         Value indices = entryBlock->getArgument(1);
@@ -713,13 +793,13 @@ void FunctionBuilder::createSetWaitingCall(ImplicitLocOpBuilder &b, Value mbar,
     pred = arith::ConstantIntOp::create(b, 1, 1);
   }
   Value threadVal = arith::ConstantIntOp::create(b, thread, 32);
-  Value barriersVal = auxData.barriers.at(insertPoint).value;
+  Value barriersVal = waitBarriers(b, auxData, insertPoint).value;
   auto barriersType =
       cast<RankedTensorType>(auxData.barriers.at(insertPoint).type);
   Value waitingVal = auxData.waiting.at(insertPoint).value;
   auto waitingType =
       cast<RankedTensorType>(auxData.waiting.at(insertPoint).type);
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset, lengthVal,   threadVal, phase,
@@ -816,14 +896,14 @@ void FunctionBuilder::createClearWaitingCall(ImplicitLocOpBuilder &b,
   }
   Value threadVal = arith::ConstantIntOp::create(b, thread, 32);
 
-  Value barriersVal = auxData.barriers.at(insertPoint).value;
+  Value barriersVal = waitBarriers(b, auxData, insertPoint).value;
   auto barriersType =
       cast<RankedTensorType>(auxData.barriers.at(insertPoint).type);
   Value waitingVal = auxData.waiting.at(insertPoint).value;
   auto waitingType =
       cast<RankedTensorType>(auxData.waiting.at(insertPoint).type);
 
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset, lengthVal,   threadVal,
@@ -989,6 +1069,9 @@ Value FunctionBuilder::createCheckAllActiveWaitingCall(ImplicitLocOpBuilder &b,
   SmallVector<Value> args = {pred, waitingVal, barrierStatesVal,
                              activeMasksVal};
   AssertInfo resultInfo{"", b.getI1Type()};
+  // One lane writes each waiting flag or active mask. Its replicas must
+  // see the update before participating in the deadlock check.
+  ttg::BarrierOp::create(b, b.getLoc(), ttg::AddrSpace::GlobalWrite);
   return createCallToCachedFunction(
       b, "check_all_active_waiting", args, resultInfo,
       {waitingGlobalType, barrierStatesGlobalType, activeMasksGlobalType},
@@ -1168,7 +1251,7 @@ void FunctionBuilder::createVerifyBarrierCanInitCall(ImplicitLocOpBuilder &b,
   createVerifyBarrierStateCall(
       b, "Barrier re-initialized without prior invalidation",
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
-      arith::ConstantIntOp::create(b, getMemDescLength(mbar), 32), pred,
+      arith::ConstantIntOp::create(b, getSharedBytesPerCTA(mbar), 32), pred,
       auxData.barriers.at(insertPoint), auxData.barrierStates.at(insertPoint),
       recipientCTAs, /*initialized=*/false);
 }
@@ -1183,7 +1266,7 @@ void FunctionBuilder::createVerifyBarrierInitializedCall(
   createVerifyBarrierStateCall(
       b, "Barrier used before initialization or after invalidation",
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
-      arith::ConstantIntOp::create(b, getMemDescLength(mbar), 32), pred,
+      arith::ConstantIntOp::create(b, getSharedBytesPerCTA(mbar), 32), pred,
       auxData.barriers.at(insertPoint), auxData.barrierStates.at(insertPoint),
       recipientCTAs, /*initialized=*/true);
 }
@@ -1238,7 +1321,7 @@ void FunctionBuilder::createInitBarrierStateCall(ImplicitLocOpBuilder &b,
   Value barrierStatesVal = auxData.barrierStates.at(insertPoint).value;
   auto barrierStatesType =
       cast<RankedTensorType>(auxData.barrierStates.at(insertPoint).type);
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset, lengthVal,   countVal,
@@ -1296,7 +1379,7 @@ void FunctionBuilder::createInvalidateBarrierStateCall(ImplicitLocOpBuilder &b,
                                                        Operation *insertPoint) {
   Value descriptor = createBufferDescriptor(
       b, tti::ExperimentalMemDescToI32Op::create(b, mbar),
-      arith::ConstantIntOp::create(b, getMemDescLength(mbar), 32));
+      arith::ConstantIntOp::create(b, getSharedBytesPerCTA(mbar), 32));
   Value selectedBarriers = createCmpIntTensorScalar(
       b, auxData.barriers.at(insertPoint).value, descriptor);
   createInvalidateBarrierStateCallImpl(b, selectedBarriers, pred, insertPoint,
@@ -1460,9 +1543,58 @@ void FunctionBuilder::createInvalidateBarrierStateCallImpl(
                                         insertPoint);
 }
 
+Value FunctionBuilder::awaitReports(ImplicitLocOpBuilder &b, Operation *op,
+                                    Value pred) {
+  auto barrier = dyn_cast<ttg::MBarrierOpInterface>(op);
+  if (auxData.conditionalWaits.empty() || !barrier ||
+      !op->getParentOfType<ttg::WarpSpecializeOp>() ||
+      auxData.threadLayout.numBaseThreads == 1)
+    return {};
+
+  Value slots;
+  for (Value bar : barrier.getBarriers()) {
+    Value desc = createBufferDescriptor(
+        b, tti::ExperimentalMemDescToI32Op::create(b, bar),
+        arith::ConstantIntOp::create(b, getSharedBytesPerCTA(bar), 32));
+    Value match =
+        createCmpIntTensorScalar(b, auxData.barriers.at(op).value, desc);
+    slots = slots ? arith::OrIOp::create(b, slots, match).getResult() : match;
+  }
+  if (!slots)
+    return {};
+  auto states = auxData.barrierStates.at(op);
+  auto ty = cast<RankedTensorType>(states.type);
+  slots = convertAndBroadcast(b, slots, {1}, ty);
+
+  if (!pred)
+    pred = arith::ConstantIntOp::create(b, 1, 1);
+  auto [start, check, exit] = createIfBlock(b, pred);
+  b.setInsertionPointToStart(check);
+  Value data = tti::createLoadScratchMemory(b, b.getLoc(), states.value, ty);
+  // Compare each entire packed i64 shadow-state word with signed zero to test
+  // reservation bit 63. Phase and count fields occupy bits 0..61, so the whole
+  // word is negative exactly while a report update is pending.
+  Value pending =
+      arith::CmpIOp::create(b, arith::CmpIPredicate::slt, data,
+                            tti::createConstIntTensor(b, b.getLoc(), 0, ty));
+  Value busy =
+      reduceAll<arith::OrIOp>(b, arith::AndIOp::create(b, pending, slots));
+  auto [head, retry, next] = createIfBlock(b, busy);
+  b.setInsertionPointToStart(retry);
+  Value lock = auxData.lock.at(op).value;
+  // The caller holds the lock. Release it so another partition can publish
+  // its report update, then reacquire it to protect the next state inspection.
+  tti::ExperimentalLockReleaseOp::create(b, lock, Value{});
+  tti::ExperimentalLockAcquireOp::create(b, lock, Value{});
+  // Loop back to check, reloading the shadow state with the lock held.
+  retry->getTerminator()->setSuccessor(check, 0);
+  b.setInsertionPointToStart(exit);
+  return slots;
+}
+
 void FunctionBuilder::createVerifyAndUpdateBarrierStateCall(
     ImplicitLocOpBuilder &b, Value mbar, int count, Value pred,
-    Operation *insertPoint, Value recipientCTAs, int txCount) {
+    Operation *insertPoint, Value recipientCTAs, int txCount, Value slots) {
   assert(count >= 0 && (uint64_t)count <= BarrierBits::countMask &&
          "barrier arrive count exceeds barrier state capacity");
   assert(txCount >= BarrierBits::txCountMin &&
@@ -1483,7 +1615,7 @@ void FunctionBuilder::createVerifyAndUpdateBarrierStateCall(
   Value barrierStatesVal = auxData.barrierStates.at(insertPoint).value;
   auto barrierStatesType =
       cast<RankedTensorType>(auxData.barrierStates.at(insertPoint).type);
-  uint32_t length = getMemDescLength(mbar);
+  uint32_t length = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value lengthVal = arith::ConstantIntOp::create(b, length, 32);
   SmallVector<Value> args = {mbarOffset,       lengthVal,    countVal,
@@ -1504,14 +1636,22 @@ void FunctionBuilder::createVerifyAndUpdateBarrierStateCall(
     appendTracking(auxData.writeTracking[(int)memType]);
     appendTracking(auxData.readTracking[(int)memType]);
   }
+  appendTracking(auxData.directedTracking);
   appendTracking(auxData.proxyAccessTracking);
 
+  bool paired = !auxData.conditionalWaits.empty();
+  specializationArgs.append(static_cast<uint64_t>(paired));
+  specializationArgs.append(static_cast<uint64_t>(bool(slots)));
+  if (slots)
+    args.append({slots, auxData.lock.at(insertPoint).value});
+  if (paired)
+    args.push_back(mbar);
   AssertInfo statusInfo{"", b.getI32Type()};
   Value status = createCallToCachedFunction(
       b, "verify_and_update_barrier_state", args, statusInfo,
       specializationArgs,
-      [barrierStatesType, trackingTypes](ImplicitLocOpBuilder &fb,
-                                         Block *entryBlock) {
+      [barrierStatesType, trackingTypes, paired,
+       split = bool(slots)](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value mbarOffset = entryBlock->getArgument(0);
         Value lengthVal = entryBlock->getArgument(1);
         Value count = entryBlock->getArgument(2);
@@ -1638,13 +1778,59 @@ void FunctionBuilder::createVerifyAndUpdateBarrierStateCall(
             arith::CmpIOp::create(fb, arith::CmpIPredicate::eq, updatedTxCount,
                                   zero32));
         zeroCond = arith::AndIOp::create(fb, zeroCond, mask);
-        Value zeroCondI32 =
-            arith::ExtUIOp::create(fb, barrierStatesType, zeroCond);
-        Value newPhase = arith::XOrIOp::create(fb, phase, zeroCondI32);
         Value newCurrentValue =
             arith::SelectOp::create(fb, zeroCond, initCount, updatedCurrent);
         Value newTxCountValue =
             arith::SelectOp::create(fb, zeroCond, zero32, updatedTxCount);
+
+        // Both counters reset after an attempt, but an invalid payload advances
+        // only primary parity. Keep conditional tracking on the same phase so
+        // its consumer acquires the successful retry, even at opposite parity.
+        Value reserved;
+        if (paired) {
+          Value primary = arith::AndIOp::create(
+              fb, zeroCond, primarySlots(fb, barrierStatesType));
+          // Ordinary barriers in the same kernel may still use the v0 layout
+          // when their arrival count does not fit in v1's nine bits.
+          Value v1Count = tti::createConstIntTensor(fb, fb.getLoc(), 511,
+                                                    barrierStatesType);
+          Value reportable = arith::CmpIOp::create(
+              fb, arith::CmpIPredicate::ule, initCount, v1Count);
+          Value ready = reduceAll<arith::OrIOp>(
+              fb, arith::AndIOp::create(fb, primary, reportable));
+          Value old = arith::SelectOp::create(fb, primary, phase, zero32);
+          Value parity = arith::TruncIOp::create(
+              fb, fb.getI32Type(), reduceAll<arith::OrIOp>(fb, old));
+          Value bar = entryBlock->getArguments().back();
+          Value lock;
+          if (split) {
+            auto tail = entryBlock->getArguments().take_back(3);
+            reserved = tail[0];
+            lock = tail[1];
+            // Reserve every destination of the real op until publication.
+            // INT64_MIN sets only bit 63 of each packed shadow-state word;
+            // awaitReports detects this flag with its signed word < 0 test.
+            Value bit = tti::createConstIntTensor(fb, fb.getLoc(), INT64_MIN,
+                                                  barrierStatesType);
+            Value busy = arith::OrIOp::create(fb, states, bit);
+            tti::createStoreScratchMemory(fb, fb.getLoc(), statesPtr, busy,
+                                          barrierStatesType, false, reserved);
+            tti::ExperimentalLockReleaseOp::create(fb, lock, ready)
+                .setCtaLocal(true);
+          }
+          ttng::WaitBarrierOp::create(fb, bar, parity, ready);
+          auto poll =
+              ttng::BarrierTestWaitReportOp::create(fb, bar, parity, ready);
+          if (split)
+            tti::ExperimentalLockAcquireOp::create(fb, lock, ready)
+                .setCtaLocal(true);
+          Value failed =
+              triton::SplatOp::create(fb, condType, poll.getReportPredicate());
+          zeroCond = arith::SelectOp::create(fb, failed, primary, zeroCond);
+        }
+        Value zeroCondI32 =
+            arith::ExtUIOp::create(fb, barrierStatesType, zeroCond);
+        Value newPhase = arith::XOrIOp::create(fb, phase, zeroCondI32);
 
         Value initField = arith::ShLIOp::create(fb, initCount, shiftInitTensor);
         Value currentField =
@@ -1659,8 +1845,13 @@ void FunctionBuilder::createVerifyAndUpdateBarrierStateCall(
         newState = arith::OrIOp::create(fb, newState, txCountField);
 
         Value updated = arith::SelectOp::create(fb, mask, newState, states);
-        createCTAScopedStoreScratchMemory(fb, fb.getLoc(), statesPtr, updated,
-                                          barrierStatesType, recipientCTAs);
+        // Unreserved slots may have changed while the lock was released.
+        if (split)
+          tti::createStoreScratchMemory(fb, fb.getLoc(), statesPtr, updated,
+                                        barrierStatesType, false, reserved);
+        else
+          createCTAScopedStoreScratchMemory(fb, fb.getLoc(), statesPtr, updated,
+                                            barrierStatesType, recipientCTAs);
 
         if (!trackingTypes.empty()) {
           Value recipientMask =
@@ -1763,7 +1954,8 @@ void FunctionBuilder::createVerifyAndUpdateBarrierStateCall(
 
 void FunctionBuilder::createPublishWriteVisibilityCall(
     ImplicitLocOpBuilder &b, Value bufferMask, uint64_t threadMask, Value pred,
-    MemType memType, Operation *insertPoint, Value effectCTAs) {
+    MemType memType, Operation *insertPoint, Value effectCTAs,
+    std::optional<unsigned> genericWriter) {
   const bool publishWrite = !auxData.writeVisibility[(int)memType].empty();
   const bool clearWrites = !auxData.writeTracking[(int)memType].empty();
   const bool clearReads = !auxData.readVisibility[(int)memType].empty();
@@ -1771,6 +1963,11 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
   const bool clearCopies = memType == MemType::SHARED_MEM &&
                            auxData.hasAsyncCopyMbarriers &&
                            !auxData.commits[CommitKind::AsyncCp].empty();
+  // Issuing a load retires all prior writes to its destination. Only its
+  // completion barrier can grant initial visibility of the new payload.
+  bool asyncLoad = tracksLoadSeparately(insertPoint);
+  if (asyncLoad)
+    threadMask = 0;
   const bool unpublishedWrite = threadMask == 0;
   if (!publishWrite && !clearWrites && !clearReads && !clearReadTracking)
     return;
@@ -1786,6 +1983,7 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
   specializationArgs.append(static_cast<uint64_t>(clearReadTracking));
   specializationArgs.append(static_cast<uint64_t>(clearCopies));
   specializationArgs.append(static_cast<uint64_t>(unpublishedWrite));
+  specializationArgs.append(static_cast<uint64_t>(asyncLoad));
 
   RankedTensorType writeVisibilityType;
   if (publishWrite) {
@@ -1828,13 +2026,31 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
     specializationArgs.append(copiesType);
   }
 
+  RankedTensorType directedType, directedTrackingType;
+  bool clearPeerVisibility = false;
+  if (memType == MemType::SHARED_MEM && !auxData.directedVisibility.empty()) {
+    auto append = [&](auto &map, RankedTensorType &type) {
+      auto entry = map.at(insertPoint);
+      type = cast<RankedTensorType>(entry.type);
+      args.push_back(entry.value);
+      specializationArgs.append(type);
+    };
+    append(auxData.directedTracking, directedTrackingType);
+    append(auxData.directedVisibility, directedType);
+    clearPeerVisibility = genericWriter && ttg::lookupNumCTAs(b) > 1;
+    specializationArgs.append(static_cast<uint64_t>(clearPeerVisibility));
+    uint64_t owner =
+        genericWriter ? (1ULL << (*genericWriter + writerOffset)) : 0;
+    args.push_back(arith::ConstantIntOp::create(b, owner, 64));
+  }
   createCallToCachedFunction(
       b, "publish_write_visibility", args, /*assertInfo=*/std::nullopt,
       specializationArgs,
-      [publishWrite, clearWrites, clearReads, clearReadTracking, clearCopies,
-       unpublishedWrite, copiesType, writeVisibilityType, writeTrackingType,
-       readVisibilityType,
-       readTrackingType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+      [directedType, directedTrackingType, publishWrite, clearWrites,
+       clearReads, clearReadTracking, clearCopies, asyncLoad, unpublishedWrite,
+       copiesType, writeVisibilityType, writeTrackingType, readVisibilityType,
+       readTrackingType,
+       clearPeerVisibility](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value bufferMask = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value threadMaskVal = entryBlock->getArgument(2);
@@ -1848,26 +2064,45 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
           Value visibilityPtr = entryBlock->getArgument(nextArg++);
           Value visibilityMask =
               convertAndBroadcast(fb, bufferMask, {1}, writeVisibilityType);
+          if (!asyncLoad)
+            visibilityMask =
+                selectWriteSlot(fb, visibilityMask, WriteSlot::Ordinary);
           Value relationMask =
               unpublishedWrite
                   ? createCTASetMask(fb, writeVisibilityType, 0, effectCTAs)
                   : createLeadCTAEffectMask(fb, writeVisibilityType,
                                             effectCTAs);
-          visibilityMask =
-              arith::AndIOp::create(fb, visibilityMask, relationMask);
+          Value storeMask = relationMask;
+          if (clearPeerVisibility) {
+            // A local overwrite retires the previous generation's permissions
+            // in every peer CTA. Only the writer sees the new generation.
+            Value local =
+                arith::AndIOp::create(fb, effectCTAs, createCurrentCTAMask(fb));
+            storeMask = arith::OrIOp::create(
+                fb, relationMask,
+                createCTASetMask(fb, writeVisibilityType, 0, local));
+          }
+          visibilityMask = arith::AndIOp::create(fb, visibilityMask, storeMask);
           auto elemType =
               cast<IntegerType>(writeVisibilityType.getElementType());
           Value threadMaskElem =
               adjustIntegerWidth(fb, threadMaskVal, elemType);
           Value threadMaskTensor =
               triton::SplatOp::create(fb, writeVisibilityType, threadMaskElem);
+          if (clearPeerVisibility) {
+            Value zero = tti::createConstIntTensor(fb, fb.getLoc(), 0,
+                                                   writeVisibilityType);
+            threadMaskTensor = arith::SelectOp::create(fb, relationMask,
+                                                       threadMaskTensor, zero);
+          }
           tti::createStoreScratchMemory(fb, fb.getLoc(), visibilityPtr,
                                         threadMaskTensor, writeVisibilityType,
                                         /*currentCTAOnly=*/false,
                                         visibilityMask);
         }
 
-        auto clearTable = [&](RankedTensorType tableType) {
+        auto clearTable = [&](RankedTensorType tableType,
+                              bool onlyOrdinaryWrites = false) {
           Value tablePtr = entryBlock->getArgument(nextArg++);
           SmallVector<int64_t> shape(tableType.getShape());
           assert(shape.size() >= 3 && "Expected a tracking or commit table");
@@ -1891,6 +2126,8 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
                 fb.getInsertionBlock()->getParent(), shape, bitWidth);
           }
           Value tableMask = convertAndBroadcast(fb, bufferMask, {1}, storeType);
+          if (onlyOrdinaryWrites)
+            tableMask = selectWriteSlot(fb, tableMask, WriteSlot::Ordinary);
           Value ctaMask =
               createCTASetMask(fb, storeType, /*dim=*/0, effectCTAs);
           tableMask = arith::AndIOp::create(fb, tableMask, ctaMask);
@@ -1933,7 +2170,7 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
         };
 
         if (clearWrites)
-          clearTable(writeTrackingType);
+          clearTable(writeTrackingType, /*onlyOrdinaryWrites=*/!asyncLoad);
         if (clearReads)
           clearTable(readVisibilityType);
         if (clearReadTracking)
@@ -1953,6 +2190,26 @@ void FunctionBuilder::createPublishWriteVisibilityCall(
                                         copiesMask);
         }
 
+        if (directedType) {
+          // Retire the previous generation for all observers, including
+          // those that waited but haven't executed the acquire fence yet.
+          clearTable(directedTrackingType);
+          Value ptr = entryBlock->getArgument(nextArg++);
+          Value owner = entryBlock->getArgument(nextArg++);
+          Value selected =
+              convertAndBroadcast(fb, bufferMask, {1}, directedType);
+          selected = arith::AndIOp::create(
+              fb, selected, createCTASetMask(fb, directedType, 0, effectCTAs));
+          Value local =
+              createCTASetMask(fb, directedType, 0, createCurrentCTAMask(fb));
+          Value zero =
+              tti::createConstIntTensor(fb, fb.getLoc(), 0, directedType);
+          Value writers = triton::SplatOp::create(fb, directedType, owner);
+          writers = arith::SelectOp::create(fb, local, writers, zero);
+          tti::createStoreScratchMemory(fb, fb.getLoc(), ptr, writers,
+                                        directedType, /*currentCTAOnly=*/false,
+                                        selected);
+        }
         fb.setInsertionPointToEnd(thenBlock);
         triton::ReturnOp::create(fb);
       });
@@ -2165,14 +2422,18 @@ void FunctionBuilder::createSetReadVisibilityCall(
 void FunctionBuilder::createTrackVisibleAccessesCall(
     ImplicitLocOpBuilder &b, Value mbar, int thread, Value pred,
     MemType memType, Operation *insertPoint, Value barrierCTAs,
-    Value readBufferMask) {
+    Value readBufferMask, bool directed) {
+  auto &trackedWritesTable =
+      directed ? auxData.directedTracking : auxData.writeTracking[(int)memType];
+  auto &visibleWritesTable = directed ? auxData.directedVisibility
+                                      : auxData.writeVisibility[(int)memType];
   if (auxData.barriers.empty() || auxData.barrierStates.empty())
     return;
 
-  const bool trackWrites = !readBufferMask &&
-                           !auxData.writeVisibility[(int)memType].empty() &&
-                           !auxData.writeTracking[(int)memType].empty();
-  const bool trackReads = !auxData.readVisibility[(int)memType].empty() &&
+  const bool trackWrites = !readBufferMask && !visibleWritesTable.empty() &&
+                           !trackedWritesTable.empty();
+  const bool trackReads = !directed &&
+                          !auxData.readVisibility[(int)memType].empty() &&
                           !auxData.readTracking[(int)memType].empty();
   if (!trackWrites && !trackReads)
     return;
@@ -2183,7 +2444,7 @@ void FunctionBuilder::createTrackVisibleAccessesCall(
   auto barriersType = cast<RankedTensorType>(barriers.type);
   ValueType barrierStates = auxData.barrierStates.at(insertPoint);
   auto barrierStatesType = cast<RankedTensorType>(barrierStates.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   SmallVector<Value> args = {
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
       arith::ConstantIntOp::create(b, mbarLength, 32),
@@ -2202,9 +2463,8 @@ void FunctionBuilder::createTrackVisibleAccessesCall(
   RankedTensorType writeVisibilityType;
   RankedTensorType writeTrackingType;
   if (trackWrites) {
-    ValueType visibility =
-        auxData.writeVisibility[(int)memType].at(insertPoint);
-    ValueType tracking = auxData.writeTracking[(int)memType].at(insertPoint);
+    ValueType visibility = visibleWritesTable.at(insertPoint);
+    ValueType tracking = trackedWritesTable.at(insertPoint);
     writeVisibilityType = cast<RankedTensorType>(visibility.type);
     writeTrackingType = cast<RankedTensorType>(tracking.type);
     args.append({visibility.value, tracking.value});
@@ -2359,9 +2619,9 @@ void FunctionBuilder::createTrackVisibleAccessesCall(
               createCTASetMask(fb, writeVisibilityType, /*dim=*/2, currentCTA);
           visibleWrites =
               arith::AndIOp::create(fb, visibleWrites, sourceCTAMask);
-          visibleWrites = reduceLastDim<arith::OrIOp>(fb, visibleWrites);
-          visibleWrites =
-              convertAndBroadcast(fb, visibleWrites, {0, 1}, trackingType);
+          visibleWrites = reduce<arith::OrIOp>(fb, visibleWrites, {2});
+          visibleWrites = broadcastWriteRows(fb, visibleWrites, trackingType,
+                                             trackingType.getRank() - 2);
           Value barAndVisible =
               arith::AndIOp::create(fb, barrierMask, visibleWrites);
           Value one =
@@ -2472,21 +2732,20 @@ void FunctionBuilder::createTrackBarrierWriteForBufferCall(
   Value barrierStatesVal = auxData.barrierStates.at(insertPoint).value;
   auto barrierStatesType =
       cast<RankedTensorType>(auxData.barrierStates.at(insertPoint).type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   Value mbarOffset = tti::ExperimentalMemDescToI32Op::create(b, mbar);
   Value mbarLengthVal = arith::ConstantIntOp::create(b, mbarLength, 32);
   SmallVector<Value> args = {mbarOffset,       mbarLengthVal, pred,
                              bufferMask,       barriersVal,   writeTrackingVal,
                              barrierStatesVal, barrierCTAs,   effectCTAs};
-  auto maskEncoding =
-      cast<RankedTensorType>(bufferMask.getType()).getEncoding();
+  bool asyncLoad = tracksLoadSeparately(insertPoint);
   createCallToCachedFunction(
       b, "track_barrier_write_for_buffer", args,
       /*assertInfo=*/std::nullopt,
       {barriersType, writeTrackingType, barrierStatesType,
-       llvm::xxh3_64bits(mlir::debugString(maskEncoding))},
-      [writeTrackingType, barrierStatesType](ImplicitLocOpBuilder &fb,
-                                             Block *entryBlock) {
+       static_cast<uint64_t>(asyncLoad)},
+      [writeTrackingType, barrierStatesType,
+       asyncLoad](ImplicitLocOpBuilder &fb, Block *entryBlock) {
         Value mbarOffset = entryBlock->getArgument(0);
         Value mbarLengthVal = entryBlock->getArgument(1);
         Value pred = entryBlock->getArgument(2);
@@ -2512,6 +2771,8 @@ void FunctionBuilder::createTrackBarrierWriteForBufferCall(
             convertAndBroadcast(fb, barriersEqBar, {3}, writeTrackingType);
         bufferMask =
             convertAndBroadcast(fb, bufferMask, {1}, writeTrackingType);
+        if (asyncLoad)
+          bufferMask = selectWriteSlot(fb, bufferMask, WriteSlot::AsyncLoad);
         Value bufferCTAMask =
             createCTASetMask(fb, writeTrackingType, /*dim=*/0, effectCTAs);
         Value barrierCTAMask =
@@ -2595,18 +2856,26 @@ void FunctionBuilder::createClearBarrierStorageTrackingCall(
     clear("clear_barrier_write_tracking", auxData.writeTracking[(int)memType]);
     clear("clear_barrier_read_tracking", auxData.readTracking[(int)memType]);
   }
+  clear("clear_barrier_write_tracking", auxData.directedTracking);
   clear("clear_barrier_proxy_tracking", auxData.proxyAccessTracking);
 }
 
 void FunctionBuilder::createTransferVisibleAccessesCall(
     ImplicitLocOpBuilder &b, Value mbar, Value phase, uint64_t threadMask,
-    Value pred, MemType memType, Operation *insertPoint) {
+    Value pred, MemType memType, Operation *insertPoint, bool directed) {
+  auto &trackedWritesTable =
+      directed ? auxData.directedTracking : auxData.writeTracking[(int)memType];
+  auto &visibleWritesTable = directed ? auxData.directedVisibility
+                                      : auxData.writeVisibility[(int)memType];
+  if (directed)
+    threadMask <<= waitedOffset;
   if (auxData.barriers.empty())
     return;
 
-  const bool transferWrites = !auxData.writeVisibility[(int)memType].empty() &&
-                              !auxData.writeTracking[(int)memType].empty();
-  const bool transferReads = !auxData.readVisibility[(int)memType].empty() &&
+  const bool transferWrites =
+      !visibleWritesTable.empty() && !trackedWritesTable.empty();
+  const bool transferReads = !directed &&
+                             !auxData.readVisibility[(int)memType].empty() &&
                              !auxData.readTracking[(int)memType].empty();
   if (!transferWrites && !transferReads)
     return;
@@ -2614,9 +2883,9 @@ void FunctionBuilder::createTransferVisibleAccessesCall(
   if (!pred)
     pred = arith::ConstantIntOp::create(b, 1, 1);
   Value threadMaskVal = arith::ConstantIntOp::create(b, threadMask, 64);
-  ValueType barriers = auxData.barriers.at(insertPoint);
+  ValueType barriers = waitBarriers(b, auxData, insertPoint);
   auto barriersType = cast<RankedTensorType>(barriers.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   SmallVector<Value> args = {
       tti::ExperimentalMemDescToI32Op::create(b, mbar),
       arith::ConstantIntOp::create(b, mbarLength, 32),
@@ -2633,9 +2902,8 @@ void FunctionBuilder::createTransferVisibleAccessesCall(
   RankedTensorType writeVisibilityType;
   RankedTensorType writeTrackingType;
   if (transferWrites) {
-    ValueType visibility =
-        auxData.writeVisibility[(int)memType].at(insertPoint);
-    ValueType tracking = auxData.writeTracking[(int)memType].at(insertPoint);
+    ValueType visibility = visibleWritesTable.at(insertPoint);
+    ValueType tracking = trackedWritesTable.at(insertPoint);
     writeVisibilityType = cast<RankedTensorType>(visibility.type);
     writeTrackingType = cast<RankedTensorType>(tracking.type);
     args.append({visibility.value, tracking.value});
@@ -2714,8 +2982,8 @@ void FunctionBuilder::createTransferVisibleAccessesCall(
           Value trackingBuffers =
               arith::SelectOp::create(fb, barrierMask, tracking, zeroTracking);
           trackingBuffers = reduce<arith::OrIOp>(fb, trackingBuffers, {2, 3});
-          trackingBuffers = convertAndBroadcast(fb, trackingBuffers, {0, 1},
-                                                writeVisibilityType);
+          trackingBuffers =
+              broadcastWriteRows(fb, trackingBuffers, writeVisibilityType, 3);
           auto trackingBuffersType =
               cast<RankedTensorType>(trackingBuffers.getType());
           Value trackingBuffersOne = tti::createConstIntTensor(
@@ -2784,7 +3052,7 @@ void FunctionBuilder::createTransferVisibleAccessesCall(
 void FunctionBuilder::createVerifyWriteVisibilityCall(
     ImplicitLocOpBuilder &b, Value bufferMask, int thread,
     StringRef operandName, Value pred, MemType memType, Operation *insertPoint,
-    Value effectCTAs) {
+    Value effectCTAs, std::optional<int> asyncIssuer) {
   if (auxData.writeVisibility[(int)memType].empty()) {
     return;
   }
@@ -2801,9 +3069,24 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
   AssertInfo assertInfo{message, b.getI1Type()};
   SmallVector<Value> args = {bufferMask, pred, threadVal, writeVisibilityVal,
                              effectCTAs};
+  ManglingArgs specialization{writeVisibilityType};
+  RankedTensorType directedType;
+  if (memType == MemType::SHARED_MEM && !auxData.directedVisibility.empty() &&
+      (asyncIssuer || ttg::lookupNumCTAs(b) > 1)) {
+    auto state = auxData.directedVisibility.at(insertPoint);
+    directedType = cast<RankedTensorType>(state.type);
+    args.push_back(state.value);
+    // Generic accesses must also see peer writers, but only async accesses
+    // can use an acquire in place of ordinary visibility.
+    uint64_t acquireMask =
+        asyncIssuer ? (1ULL << (*asyncIssuer + acquiredOffset)) : 0;
+    args.push_back(arith::ConstantIntOp::create(b, acquireMask, 64));
+    specialization.append(directedType);
+  }
   createCallToCachedFunction(
-      b, "verify_write_visibility", args, assertInfo, {writeVisibilityType},
-      [writeVisibilityType](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+      b, "verify_write_visibility", args, assertInfo, specialization,
+      [writeVisibilityType, directedType](ImplicitLocOpBuilder &fb,
+                                          Block *entryBlock) {
         Value bufferMask = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value threadVal = entryBlock->getArgument(2);
@@ -2819,7 +3102,7 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
         bufferMask = arith::AndIOp::create(fb, bufferMask, relationMask);
         Value writeVisibilityZero =
             tti::createConstIntTensor(fb, fb.getLoc(), 0, writeVisibilityType);
-        Value noOneIsWriting = arith::CmpIOp::create(
+        Value ordinaryAllowed = arith::CmpIOp::create(
             fb, arith::CmpIPredicate::eq, writeVisibility, writeVisibilityZero);
         auto elemType = cast<IntegerType>(writeVisibilityType.getElementType());
         Value threadElem = adjustIntegerWidth(fb, threadVal, elemType);
@@ -2833,8 +3116,30 @@ void FunctionBuilder::createVerifyWriteVisibilityCall(
             arith::AndIOp::create(fb, writeVisibility, bufferThreadBit);
         bufferHasVisibility = arith::CmpIOp::create(
             fb, arith::CmpIPredicate::eq, bufferHasVisibility, bufferThreadBit);
-        Value writeVisible =
-            arith::OrIOp::create(fb, noOneIsWriting, bufferHasVisibility);
+        if (directedType) {
+          Value state = tti::createLoadScratchMemory(
+              fb, fb.getLoc(), entryBlock->getArgument(5), directedType);
+          // A zero visibility mask can mean the writer is in a peer CTA.
+          // The directed record identifies the writer for every observer.
+          Value zero =
+              tti::createConstIntTensor(fb, fb.getLoc(), 0, directedType);
+          Value noWriter =
+              arith::CmpIOp::create(fb, arith::CmpIPredicate::eq, state, zero);
+          Value mask = triton::SplatOp::create(fb, directedType,
+                                               entryBlock->getArgument(6));
+          Value acquired = arith::CmpIOp::create(
+              fb, arith::CmpIPredicate::ne,
+              arith::AndIOp::create(fb, state, mask), zero);
+          noWriter =
+              convertAndBroadcast(fb, noWriter, {0, 1, 2}, writeVisibilityType);
+          acquired =
+              convertAndBroadcast(fb, acquired, {0, 1, 2}, writeVisibilityType);
+          ordinaryAllowed =
+              arith::SelectOp::create(fb, noWriter, ordinaryAllowed, acquired);
+        }
+        Value writeVisible = arith::OrIOp::create(
+            fb, bufferHasVisibility,
+            selectWriteSlot(fb, ordinaryAllowed, WriteSlot::Ordinary));
         Value allWritesVisible = reduceAll<arith::AndIOp>(fb, writeVisible);
 
         Value vTrue =
@@ -3235,8 +3540,8 @@ void FunctionBuilder::createPublishClusterVisibilityCall(
                                                writeVisibility, zeroWrites);
         }
         Value writesForCluster = reduce<arith::OrIOp>(fb, syncWrites, {2});
-        writesForCluster = convertAndBroadcast(fb, writesForCluster, {0, 1},
-                                               writeVisibilityType);
+        writesForCluster =
+            broadcastWriteRows(fb, writesForCluster, writeVisibilityType, 3);
         Value newWriteVisibility =
             arith::OrIOp::create(fb, writeVisibility, writesForCluster);
         tti::createStoreScratchMemory(fb, fb.getLoc(), writeVisibilityPtr,
@@ -3494,6 +3799,81 @@ void FunctionBuilder::createSetProxyAccessCall(
       });
 }
 
+void FunctionBuilder::createDirectedFenceCall(ImplicitLocOpBuilder &b,
+                                              int thread, DirectedFence kind,
+                                              Operation *op) {
+  if (auxData.directedVisibility.empty())
+    return;
+  auto state = auxData.directedVisibility.at(op);
+  auto proxy = auxData.proxyAccessVisibility.at(op);
+  auto table = cast<RankedTensorType>(state.type);
+  auto proxyType = cast<RankedTensorType>(proxy.type);
+  bool release = kind == DirectedFence::Release;
+  SmallVector<Value> args{state.value};
+  if (!release)
+    args.push_back(proxy.value);
+  createCallToCachedFunction(
+      b, release ? "release_directed_writes" : "acquire_directed_writes", args,
+      std::nullopt, {table, proxyType, uint64_t(thread)},
+      [=](ImplicitLocOpBuilder &fb, Block *entry) {
+        auto loc = fb.getLoc();
+        auto bits = [&](uint64_t value) {
+          return tti::createConstIntTensor(fb, loc, value, table);
+        };
+        Value clusterRank = createCurrentCTAMask(fb);
+        Value currentObserver = createCTASetMask(fb, table, 2, clusterRank);
+        Value ptr = entry->getArgument(0);
+        Value record = tti::createLoadScratchMemory(fb, loc, ptr, table);
+        Value test =
+            bits(1ULL << (thread + (release ? writerOffset : waitedOffset)));
+        Value matched = arith::AndIOp::create(fb, record, test);
+        matched = arith::CmpIOp::create(fb, arith::CmpIPredicate::ne, matched,
+                                        bits(0));
+        matched = arith::AndIOp::create(fb, matched, currentObserver);
+        if (release) {
+          Value local = createCTASetMask(fb, table, 0, clusterRank);
+          matched = arith::AndIOp::create(fb, matched, local);
+          Value released =
+              arith::OrIOp::create(fb, record, bits(1ULL << thread));
+          tti::createStoreScratchMemory(fb, loc, ptr, released, table,
+                                        /*currentCTAOnly=*/false, matched);
+          triton::ReturnOp::create(fb);
+          return;
+        }
+
+        Value acquired = arith::OrIOp::create(
+            fb, record, bits(1ULL << (thread + acquiredOffset)));
+        tti::createStoreScratchMemory(fb, loc, ptr, acquired, table,
+                                      /*currentCTAOnly=*/false, matched);
+
+        // Proxy checks are indexed by issuer, with a separate column for
+        // each origin CTA. Fence just the local writer of this generation.
+        Value writers = arith::ShRUIOp::create(fb, record, bits(writerOffset));
+        writers = arith::AndIOp::create(fb, writers,
+                                        bits(ProxyAccessBits::writeMask));
+        Value fenced = arith::ShLIOp::create(
+            fb, writers, bits(ProxyAccessBits::fencedOffset));
+        Value flags = arith::OrIOp::create(fb, writers, fenced);
+        Value issuer = arith::ConstantIntOp::create(fb, thread, 32);
+        Value proxyMask =
+            convertAndBroadcast(fb, matched, {0, 1, 2}, proxyType);
+        proxyMask = arith::AndIOp::create(
+            fb, proxyMask, createDimMask(fb, issuer, proxyType, 3));
+        Value local = arith::CmpIOp::create(fb, arith::CmpIPredicate::eq,
+                                            createDimIndices(fb, proxyType, 0),
+                                            createDimIndices(fb, proxyType, 4));
+        proxyMask = arith::AndIOp::create(fb, proxyMask, local);
+        Value proxyPtr = entry->getArgument(1);
+        Value prior =
+            tti::createLoadScratchMemory(fb, loc, proxyPtr, proxyType);
+        flags = convertAndBroadcast(fb, flags, {0, 1, 2}, proxyType);
+        Value updated = arith::OrIOp::create(fb, prior, flags);
+        tti::createStoreScratchMemory(fb, loc, proxyPtr, updated, proxyType,
+                                      /*currentCTAOnly=*/false, proxyMask);
+        triton::ReturnOp::create(fb);
+      });
+}
+
 void FunctionBuilder::createFenceProxyAccessesCall(ImplicitLocOpBuilder &b,
                                                    int thread, bool cluster,
                                                    Value pred,
@@ -3504,12 +3884,20 @@ void FunctionBuilder::createFenceProxyAccessesCall(ImplicitLocOpBuilder &b,
     pred = arith::ConstantIntOp::create(b, 1, 1);
   ValueType visibility = auxData.proxyAccessVisibility.at(insertPoint);
   auto visibilityType = cast<RankedTensorType>(visibility.type);
+  ValueType writes =
+      auxData.writeVisibility[(int)MemType::SHARED_MEM].at(insertPoint);
+  auto writeType = cast<RankedTensorType>(writes.type);
+  // A proxy fence covers generic writes. The ordinary slot starts at the
+  // base pointer, including when a cluster also tracks async loads.
+  writeType =
+      getSlicedTensorType(writeType, {0, 1, 2}, writeType.getElementType());
   SmallVector<Value> args = {arith::ConstantIntOp::create(b, thread, 32), pred,
-                             visibility.value};
+                             visibility.value, writes.value};
   createCallToCachedFunction(
       b, "fence_proxy_accesses", args, /*assertInfo=*/std::nullopt,
-      {visibilityType, (uint64_t)cluster},
-      [visibilityType, cluster](ImplicitLocOpBuilder &fb, Block *entryBlock) {
+      {visibilityType, (uint64_t)cluster, writeType},
+      [visibilityType, cluster, writeType](ImplicitLocOpBuilder &fb,
+                                           Block *entryBlock) {
         Value threadVal = entryBlock->getArgument(0);
         Value pred = entryBlock->getArgument(1);
         Value visibilityPtr = entryBlock->getArgument(2);
@@ -3528,8 +3916,22 @@ void FunctionBuilder::createFenceProxyAccessesCall(ImplicitLocOpBuilder &b,
               fb, mask,
               createCTASetMask(fb, visibilityType, /*dim=*/0, currentCTA));
         }
+        // A fence covers seen reads and writes visible to the fencing thread.
+        Value writes = tti::createLoadScratchMemory(
+            fb, fb.getLoc(), entryBlock->getArgument(3), writeType);
+        Value thread = adjustIntegerWidth(
+            fb, threadVal, cast<IntegerType>(writeType.getElementType()));
+        Value shiftByThread = triton::SplatOp::create(fb, writeType, thread);
+        Value visible = arith::TruncIOp::create(
+            fb, writeType.cloneWith(std::nullopt, fb.getI1Type()),
+            arith::ShRUIOp::create(fb, writes, shiftByThread));
+        Value reads = tti::createConstIntTensor(
+            fb, fb.getLoc(), ProxyAccessBits::readMask, visibilityType);
         Value seenMask = tti::createConstIntTensor(
             fb, fb.getLoc(), ProxyAccessBits::seenMask, visibilityType);
+        seenMask = arith::SelectOp::create(
+            fb, convertAndBroadcast(fb, visible, {0, 1, 2}, visibilityType),
+            seenMask, reads);
         Value seen = arith::AndIOp::create(fb, visibility, seenMask);
         Value shift = tti::createConstIntTensor(
             fb, fb.getLoc(), ProxyAccessBits::fencedOffset, visibilityType);
@@ -3579,7 +3981,7 @@ void FunctionBuilder::createTrackProxyAccessesCallImpl(
   auto barrierStatesType = cast<RankedTensorType>(barrierStates.type);
   auto visibilityType = cast<RankedTensorType>(visibility.type);
   auto trackingType = cast<RankedTensorType>(tracking.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   bool sliceBarrierTracking =
       hasUniqueBarrierDescriptors(barriers.value, mbarLength);
   SmallVector<Value> args = {tti::ExperimentalMemDescToI32Op::create(b, mbar),
@@ -3762,13 +4164,13 @@ void FunctionBuilder::createCompleteBarrierWaitCall(ImplicitLocOpBuilder &b,
   const bool clearWaiting = !auxData.waiting.empty();
   if (!pred)
     pred = arith::ConstantIntOp::create(b, 1, 1);
-  ValueType barriers = auxData.barriers.at(insertPoint);
+  ValueType barriers = waitBarriers(b, auxData, insertPoint);
   ValueType visibility = auxData.proxyAccessVisibility.at(insertPoint);
   ValueType tracking = auxData.proxyAccessTracking.at(insertPoint);
   auto barriersType = cast<RankedTensorType>(barriers.type);
   auto visibilityType = cast<RankedTensorType>(visibility.type);
   auto trackingType = cast<RankedTensorType>(tracking.type);
-  uint32_t mbarLength = getMemDescLength(mbar);
+  uint32_t mbarLength = getSharedBytesPerCTA(mbar);
   SmallVector<Value> args = {tti::ExperimentalMemDescToI32Op::create(b, mbar),
                              arith::ConstantIntOp::create(b, mbarLength, 32),
                              phase,
@@ -4455,6 +4857,8 @@ void FunctionBuilder::createCheckOutstandingCommitsCall(
               arith::AndIOp::create(fb, visible,
                                     createCTASetMask(fb, visibilityType, 2,
                                                      createCurrentCTAMask(fb)));
+          if (visibilityType.getRank() == 4)
+            visible = reduceLastDim<arith::AndIOp>(fb, visible);
           Value completed = reduceLastDim<arith::OrIOp>(fb, visible);
           completed = convertAndBroadcast(fb, completed, {0, 1}, commitsType);
           selectedEqZero = arith::OrIOp::create(fb, selectedEqZero, completed);

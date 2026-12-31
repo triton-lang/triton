@@ -542,8 +542,38 @@ tt.func public @memdesc_reinterpret_padded_subview(%arg0: !ttg.memdesc<8x128xf16
 #partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #shared_inner}>
 #smem = #ttg.shared_memory
 tt.func public @memdesc_reinterpret_partitioned(%arg0: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
-    // expected-error @+1 {{cannot reinterpret partitioned shared layouts}}
-    %result = ttg.memdesc_reinterpret %arg0 : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xi16, #partitioned, #smem, mutable>
+    // expected-error @+1 {{cannot reinterpret between partitioned and non-partitioned layouts}}
+    %result = ttg.memdesc_reinterpret %arg0 : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xi16, #shared_inner, #smem, mutable>
+    tt.return
+}
+
+tt.func @memdesc_reinterpret_to_partitioned(%plain: !ttg.memdesc<128x16xf16, #shared_inner, #smem, mutable>) {
+    // expected-error @+1 {{cannot reinterpret between partitioned and non-partitioned layouts}}
+    %reverse = ttg.memdesc_reinterpret %plain : !ttg.memdesc<128x16xf16, #shared_inner, #smem, mutable> -> !ttg.memdesc<128x16xi16, #partitioned, #smem, mutable>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_count(%arg: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{partitioned reinterpret must preserve the partition count}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xf16, #ttg.partitioned_shared<{numPartitions = 4, numGroups = 2, partitionDim = 0, partitionLayout = #shared_inner}>, #smem, mutable>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_subview(%arg: !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable, 128x16>) {
+    // expected-error @+1 {{cannot reinterpret a partitioned source subview}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable, 128x16> -> !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_result_subview(%arg: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{result must not be a subview}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x8xf16, #partitioned, #smem, mutable, 128x16>
+    tt.return
+}
+
+tt.func @partitioned_reinterpret_capacity(%arg: !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable>) {
+    // expected-error @+1 {{result shared-memory footprint (4096 bytes) exceeds the source view (2048 bytes)}}
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<128x16xf16, #partitioned, #smem, mutable> -> !ttg.memdesc<128x16xf32, #partitioned, #smem, mutable>
     tt.return
 }
 
@@ -1130,9 +1160,19 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 // -----
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
-  tt.func @thread_handoff_partial_warp(%value: i32) {
-    // expected-error @+1 {{lane handoff requires every destination warp lane}}
-    %result = ttg.thread_handoff %value <31, 3> -> <15, 3> : i32
+  tt.func @thread_handoff_full_domain(%value: i32) {
+    // expected-error @+1 {{handoff requires a restricted source domain}}
+    %result = ttg.thread_handoff %value <0> : i32
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @thread_handoff_partial_warp_mask(%value: i32) {
+    // expected-error @+1 {{handoff requires warp zero as its source}}
+    %result = ttg.thread_handoff %value <1> : i32
     tt.return
   }
 }
@@ -1142,7 +1182,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @thread_predicate_out_of_range_cta() {
     // expected-error @+1 {{thread domain exceeds the enclosing execution domain}}
-    %predicate = ttg.thread_predicate <31, 3, 2>
+    %predicate = ttg.thread_predicate <3, 2>
     tt.return
   }
 }
@@ -1152,7 +1192,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
   tt.func @thread_handoff_partial_cta(%value: i32) {
     // expected-error @+1 {{cross-CTA handoff requires CTA zero as its source}}
-    %result = ttg.thread_handoff %value <31, 3, 1> -> <0, 0> : i32
+    %result = ttg.thread_handoff %value <3, 1> : i32
     tt.return
   }
 }
@@ -1176,6 +1216,52 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @generic_linear_slice_on_nvidia() {
     // expected-error @+1 {{Distributed layouts on non AMD targets should be permutation matrices with zero columns}}
     %0 = tt.make_range {end = 16 : i32, start = 0 : i32} : tensor<16xi32, #slice>
+    tt.return
+  }
+}
+
+// -----
+
+#rows = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#cols = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[0, 1]]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
+  tt.func @async_copy_cross_cta(%src: tensor<16x16x!tt.ptr<f32>, #rows>, %dst: !ttg.memdesc<16x16xf32, #cols, #ttg.shared_memory, mutable>) {
+    // expected-error @+1 {{source and destination layouts must allow a CTA-local copy}}
+    %token = ttg.async_copy_global_to_local %src, %dst : tensor<16x16x!tt.ptr<f32>, #rows> -> <16x16xf32, #cols, #ttg.shared_memory, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#reg = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 1], order = [1, 0], CGALayout = [[1, 0]]}>
+#shared = #ttg.shared_linear<{offset = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16], [3, 0]], block = [[1, 0]]}, alignment = 16>
+!parent = !ttg.memdesc<4x32xi32, #shared, #ttg.shared_memory, mutable>
+!tile = !ttg.memdesc<2x32xi32, #shared, #ttg.shared_memory, mutable, 4x32>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 1 : i32} {
+  tt.func @async_copy_remote_origin(%ptrs: tensor<2x32x!tt.ptr<i32>, #reg>, %dst: !parent) {
+    // Within the tile each row maps to its issuing CTA. Row 2 = 3 XOR 1 flips the CTA.
+    %tile = ttg.memdesc_subslice %dst [2, 0] : !parent -> !tile
+    // expected-error @below {{destination subview may have an origin in another CTA}}
+    %token = ttg.async_copy_global_to_local %ptrs, %tile : tensor<2x32x!tt.ptr<i32>, #reg> -> !tile
+    tt.return
+  }
+  tt.func @async_copy_remote_origin_auto_layout(%ptrs: tensor<2x32x!tt.ptr<i32>, #gluon.auto_encoding>, %tile: !tile) {
+    // expected-error @below {{destination subview may have an origin in another CTA}}
+    %token = ttg.async_copy_global_to_local %ptrs, %tile : tensor<2x32x!tt.ptr<i32>, #gluon.auto_encoding> -> !tile
+    tt.return
+  }
+}
+
+// -----
+
+#tile = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @oversized_shared_tile(%i: i32, %j: i32) {
+    %src = ttg.local_alloc : () -> !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable>
+    // expected-error @+1 {{tile dimensions must be powers of two dividing the source}}
+    %tile = tti.experimental_local_load_tile %src[%i, %j] : !ttg.memdesc<128x64xi16, #shared, #ttg.shared_memory, mutable> -> tensor<16x128xi16, #tile>
     tt.return
   }
 }

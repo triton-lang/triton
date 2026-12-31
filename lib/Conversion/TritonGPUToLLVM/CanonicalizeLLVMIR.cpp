@@ -5,6 +5,7 @@
 #include "mlir/Pass/Pass.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "third_party/nvidia/include/Dialect/NVGPU/IR/Dialect.h"
+#include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -80,22 +81,33 @@ namespace {
 struct CanonicalizeLLVMIR
     : public mlir::triton::gpu::impl::CanonicalizeLLVMIRBase<
           CanonicalizeLLVMIR> {
+  using CanonicalizeLLVMIRBase::CanonicalizeLLVMIRBase;
+
   void runOnOperation() override {
     LLVM::LLVMFuncOp func = getOperation();
-    RewritePatternSet patterns(&getContext());
+    MLIRContext *context = func.getContext();
+    RewritePatternSet patterns(context);
     patterns.add<SelectConstantConditionPattern,
                  ElideFullClusterRankMaskPattern, FoldAbsIntoReduxPattern>(
-        &getContext());
+        context);
 
-    getContext()
-        .getLoadedDialect<LLVM::LLVMDialect>()
-        ->getCanonicalizationPatterns(patterns);
-    for (mlir::RegisteredOperationName op :
-         getContext().getRegisteredOperationsByDialect(
-             LLVM::LLVMDialect::getDialectNamespace()))
-      op.getCanonicalizationPatterns(patterns, &getContext());
+    for (StringRef name :
+         {LLVM::LLVMDialect::getDialectNamespace(),
+          triton::nvgpu::NVGPUDialect::getDialectNamespace()}) {
+      Dialect *dialect = context->getLoadedDialect(name);
+      if (!dialect)
+        continue;
+      dialect->getCanonicalizationPatterns(patterns);
+      for (RegisteredOperationName op :
+           context->getRegisteredOperationsByDialect(name))
+        op.getCanonicalizationPatterns(patterns, context);
+    }
+    triton::gpu::WarpIdOp::getCanonicalizationPatterns(patterns, context);
 
-    (void)applyPatternsGreedily(func, std::move(patterns));
+    GreedyRewriteConfig config;
+    if (conSan)
+      config.setRegionSimplificationLevel(GreedySimplifyRegionLevel::Normal);
+    (void)applyPatternsGreedily(func, std::move(patterns), config);
   }
 };
 } // namespace

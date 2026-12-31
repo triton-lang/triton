@@ -446,3 +446,74 @@ tt.func @gsan_descriptor_predicate(%desc: !tt.tensordesc<4x4xf32>, %x: i32, %y: 
   tti.experimental_gsan_tensordesc_access %desc[%x, %y], false, %true : !tt.tensordesc<4x4xf32>
   tt.return
 }
+
+// -----
+
+module attributes {"ttg.num-warps" = 1 : i32} {
+  // CHECK-LABEL: @single_warp_id
+  tt.func @single_warp_id() -> i32 {
+    // CHECK: %[[ZERO:.*]] = arith.constant 0 : i32
+    // CHECK: tt.return %[[ZERO]]
+    %id = ttg.warp_id
+    tt.return %id : i32
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-warps" = 4 : i32} {
+  llvm.func @use(i32)
+
+  // CHECK-LABEL: @partition_warp_id
+  llvm.func @partition_warp_id() {
+    ttg.warp_specialize()
+    default {
+      ttg.warp_yield
+    }
+    // CHECK: partition0
+    partition0() num_warps(1) {
+      // CHECK: %[[ZERO:.*]] = llvm.mlir.constant(0 : i32)
+      // CHECK: llvm.call @use(%[[ZERO]])
+      %id = ttg.warp_id
+      llvm.call @use(%id) : (i32) -> ()
+      ttg.warp_return
+    }
+    // CHECK: partition1
+    partition1() num_warps(2) {
+      // CHECK: %[[ID:.*]] = ttg.warp_id
+      // CHECK: llvm.call @use(%[[ID]])
+      %id = ttg.warp_id
+      llvm.call @use(%id) : (i32) -> ()
+      ttg.warp_return
+    } : () -> ()
+    llvm.return
+  }
+}
+
+// -----
+
+#nvmma = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = false, elementBitWidth = 16, rank = 3}>
+#linear_t = #ttg.shared_linear<{offset = [[0, 1, 0], [0, 2, 0], [0, 4, 0], [0, 8, 0], [0, 16, 0], [0, 32, 0], [0, 8, 1], [0, 16, 2], [0, 32, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32], [1, 0, 0]]}, alignment = 1024>
+#linear = #ttg.shared_linear<{offset = [[0, 0, 1], [0, 0, 2], [0, 0, 4], [0, 0, 8], [0, 0, 16], [0, 0, 32], [0, 1, 8], [0, 2, 16], [0, 4, 32], [0, 8, 0], [0, 16, 0], [0, 32, 0], [1, 0, 0]]}, alignment = 1024>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // A double transpose composes to an identity permutation, but the inferred
+  // result layout is only equivalent to, not identical with, the source layout.
+  // CHECK-LABEL: @memdesc_trans_iota_equivalent_layout
+  tt.func @memdesc_trans_iota_equivalent_layout(%arg0: !ttg.memdesc<2x64x64xf16, #nvmma, #smem>) -> !ttg.memdesc<2x64x64xf16, #linear, #smem> {
+    // CHECK: %[[T:.*]] = ttg.memdesc_trans %arg0 {order = array<i32: 0, 1, 2>}
+    // CHECK-NOT: ttg.memdesc_trans
+    // CHECK: tt.return %[[T]]
+    %0 = ttg.memdesc_trans %arg0 {order = array<i32: 0, 2, 1>} : !ttg.memdesc<2x64x64xf16, #nvmma, #smem> -> !ttg.memdesc<2x64x64xf16, #linear_t, #smem>
+    %1 = ttg.memdesc_trans %0 {order = array<i32: 0, 2, 1>} : !ttg.memdesc<2x64x64xf16, #linear_t, #smem> -> !ttg.memdesc<2x64x64xf16, #linear, #smem>
+    tt.return %1 : !ttg.memdesc<2x64x64xf16, #linear, #smem>
+  }
+
+  // CHECK-LABEL: @memdesc_trans_iota_same_type
+  tt.func @memdesc_trans_iota_same_type(%arg0: !ttg.memdesc<2x64x64xf16, #nvmma, #smem>) -> !ttg.memdesc<2x64x64xf16, #nvmma, #smem> {
+    // CHECK-NOT: ttg.memdesc_trans
+    // CHECK: tt.return %arg0
+    %0 = ttg.memdesc_trans %arg0 {order = array<i32: 0, 1, 2>} : !ttg.memdesc<2x64x64xf16, #nvmma, #smem> -> !ttg.memdesc<2x64x64xf16, #nvmma, #smem>
+    tt.return %0 : !ttg.memdesc<2x64x64xf16, #nvmma, #smem>
+  }
+}

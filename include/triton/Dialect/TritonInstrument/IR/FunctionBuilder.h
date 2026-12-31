@@ -79,6 +79,11 @@ public:
   FunctionBuilder(ModuleOp module, AuxDataMap &auxData)
       : module(module), auxData(auxData) {}
 
+  // OR the per-thread gather or scatter CTA masks across the issuing partition.
+  Value createGatherScatterCTAMask(ImplicitLocOpBuilder &b,
+                                   gpu::MemDescType memDesc, Value indices,
+                                   Value mask, unsigned axis);
+
   // Create a function that fills a global tensor with a scalar value.
   void createFillGlobalTensorCall(ImplicitLocOpBuilder &b, Value ptr,
                                   RankedTensorType type, Value scalar);
@@ -147,6 +152,8 @@ public:
   void createInvalidateBarrierStorageCall(ImplicitLocOpBuilder &b,
                                           Value barrierCTAs, Value pred,
                                           Operation *insertPoint);
+  // Enter and return with the lock held whenever pred is true.
+  Value awaitReports(ImplicitLocOpBuilder &b, Operation *op, Value pred = {});
   // verifyAndUpdateBarrierState: Validate barrier initialization, an arrive
   // count, and a tx-count delta using one snapshot of the tracked barrier
   // state. Preserve independent initialization and underflow assertions and
@@ -154,15 +161,14 @@ public:
   void createVerifyAndUpdateBarrierStateCall(ImplicitLocOpBuilder &b,
                                              Value mbar, int count, Value pred,
                                              Operation *insertPoint,
-                                             Value recipientCTAs,
-                                             int txCount = 0);
+                                             Value recipientCTAs, int txCount,
+                                             Value slots);
   // publishWriteVisibility: publish the writing threads for a buffer and clear
   // its obsolete write tracking, read visibility, and read tracking.
-  void createPublishWriteVisibilityCall(ImplicitLocOpBuilder &b,
-                                        Value bufferMask, uint64_t threadMask,
-                                        Value pred, MemType memType,
-                                        Operation *insertPoint,
-                                        Value effectCTAs);
+  void createPublishWriteVisibilityCall(
+      ImplicitLocOpBuilder &b, Value bufferMask, uint64_t threadMask,
+      Value pred, MemType memType, Operation *insertPoint, Value effectCTAs,
+      std::optional<unsigned> genericWriter = std::nullopt);
   // setReadVisibility: record the actual reader in the visibility columns of
   // each observer, including any synthetic peers.
   // bufferIndex is optional and requires a proven one-hot bufferMask.
@@ -177,7 +183,8 @@ public:
   void createTrackVisibleAccessesCall(ImplicitLocOpBuilder &b, Value mbar,
                                       int thread, Value pred, MemType memType,
                                       Operation *insertPoint, Value barrierCTAs,
-                                      Value readBufferMask = nullptr);
+                                      Value readBufferMask = nullptr,
+                                      bool directed = false);
   // trackBarrierWriteForBuffer: mark a specific buffer as tracked by the
   // barrier's current phase in the write-tracking table.
   void createTrackBarrierWriteForBufferCall(ImplicitLocOpBuilder &b, Value mbar,
@@ -196,14 +203,18 @@ public:
   void createTransferVisibleAccessesCall(ImplicitLocOpBuilder &b, Value mbar,
                                          Value phase, uint64_t threadMask,
                                          Value pred, MemType memType,
-                                         Operation *insertPoint);
+                                         Operation *insertPoint,
+                                         bool directed = false);
+  void createDirectedFenceCall(ImplicitLocOpBuilder &b, int thread,
+                               DirectedFence kind, Operation *insertPoint);
   // verifyWriteVisibility: ensure the thread either sees the latest write or no
   // other thread is writing the buffer.
   void createVerifyWriteVisibilityCall(ImplicitLocOpBuilder &b,
                                        Value bufferMask, int thread,
                                        StringRef operandName, Value pred,
                                        MemType memType, Operation *insertPoint,
-                                       Value effectCTAs);
+                                       Value effectCTAs,
+                                       std::optional<int> asyncIssuer);
   // verifyReadVisibility: ensure all reads from the buffer are visible to the
   // thread.
   void createVerifyReadVisibilityCall(ImplicitLocOpBuilder &b, Value bufferMask,
@@ -351,6 +362,7 @@ private:
 
   ModuleOp module;
   AuxDataMap &auxData;
+  DenseMap<Region *, Value> gatherScatterScratch;
 };
 
 } // namespace instrument

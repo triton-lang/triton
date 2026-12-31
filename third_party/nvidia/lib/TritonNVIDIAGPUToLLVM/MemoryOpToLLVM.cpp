@@ -1,11 +1,9 @@
-#include "Dialect/NVGPU/IR/Dialect.h"
 #include "PatternTritonGPUOpToLLVM.h"
 #include "TargetInfo.h"
 #include "TritonNVIDIAGPUToLLVM/AtomicPTXBuilder.h"
 #include "TritonNVIDIAGPUToLLVM/PTXAsmFormat.h"
 #include "Utility.h"
 #include "mlir/Conversion/LLVMCommon/Pattern.h"
-#include "mlir/Dialect/LLVMIR/NVVMDialect.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "triton/Analysis/Allocation.h"
@@ -13,6 +11,7 @@
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
 namespace {
 
@@ -99,10 +98,9 @@ LogicalResult lowerLdStMatrix(
   if (isa<PaddedSharedEncodingAttr>(memDescType.getEncoding())) {
     return failure();
   }
-  if (SharedMemoryObject::getMaskSpanOffsetsAndBlocks(memDescType).second !=
-      0) {
+  auto masks = getSharedSubviewMasks(memDescType);
+  if (masks.block)
     return failure();
-  }
   auto memLayout = toLinearLayout(memDescType);
   auto cvt = regLayout.invertAndCompose(memLayout);
   auto kBlock = str_attr("block");
@@ -114,11 +112,10 @@ LogicalResult lowerLdStMatrix(
   cvt = maybeSublayout.value();
   auto smemBase = smemObj.getBase();
   auto affineOffset = smemObj.getShmemOffset(loc, rewriter, memDescType);
-  auto maskSpanAffineOffset = smemObj.getMaskSpanOffsets(memDescType);
   auto llvmElemTy = typeConverter->convertType(memDescType.getElementType());
   for (bool transpose : {false, true}) {
     auto result = LLVM::NVIDIA::lowerLdStMatrix(
-        loc, cvt, transpose, vals, smemBase, affineOffset, maskSpanAffineOffset,
+        loc, cvt, transpose, vals, smemBase, affineOffset, masks.offset,
         llvmElemTy, rewriter, targetInfo);
     if (succeeded(result)) {
       return result;
