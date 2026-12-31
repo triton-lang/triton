@@ -126,8 +126,8 @@ def _cdiv_pow2(n, log2_k):
 
 
 @triton.jit
-def _ragged_tensor_metadata_memset(SliceSizes, n_slices, BlockOffs, slice_offs_stride_m, BlockSchedule,
-                                   first_block_size_log2, SIZES: tl.constexpr, BLOCK: tl.constexpr,
+def _ragged_tensor_metadata_memset(SliceSizes, slice_sizes_stride, n_slices, BlockOffs, slice_offs_stride_m,
+                                   BlockSchedule, first_block_size_log2, SIZES: tl.constexpr, BLOCK: tl.constexpr,
                                    SCHEDULE_STRIDE: tl.constexpr = 0):
     pid = tl.program_id(0)
     if pid <= SIZES:
@@ -140,7 +140,7 @@ def _ragged_tensor_metadata_memset(SliceSizes, n_slices, BlockOffs, slice_offs_s
             # load slice sizes
             offs = tl.arange(0, BLOCK) + i
             mask = offs < n_slices
-            slice_sizes = tl.load(SliceSizes + offs, mask=mask, other=0)
+            slice_sizes = tl.load(SliceSizes + offs * slice_sizes_stride, mask=mask, other=0)
             # number of blocks in the slices loaded
             n_blocks = _cdiv_pow2(slice_sizes, block_size_log2)
             # start index of the blocks for the slices loaded
@@ -162,7 +162,7 @@ def _ragged_tensor_metadata_memset(SliceSizes, n_slices, BlockOffs, slice_offs_s
 
 
 @triton.jit
-def _ragged_tensor_metadata_compute(SliceSizes,  #
+def _ragged_tensor_metadata_compute(SliceSizes, slice_sizes_stride,  #
                                     BlockOffs, block_offs_stride_m,  #
                                     BlockSchedule, block_schedule_stride_m,  #
                                     first_block_size_log2,  #
@@ -174,7 +174,7 @@ def _ragged_tensor_metadata_compute(SliceSizes,  #
     BlockOffs += block_size_id * block_offs_stride_m
     BlockSchedule += block_size_id * block_schedule_stride_m
     # load slice sizes
-    slice_sizes = tl.load(SliceSizes + slice_id)
+    slice_sizes = tl.load(SliceSizes + slice_id * slice_sizes_stride)
     # number of blocks in the slices loaded
     block_size_log2 = first_block_size_log2 + block_size_id
     n_blocks = _cdiv_pow2(slice_sizes, block_size_log2)
@@ -202,7 +202,7 @@ def make_ragged_tensor_metadata(slice_sizes, n_total_rows):
     n_memset_blocks = exact_div(n_memset_elts, MEMSET_BLOCK)
 
     _ragged_tensor_metadata_memset[(slice_offs_combined.shape[0] + n_memset_blocks, )](
-        slice_sizes, n_slices,  #
+        slice_sizes, slice_sizes.stride(0), n_slices,  #
         slice_offs_combined, slice_offs_combined.stride(0),  #
         block_schedule_data,  #
         block_sizes_log2[0], SIZES=len(block_sizes_log2), BLOCK=MEMSET_BLOCK,  # optimization parameters
@@ -210,7 +210,7 @@ def make_ragged_tensor_metadata(slice_sizes, n_total_rows):
 
     if n_slices != 1:
         _ragged_tensor_metadata_compute[(block_size_num * n_slices, )](
-            slice_sizes, block_offs_data, block_offs_data.stride(0), block_schedule_data,
+            slice_sizes, slice_sizes.stride(0), block_offs_data, block_offs_data.stride(0), block_schedule_data,
             block_schedule_data.stride(0),  # outputs
             block_sizes_log2[0], SIZES=len(block_sizes_log2), BLOCK=512,  # optimization parameters
             num_warps=4)
