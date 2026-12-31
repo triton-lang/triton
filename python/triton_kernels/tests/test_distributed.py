@@ -108,6 +108,30 @@ def distributed_launcher(request, monkeypatch):
 # ------------------------------------------------------------
 
 
+@pytest.mark.parametrize("n_shards, k", [(2, 6), (3, 4), (3, 5), (3, 33)])
+def test_dispatch_tile_tails(n_shards, k, device):
+    # Model the peer buffers on a single GPU to check every write, including
+    # locations owned by another peer that must remain untouched.
+    n_tokens, n_experts, d_model = 7, 96, 129
+    torch.manual_seed(0)
+    src = torch.randn((n_tokens, d_model), device=device)
+    experts = make_expt_dict_random(n_shards, n_experts)
+    assignment = make_expt_assignment(n_shards, n_experts, experts, device)
+    ids = torch.rand((n_tokens, n_experts), device=device).argsort(dim=1)[:, :k].to(torch.int16)
+    order = ids.flatten().argsort(stable=True)
+    rows = order.argsort().int().view(n_tokens, k)
+    peers = tuple(torch.full((n_tokens * k, d_model), -1., device=device) for _ in range(n_shards))
+
+    _convert_dp_to_ep[(n_tokens, )](peers, peers[0].stride(0), src, src.stride(0), d_model, assignment.expt_bitmask,
+                                    assignment.expt_bitmask.stride(0), ids, ids.stride(0), rows, rows.stride(0),
+                                    n_tokens, SRC_RANK=0, N_EXPT_ACT=k, N_RANKS=n_shards, BLOCK=128)
+
+    for rank, peer in enumerate(peers):
+        owned = assignment.expt_boolmask[rank, ids.flatten()[order].long()]
+        expected = torch.where(owned[:, None], src[order // k], -1.)
+        assert torch.equal(peer, expected)
+
+
 @pytest.mark.parametrize("kernel", [_convert_dp_to_ep, _convert_ep_to_dp], ids=["dp_to_ep", "ep_to_dp"])
 @pytest.mark.parametrize("large_operand", ["src", "dst"])
 def test_convert_large_strides(kernel, large_operand, device):
@@ -320,6 +344,19 @@ def _run_expert_sharding(rank, world_size, *, n_tokens, d_model, n_expts_tot, n_
     g.replay()
     dist.all_gather_into_tensor(y_global_tri, y_dp_local_tri_graph)
     triton.testing.assert_close(y_global_ref, y_global_tri)
+
+
+@pytest.mark.parametrize("distributed_launcher", [2], indirect=True)
+@pytest.mark.parametrize("affinity_mode", ["uniform", "random"])
+def test_expert_sharding_non_power_of_two_topk(distributed_launcher, affinity_mode):
+    distributed_launcher(
+        _run_expert_sharding,
+        n_tokens=66,
+        d_model=128,
+        n_expts_tot=160,
+        n_expts_act=6,
+        affinity_mode=affinity_mode,
+    )
 
 
 @pytest.mark.parametrize("distributed_launcher", [2, 4], indirect=True)
