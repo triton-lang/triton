@@ -31,6 +31,8 @@ inferSourceLoadLayout(LinearEncodingAttr dstLayout, Operation *defOp) {
       if (curOp->getNumOperands() != 1)
         break;
       curLayout = inferSrcEncoding(curOp, curLayout);
+      if (!curLayout)
+        return std::nullopt;
       curOp = curOp->getOperand(0).getDefiningOp();
     }
   }
@@ -41,9 +43,12 @@ inferSourceLoadLayout(LinearEncodingAttr dstLayout, Operation *defOp) {
   if (!loadType)
     return std::nullopt;
 
-  return std::make_pair(
-      loadOp,
-      toLinearLayout(loadType.getShape(), cast<LinearEncodingAttr>(curLayout)));
+  auto linearLayout = dyn_cast_or_null<LinearEncodingAttr>(curLayout);
+  if (!linearLayout)
+    return std::nullopt;
+
+  return std::make_pair(loadOp,
+                        toLinearLayout(loadType.getShape(), linearLayout));
 }
 
 } // namespace mlir::triton::gpu
