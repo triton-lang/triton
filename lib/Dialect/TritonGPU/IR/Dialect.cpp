@@ -1754,22 +1754,22 @@ Attribute AMDWmmaEncodingAttr::parse(AsmParser &parser, Type type) {
     return {};
   }
 
-  // Enable optional parsing of register dimension, since it's almost always
-  // size 1 dim.
-  auto ctx = parser.getContext();
-  LinearLayout ctaLL;
-  std::vector<std::string> inDimNames;
-  auto kReg = StringAttr::get(ctx, "register");
-  Attribute value = dictWarpLay.get(kReg);
-  if (!value) {
-    ctaLL = parseLinearLayout(dictWarpLay, parser, {"warp"}, rank).value();
-    auto outDims = standardOutDimNames(ctx, rank);
-    auto regsLL = LinearLayout::identity1D(1, kReg, outDims[rank - 1]);
-    ctaLL = regsLL * ctaLL;
-  } else {
-    ctaLL = parseLinearLayout(dictWarpLay, parser, {"register", "warp"}, rank)
-                .value();
+  // The printer omits empty bases, including both for a single warp.
+  auto *ctx = parser.getContext();
+  NamedAttrList bases(dictWarpLay);
+  SmallVector<std::string> inDimNames = {"register", "warp"};
+  for (const auto &name : inDimNames)
+    if (!bases.get(name))
+      bases.append(name, ArrayAttr::get(ctx, {}));
+  if (bases.getAttrs().size() != inDimNames.size()) {
+    parser.emitError(parser.getNameLoc(),
+                     "expected only 'register' and 'warp' in 'ctaLayout'");
+    return {};
   }
+  auto ctaLL =
+      parseLinearLayout(bases.getDictionary(ctx), parser, inDimNames, rank);
+  if (!ctaLL)
+    return {};
 
   std::optional<CGAEncodingAttr> CGALayout =
       parseCGAAttr(parser, cgaAttr, /*rank=*/rank);
@@ -1777,14 +1777,15 @@ Attribute AMDWmmaEncodingAttr::parse(AsmParser &parser, Type type) {
     return {};
 
   return parser.getChecked<AMDWmmaEncodingAttr>(parser.getContext(), version,
-                                                std::move(ctaLL), isTransposed,
+                                                std::move(*ctaLL), isTransposed,
                                                 *CGALayout, instrShape);
 }
 
 void AMDWmmaEncodingAttr::print(AsmPrinter &printer) const {
-  printer << "<{"
-          << "version = " << getVersion()
-          << ", isTranspose = " << getIsTransposed() << ", ctaLayout = {";
+  printer << "<{version = " << getVersion();
+  if (getRank() != 2)
+    printer << ", rank = " << getRank();
+  printer << ", isTranspose = " << getIsTransposed() << ", ctaLayout = {";
 
   printLinearLayout(printer, getCtaLayout(), /*skipEmptyBases*/ true);
 
