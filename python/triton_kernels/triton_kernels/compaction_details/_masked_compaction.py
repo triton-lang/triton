@@ -3,10 +3,12 @@ import triton.language as tl
 
 
 @triton.jit
-def _masked_compaction(Yv, Yi, BitMask, stride_bm, stride_bn, RetYv, RetYi, sentinel, K: tl.constexpr):
-    pid_m = tl.program_id(0)
-    yv = tl.load(Yv + pid_m * K + tl.arange(0, K))
-    yi = tl.load(Yi + pid_m * K + tl.arange(0, K))
+def _masked_compaction(Yv, stride_yvm, stride_yvn, Yi, stride_yim, stride_yin, BitMask, stride_bm, stride_bn, RetYv,
+                       RetYi, sentinel, K: tl.constexpr):
+    pid_m = tl.program_id(0).to(tl.int64)
+    offs_n = tl.arange(0, K)
+    yv = tl.load(Yv + pid_m * stride_yvm + offs_n * stride_yvn)
+    yi = tl.load(Yi + pid_m * stride_yim + offs_n * stride_yin)
     div = yi // 32
     rem = yi % 32
     active_bits = (tl.load(BitMask + pid_m * stride_bm + div * stride_bn) >> rem) & 1
