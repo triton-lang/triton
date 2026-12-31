@@ -4,6 +4,12 @@
 
 namespace gsan {
 
+// Decoded tensor descriptors share one traversal in GSanLibrary.cu. Each
+// decoder exposes the global tensor geometry (base, shape, byteStride) and the
+// target's interpretation of instruction operands that differ in signedness:
+//   enabled():  whether the descriptor transfers anything.
+//   rowIndex(): how a gather/scatter row index is interpreted.
+// Each target header defines decodeTensorDesc for its native descriptor.
 struct TensorDescInfo {
   // Raw format tags in descriptor word 2, bits [10:7]. The CUDA tensor map
   // API uses a different encoding for these formats.
@@ -18,6 +24,7 @@ struct TensorDescInfo {
   int rank;
   int bytesPerElem;
 
+  GSAN_DEVICE bool enabled() const { return true; }
   GSAN_DEVICE ElementType elementType() const {
     return static_cast<ElementType>((words[2] >> 7) & 0xf);
   }
@@ -35,6 +42,8 @@ struct TensorDescInfo {
     return (low | (high << 32)) * kStrideUnitBytes;
   }
 
+  // TMA row indices are signed; negative rows are clipped.
+  GSAN_DEVICE int64_t rowIndex(int index) const { return index; }
   GSAN_DEVICE int elementStride(int dim) const {
     return ((words[13] >> (3 * (rank - 1 - dim))) & 7) + 1;
   }
@@ -51,8 +60,9 @@ struct TensorDescInfo {
   }
 };
 
-inline GSAN_DEVICE TensorDescInfo decodeTensorDesc(const void *descriptor,
-                                                   int rank, int bytesPerElem) {
+// NVIDIA TMA tensor maps.
+inline GSAN_DEVICE TensorDescInfo decodeTMADesc(const void *descriptor,
+                                                int rank, int bytesPerElem) {
   return {*reinterpret_cast<const uintptr_t *>(descriptor),
           reinterpret_cast<const uint32_t *>(descriptor), rank, bytesPerElem};
 }
@@ -63,7 +73,7 @@ GSAN_DEVICE void forEachIm2ColRow(const void *descriptor, const int *coords,
                                   const int16_t *offsets, int bytesPerElem,
                                   int warpId, int numWarps,
                                   RowHandler &handleRow) {
-  TensorDescInfo desc = decodeTensorDesc(descriptor, rank, bytesPerElem);
+  TensorDescInfo desc = decodeTMADesc(descriptor, rank, bytesPerElem);
   int channelDim = rank - 1;
   int64_t channels = desc.shape(channelDim);
   auto elementType = desc.elementType();

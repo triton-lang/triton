@@ -96,8 +96,11 @@ void init_triton_passes_ttgpuir(py::module_ &m) {
   ADD_PASS_WRAPPER_0("add_fuse_nested_loops", createTritonGPUFuseNestedLoops);
   ADD_PASS_WRAPPER_0("add_coalesce_async_copy",
                      createTritonGPUCoalesceAsyncCopy);
-  ADD_PASS_WRAPPER_0("add_global_sanitizer",
-                     createTritonInstrumentGlobalSanitizer);
+  m.def("add_global_sanitizer", [](PassManager &pm, const std::string &target) {
+    TritonInstrumentGlobalSanitizerOptions options;
+    options.target = target;
+    pm.addPass(createTritonInstrumentGlobalSanitizer(options));
+  });
   m.def("add_prepare_consan_captures",
         [](PassManager &pm, const std::string &target) {
           TritonInstrumentPrepareConSanCapturesOptions options;
