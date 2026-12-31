@@ -314,9 +314,23 @@ def do_bench(fn, warmup=25, rep=100, grad_to_none=None, quantiles=None, return_m
 
     di = runtime.driver.active.get_device_interface()
 
+    # Only a direct delegation to the standard autotune benchmark can
+    # share samples. Keep the initial launch and synchronization on a hit.
+    from .runtime.autotuner import _AutotuneTrial
+    if type(fn) is _AutotuneTrial:
+        trial, fn = fn, fn.launch
+        if (grad_to_none is None and warmup == 25 and rep == 100 and type(quantiles) is tuple
+                and quantiles == (0.5, 0.2, 0.8)):
+            kernel = fn()
+            di.synchronize()
+            return trial.measure(kernel, lambda: _do_bench(fn, di, warmup, rep, grad_to_none, quantiles, return_mode))
+
     fn()
     di.synchronize()
+    return _do_bench(fn, di, warmup, rep, grad_to_none, quantiles, return_mode)
 
+
+def _do_bench(fn, di, warmup, rep, grad_to_none, quantiles, return_mode):
     cache = runtime.driver.active.get_empty_cache_for_benchmark()
 
     # Estimate the runtime of the function
