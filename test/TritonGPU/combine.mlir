@@ -5064,3 +5064,48 @@ module attributes {"ttg.num-warps" = 1 : i32, "ttg.num-ctas" = 1 : i32} {
     tt.return
   }
 }
+
+// -----
+
+#blocked_1d = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#blocked_2d = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
+#blocked_dst = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @histogram_masked_shared_src
+  // CHECK: %[[SRC:.+]] = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #[[B1D:.+]]>
+  // CHECK: %[[MASK:.+]] = arith.cmpi slt, %[[SRC]], %{{.+}} : tensor<64xi32, #[[B1D]]>
+  // CHECK: tt.histogram %[[SRC]], %[[MASK]] : tensor<64xi32, #[[B1D]]> -> tensor<512xi32, #{{.+}}>
+  tt.func @histogram_masked_shared_src() -> tensor<8x64xi32, #blocked_dst> {
+    %cst0 = arith.constant dense<0> : tensor<1x64xi32, #blocked_2d>
+    %cst_zero = arith.constant dense<0> : tensor<8x64xi32, #blocked_2d>
+    %cst32 = arith.constant dense<32> : tensor<64xi32, #blocked_1d>
+    %o = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #blocked_1d>
+    %mask = arith.cmpi slt, %o, %cst32 : tensor<64xi32, #blocked_1d>
+    %h = tt.histogram %o, %mask : tensor<64xi32, #blocked_1d> -> tensor<512xi32, #blocked_1d>
+    %o2d = tt.reshape %o : tensor<64xi32, #blocked_1d> -> tensor<1x64xi32, #blocked_2d>
+    %cond1 = arith.cmpi ne, %o2d, %cst0 : tensor<1x64xi32, #blocked_2d>
+    %cond = tt.broadcast %cond1 : tensor<1x64xi1, #blocked_2d> -> tensor<8x64xi1, #blocked_2d>
+    %h2d = tt.reshape %h : tensor<512xi32, #blocked_1d> -> tensor<8x64xi32, #blocked_2d>
+    %sel = arith.select %cond, %cst_zero, %h2d : tensor<8x64xi1, #blocked_2d>, tensor<8x64xi32, #blocked_2d>
+    %cvt = ttg.convert_layout %sel : tensor<8x64xi32, #blocked_2d> -> tensor<8x64xi32, #blocked_dst>
+    tt.return %cvt : tensor<8x64xi32, #blocked_dst>
+  }
+
+  // CHECK-LABEL: @histogram_masked_shared_mask
+  // CHECK: %[[SRC:.+]] = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #[[B1D:.+]]>
+  // CHECK: %[[MASK:.+]] = arith.cmpi slt, %[[SRC]], %{{.+}} : tensor<64xi32, #[[B1D]]>
+  // CHECK: tt.histogram %[[SRC]], %[[MASK]] : tensor<64xi32, #[[B1D]]> -> tensor<512xi32, #{{.+}}>
+  tt.func @histogram_masked_shared_mask() -> tensor<8x64xi32, #blocked_dst> {
+    %cst_zero = arith.constant dense<0> : tensor<8x64xi32, #blocked_2d>
+    %cst32 = arith.constant dense<32> : tensor<64xi32, #blocked_1d>
+    %o = tt.make_range {end = 64 : i32, start = 0 : i32} : tensor<64xi32, #blocked_1d>
+    %mask = arith.cmpi slt, %o, %cst32 : tensor<64xi32, #blocked_1d>
+    %h = tt.histogram %o, %mask : tensor<64xi32, #blocked_1d> -> tensor<512xi32, #blocked_1d>
+    %m2d = tt.reshape %mask : tensor<64xi1, #blocked_1d> -> tensor<1x64xi1, #blocked_2d>
+    %cond = tt.broadcast %m2d : tensor<1x64xi1, #blocked_2d> -> tensor<8x64xi1, #blocked_2d>
+    %h2d = tt.reshape %h : tensor<512xi32, #blocked_1d> -> tensor<8x64xi32, #blocked_2d>
+    %sel = arith.select %cond, %cst_zero, %h2d : tensor<8x64xi1, #blocked_2d>, tensor<8x64xi32, #blocked_2d>
+    %cvt = ttg.convert_layout %sel : tensor<8x64xi32, #blocked_2d> -> tensor<8x64xi32, #blocked_dst>
+    tt.return %cvt : tensor<8x64xi32, #blocked_dst>
+  }
+}
