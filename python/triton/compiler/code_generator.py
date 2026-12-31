@@ -1600,6 +1600,13 @@ class CodeGenerator(ast.NodeVisitor):
         # NOTE: special case ".value" for BC
         if isinstance(lhs, constexpr) and attr not in ("value", "type"):
             lhs = lhs.value
+        # A tuple constexpr is represented as a language.tuple of constexpr elements.
+        # Preserve the legacy `shape.value` spelling when the tuple has no field named
+        # `value`.
+        if isinstance(lhs, language.tuple) and attr == "value":
+            fields = lhs.type.fields
+            if fields is None or "value" not in fields:
+                return lhs
         attr = getattr(lhs, attr)
         if _is_triton_value(lhs) and isinstance(attr, JITFunction):
             return BoundJITMethod(lhs, attr)
