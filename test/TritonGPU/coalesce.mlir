@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file -tritongpu-coalesce | FileCheck %s
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file -tritongpu-coalesce | FileCheck %s
 
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [32, 1], warpsPerCTA = [4, 1], order = [0, 1]}>

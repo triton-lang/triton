@@ -11,11 +11,11 @@ import re
 
 import pytest
 import triton
+from triton._internal_testing import CDNA5_ARCHS
 from triton.backends.compiler import GPUTarget
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
-CDNA5_TARGET = GPUTarget("hip", "gfx1250", 32)
 BLOCK = 1024
 # Each thread owns 8 elements, so a fully packed elementwise op lowers to 4
 # packed instructions per thread.
@@ -57,7 +57,7 @@ def gluon_fma_kernel(x_ptr, y_ptr, z_ptr, out_ptr, BLOCK: gl.constexpr):
     gl.store(out_ptr + offs, gl.fma(x, y, z))
 
 
-def compile_gluon(kernel, signature, constexprs, options=None, aligned=True):
+def compile_gluon(kernel, signature, constexprs, options=None, aligned=True, *, arch):
     # With aligned pointers the loads are vectorized, as in real kernels.
     # Otherwise LLVM scalarizes packed fadd/fsub/fmul whose operands come from
     # scalar loads.
@@ -65,7 +65,7 @@ def compile_gluon(kernel, signature, constexprs, options=None, aligned=True):
     if aligned:
         attrs = {(i, ): [["tt.divisibility", 16]] for i, ty in enumerate(signature.values()) if ty.startswith("*")}
     src = gluon.GluonASTSource(kernel, signature, constexprs, attrs)
-    return triton.compile(src, target=CDNA5_TARGET, options=options)
+    return triton.compile(src, target=GPUTarget("hip", arch, 32), options=options)
 
 
 def get_func_body_llir(llir):
@@ -86,13 +86,15 @@ def get_func_body_asm(amdgcn, kernel_name):
 
 
 # There is no v_pk_sub_f32; packed fsub selects v_pk_add_f32 with a neg modifier.
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("op, packed_inst", [("add", "v_pk_add_f32"), ("sub", "v_pk_add_f32"), ("mul", "v_pk_mul_f32")])
-def test_cdna5_packed_f32_arith(op, packed_inst):
+def test_cdna5_packed_f32_arith(op, packed_inst, arch):
     """f32 fadd/fsub/fmul on CDNA5 should lower to packed <2 x float> ops."""
     kernel = compile_gluon(
         gluon_binary_kernel,
         {"x_ptr": "*fp32", "y_ptr": "*fp32", "out_ptr": "*fp32", "OP": "constexpr", "BLOCK": "constexpr"},
         {"OP": op, "BLOCK": BLOCK},
+        arch=arch,
     )
     llir = get_func_body_llir(kernel.asm["llir"])
     assert len(re.findall(rf"\bf{op} (?:\w+ )*<2 x float>", llir)) == NUM_PACKED, llir
@@ -102,7 +104,8 @@ def test_cdna5_packed_f32_arith(op, packed_inst):
     assert asm.count(packed_inst) == NUM_PACKED, asm
 
 
-def test_cdna5_packed_mul_sub_contracts_to_v_pk_fma_f32():
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
+def test_cdna5_packed_mul_sub_contracts_to_v_pk_fma_f32(arch):
     """Packed fmul+fsub should be contracted into v_pk_fma_f32 when fp fusion is enabled."""
     with triton.knobs.language.scope():
         triton.knobs.language.allow_fp_fusion = True
@@ -111,6 +114,7 @@ def test_cdna5_packed_mul_sub_contracts_to_v_pk_fma_f32():
             {"x_ptr": "*fp32", "y_ptr": "*fp32", "z_ptr": "*fp32", "out_ptr": "*fp32", "BLOCK": "constexpr"},
             {"BLOCK": BLOCK},
             options={"enable_fp_fusion": True},
+            arch=arch,
         )
     llir = get_func_body_llir(kernel.asm["llir"])
     assert re.search(r"\bfmul (?:\w+ )*<2 x float>", llir), llir
@@ -122,8 +126,9 @@ def test_cdna5_packed_mul_sub_contracts_to_v_pk_fma_f32():
     assert "v_dual_fma" not in asm
 
 
+@pytest.mark.parametrize("arch", CDNA5_ARCHS)
 @pytest.mark.parametrize("dtype, packed_inst", [("fp32", "v_pk_fma_f32"), ("bf16", "v_pk_fma_bf16")])
-def test_cdna5_gl_fma_packed(dtype, packed_inst):
+def test_cdna5_gl_fma_packed(dtype, packed_inst, arch):
     """gl.fma on CDNA5 should lower to packed FMA instructions."""
     ptr_ty = f"*{dtype}"
     kernel = compile_gluon(
@@ -133,6 +138,7 @@ def test_cdna5_gl_fma_packed(dtype, packed_inst):
         # With vectorized loads LLVM's SLP vectorizer packs scalar FMAs on its
         # own. Use scalar loads so the packing must come from the lowering.
         aligned=False,
+        arch=arch,
     )
     asm = get_func_body_asm(kernel.asm["amdgcn"], "gluon_fma_kernel")
     assert asm.count(packed_inst) == NUM_PACKED, asm

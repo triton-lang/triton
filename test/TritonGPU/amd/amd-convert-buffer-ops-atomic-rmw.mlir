@@ -5,6 +5,7 @@
 // RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1170" | FileCheck %s --check-prefix=BUFFER
 // RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1200" | FileCheck %s --check-prefix=BUFFER
 // RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1250" | FileCheck %s --check-prefix=BUFFER
+// RUN: triton-opt %s --tritonamdgpu-convert-buffer-ops="gfx-arch=gfx1251" | FileCheck %s --check-prefix=BUFFER
 
 // Verify the target-level buffer atomic RMW capability independently of the
 // floating-point type-specific predicates.

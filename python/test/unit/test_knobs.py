@@ -240,6 +240,7 @@ def test_amd_llvm_options_concurrent():
     ("gfx942", False, "1", ["instcombine-simplify-vector-elts-depth=32"], True),
     ("gfx950", True, "disable-lsr", ["instcombine-simplify-vector-elts-depth=32"], False),
     ("gfx1250", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-anti-hints-for-va-vdst"], False),
+    ("gfx1251", True, "0", ["instcombine-simplify-vector-elts-depth=32", "amdgpu-anti-hints-for-va-vdst"], False),
 ])
 def test_amd_codegen_options(arch, enable_fp_fusion, disable_opt, expected_flags, disable_optimization, fresh_knobs,
                              monkeypatch):
@@ -258,7 +259,7 @@ def test_amd_codegen_options(arch, enable_fp_fusion, disable_opt, expected_flags
     else:
         monkeypatch.delenv("DISABLE_LLVM_OPT", raising=False)
 
-    warp_size = 32 if arch == "gfx1250" else 64
+    warp_size = 32 if arch.startswith("gfx125") else 64
     backend = compiler.HIPBackend(GPUTarget("hip", arch, warp_size))
     options = compiler.HIPOptions(arch=arch, enable_fp_fusion=enable_fp_fusion)
     source = "define amdgpu_kernel void @test_kernel() { ret void }"

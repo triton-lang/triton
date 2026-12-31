@@ -2,6 +2,7 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-expand-tdm-reduce --tritonamdgpu-convert-tensor-ops --convert-scf-to-cf --tritonamdgpu-update-async-wait-count="gfx-arch=gfx1250" --tritonamdgpu-lower-global-reduce | FileCheck %s --check-prefix=ORDER
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-expand-tdm-reduce --tritonamdgpu-convert-tensor-ops --canonicalize --cse | FileCheck %s --check-prefix=REDUCE
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-convert-tensor-ops | FileCheck %s
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt -split-input-file --tritonamdgpu-convert-tensor-ops | FileCheck %s
 
 // Gather i32: indices arrive with the NVIDIA-oriented slice encoding (#nv_slice)
 // from the shared TritonToTritonGPU pass. The pass re-layouts them to AMD's TDM

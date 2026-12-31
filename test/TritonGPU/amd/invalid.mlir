@@ -1,4 +1,5 @@
 // RUN: triton-opt --split-input-file %s --verify-diagnostics
+// RUN: sed 's/hip:gfx1250"/hip:gfx1251"/g' %s | triton-opt --split-input-file --verify-diagnostics
 
 // expected-error @+1 {{WMMA version must be in the [1, 3] range}}
 #wmma = #ttg.amd_wmma<{version = 0, isTranspose = false, ctaLayout = {warp = [[0, 1], [1, 0]]}}>

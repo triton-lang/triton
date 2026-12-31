@@ -1,4 +1,5 @@
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1250" | FileCheck %s --check-prefixes=COMMON,CHECK,GFX1250
+// RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1251" | FileCheck %s --check-prefixes=COMMON,CHECK,GFX1250
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1250-strict" | FileCheck %s --check-prefixes=COMMON,STRICT,WMMA16
 // RUN: triton-opt %s -split-input-file --tritonamdgpu-accelerate-matmul="gfx-arch=gfx1250 matrix-instruction-size=16" | FileCheck %s --check-prefixes=COMMON,WMMA16 --implicit-check-not="instrShape = [32, 16"
 // WMMA16 checks are shared by the runs that keep the 16x16 FP4 WMMA.
