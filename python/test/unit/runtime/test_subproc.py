@@ -38,6 +38,25 @@ def test_run_in_process_terminates_stalled_children(monkeypatch):
         run_in_process(time.sleep, args=(60, ))
 
 
+def write_to_stderr_and_exit(message):
+    # Exit without returning a result, as a child that a device assert aborts does.
+    os.write(2, message.encode())
+    os._exit(3)
+
+
+@pytest.mark.parametrize("allow_abort", [False, True])
+def test_replenishing_process_pool_replaces_a_worker_that_exits(allow_abort):
+    with use_process_pool(__name__):
+        if allow_abort:
+            run_in_process(write_to_stderr_and_exit, args=("message from the child", ), allow_abort=True)
+        else:
+            with pytest.raises(RuntimeError, match="exited with code 3 without returning a result"):
+                run_in_process(write_to_stderr_and_exit, args=("message from the child", ))
+        # Runs in the spare process.
+        after = run_in_process(write_process_id_to_stderr)
+    assert after.exc is None
+
+
 def test_replenishing_process_pool_reuses_clean_processes() -> None:
     with use_process_pool(__name__):
         first = run_in_process(write_process_id_to_stderr)
