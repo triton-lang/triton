@@ -702,6 +702,29 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
 // -----
 
+// Only B has a scale, so the pass transposes the dot before unpacking A.
+// The CTA offset along M must grow from 16 packed bytes to 32 BF16 elements.
+#split_m = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [1, 4], order = [1, 0], CGALayout = [[1, 0]]}>
+#replicated = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 0]]}>
+// CHECK: #[[$UNPACKED:.+]] = #ttg.linear<{{.*}}block = {{\[\[0, 32\]\]}}}>
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @dot_scaled_fp4_packed_m_multi_cta
+  // CHECK: ttg.fp4_to_fp {{.*}} {axis = 1 : i32} : tensor<256x32xi8, {{.*}}> -> tensor<256x64xbf16, #[[$UNPACKED]]>
+  tt.func @dot_scaled_fp4_packed_m_multi_cta(
+    %a: tensor<32x256xi8, #split_m>,
+    %b: tensor<256x64xf8E4M3FN, #replicated>,
+    %scale_b: tensor<64x8xi8, #replicated>,
+    %c: tensor<64x64xf32, #split_m>
+  ) -> tensor<64x64xf32, #split_m> {
+    %d = tt.dot_scaled %a, %b scale %scale_b, %c lhs = e2m1 rhs = e4m3 {fastMath = false, lhs_k_pack = false}
+      : tensor<32x256xi8, #split_m> * tensor<256x64xf8E4M3FN, #replicated>, tensor<64x8xi8, #replicated>
+        -> tensor<64x64xf32, #split_m>
+    tt.return %d : tensor<64x64xf32, #split_m>
+  }
+}
+
+// -----
+
 // Mixed dtype matmul with upcasting on the left is transposed and uses MMAv3
 #blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
 #blocked1 = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
