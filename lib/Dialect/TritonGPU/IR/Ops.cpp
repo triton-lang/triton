@@ -484,9 +484,10 @@ LogicalResult Fp4ToFpOp::verifyFp4ToFp(mlir::Operation *op,
   if (bool(resTy.getEncoding()) != bool(srcTy.getEncoding()))
     return op->emitError()
            << "source and result must both have an encoding, or neither";
-  if (!resTy.getEncoding()) {
+  // Gluon resolves the packed and unpacked layouts after shape verification.
+  if (!isa_and_present<LayoutEncodingTrait>(srcTy.getEncoding()) ||
+      !isa_and_present<LayoutEncodingTrait>(resTy.getEncoding()))
     return success();
-  }
   auto srcLl = toLinearLayout(srcTy);
   auto resLl = toLinearLayout(resTy);
   auto *ctx = srcTy.getContext();

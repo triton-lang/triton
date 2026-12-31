@@ -814,6 +814,10 @@ LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t packFactor,
     return diag << " per scale";
   }
 
+  // Gluon may still be inferring the output and scale independently.
+  if (!isa<gpu::LayoutEncodingTrait>(outputEnc))
+    return success();
+
   // The lowering converts each thread's unique values, so form groups after
   // dropping registers that repeat an element.
   auto kRegister = StringAttr::get(op.getContext(), "register");
@@ -838,6 +842,8 @@ LogicalResult verifyScaledDowncastScaleLayout(OpT op, int64_t packFactor,
                              "places a thread's group in more than one scale "
                              "block";
 
+  if (!isa<gpu::LayoutEncodingTrait>(scaleEnc))
+    return success();
   auto actualLayout =
       gpu::toLinearLayout(scaleTy.getShape(),
                           cast<gpu::LayoutEncodingTrait>(scaleEnc))
