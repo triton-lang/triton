@@ -38,7 +38,8 @@ ValueTableV2 getMmaOperandTable(const LLVMTypeConverter *typeConverter,
                                 ConversionPatternRewriter &rewriter,
                                 ArrayRef<Value> uniqueElems, int batch,
                                 int repOuter, int repK, RankedTensorType type,
-                                const NumRegisters &numRegisters);
+                                const NumRegisters &numRegisters,
+                                bool padFP4 = false);
 
 std::array<SmallVector<Value>, 2>
 getMmaInputs(Location loc, ConversionPatternRewriter &rewriter, int batch,

@@ -1495,7 +1495,8 @@ def mxfp8_mxfp4_matmul(  #
         BLOCK_N: tl.constexpr,  #
         BLOCK_K: tl.constexpr,  #
         NUM_STAGES: tl.constexpr,  #
-        PACK_B_ALONG_K: tl.constexpr = True):  #
+        PACK_B_ALONG_K: tl.constexpr = True,  #
+        TRANSPOSED: tl.constexpr = False):  #
     DIV_FACTOR_A: tl.constexpr = 2 if DTYPE_A == "e2m1" else 1
     DIV_FACTOR_B: tl.constexpr = 2 if DTYPE_B == "e2m1" else 1
     DIV_FACTOR_B_K: tl.constexpr = DIV_FACTOR_B if PACK_B_ALONG_K else 1
@@ -1534,7 +1535,12 @@ def mxfp8_mxfp4_matmul(  #
             scale_b = tl.load(b_scale_ptr)
         else:
             scale_b = None
-        accumulator = tl.dot_scaled(a, scale_a, DTYPE_A, b, scale_b, DTYPE_B, accumulator, rhs_k_pack=PACK_B_ALONG_K)
+        if TRANSPOSED:
+            accumulator = tl.dot_scaled(b.T, scale_b, DTYPE_B, a.T, scale_a, DTYPE_A, accumulator.T,
+                                        lhs_k_pack=PACK_B_ALONG_K).T
+        else:
+            accumulator = tl.dot_scaled(a, scale_a, DTYPE_A, b, scale_b, DTYPE_B, accumulator,
+                                        rhs_k_pack=PACK_B_ALONG_K)
         a_ptrs += (BLOCK_K // DIV_FACTOR_A) * stride_ak
         b_ptrs += (BLOCK_K // DIV_FACTOR_B_K) * stride_bk
         if a_scale is not None:
@@ -1664,6 +1670,43 @@ def test_mxfp8_mxfp4_matmul(M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, NUM_STAGES, B_TR
         assert "fp4Padded = true" in ttgir
 
     torch.testing.assert_close(ref_out, output, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not is_cuda() or torch.cuda.get_device_capability()[0] != 12, reason="Requires SM120")
+@pytest.mark.parametrize("dtype, fmt", [(torch.float8_e4m3fn, "e4m3"), (torch.float8_e5m2, "e5m2")])
+@pytest.mark.parametrize("M, N, K, block_k, num_warps, stages, k_contiguous, native_types", [
+    (16, 8, 32, 32, 1, 1, True, False),
+    (64, 128, 512, 128, 4, 3, False, True),
+    (128, 128, 512, 128, 8, 3, True, False),
+])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_mxfp8_mxfp4_sm120(dtype, fmt, M, N, K, block_k, num_warps, stages, k_contiguous, native_types, transposed,
+                           device):
+    torch.manual_seed(42)
+    a = torch.randn((M, K), device=device).to(dtype)
+    weights = MXFP4Tensor(size=(N, K), device=device).random()
+    b = weights.to_packed_tensor(dim=1).T
+    if not k_contiguous:
+        b = b.contiguous()
+    sa = torch.randint(124, 128, (M, K // 32), dtype=torch.uint8, device=device)
+    sb = torch.randint(124, 128, (N, K // 32), dtype=torch.uint8, device=device)
+    out = torch.empty((M, N), dtype=torch.float32, device=device)
+    a_scale, b_scale = sa, sb
+    if native_types:
+        b = triton.reinterpret(b, tl.float4e2m1x2)
+        a_scale = triton.reinterpret(sa, tl.float8e8m0fnu)
+        b_scale = triton.reinterpret(sb, tl.float8e8m0fnu)
+    kernel = mxfp8_mxfp4_matmul[(1, )](a, b, out, a_scale, b_scale, M, N, K, sa.stride(0), *a.stride(), *b.stride(),
+                                       *out.stride(), True, fmt, "e2m1", M, N, block_k, stages, TRANSPOSED=transposed,
+                                       num_warps=num_warps)
+    if is_compile_warmup():
+        return
+    a_ref = a.float() * fp8e8m0_to_float32(sa).repeat_interleave(32, dim=1)
+    b_ref = weights.to(torch.float32) * fp8e8m0_to_float32(sb).repeat_interleave(32, dim=1)
+    torch.testing.assert_close(out, a_ref @ b_ref.T, atol=1e-5, rtol=1e-5)
+    types = f"e2m1.{fmt}" if transposed else f"{fmt}.e2m1"
+    assert (f"mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.{types}.f32.ue8m0"
+            in kernel.asm["ptx"])
 
 
 @triton.jit
