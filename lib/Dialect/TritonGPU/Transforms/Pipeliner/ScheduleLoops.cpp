@@ -309,15 +309,16 @@ CoarseSchedule getInitialSchedule(scf::ForOp forOp,
   return CoarseSchedule(0);
 }
 
-// Schedule the prologue and epilogue `if` ops in the loop, pushing them as
-// close to the loop boundaries as possible. Return the cluster after the
-// prologue (or the beginning of the loop if there is no prologue).
-CoarseSchedule::Cluster schedulePrologueAndEpilogue(scf::ForOp forOp,
-                                                    CoarseSchedule &schedule) {
+// Schedule prologue `if` ops in the backward slice of already scheduled ops,
+// pushing them as close to the start of the loop as possible. Return the
+// cluster after the prologue (or the beginning of the loop if there is no
+// prologue).
+CoarseSchedule::Cluster schedulePrologue(scf::ForOp forOp,
+                                         CoarseSchedule &schedule) {
   int numStages = schedule.getNumStages();
   CoarseSchedule::Cluster afterPrologue = schedule.clusters.begin();
 
-  // Look for the IfOp that is in the backward slice any of the currently
+  // Look for the IfOp that is in the backward slice of any of the currently
   // scheduled ops and put it at the beginning of the loop.
   DenseMap<scf::IfOp, int> ifsToStage;
   // Go stage by stage.
@@ -344,18 +345,24 @@ CoarseSchedule::Cluster schedulePrologueAndEpilogue(scf::ForOp forOp,
       schedule.insertIfAbsent(ifOp, stage, prologueCluster);
     }
   }
+  return afterPrologue;
+}
 
-  // Other IfOps should be pushed to the end.
+// Push remaining unscheduled `if` ops (not part of the prologue or distance-1
+// dependencies) to an epilogue cluster at the end of the last stage.
+void scheduleEpilogue(scf::ForOp forOp, CoarseSchedule &schedule) {
+  int numStages = schedule.getNumStages();
   CoarseSchedule::Cluster epilogueCluster = schedule.clusters.newAtBack();
   for (auto &op : forOp.getBody()->without_terminator()) {
     if (auto ifOp = dyn_cast<scf::IfOp>(op)) {
-      if (!ifsToStage.contains(ifOp)) {
-        schedule.insertIfAbsent(ifOp, numStages - 1,
-                                epilogueCluster); // after prefetch extracts
+      if (schedule.insertIfAbsent(ifOp, numStages - 1,
+                                  epilogueCluster)) { // after prefetch extracts
+        schedule.insertDepsOfOp(ifOp, numStages - 1, epilogueCluster,
+                                /*includeArg=*/false,
+                                /*insertIfEarlier=*/true);
       }
     }
   }
-  return afterPrologue;
 }
 
 void scheduleLoop(scf::ForOp forOp,
@@ -369,11 +376,10 @@ void scheduleLoop(scf::ForOp forOp,
     DBGS() << "Initial coarse schedule:\n" << forOp << "\n";
   });
   // Schedule the dependencies
-  CoarseSchedule::Cluster afterPrologue =
-      schedulePrologueAndEpilogue(forOp, schedule);
+  CoarseSchedule::Cluster afterPrologue = schedulePrologue(forOp, schedule);
   LLVM_DEBUG({
     schedule.serialize(forOp);
-    DBGS() << "Coarse schedule with prologue and epilogue:\n" << forOp << "\n";
+    DBGS() << "Coarse schedule with prologue:\n" << forOp << "\n";
   });
   scheduleDependencies(forOp, schedule);
   LLVM_DEBUG({
@@ -384,6 +390,11 @@ void scheduleLoop(scf::ForOp forOp,
   LLVM_DEBUG({
     schedule.serialize(forOp);
     DBGS() << "Coarse schedule with dist 1:\n" << forOp << "\n";
+  });
+  scheduleEpilogue(forOp, schedule);
+  LLVM_DEBUG({
+    schedule.serialize(forOp);
+    DBGS() << "Coarse schedule with epilogue:\n" << forOp << "\n";
   });
   scheduleRemainingToLastStage(forOp, schedule, afterPrologue);
   LLVM_DEBUG({
