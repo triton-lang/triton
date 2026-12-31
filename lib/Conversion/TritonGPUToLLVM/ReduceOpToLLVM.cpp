@@ -81,7 +81,9 @@ public:
       lastCvtCrossesCTAs = !mlir::isCvtDimSync(regLl, tmpLl, kBlock);
 
       std::tie(regLl, accs) =
-          reduceWithinWarps(op, std::move(tmpLl), std::move(accs), rewriter);
+          reduceWithinThreads(op, std::move(tmpLl), std::move(accs), rewriter);
+      std::tie(regLl, accs) =
+          reduceWithinWarps(op, std::move(regLl), std::move(accs), rewriter);
       ++i;
     }
     assert(i <= 2 && "expected at most 2 rounds of warp reductions");
@@ -89,7 +91,7 @@ public:
     regLl = removeStandardDim(regLl, axis);
 
     // Convert to output layout if we didn't fit the warp bases within zero
-    // bases in the tmpLl
+    // bases or registers in the tmpLl
     if (auto resultTy =
             dyn_cast<RankedTensorType>(op.getResult()[0].getType())) {
       auto outputLayout = triton::gpu::toLinearLayout(resultTy);
