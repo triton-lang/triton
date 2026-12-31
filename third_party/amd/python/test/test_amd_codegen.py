@@ -97,6 +97,33 @@ define amdgpu_kernel void @mir_kernel(ptr addrspace(1) %out, i32 %a, i32 %b) {{
     assert "s_barrier" in assembly
 
 
+@pytest.mark.parametrize("arch", ["gfx1250", "gfx1251"])
+def test_cdna5_tl_dot_f64(arch):
+    # f64 dots use v_wmma_f64_16x16x4_f64 on gfx1251, stay FMA on gfx1250
+    @triton.jit
+    def kernel(a_ptr, b_ptr, c_ptr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+        offs_m = tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_k = tl.arange(0, BLOCK_K)
+        a = tl.load(a_ptr + offs_m[:, None] * BLOCK_K + offs_k[None, :])
+        b = tl.load(b_ptr + offs_k[:, None] * BLOCK_N + offs_n[None, :])
+        tl.store(c_ptr + offs_m[:, None] * BLOCK_N + offs_n[None, :], tl.dot(a, b))
+
+    signature = {
+        "a_ptr": "*fp64", "b_ptr": "*fp64", "c_ptr": "*fp64",  #
+        "BLOCK_M": "constexpr", "BLOCK_N": "constexpr", "BLOCK_K": "constexpr"
+    }
+    constexprs = {"BLOCK_M": 32, "BLOCK_N": 32, "BLOCK_K": 16}
+    k = triton.compile(src=triton.compiler.ASTSource(kernel, signature, constexprs), target=GPUTarget("hip", arch, 32))
+    amdgcn = k.asm["amdgcn"]
+
+    if arch == "gfx1251":
+        assert "v_wmma_f64_16x16x4_f64" in amdgcn
+    else:
+        assert "v_wmma_f64_16x16x4_f64" not in amdgcn
+        assert "v_fma_f64" in amdgcn
+
+
 def test_strict_target_triple():
     # has_architected_sgprs looks the triple up in core LLVM's target registry.
     llvm.init_targets()

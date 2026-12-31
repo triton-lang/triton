@@ -45,7 +45,7 @@ Value prepareOperands(ConversionPatternRewriter &rewriter, Value rawElems,
                       bool isScale = false) {
   Value convertedElems;
   auto tb = TritonLLVMOpBuilder(loc, rewriter);
-  if (type.isF32() || type.isF16()) {
+  if (type.isF64() || type.isF32() || type.isF16()) {
     convertedElems = rawElems;
   } else if (type.isBF16()) {
     convertedElems = rawElems;
@@ -283,6 +283,8 @@ Value generateWMMAIntrinsic(ConversionPatternRewriter &rewriter, Location loc,
     //   %A, %B, %C_mod, %C, matrix_a_reuse, matrix_b_reuse
     // - AMDGPUWmmaIntrinsicModsABClamp (e.g. i32_16x16x64_iu8):
     //   %A_mod, %A, %B_mod, %B, %C, reuse, reuse, clamp
+    // - AMDGPUWmmaIntrinsicModsAll (e.g. f64_16x16x4_f64):
+    //   %A_mod, %A, %B_mod, %B, %C_mod, %C, matrix_a_reuse, matrix_b_reuse
     const bool isIntDot = aElType.isInteger() && bElType.isInteger();
     if (isIntDot) {
       operands.push_back(b.int_val(1, !aElType.isUnsignedInteger()));
@@ -291,6 +293,15 @@ Value generateWMMAIntrinsic(ConversionPatternRewriter &rewriter, Location loc,
       operands.push_back(valB);
       operands.push_back(valC);
       operands.push_back(b.i1_val(0));
+      operands.push_back(b.i1_val(0));
+      operands.push_back(b.i1_val(0));
+    } else if (aElType.isF64()) {
+      operands.push_back(b.i1_val(0));
+      operands.push_back(valA);
+      operands.push_back(b.i1_val(0));
+      operands.push_back(valB);
+      operands.push_back(b.int_val(16, 0));
+      operands.push_back(valC);
       operands.push_back(b.i1_val(0));
       operands.push_back(b.i1_val(0));
     } else {

@@ -4399,6 +4399,43 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 """)
 
 
+def test_amd_cdna5_wmma_f64():
+
+    @gluon.jit
+    def kernel():
+        wmma_layout: ttgl.constexpr = ttgl.amd.AMDWMMALayout(version=3, transposed=True, warp_bases=[[0, 1], [1, 0]],
+                                                             instr_shape=[16, 16, 4])
+
+        a = ttgl.full([32, 16], 1.0, ttgl.float64, layout=ttgl.DotOperandLayout(0, wmma_layout, 2))
+        b = ttgl.full([16, 32], 2.0, ttgl.float64, layout=ttgl.DotOperandLayout(1, wmma_layout, 2))
+
+        acc = ttgl.full([32, 32], 0.0, ttgl.float64, layout=wmma_layout)
+        acc = ttgl.amd.cdna5.wmma(a, b, acc)
+
+        ttgl.static_assert(isinstance(acc, ttgl.tensor))
+        ttgl.static_assert(acc.type.layout == wmma_layout)
+        ttgl.static_assert(acc.dtype == ttgl.float64)
+
+    module = run_parser(kernel, target=HIP_TARGET_CDNA5)
+    expecttest.assert_expected_inline(
+        anonymize_ir(module.str_nodebug()), """\
+#mma = #ttg.amd_wmma<{version = 3, isTranspose = true, ctaLayout = {warp = [[0, 1], [1, 0]]}, instrShape = [16, 16, 4]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "...", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @kernel() attributes {noinline = false} {
+    %cst = arith.constant 1.000000e+00 : f64
+    %cst_0 = arith.constant dense<1.000000e+00> : tensor<32x16xf64, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
+    %cst_1 = arith.constant 2.000000e+00 : f64
+    %cst_2 = arith.constant dense<2.000000e+00> : tensor<16x32xf64, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>>
+    %cst_3 = arith.constant 0.000000e+00 : f64
+    %cst_4 = arith.constant dense<0.000000e+00> : tensor<32x32xf64, #mma>
+    %cst_5 = arith.constant 0.000000e+00 : f64
+    %0 = tt.dot %cst_0, %cst_2, %cst_4 : tensor<32x16xf64, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>> * tensor<16x32xf64, #ttg.dot_op<{opIdx = 1, parent = #mma, kWidth = 2}>> -> tensor<32x32xf64, #mma>
+    tt.return
+  }
+}
+""")
+
+
 @pytest.mark.parametrize("target", [HIP_TARGET_RDNA3])
 def test_amd_rdna3_wmma(target):
 
