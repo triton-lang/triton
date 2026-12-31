@@ -460,4 +460,18 @@ tt.func public @load_into_async_mma(
   tt.return
 }
 
+// CHECK-LABEL: @wait_before_operand_store
+tt.func @wait_before_operand_store(%a: !ttg.memdesc<128x64xf16, #shared, #smem>, %desc: !tt.tensordesc<64x64xf16, #shared>, %lb: i32, %ub: i32, %step: i32, %true: i1) {
+  // CHECK: %[[B:.+]] = ttg.local_alloc : () -> !ttg.memdesc<64x64xf16
+  // CHECK: ttng.wait_barrier {{.*}} deps %{{.+}}, %[[B]]
+  // CHECK: ttg.local_store %{{.+}}, %[[B]]
+  %tmem = ttng.tmem_alloc : () -> !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  scf.for %k = %lb to %ub step %step : i32 {
+    %b = tt.descriptor_load %desc[%k, %lb] : !tt.tensordesc<64x64xf16, #shared> -> tensor<64x64xf16, #load_blocked>
+    %b_shared = ttg.local_alloc %b : (tensor<64x64xf16, #load_blocked>) -> !ttg.memdesc<64x64xf16, #shared_T, #smem>
+    ttng.tc_gen5_mma %a, %b_shared, %tmem, %true, %true : !ttg.memdesc<128x64xf16, #shared, #smem>, !ttg.memdesc<64x64xf16, #shared_T, #smem>, !ttg.memdesc<128x64xf32, #tmem, #ttng.tensor_memory, mutable>
+  }
+  tt.return
+}
+
 }
