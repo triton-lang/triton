@@ -1690,3 +1690,19 @@ tt.func @negative_constants() {
   %sum = arith.addi %neg8_dense, %sixteen : tensor<128xi32>
   tt.return
 }
+
+// -----
+
+tt.func @ignore_rank_mismatched_hints(
+    %scalar: i32 {tt.contiguity = dense<[1, 1]> : tensor<2xi32>},
+    %mat: tensor<2x4xi32> {tt.divisibility = 16 : i32}) {
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %ann_scalar = tt.annotate %scalar {tt.contiguity = dense<[1, 1]> : tensor<2xi32>} : i32
+  // expected-remark @below {{contiguity = [1], divisibility = [1], constancy = [1], constant_value = <none>}}
+  %add_scalar = arith.addi %ann_scalar, %scalar : i32
+  // expected-remark @below {{contiguity = [1, 1], divisibility = [1, 1], constancy = [1, 1], constant_value = <none>}}
+  %ann_mat = tt.annotate %mat {tt.divisibility = 16 : i32} : tensor<2x4xi32>
+  // expected-remark @below {{contiguity = [1, 1], divisibility = [1, 1], constancy = [1, 1], constant_value = <none>}}
+  %ann_shape = tt.annotate %mat {tt.divisibility = dense<16> : tensor<1x1xi32>} : tensor<2x4xi32>
+  tt.return
+}

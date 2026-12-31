@@ -1377,11 +1377,16 @@ void AxisInfo::initPessimisticStateFromFunc(int argNumber,
 }
 
 void AxisInfo::initDimVectorFromHint(Attribute attr, DimVectorT *vec) {
-  if (auto int_attr = dyn_cast_or_null<IntegerAttr>(attr))
-    *vec = DimVectorT(1, int_attr.getValue().getZExtValue());
-  if (auto dense_attr = dyn_cast_or_null<DenseElementsAttr>(attr)) {
-    auto vals = dense_attr.getValues<int>();
-    *vec = DimVectorT(vals.begin(), vals.end());
+  if (auto int_attr = dyn_cast_or_null<IntegerAttr>(attr)) {
+    if (vec->size() == 1)
+      *vec = DimVectorT(1, int_attr.getValue().getZExtValue());
+  } else if (auto dense_attr = dyn_cast_or_null<DenseElementsAttr>(attr)) {
+    auto dense_ty = dense_attr.getType();
+    if (dense_ty.getRank() == 1 && dense_ty.getElementType().isInteger(32) &&
+        dense_attr.size() == static_cast<int64_t>(vec->size())) {
+      auto vals = dense_attr.getValues<int>();
+      *vec = DimVectorT(vals.begin(), vals.end());
+    }
   }
 }
 
