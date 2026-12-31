@@ -752,6 +752,64 @@ private:
   };
 };
 
+class OrIOpAxisInfoVisitor final : public BinaryOpVisitorImpl<arith::OrIOp> {
+public:
+  using BinaryOpVisitorImpl<arith::OrIOp>::BinaryOpVisitorImpl;
+
+  AxisInfo
+  getAxisInfo(arith::OrIOp op,
+              ArrayRef<const dataflow::Lattice<AxisInfo> *> operands) override {
+    assert(operands.size() == 2 && "Expected two operands");
+    const AxisInfo &lhs = operands[0]->getValue();
+    const AxisInfo &rhs = operands[1]->getValue();
+    if (lhs.getConstantValue() && lhs.getConstantValue()->isZero())
+      return rhs;
+    if (rhs.getConstantValue() && rhs.getConstantValue()->isZero())
+      return lhs;
+    auto rank = lhs.getRank();
+    AxisInfo::DimVectorT contiguity, divisibility, constancy;
+    for (int d = 0; d < rank; ++d) {
+      auto [c, div] = getOrContiguityAndDivisibility(lhs, rhs, d);
+      contiguity.push_back(c);
+      divisibility.push_back(div);
+      constancy.push_back(gcd(lhs.getConstancy(d), rhs.getConstancy(d)));
+    }
+    return AxisInfo(contiguity, divisibility, constancy);
+  }
+
+private:
+  // If `base` is constant over groups of length `g` with its low log2(g) bits
+  // zero, and `contig` advances by 1 with `g`-aligned group starts, then within
+  // each length-`g` group `base | (r0 + t) == (base | r0) + t`.
+  static std::pair<int64_t, int64_t>
+  getContiguousOr(const AxisInfo &base, const AxisInfo &contig, int dim) {
+    if (base.getContiguity(dim) > 1 && base.getContiguity(dim) != kMaxDivisor)
+      return {1, 1};
+    int64_t g = gcd(base.getConstancy(dim), contig.getContiguity(dim),
+                    contig.getDivisibility(dim), base.getDivisibility(dim));
+    if (g <= 1)
+      return {1, 1};
+    int64_t rBaseDiv =
+        g == contig.getContiguity(dim) ? contig.getDivisibility(dim) : g;
+    return {g, gcd(base.getDivisibility(dim), rBaseDiv)};
+  }
+
+  static std::pair<int64_t, int64_t>
+  getOrContiguityAndDivisibility(const AxisInfo &lhs, const AxisInfo &rhs,
+                                 int dim) {
+    auto [lhsContig, lhsDiv] = getContiguousOr(lhs, rhs, dim);
+    auto [rhsContig, rhsDiv] = getContiguousOr(rhs, lhs, dim);
+    if (lhsContig > 1 || rhsContig > 1)
+      return lhsContig >= rhsContig ? std::pair{lhsContig, lhsDiv}
+                                    : std::pair{rhsContig, rhsDiv};
+    int64_t lhsDivisor =
+        lhs.getContiguity(dim) == 1 ? lhs.getDivisibility(dim) : 1;
+    int64_t rhsDivisor =
+        rhs.getContiguity(dim) == 1 ? rhs.getDivisibility(dim) : 1;
+    return {1, gcd(lhsDivisor, rhsDivisor)};
+  }
+};
+
 class SplatOpAxisInfoVisitor final
     : public AxisInfoVisitorImpl<triton::SplatOp> {
 public:
@@ -1257,8 +1315,7 @@ AxisInfoAnalysis::AxisInfoAnalysis(DataFlowSolver &solver)
   visitors.append<ExpandDimsOpAxisInfoVisitor>();
   visitors.append<ReshapeOpAxisInfoVisitor>();
   visitors.append<CmpOpAxisInfoVisitor<arith::CmpIOp>>();
-  visitors.append<BinaryOpVisitorImpl<arith::AndIOp>,
-                  BinaryOpVisitorImpl<arith::OrIOp>,
+  visitors.append<BinaryOpVisitorImpl<arith::AndIOp>, OrIOpAxisInfoVisitor,
                   BinaryOpVisitorImpl<arith::XOrIOp>>();
   visitors.append<SelectOpAxisInfoVisitor<mlir::arith::SelectOp>>();
   visitors.append<ShLIOpAxisInfoVisitor, ShROpAxisInfoVisitor<arith::ShRUIOp>,
