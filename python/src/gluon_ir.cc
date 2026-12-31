@@ -986,11 +986,22 @@ void init_gluon_ir(py::module_ &m) {
               std::vector<int> &order) -> Value {
              return self.create<ttg::MemDescTransOp>(src, order);
            })
-      .def("create_memdesc_reshape",
-           [](GluonOpBuilder &self, Value src,
-              std::vector<int64_t> &shape) -> Value {
-             return self.create<ttg::MemDescReshapeOp>(src, shape);
-           })
+      .def(
+          "create_memdesc_reshape",
+          [](GluonOpBuilder &self, Value src,
+             std::vector<int64_t> &shape) -> Value {
+            std::string msg;
+            llvm::raw_string_ostream os(msg);
+            ScopedDiagnosticHandler handler(
+                self.getContext(),
+                [&](Diagnostic &diag) { printDiagStr(os, diag); });
+            ttg::MemDescType dstTy;
+            auto srcTy = cast<ttg::MemDescType>(src.getType());
+            if (failed(ttg::MemDescReshapeOp::inferReturnTypes(
+                    self.getContext(), self.getLastLoc(), srcTy, shape, dstTy)))
+              throw py::value_error(os.str().c_str());
+            return self.create<ttg::MemDescReshapeOp>(dstTy, src);
+          })
       .def("create_memdesc_reinterpret",
            [](GluonOpBuilder &self, Type resultType, Value src) -> Value {
              return self.create<ttg::MemDescReinterpretOp>(resultType, src);

@@ -404,6 +404,10 @@ def PartitionedSharedEncodingAttr
       return getNumPartitions() * getNumGroups();
     }
 
+    int32_t getAlignment() const {
+      return getPartitionLayout().getAlignment();
+    }
+
     LinearLayout toLinearLayout(ArrayRef<int64_t> shape) const;
   }];
 

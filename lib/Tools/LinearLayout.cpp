@@ -663,8 +663,12 @@ std::optional<LinearLayout> divideRight(const LinearLayout &A,
     // The first inC basis vectors come directly from C.
     for (int i = 0; i < inC; ++i) {
       std::vector<int32_t> candidate;
-      for (StringAttr outDim : llvm::make_first_range(cOutDimSizes)) {
-        candidate.push_back(A.getBasis(inDim, i, outDim));
+      for (auto [outDim, size] : cOutDimSizes) {
+        int v = A.getBasis(inDim, i, outDim);
+        // C's bases cannot set the upper output bits owned by B.
+        if (v >= size)
+          return std::nullopt;
+        candidate.push_back(v);
       }
       basesForDim.push_back(std::move(candidate));
     }
@@ -673,12 +677,18 @@ std::optional<LinearLayout> divideRight(const LinearLayout &A,
     // shifted.
     for (int i = inC; i < inA; ++i) {
       int j = i - inC; // Index into B's basis vectors for this inDim.
-      for (StringAttr outDim : B.getOutDimNames()) {
+      for (StringAttr outDim : A.getOutDimNames()) {
+        int v = A.getBasis(inDim, i, outDim);
+        // B's bases must be zero in output dims absent from B.
+        if (!B.hasOutDim(outDim)) {
+          if (v != 0)
+            return std::nullopt;
+          continue;
+        }
         int outA = A.getOutDimSizeLog2(outDim);
         int outB = B.getOutDimSizeLog2(outDim);
         int outC = outA - outB; // Expected log2 size for C in this output.
         int shift = outC;
-        int v = A.getBasis(inDim, i, outDim);
         // The lower shift bits must be zero.
         if ((v & ((1 << shift) - 1)) != 0)
           return std::nullopt;

@@ -15,6 +15,8 @@ enum class ScaleDotElemType : uint32_t;
 namespace mlir::triton::gpu {
 class SwizzledSharedEncodingAttr;
 class NVMMASharedEncodingAttr;
+class PartitionedSharedEncodingAttr;
+class SharedEncodingTrait;
 class TensorOrMemDesc;
 class MemDescType;
 class CGAEncodingAttr;
@@ -76,6 +78,15 @@ struct SharedSubviewMasks {
   uint32_t block = 0;
 };
 SharedSubviewMasks getSharedSubviewMasks(MemDescType type);
+
+// Inverse of toLinearLayout for a single-CTA partitioned_shared encoding:
+// rebuilds the encoding of `ll` ((offset, block, partition) -> dims) on
+// `shape`, preserving padding from `srcPartitionLayout` or alignment via
+// shared_linear. Returns null if `ll` has no such form.
+PartitionedSharedEncodingAttr
+linearLayoutToPartitionedShared(MLIRContext *ctx, const LinearLayout &ll,
+                                ArrayRef<int64_t> shape,
+                                SharedEncodingTrait srcPartitionLayout);
 
 // Convert the shared encoding of a tensor with `nvmma_shared` layout to a
 // LinearLayout that maps from a linear shared memory offset to tensor index.

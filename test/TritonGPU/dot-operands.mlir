@@ -1,4 +1,4 @@
-// RUN: triton-opt %s -split-input-file -tritongpu-optimize-dot-operands -canonicalize | FileCheck %s
+// RUN: triton-opt %s -split-input-file -tritongpu-optimize-dot-operands -canonicalize -verify-diagnostics | FileCheck %s
 
 
 #blockedA = #ttg.blocked<{sizePerThread = [1, 2], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -384,5 +384,27 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 2 : i32} {
     %rhs = ttg.convert_layout %kt : tensor<16x16xf32, #cols> -> tensor<16x16xf32, #b>
     %res = tt.dot %q, %rhs, %c : tensor<64x16xf32, #a> * tensor<16x16xf32, #b> -> tensor<64x16xf32, #acc>
     tt.return %res : tensor<64x16xf32, #acc>
+  }
+}
+
+// -----
+
+// Speculative ReshapeMemDesc probing must not emit an error diagnostic when
+// backward memdesc reshape inference fails on a valid local_alloc(reshape(...)).
+#blocked_flat = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#blocked_2d = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 32], warpsPerCTA = [2, 2], order = [1, 0]}>
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0, 1]}>
+#cols = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 1, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @local_alloc_reshape_partitioned_no_error
+  // CHECK: %[[R:.*]] = tt.reshape %arg0
+  // CHECK: %[[A:.*]] = ttg.local_alloc %[[R]]
+  // CHECK-NOT: ttg.memdesc_reshape
+  // CHECK: tt.return %[[A]]
+  tt.func @local_alloc_reshape_partitioned_no_error(%x: tensor<128xf16, #blocked_flat>) -> !ttg.memdesc<2x64xf16, #cols, #smem> {
+    %r = tt.reshape %x : tensor<128xf16, #blocked_flat> -> tensor<2x64xf16, #blocked_2d>
+    %a = ttg.local_alloc %r : (tensor<2x64xf16, #blocked_2d>) -> !ttg.memdesc<2x64xf16, #cols, #smem>
+    tt.return %a : !ttg.memdesc<2x64xf16, #cols, #smem>
   }
 }

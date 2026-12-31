@@ -1254,6 +1254,19 @@ TEST_F(LinearLayoutTest, Divide_EliminateOutDim) {
   EXPECT_EQ(divideRight(l4, l5).value(), l6);
 }
 
+TEST_F(LinearLayoutTest, DivideRight_RejectsCrossDimAndOutOfBoundsBases) {
+  // Trailing basis in A has a nonzero component in an output dim not in B.
+  LinearLayout A1({{S("in1"), {{1, 0}, {0, 1}, {2, 1}}}},
+                  {S("out1"), S("out2")});
+  LinearLayout B1 = LinearLayout::identity1D(2, S("in1"), S("out1"));
+  EXPECT_FALSE(divideRight(A1, B1).has_value());
+
+  // Leading basis in A has a bit set in the upper output bits owned by B.
+  LinearLayout A2({{S("in1"), {{1}, {6}, {4}}}}, {S("out1")});
+  LinearLayout B2 = LinearLayout::identity1D(2, S("in1"), S("out1"));
+  EXPECT_FALSE(divideRight(A2, B2).has_value());
+}
+
 TEST_F(LinearLayoutTest, ColumnActionApplyLayout) {
   // Create a simple LinearLayout with one input dimension "in" and one output
   // "out". The original bases for "in" are: [{1}, {2}, {4}]. According to the

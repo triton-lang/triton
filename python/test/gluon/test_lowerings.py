@@ -2838,6 +2838,73 @@ def test_partitioned_shared_layout(M, K, num_partitions, num_groups, partition_d
     torch.testing.assert_close(output_tensor, input_tensor, atol=0, rtol=0)
 
 
+@pytest.mark.skipif(not is_hip(), reason="PartitionedSharedLayout is supported only on AMD backend")
+@pytest.mark.parametrize("src_shape, dst_shape, partition_dim, num_partitions, num_groups, swizzle_cfg", [
+    ((16, 64), (2, 8, 64), 0, 2, 1, (4, 2, 4)),
+    ((8, 64), (512, ), 1, 2, 1, (1, 1, 1)),
+    ((512, ), (8, 64), 0, 2, 8, (1, 1, 1)),
+])
+@pytest.mark.parametrize("partition_layout_type", ["swizzled", "padded"])
+def test_partitioned_shared_layout_reshape(src_shape, dst_shape, partition_dim, num_partitions, num_groups, swizzle_cfg,
+                                           partition_layout_type, device):
+
+    @gluon.jit
+    def kernel(
+        input_ptr,
+        output_ptr,
+        src_shape: ttgl.constexpr,
+        dst_shape: ttgl.constexpr,
+        numel: ttgl.constexpr,
+        flat_layout: ttgl.constexpr,
+        partitioned_layout: ttgl.constexpr,
+    ):
+        offs = ttgl.arange(0, numel, layout=flat_layout)
+        src_offs = offs.reshape(src_shape)
+        data = ttgl.load(input_ptr + src_offs)
+        smem = ttgl.allocate_shared_memory(ttgl.float16, src_shape, partitioned_layout, data)
+        dst_offs = offs.reshape(dst_shape)
+        loaded = smem.reshape(dst_shape).load(dst_offs.type.layout)
+        ttgl.store(output_ptr + dst_offs, loaded)
+
+    order = list(reversed(range(len(src_shape))))
+    if partition_layout_type == "swizzled":
+        vec, per_phase, max_phase = swizzle_cfg
+        inner_layout = ttgl.SwizzledSharedLayout(vec=vec, per_phase=per_phase, max_phase=max_phase, order=order)
+    else:
+        piece_shape = list(src_shape)
+        piece_shape[partition_dim] //= num_partitions * num_groups
+        inner_layout = ttgl.PaddedSharedLayout.with_identity_for(
+            interval_padding_pairs=[[16, 4]],
+            shape=piece_shape,
+            order=order,
+        )
+
+    partitioned_layout = PartitionedSharedLayout(
+        num_partitions=num_partitions,
+        num_groups=num_groups,
+        partition_dim=partition_dim,
+        partition_layout=inner_layout,
+    )
+
+    numel = math.prod(src_shape)
+    flat_layout = ttgl.BlockedLayout([1], [THREADS_PER_WARP], [4], [0])
+    input_tensor = torch.arange(numel, device=device, dtype=torch.float16).reshape(src_shape)
+    output_tensor = torch.empty(dst_shape, device=device, dtype=torch.float16)
+
+    kernel[(1, )](
+        input_tensor,
+        output_tensor,
+        src_shape,
+        dst_shape,
+        numel,
+        flat_layout,
+        partitioned_layout,
+        num_warps=4,
+    )
+
+    torch.testing.assert_close(output_tensor, input_tensor.reshape(dst_shape), atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("axis, keep_dims", [(None, False), (0, False), (0, True), (1, False), (1, True)])
 @pytest.mark.parametrize("op", ["max", "min"])
 @pytest.mark.parametrize("propagate_nan", [False, True])

@@ -645,6 +645,13 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
     }
     dstEnc = PaddedSharedEncodingAttr::get(ctx, intervalPads, std::move(dst));
     return success();
+  } else if (auto partitionedSrc =
+                 dyn_cast<PartitionedSharedEncodingAttr>(srcEnc)) {
+    auto dstLL = reshapeLayout(
+        ctx, toLinearLayoutIgnoringPadding(srcShape, srcEnc), dstShape);
+    dstEnc = linearLayoutToPartitionedShared(
+        ctx, dstLL, dstShape, partitionedSrc.getPartitionLayout());
+    return success(dstEnc != nullptr);
   }
 
   // Generic LL case
@@ -667,7 +674,8 @@ LogicalResult MemDescReshapeOp::inferReturnTypes(
   if (Attribute srcEnc = srcTy.getEncoding()) {
     if (failed(inferMemDescReshapeOpEncoding(srcTy.getShape(), srcEnc, dstShape,
                                              dstEncoding)))
-      return failure();
+      return emitOptionalError(loc, "cannot express the shared encoding of "
+                                    "the reshaped memdesc");
   }
 
   SmallVector<int64_t> dstAllocShape =
