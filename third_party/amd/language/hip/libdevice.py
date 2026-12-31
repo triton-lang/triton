@@ -128,6 +128,15 @@ def sqrt(arg0, _semantic=None):
 
 
 @core.extern
+def cbrt(arg0, _semantic=None):
+    return core.extern_elementwise(
+        "", "", [arg0], {
+            (core.dtype("fp32"), ): ("__ocml_cbrt_f32", core.dtype("fp32")),
+            (core.dtype("fp64"), ): ("__ocml_cbrt_f64", core.dtype("fp64")),
+        }, is_pure=True, _semantic=_semantic)
+
+
+@core.extern
 def rint(arg0, _semantic=None):
     return core.extern_elementwise(
         "", "", [arg0], {
