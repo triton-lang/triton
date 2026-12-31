@@ -1614,7 +1614,28 @@ class _InterpreterComparison:
         return result
 
 
+def _interpreter_assign(value, annotation=None):
+    if annotation is tl.constexpr:
+        return value
+    if isinstance(value, (tuple, tl.tuple)):
+        if not isinstance(annotation, tuple):
+            annotation = (None, ) * len(value)
+        if len(value) != len(annotation):
+            # Leave mismatched unpacking to Python.
+            return value
+        items = [_interpreter_assign(v, a) for v, a in zip(value, annotation)]
+        if isinstance(value, tl.tuple):
+            # Keep non-numeric constexpr fields wrapped so they retain their type.
+            items = [new if isinstance(new, tl.core.base_value) else old for old, new in zip(value, items)]
+            return tl.tuple(items, tl.core._type_for_tuple_values(items, value.type.fields))
+        return _tuple_create(value, items)
+    return interpreter_semantic.to_tensor(value, False)
+
+
 class ASTTransformer(ast.NodeTransformer):
+
+    def __init__(self):
+        self.pending_annotations = {}
 
     def visit_Compare(self, node):
         node = self.generic_visit(node)
@@ -1640,23 +1661,44 @@ class ASTTransformer(ast.NodeTransformer):
         return ast.copy_location(
             ast.Call(func=ast.Attribute(value=chain, attr="get_result", ctx=ast.Load()), args=[], keywords=[]), node)
 
-    def visit_Assign(self, node):
-        names = []
-        for target in node.targets:
-            names += [self.visit(target)]
-        if len(names) > 1:
-            raise ValueError("Multiple assignments are not supported")
-        # Modify the assignment x = value to
-        # interpreter_semantic.to_tensor(value, False)
-        node.value = ast.Call(
-            func=ast.Attribute(value=ast.Name(id="interpreter_semantic", ctx=ast.Load()), attr="to_tensor",
-                               ctx=ast.Load()), args=[self.visit(node.value),
-                                                      ast.Constant(value=False)], keywords=[])
+    def _target_annotation(self, target):
+        if isinstance(target, ast.Tuple):
+            return ast.Tuple(elts=[self._target_annotation(t) for t in target.elts], ctx=ast.Load())
+        if isinstance(target, ast.Starred):
+            raise NotImplementedError("starred assignment targets are not supported")
+        if isinstance(target, ast.Attribute):
+            raise NotImplementedError("Attribute assignment is not supported in triton")
+        if isinstance(target, ast.Subscript):
+            raise NotImplementedError("__setitem__ is not supported in triton")
+        if isinstance(target, ast.Name):
+            return self.pending_annotations.pop(target.id, ast.Constant(None))
+        raise NotImplementedError(f"Unsupported assignment target: {type(target).__name__}")
+
+    def _visit_assignment(self, node, target):
+        # Evaluate the RHS once, including any nested assignment expressions.
+        value = self.visit(node.value)
+        annotation = self._target_annotation(target)
+        node.value = ast.Call(func=ast.Name(id="_interpreter_assign", ctx=ast.Load()), args=[value, annotation],
+                              keywords=[])
         return node
+
+    def visit_Assign(self, node):
+        if len(node.targets) > 1:
+            raise ValueError("Multiple assignments are not supported")
+        return self._visit_assignment(node, node.targets[0])
+
+    def visit_AnnAssign(self, node):
+        if isinstance(node.target, ast.Name):
+            self.pending_annotations[node.target.id] = node.annotation
+        if node.value is None:
+            return node
+        return self._visit_assignment(node, node.target)
+
+    def visit_NamedExpr(self, node):
+        return self._visit_assignment(node, node.target)
 
 
 class FunctionRewriter:
-    ast_transformer = ASTTransformer()
 
     def __init__(self, fn, **kwargs):
         self.fn = fn
@@ -1708,7 +1750,7 @@ class FunctionRewriter:
         # 1: def foo(...):
         # 2:  ...
         parsed_ast = ast.parse(src)
-        transformed_ast = self.ast_transformer.visit(parsed_ast)
+        transformed_ast = ASTTransformer().visit(parsed_ast)
         ast.fix_missing_locations(transformed_ast)
         inc_lineno = self.def_file_lineno - 1
         ast.increment_lineno(transformed_ast, inc_lineno)

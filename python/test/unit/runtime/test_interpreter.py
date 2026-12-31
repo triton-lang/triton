@@ -58,6 +58,81 @@ def test_float_arg_precision_follows_annotation():
     assert out.tolist() == [0, 1]
 
 
+@pytest.mark.parametrize("form", ["plain", "tuple", "nested", "annotated", "walrus"])
+def test_assignment_literal_promotion(form):
+    import torch
+
+    def kernel(out, form: tl.constexpr):
+        if form == "plain":
+            step = 10
+            scale = 1.0001
+            n = -7
+        elif form == "tuple":
+            step, scale, n = 10, 1.0001, -7
+        elif form == "nested":
+            step, (scale, n) = 10, (1.0001, -7)
+        elif form == "annotated":
+            step: int = 10
+            scale: float = 1.0001
+            n: int = -7
+        else:
+            (step := 10)
+            (scale := 1.0001)
+            (n := -7)
+
+        tl.store(out, tl.full((), 250, tl.uint8) + step)
+        tl.store(out + 1, tl.full((), 1, tl.float16) * scale)
+        tl.store(out + 2, n // 3)
+        tl.store(out + 3, n % 3)
+
+    out = torch.empty(4, dtype=torch.float32)
+    interpreter.InterpretedFunction(kernel)[(1, )](out, form)
+    torch.testing.assert_close(out, torch.tensor([260., 1.0001, -2., -1.]), rtol=0, atol=0)
+
+
+def test_assignment_tuple_types():
+
+    def kernel():
+        y: tl.constexpr
+        x, (y, z) = 1, (-7, 2.0)
+        tl.static_assert(x.dtype == tl.int32)
+        tl.static_assert(y // 3 == -3)
+        tl.static_assert(z.dtype == tl.float32)
+        pair = tl.tuple((x, 3, tl.constexpr("tag")))
+        tl.static_assert(pair[0] is x)
+        tl.static_assert(pair[1].dtype == tl.int32)
+        tl.static_assert(pair[2].value == "tag")
+        return pair
+
+    assert isinstance(interpreter.InterpretedFunction(kernel)(), tl.tuple)
+
+
+def test_assignment_constexpr():
+
+    def kernel():
+        direct: tl.constexpr = -7
+        prior: tl.constexpr
+        tl.static_assert((prior := -7) // 3 == -3)
+        tl.static_assert(prior % 3 == 2)
+        tl.static_assert(direct // 3 == -3)
+        tl.static_assert((runtime := -7).dtype == tl.int32)
+        tl.static_assert(runtime.dtype == tl.int32)
+
+    interpreter.InterpretedFunction(kernel)()
+
+
+@pytest.mark.parametrize("target, message", [
+    ("x, (*y, z)", "starred assignment targets"),
+    ("x.y", "Attribute assignment"),
+    ("x[0]", "__setitem__"),
+])
+def test_assignment_unsupported_targets(target, message):
+    import ast
+
+    with pytest.raises(NotImplementedError, match=message):
+        interpreter.ASTTransformer().visit(ast.parse(f"{target} = 1, (2, 3)"))
+
+
 def _element_ptrs(array: np.ndarray) -> np.ndarray:
     base = np.uint64(array.ctypes.data)
     offsets = np.arange(array.size, dtype=np.uint64) * np.uint64(array.itemsize)
