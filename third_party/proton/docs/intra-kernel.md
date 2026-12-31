@@ -132,6 +132,34 @@ TTGIR.
 - **Threadblock start times**: Measured in nanoseconds using global timing.
 - **Chrome trace format**: Assumes 1GHz GPU frequency for consistent time units.
 
+#### Reading the Chrome trace as wall-clock time
+
+Scope `dur` values are cycle counts divided by 1000, which the viewer displays
+as microseconds. `args["Frequency (MHz)"]` records the assumed clock (`1000`).
+
+- **Durations**: A slice shown as `dur` us spans `dur * 1000` cycles. At a GPU
+  clock of `f_MHz` MHz it lasted `dur * 1000 / f_MHz` us. For example, at
+  2500 MHz a slice shown as 10 us spans 10,000 cycles and lasted 4 us.
+- **Positions**: CTA start offsets come from the global timer, and positions
+  within a CTA are in cycles. Unless the clock is 1 GHz, slices are scaled
+  relative to the gaps between CTAs, and CTAs that ran back to back on the
+  same SM can appear to overlap. No single factor converts `ts`.
+- **CTA timing**: `Init Time (ns)`, `Post Final Time (ns)` and
+  `Finalization Time (ns)` in `args` are global-timer nanoseconds and are not
+  scaled. `Post Final Time - Finalization Time - Init Time` is the time from
+  Proton's initialization in the CTA to the start of its finalization.
+- **Resolution and accuracy**: Cycle counts resolve single cycles, but their
+  conversion to time is only as accurate as `f_MHz`, which varies with clock
+  boost and load unless the clock is locked (for example with
+  `nvidia-smi --lock-gpu-clocks`, or by profiling under Nsight Compute, which
+  locks clocks by default). The global timer counts nanoseconds but advances
+  in coarser steps than the cycle counter (10 ns on AMD).
+- **Overhead**: A record reads the counter and then stores an entry to the
+  profiling buffer, so each duration includes some instrumentation cost and
+  an empty scope reports a nonzero duration. `time_shift` subtracts a fixed
+  estimate of 7 cycles per record on NVIDIA and 36 on AMD. The actual cost
+  varies, so it does not remove all instrumentation overhead.
+
 ### Circular Buffer System
 
 - **Backend storage**: Uses a circular buffer for runtime profiling on each CTA.
