@@ -125,20 +125,12 @@ def swizzle2d(i, j, size_i, size_j, size_g):
          [8, 10, 12, 14],
          [9, 11, 13, 15]]
     """
-    # "unrolled index in array"
-    ij = i * size_j + j
-    # number of elements in `size_g` groups
-    # of `size_j` columns
-    size_gj = size_g * size_j
-    # index of the group in which (i,j) is
-    group_id = ij // size_gj
-    # row-index of the first element of this group
+    # Flatten within the group to avoid overflowing the global linear index.
+    group_id = i // size_g
     off_i = group_id * size_g
+    ij = (i - off_i) * size_j + j
     # last group may have fewer rows
     size_g = core.minimum(size_i - off_i, size_g)
-    # linear index with respect to the first element in this group
-    ij = ij % size_gj
-    # new row and column indices
     new_i = off_i + ij % size_g
     new_j = ij // size_g
     return new_i, new_j

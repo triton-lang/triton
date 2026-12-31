@@ -249,6 +249,26 @@ def test_swizzle2d(size_i, size_j, size_g, device):
     assert (output == expected_order).all(), (output, expected_order)
 
 
+@pytest.mark.interpreter
+@pytest.mark.parametrize("i, j, size_i, size_j, size_g, expected", [
+    (3, 5, 5, 7, 3, (4, 2)),
+    (1, 3, 3, 5, 8, (2, 2)),
+    (49999, 49999, 50000, 50000, 8, (49999, 49999)),
+    (46341, 0, 50000, 46341, 8, (46337, 28963)),
+])
+def test_swizzle2d_coordinates(i, j, size_i, size_j, size_g, expected, device):
+
+    @triton.jit
+    def kernel(output, i, j, size_i, size_j, size_g):
+        new_i, new_j = tl.swizzle2d(i, j, size_i, size_j, size_g)
+        tl.store(output, new_i)
+        tl.store(output + 1, new_j)
+
+    output = torch.empty(2, device=device, dtype=torch.int32)
+    kernel[(1, )](output, i, j, size_i, size_j, size_g)
+    assert tuple(output.tolist()) == expected
+
+
 # ---------------
 # test softmax
 # ---------------
