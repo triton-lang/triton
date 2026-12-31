@@ -725,3 +725,38 @@ def test_argminmax_reused_index(op, tie_break_left, return_values, n, device):
     torch.testing.assert_close(indices, expected_indices)
     torch.testing.assert_close(selected, expected_values)
     torch.testing.assert_close(values, expected_values)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("dtype", ["bfloat16", "float8_e5m2", "float8_e4m3fn"])
+@pytest.mark.parametrize("op", ["max", "min", "argmax", "argmin"])
+def test_reduce_return_indices_low_precision(dtype, op, device):
+
+    @triton.jit
+    def kernel(in_ptr, out_val_ptr, out_idx_ptr, op: tl.constexpr):
+        a = tl.load(in_ptr + tl.arange(0, 8))
+        if op == "max":
+            value, index = tl.max(a, 0, return_indices=True)
+        elif op == "min":
+            value, index = tl.min(a, 0, return_indices=True)
+        elif op == "argmax":
+            value = tl.max(a, 0)
+            index = tl.argmax(a, 0)
+        else:
+            value = tl.min(a, 0)
+            index = tl.argmin(a, 0)
+        tl.store(out_val_ptr, value.to(tl.float32))
+        tl.store(out_idx_ptr, index)
+
+    x = torch.tensor([0.5, -2.0, 3.0, -0.25, 6.0, 1.0, -1.5, 2.0], dtype=torch.float32, device=device)
+    x = x.to(getattr(torch, dtype))
+    reference = x.float()
+    if op in ("max", "argmax"):
+        expected_value, expected_index = reference.max(), reference.argmax()
+    else:
+        expected_value, expected_index = reference.min(), reference.argmin()
+    actual_value = torch.empty((), dtype=torch.float32, device=device)
+    actual_index = torch.empty((), dtype=torch.int32, device=device)
+    kernel[(1, )](x, actual_value, actual_index, op)
+    torch.testing.assert_close(actual_value, expected_value, rtol=0, atol=0)
+    torch.testing.assert_close(actual_index, expected_index.to(torch.int32), rtol=0, atol=0)

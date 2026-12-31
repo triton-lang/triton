@@ -284,6 +284,12 @@ def _convert_float(input, input_dtype, output_dtype, rounding_mode):
     return output.astype(output_unint_dtype).reshape(input.shape)
 
 
+def _as_float32_values(handle):
+    if handle.dtype.scalar.is_floating() and np.issubdtype(handle.data.dtype, np.integer):
+        return _convert_float(handle.data, handle.dtype.scalar, tl.float32, _ir.ROUNDING_MODE.RTNE).view(np.float32)
+    return handle.data
+
+
 def _erf(x):
     # Numpy does not support erf
     return math.erf(x)
@@ -642,7 +648,11 @@ class InterpreterBuilder:
         return TensorHandle(output, tl_dtype)
 
     def comparison_op(self, lhs, rhs, op):
-        return self.binary_op(lhs, rhs, op, tl.int1)
+        lhs_data = _as_float32_values(lhs)
+        rhs_data = _as_float32_values(rhs)
+        if lhs_data is lhs.data and rhs_data is rhs.data:
+            return self.binary_op(lhs, rhs, op, tl.int1)
+        return TensorHandle(op(lhs_data, rhs_data), tl.int1)
 
     create_fadd = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.add)
     create_fmul = lambda self, lhs, rhs: self.binary_op(lhs, rhs, np.multiply)
@@ -1203,7 +1213,12 @@ class ReduceOps(ReduceScanOpInterface):
         return ret
 
     def min_max(self, input, reduce_op):
-        return self.to_tensor(reduce_op(input.handle.data, axis=self.axis, keepdims=self.keep_dims), input.dtype)
+        data = _as_float32_values(input.handle)
+        ret = reduce_op(data, axis=self.axis, keepdims=self.keep_dims)
+        if data is input.handle.data:
+            return self.to_tensor(ret, input.dtype)
+        bits = _convert_float(np.asarray(ret, dtype=np.float32), tl.float32, input.dtype.scalar, _ir.ROUNDING_MODE.RTNE)
+        return self.to_tensor(bits, input.dtype)
 
     def sum(self, input):
         return self.to_tensor(np.sum(input.handle.data, axis=self.axis, keepdims=self.keep_dims), input.dtype)
