@@ -143,6 +143,7 @@ void registerTritonDialects(mlir::DialectRegistry &registry) {
   mlir::registerTritonAMDGPUFpSanitizer();
   mlir::registerTritonAMDGPUGSanInstrument();
   mlir::registerTritonAMDGPUOptimizeDotOperands();
+  mlir::registerTritonAMDGPUOptimizeTransposedLocalLoad();
   mlir::registerConSanAMDHooks();
 
   // NVWS passes

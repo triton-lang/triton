@@ -14,6 +14,11 @@
 #linear_ds_tr_complex_8contig = #ttg.linear<{register = [[0, 64], [16, 0], [0, 1], [32, 0], [0, 2], [0, 4], [64, 0], [0, 8]], lane = [[1, 0], [2, 0], [4, 0], [0, 16], [8, 0], [0, 32]], warp = [[0, 0], [0, 0]], block = []}>
 #linear_ds_tr_complex_4contig = #ttg.linear<{register = [[0, 64], [16, 0], [0, 1], [32, 0], [0, 2], [0, 4], [64, 0], [0, 8]], lane = [[1, 0], [2, 0], [0, 16], [4, 0], [8, 0], [0, 32]], warp = [[0, 0], [0, 0]], block = []}>
 #linear_ds_tr_complex_novec = #ttg.linear<{register = [[0, 64], [16, 0], [0, 1], [32, 0], [0, 2], [0, 4], [64, 0], [0, 8]], lane = [[2, 0], [1, 0], [4, 0], [0, 16], [8, 0], [0, 32]], warp = [[0, 0], [0, 0]], block = []}>
+// Layout picked by tritonamdgpu-optimize-transposed-local-load for a 64x64
+// bf16 local_load whose transpose is written back row-major, and its transpose.
+#linear_ds_tr_trans_load = #ttg.linear<{register = [[1, 0], [2, 0], [4, 0], [0, 32]], lane = [[0, 1], [0, 2], [8, 0], [16, 0], [32, 0], [0, 4]], warp = [[0, 8], [0, 16]], block = []}>
+#linear_ds_tr_trans_store = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [32, 0]], lane = [[1, 0], [2, 0], [0, 8], [0, 16], [0, 32], [4, 0]], warp = [[8, 0], [16, 0]], block = []}>
+#padded_64x64 = #ttg.padded_shared<[64:+8] {order = [1, 0], shape = [64, 64]}>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
   //  CHECK-LABEL: ds_transpose_n_t_fp16_mfma_16
@@ -763,6 +768,21 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     tt.store %ptr1, %1 : tensor<128x128x!tt.ptr<f16>, #linear_ds_tr_complex_4contig>
     tt.store %ptr2, %2 : tensor<128x128x!tt.ptr<f16>, #linear_ds_tr_complex_8contig>
     tt.store %ptr3, %3 : tensor<128x128x!tt.ptr<f16>, #linear_ds_tr_complex_novec>
+    tt.return
+  }
+
+  // A transposing load whose transpose holds 8 contiguous bf16 per thread
+  // along the destination rows: the store back to shared memory is 128 bits
+  // wide.
+  //  CHECK-LABEL: ds_transpose_ll_trans_to_local_store
+  tt.func @ds_transpose_ll_trans_to_local_store(%arg0: !ttg.memdesc<64x64xbf16, #padded_64x64, #smem, mutable>, %arg1: !ttg.memdesc<64x64xbf16, #padded_64x64, #smem, mutable>) {
+    // CHECK-COUNT-4: rocdl.ds.read.tr16.b64 %{{.*}} : <3> -> vector<4xbf16>
+    // CHECK-NOT: rocdl.ds.read.tr16.b64
+    // CHECK-COUNT-2: llvm.store {{.*}} : vector<8xbf16>, !llvm.ptr<3>
+    // CHECK-NOT: llvm.store {{.*}} : vector<1xbf16>, !llvm.ptr<3>
+    %0 = ttg.local_load %arg0 : !ttg.memdesc<64x64xbf16, #padded_64x64, #smem, mutable> -> tensor<64x64xbf16, #linear_ds_tr_trans_load>
+    %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<64x64xbf16, #linear_ds_tr_trans_load> -> tensor<64x64xbf16, #linear_ds_tr_trans_store>
+    ttg.local_store %1, %arg1 : tensor<64x64xbf16, #linear_ds_tr_trans_store> -> !ttg.memdesc<64x64xbf16, #padded_64x64, #smem, mutable>
     tt.return
   }
 }

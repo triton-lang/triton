@@ -116,6 +116,8 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
   ADD_FUNC_PASS_WRAPPER_0("add_optimize_buffer_op_ptr",
                           mlir::createTritonAMDGPUOptimizeBufferOpPtr);
   ADD_PASS_WRAPPER_0("add_fold_true_cmpi", mlir::createTritonAMDFoldTrueCmpI);
+  ADD_PASS_WRAPPER_0("add_optimize_transposed_local_load",
+                     mlir::createTritonAMDGPUOptimizeTransposedLocalLoad);
   ADD_PASS_WRAPPER_0("add_fp_sanitizer", mlir::createTritonAMDGPUFpSanitizer);
   ADD_PASS_WRAPPER_0("add_gsan_instrument",
                      mlir::createTritonAMDGPUGSanInstrument);
