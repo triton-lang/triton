@@ -234,7 +234,7 @@ def _check_all_constraints_satisfied(opt_flags):
 # rows in descending order so that the main kernel processes heavier rows (more
 # active inputs) first.
 @triton.jit
-def _create_row_idxs(Mask, stride_mr, stride_m0,  #
+def _create_row_idxs(Mask, stride_mr: tl.int64, stride_m0: tl.int64,  #
                      ActiveInputCounts, RowIdxs,  #
                      S0,
                      UnpaddedBatchSize,
@@ -508,12 +508,12 @@ def _reduce_forward_inner(pid_s0, pid_s1,
 
 
 @triton.jit(launch_metadata=reduce_launch_metadata)
-def _reduce_forward(X, stride_xr: tl.int64, stride_x0: tl.int64, stride_x1,  # x tensor (input)
-                    XMx, stride_xmxr, stride_xmx0, stride_xmx1,  # x mx scale
-                    Y, stride_y0: tl.int64, stride_y1,  # y tensor (output)
-                    YMx, stride_ymx0, stride_ymx1,  # y mx scale
-                    Mask, stride_mr, stride_m0, stride_m1,  # mask tensor
-                    Scale, stride_sr, stride_s0, stride_s1,  # scale tensor
+def _reduce_forward(X, stride_xr: tl.int64, stride_x0: tl.int64, stride_x1: tl.int64,  # x tensor (input)
+                    XMx, stride_xmxr: tl.int64, stride_xmx0: tl.int64, stride_xmx1: tl.int64,  # x mx scale
+                    Y, stride_y0: tl.int64, stride_y1: tl.int64,  # y tensor (output)
+                    YMx, stride_ymx0: tl.int64, stride_ymx1: tl.int64,  # y mx scale
+                    Mask, stride_mr: tl.int64, stride_m0: tl.int64, stride_m1: tl.int64,  # mask tensor
+                    Scale, stride_sr: tl.int64, stride_s0: tl.int64, stride_s1: tl.int64,  # scale tensor
                     UnpaddedBatchSize,  # optional scalar tensor
                     # shape (K = reduction dim; S0, IN_S1 = input dims, OUT_S1 = output dims)
                     K: tl.constexpr, S0, X_S1, Y_S1,  #
@@ -867,23 +867,23 @@ def reduce_forward(
 def _reduce_backward(
     dY,
     stride_y0: tl.int64,
-    stride_y1,  # upstream grad (S0, Y_S1)
+    stride_y1: tl.int64,  # upstream grad (S0, Y_S1)
     dX,
     stride_xr: tl.int64,
     stride_x0: tl.int64,
-    stride_x1,  # grad wrt X (K, S0, X_S1) in the chosen layout
+    stride_x1: tl.int64,  # grad wrt X (K, S0, X_S1) in the chosen layout
     XMx,
-    stride_xmxr,
-    stride_xmx0,
-    stride_xmx1,  # input micro-scales (optional)
+    stride_xmxr: tl.int64,
+    stride_xmx0: tl.int64,
+    stride_xmx1: tl.int64,  # input micro-scales (optional)
     Mask,
-    stride_mr,
-    stride_m0,
-    stride_m1,  # mask (optional)
+    stride_mr: tl.int64,
+    stride_m0: tl.int64,
+    stride_m1: tl.int64,  # mask (optional)
     Scale,
-    stride_sr,
-    stride_s0,
-    stride_s1,  # scale (optional)
+    stride_sr: tl.int64,
+    stride_s0: tl.int64,
+    stride_s1: tl.int64,  # scale (optional)
     UnpaddedBatchSize,  # optional scalar tensor
     K,
     S0,
