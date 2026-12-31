@@ -388,3 +388,30 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return %fixed_input, %fixed_result : tensor<1x32xf32, #source>, tensor<8x32xf32, #result>
   }
 }
+
+// -----
+
+// A backward split inference is a layout choice, while transpose and reshape
+// determine the physical layout. The longer exact path must win.
+// CHECK-LABEL: @prefer_exact_layout_over_split_guess
+// CHECK: %[[INPUT:.*]] = tt.splat
+// CHECK: tt.split %[[INPUT]]
+// CHECK: tt.trans %[[INPUT]]
+// CHECK: tt.reshape
+// CHECK-NOT: auto_encoding
+// CHECK: tt.return
+#part = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#flat = #ttg.linear<{register = [[1], [256]], lane = [[2], [4], [8], [16], [32]], warp = [[64], [128]], block = []}>
+#auto = #gluon.auto_encoding
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @prefer_exact_layout_over_split_guess(%arg: f32) -> (tensor<256xf32, #part>, tensor<512xf32, #flat>) {
+    %input = tt.splat %arg : f32 -> tensor<256x2xf32, #auto>
+    %parts:2 = tt.split %input : tensor<256x2xf32, #auto> -> tensor<256xf32, #auto>
+    %t = tt.trans %input {order = array<i32: 1, 0>} : tensor<256x2xf32, #auto> -> tensor<2x256xf32, #auto>
+    %r = tt.reshape %t : tensor<2x256xf32, #auto> -> tensor<512xf32, #auto>
+    %fixed_part = gluon.set_auto_layout %parts#0 : tensor<256xf32, #auto> -> tensor<256xf32, #part>
+    %fixed_flat = gluon.set_auto_layout %r : tensor<512xf32, #auto> -> tensor<512xf32, #flat>
+    tt.return %fixed_part, %fixed_flat : tensor<256xf32, #part>, tensor<512xf32, #flat>
+  }
+}

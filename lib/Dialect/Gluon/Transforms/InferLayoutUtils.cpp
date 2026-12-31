@@ -26,17 +26,17 @@ namespace mlir::triton::gluon {
 namespace {
 struct LayoutInfo {
   Attribute encoding;
-  // Some operations can infer one of many encodings, we model this by
-  // incrementing the "distance" each time a fuzzy inference occurs.
-  // We preferrentially resolve to encodings with smallest distance, but ban
-  // ambiguity when there is zero distance, since that implies set_auto_layout
-  // was called on the op.
+  // Prefer paths with fewer genuine layout choices. Reshape and transpose
+  // preserve the physical layout but can change its attribute representation;
+  // they should not make an inferred layout less reliable than a split guess.
   unsigned distance = 0;
+  unsigned choices = 0;
 
   operator bool() { return bool(encoding); }
 
   bool operator==(const LayoutInfo &other) const {
-    return encoding == other.encoding && distance == other.distance;
+    return encoding == other.encoding && distance == other.distance &&
+           choices == other.choices;
   }
 };
 
@@ -67,6 +67,10 @@ bool compare(Attribute a, Attribute b,
 
 LayoutInfo combineInfo(LayoutInfo lhs, LayoutInfo rhs, Operation *op,
                        llvm::MapVector<Attribute, uint64_t> &hashMemo) {
+  if (lhs.choices != rhs.choices)
+    return lhs.choices < rhs.choices ? lhs : rhs;
+  // Retain the original distance as a tie-break, so explicit seeds and
+  // representation-only refinements still take precedence.
   if (lhs.distance != rhs.distance)
     return lhs.distance < rhs.distance ? lhs : rhs;
 
@@ -86,6 +90,10 @@ LayoutInfo combineInfo(LayoutInfo lhs, LayoutInfo rhs, Operation *op,
 bool encodingsMayVary(Operation *op) {
   return isa<triton::BroadcastOp, triton::JoinOp, triton::SplitOp,
              triton::ReshapeOp, triton::TransOp>(op);
+}
+
+bool mayChooseLayout(Operation *op) {
+  return isa<triton::BroadcastOp, triton::JoinOp, triton::SplitOp>(op);
 }
 
 bool hasSameOperandsAndResultEncoding(Operation *op) {
@@ -198,7 +206,8 @@ LogicalResult inferLayout(
         auto dstEnc = inferDstEncoding(op, info.encoding);
         if (dstEnc) {
           unsigned distance = info.distance + encodingsMayVary(op);
-          LayoutInfo dstInfo{dstEnc, distance};
+          LayoutInfo dstInfo{dstEnc, distance,
+                             info.choices + mayChooseLayout(op)};
           if (failed(updateEncoding(llvm::to_vector_of<Value>(op->getResults()),
                                     dstInfo, &func, valueToEncoding, worklist,
                                     hashMemo)))
@@ -222,7 +231,8 @@ LogicalResult inferLayout(
         auto srcEncoding = inferSrcEncoding(definingOp, info.encoding);
         if (srcEncoding) {
           unsigned distance = info.distance + encodingsMayVary(definingOp);
-          LayoutInfo srcInfo{srcEncoding, distance};
+          LayoutInfo srcInfo{srcEncoding, distance,
+                             info.choices + mayChooseLayout(definingOp)};
           llvm::SmallVector<Value> tensorOperands;
           for (auto operand : definingOp->getOperands())
             if (isa<RankedTensorType>(operand.getType()))
