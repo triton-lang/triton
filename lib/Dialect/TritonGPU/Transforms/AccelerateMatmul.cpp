@@ -1,6 +1,7 @@
 #include "mlir/Analysis/SliceAnalysis.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
@@ -242,6 +243,22 @@ static auto getDefiningOpSkippingConvertLayout(Value value) {
     return value;
   else
     return value.getDefiningOp<OpTy>();
+}
+
+// MMAv3 can read a shared memory operand transposed only for f16/bf16.
+static bool mmav3AllowsSmemTranspose(Type eltType) {
+  return eltType.isF16() || eltType.isBF16();
+}
+
+// Returns true if the memory order of the value feeding operand `opIdx` is not
+// the one MMAv3 expects when it cannot transpose the operand (K innermost).
+static bool mmav3OperandNeedsTranspose(Value v, int opIdx) {
+  auto type =
+      cast<RankedTensorType>(getDefiningOpSkippingConvertLayout(v).getType());
+  if (type.getRank() != 2 || !type.getEncoding())
+    return false;
+  auto order = getOrderForMemory(type);
+  return order[0] != (opIdx == 1 ? 0u : 1u);
 }
 
 static Value
@@ -554,8 +571,13 @@ public:
 
     if (mmaResult.versionMajor == 3) {
       auto eltType = cast<RankedTensorType>(a.getType()).getElementType();
-      bool allowTranspose = eltType.isF16() || eltType.isBF16();
-      if (!aFromLoad) {
+      bool allowTranspose = mmav3AllowsSmemTranspose(eltType);
+      // Transposing in registers before the SMEM store disables the pipelined
+      // load and makes the MMA wait for the store on every iteration, so feed
+      // such an operand from registers instead.
+      bool aFromRegisters =
+          !aFromLoad || (!allowTranspose && mmav3OperandNeedsTranspose(a, 0));
+      if (aFromRegisters) {
         int bitwidth = getElementTypeOrSelf(a).getIntOrFloatBitWidth();
         a = convertDotOperandForMMA(a, 0, bitwidth, mmaResult.newRetType,
                                     rewriter);
@@ -1201,9 +1223,129 @@ static void transposeDotOp(DotScaledOp dotOp) {
   dotOp.erase();
 }
 
-static void transposeDots(ModuleOp m) {
-  // TODO: extend to regular dot when it is profitable. For instance when we may
-  // want to use rhs from register for mmav3.
+// Returns true if the value is loaded from global memory, looking through
+// layout conversions.
+static bool comesFromLoadOrFuncArg(Value v) {
+  v = getDefiningOpSkippingConvertLayout(v);
+  if (auto arg = dyn_cast<BlockArgument>(v))
+    return arg.getOwner()->isEntryBlock() &&
+           isa<FunctionOpInterface>(arg.getOwner()->getParentOp());
+  return isa_and_nonnull<LoadOp, DescriptorLoadLikeOpInterface>(
+      v.getDefiningOp());
+}
+
+// Returns true if the layout of the value propagates to the lhs or rhs of a
+// dot. Transposing the producer of such a value makes the conversion to the
+// dot operand layout go through shared memory.
+static bool feedsDotOperand(Value root) {
+  SmallVector<Value> worklist{root};
+  DenseSet<Value> visited;
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    if (!isa<RankedTensorType>(v.getType()) || !visited.insert(v).second)
+      continue;
+    for (OpOperand &use : v.getUses()) {
+      Operation *user = use.getOwner();
+      if (auto dot = dyn_cast<DotOpInterface>(user)) {
+        if (use.get() == dot.getA() || use.get() == dot.getB())
+          return true;
+      }
+      // Values flowing through control flow.
+      if (auto branch = dyn_cast<BranchOpInterface>(user)) {
+        if (auto arg = branch.getSuccessorBlockArgument(use.getOperandNumber()))
+          worklist.push_back(*arg);
+        continue;
+      }
+      Operation *branch = isa<RegionBranchTerminatorOpInterface>(user)
+                              ? user->getParentOp()
+                              : user;
+      if (auto rbi = dyn_cast<RegionBranchOpInterface>(branch)) {
+        RegionBranchSuccessorMapping mapping;
+        rbi.getSuccessorOperandInputMapping(mapping);
+        auto it = mapping.find(&use);
+        if (it != mapping.end())
+          worklist.append(it->second.begin(), it->second.end());
+        continue;
+      }
+      // The layout of a value read from memory is independent of this one.
+      if (isa<LoadOp, DescriptorLoadLikeOpInterface>(user))
+        continue;
+      for (Value result : user->getResults())
+        worklist.push_back(result);
+    }
+  }
+  return false;
+}
+
+// Only the lhs of an MMAv3 dot can come from registers. When the rhs is the
+// operand that cannot be stored to SMEM in the order it is loaded, compute
+// C^T = B^T * A^T so that it becomes the lhs.
+static bool shouldTransposeMMAv3Dot(DotOp dotOp, int computeCapability) {
+  if (computeCapability < 90 || computeCapability >= 100)
+    return false;
+  auto retType = dotOp.getType();
+  if (retType.getRank() != 2 ||
+      !isa_and_nonnull<BlockedEncodingAttr>(retType.getEncoding()))
+    return false;
+  Value a = dotOp.getA();
+  Value b = dotOp.getB();
+  if (mmav3AllowsSmemTranspose(getElementTypeOrSelf(a.getType())))
+    return false;
+  if (!supportMMA(dotOp, 3))
+    return false;
+  // The transposed dot must still be supported: M and N trade places, and so
+  // do the operand types. supportMMA only depends on which operand is which
+  // through the fp8 restrictions on the lhs, which hold for either order when
+  // both operands are natively supported fp8 types.
+  Type aEltType = getElementTypeOrSelf(a.getType());
+  Type bEltType = getElementTypeOrSelf(b.getType());
+  auto isNativeFp8 = [](Type t) {
+    return isa<Float8E5M2Type, Float8E4M3FNType>(t);
+  };
+  if (getShapePerCTA(retType)[1] % 64 != 0 ||
+      !(aEltType == bEltType ||
+        (isNativeFp8(aEltType) && isNativeFp8(bEltType))))
+    return false;
+  if (!comesFromLoadOrFuncArg(a) || !comesFromLoadOrFuncArg(b))
+    return false;
+  if (mmav3OperandNeedsTranspose(a, 0) || !mmav3OperandNeedsTranspose(b, 1))
+    return false;
+  return !feedsDotOperand(dotOp.getResult());
+}
+
+static void transposeMMAv3DotOp(DotOp dotOp) {
+  OpBuilder builder(dotOp);
+  std::array<int, 2> transOrder = {1, 0};
+  Value a = getDefiningOpSkippingConvertLayout(dotOp.getA());
+  Value b = getDefiningOpSkippingConvertLayout(dotOp.getB());
+  Value c = dotOp.getC();
+  Value cTransposed = TransOp::create(builder, c.getLoc(), c, transOrder);
+  Attribute cEncoding =
+      cast<RankedTensorType>(cTransposed.getType()).getEncoding();
+  auto transposeOperand = [&](Value v, int opIdx) -> Value {
+    Value trans = TransOp::create(builder, v.getLoc(), v, transOrder);
+    auto type = cast<RankedTensorType>(trans.getType());
+    auto encoding = DotOperandEncodingAttr::get(
+        v.getContext(), opIdx, cEncoding, type.getElementType());
+    return ConvertLayoutOp::create(builder, v.getLoc(),
+                                   type.cloneWithEncoding(encoding), trans);
+  };
+  Value aTransposed = transposeOperand(a, 1);
+  Value bTransposed = transposeOperand(b, 0);
+  auto transDot = DotOp::create(
+      builder, dotOp.getLoc(), cTransposed.getType(), bTransposed, aTransposed,
+      cTransposed, dotOp.getInputPrecision(), dotOp.getMaxNumImpreciseAcc());
+  assert(supportMMA(transDot, 3) && "transposed dot must support MMAv3");
+  Value result = TransOp::create(builder, dotOp.getLoc(), transDot.getResult(),
+                                 transOrder);
+  if (result.getType() != dotOp.getType())
+    result = ConvertLayoutOp::create(builder, dotOp.getLoc(), dotOp.getType(),
+                                     result);
+  dotOp.replaceAllUsesWith(result);
+  dotOp.erase();
+}
+
+static void transposeDots(ModuleOp m, int computeCapability) {
   SmallVector<DotScaledOp> toTranspose;
   m.walk([&](DotScaledOp dotOp) -> void {
     if (dotOp.getAScale() == nullptr && dotOp.getBScale() != nullptr)
@@ -1212,6 +1354,14 @@ static void transposeDots(ModuleOp m) {
   for (DotScaledOp dotOp : toTranspose) {
     transposeDotOp(dotOp);
   }
+
+  SmallVector<DotOp> mmav3ToTranspose;
+  m.walk([&](DotOp dotOp) -> void {
+    if (shouldTransposeMMAv3Dot(dotOp, computeCapability))
+      mmav3ToTranspose.push_back(dotOp);
+  });
+  for (DotOp dotOp : mmav3ToTranspose)
+    transposeMMAv3DotOp(dotOp);
 }
 
 #define GEN_PASS_DEF_TRITONGPUACCELERATEMATMUL
@@ -1232,7 +1382,7 @@ public:
     // We could do this generically if we manage to improve the heuristics
     // reverted in these two PRs https://github.com/triton-lang/triton/pull/5834
     // https://github.com/triton-lang/triton/pull/5837
-    transposeDots(m);
+    transposeDots(m, computeCapability);
 
     mlir::RewritePatternSet patterns(context);
     constexpr int benefitDefault = 1;

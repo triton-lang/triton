@@ -915,34 +915,231 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.targ
 
 #blocked = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [1, 32], warpsPerCTA = [4, 2], order = [1, 0]}>
 #col = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [32, 1], warpsPerCTA = [4, 2], order = [0, 1]}>
+#wmma = #ttg.amd_wmma<{version = 2, ctaLayout = {warp = [[0, 1], [1, 0], [2, 0]]}}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // MMAv3 cannot transpose an fp8 operand in SMEM. A B operand that is not
+  // K-major becomes the register lhs of the transposed dot.
   // CHECK-LABEL: hopper_fp8_non_transposed_b
   tt.func public @hopper_fp8_non_transposed_b(
    %operand0: tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>,
    %operand1: tensor<128x256xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>,
    %out_ptrs: tensor<128x256x!tt.ptr<f32>, #blocked>) {
     %cst = arith.constant dense<0.000000e+00> : tensor<128x256xf32, #blocked>
-    // CHECK: ttng.warp_group_dot
-    // expected-warning @below {{Forcing a different order}}
+    // CHECK: %[[AT:.+]] = tt.trans %arg0
+    // CHECK: %[[A_SMEM:.+]] = ttg.local_alloc %[[AT]]
+    // CHECK: %[[BT:.+]] = tt.trans %arg1
+    // CHECK: ttg.convert_layout %[[BT]]
+    // CHECK: %[[DOT:.+]] = ttng.warp_group_dot %{{.+}}, %[[A_SMEM]], %{{.+}} : tensor<256x128xf8E5M2, #ttg.dot_op<{{.+}}>> * !ttg.memdesc
+    // CHECK: tt.trans
     %64 = tt.dot %operand0, %operand1, %cst, inputPrecision = tf32 {maxNumImpreciseAcc = 1073741824 : i32} : tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x256xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x256xf32, #blocked>
     tt.store %out_ptrs, %64 : tensor<128x256x!tt.ptr<f32>, #blocked>
     tt.return
   }
 
-  // The dot operand order matches MMA's required B order, but the source order
-  // does not. The warning must use the source order before convert_layout.
+  // The memory order is the one of the source of the convert_layout.
   // CHECK-LABEL: hopper_fp8_source_order_requires_transpose_b
-  // CHECK: ttg.local_alloc %arg1
-  // CHECK: ttng.warp_group_dot
+  // CHECK: %[[AT:.+]] = tt.trans %arg0
+  // CHECK: %[[A_SMEM:.+]] = ttg.local_alloc %[[AT]]
+  // CHECK: %[[BT:.+]] = tt.trans %arg1
+  // CHECK: ttg.convert_layout %[[BT]]
+  // CHECK: ttng.warp_group_dot %{{.+}}, %[[A_SMEM]], %{{.+}} : tensor<256x128xf8E5M2, #ttg.dot_op<{{.+}}>> * !ttg.memdesc
   tt.func public @hopper_fp8_source_order_requires_transpose_b(
    %operand0: tensor<128x128xf8E5M2, #blocked>,
    %operand1: tensor<128x256xf8E5M2, #blocked>,
    %acc: tensor<128x256xf32, #col>) -> tensor<128x256xf32, #col> {
     %a = ttg.convert_layout %operand0 : tensor<128x128xf8E5M2, #blocked> -> tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #col}>>
     %b = ttg.convert_layout %operand1 : tensor<128x256xf8E5M2, #blocked> -> tensor<128x256xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #col}>>
-    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
     %d = tt.dot %a, %b, %acc, inputPrecision = tf32 {maxNumImpreciseAcc = 1073741824 : i32} : tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #col}>> * tensor<128x256xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #col}>> -> tensor<128x256xf32, #col>
     tt.return %d : tensor<128x256xf32, #col>
+  }
+
+  // A is kept in registers when it is the operand that is not K-major.
+  // CHECK-LABEL: hopper_f32_register_a
+  // CHECK-NOT: tt.trans
+  // CHECK-NOT: ttg.local_alloc %arg0
+  // CHECK: %[[B_SMEM:.+]] = ttg.local_alloc %arg1
+  // CHECK-NOT: ttg.local_alloc %arg0
+  // CHECK: ttng.warp_group_dot %{{.+}}, %[[B_SMEM]], %{{.+}} : tensor<128x64xf32, #ttg.dot_op<{{.+}}>> * !ttg.memdesc
+  tt.func public @hopper_f32_register_a(
+   %operand0: tensor<128x64xf32, #col>,
+   %operand1: tensor<64x128xf32, #col>,
+   %acc: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
+    %a = ttg.convert_layout %operand0 : tensor<128x64xf32, #col> -> tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<64x128xf32, #col> -> tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    tt.return %d : tensor<128x128xf32, #blocked>
+  }
+
+  // Only one operand can be in registers: B still goes through SMEM.
+  // CHECK-LABEL: hopper_f32_both_require_transpose
+  // CHECK-NOT: tt.trans
+  // CHECK-NOT: ttg.local_alloc %arg0
+  // CHECK: %[[B_SMEM:.+]] = ttg.local_alloc %arg1
+  // CHECK-NOT: ttg.local_alloc %arg0
+  // CHECK: ttng.warp_group_dot %{{.+}}, %[[B_SMEM]], %{{.+}} : tensor<128x64xf32, #ttg.dot_op<{{.+}}>> * !ttg.memdesc
+  tt.func public @hopper_f32_both_require_transpose(
+   %operand0: tensor<128x64xf32, #col>,
+   %operand1: tensor<64x128xf32, #blocked>,
+   %acc: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
+    %a = ttg.convert_layout %operand0 : tensor<128x64xf32, #col> -> tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<64x128xf32, #blocked> -> tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    tt.return %d : tensor<128x128xf32, #blocked>
+  }
+
+  // CHECK-LABEL: hopper_f32_transpose_in_loop
+  // CHECK: scf.for {{.*}} iter_args(%[[ACC:.+]] = %arg2)
+  // CHECK: %[[ACCT:.+]] = tt.trans %[[ACC]]
+  // CHECK: %[[ACC_MMA:.+]] = ttg.convert_layout %[[ACCT]]
+  // CHECK: %[[DOT:.+]] = ttng.warp_group_dot %{{.+}}, %{{.+}}, %[[ACC_MMA]]
+  // CHECK: %[[CVT:.+]] = ttg.convert_layout %[[DOT]]
+  // CHECK: %[[RES:.+]] = tt.trans %[[CVT]]
+  // CHECK: scf.yield %[[RES]]
+  tt.func public @hopper_f32_transpose_in_loop(
+   %operand0: tensor<128x64xf32, #blocked>,
+   %operand1: tensor<64x128xf32, #blocked>,
+   %init: tensor<128x128xf32, #blocked>,
+   %n: i32) -> tensor<128x128xf32, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %res = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %init) -> (tensor<128x128xf32, #blocked>) : i32 {
+      %a = ttg.convert_layout %operand0 : tensor<128x64xf32, #blocked> -> tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+      %b = ttg.convert_layout %operand1 : tensor<64x128xf32, #blocked> -> tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+      %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+      scf.yield %d : tensor<128x128xf32, #blocked>
+    }
+    tt.return %res : tensor<128x128xf32, #blocked>
+  }
+
+  // The dot is not transposed when its result is an operand of another dot.
+  // CHECK-LABEL: hopper_f32_result_feeds_dot
+  // CHECK-NOT: tt.trans
+  // CHECK: ttng.warp_group_dot
+  // CHECK: ttng.warp_group_dot
+  tt.func public @hopper_f32_result_feeds_dot(
+   %operand0: tensor<128x64xf32, #blocked>,
+   %operand1: tensor<64x128xf32, #blocked>,
+   %operand2: tensor<128x128xf32, #col>,
+   %acc: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
+    %a = ttg.convert_layout %operand0 : tensor<128x64xf32, #blocked> -> tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<64x128xf32, #blocked> -> tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    %a2 = ttg.convert_layout %d : tensor<128x128xf32, #blocked> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b2 = ttg.convert_layout %operand2 : tensor<128x128xf32, #col> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %d2 = tt.dot %a2, %b2, %acc, inputPrecision = tf32 : tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    tt.return %d2 : tensor<128x128xf32, #blocked>
+  }
+
+  // Nor when the result reaches the operand through a loop.
+  // CHECK-LABEL: hopper_f32_result_feeds_dot_in_loop
+  // CHECK-NOT: tt.trans
+  // CHECK: ttng.warp_group_dot
+  // CHECK: scf.for
+  // CHECK: ttng.warp_group_dot
+  tt.func public @hopper_f32_result_feeds_dot_in_loop(
+   %operand0: tensor<128x64xf32, #blocked>,
+   %operand1: tensor<64x128xf32, #blocked>,
+   %operand2: tensor<128x128xf32, #col>,
+   %acc: tensor<128x128xf32, #blocked>,
+   %n: i32) -> tensor<128x128xf32, #blocked> {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %a = ttg.convert_layout %operand0 : tensor<128x64xf32, #blocked> -> tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<64x128xf32, #blocked> -> tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    %res = scf.for %i = %c0 to %n step %c1 iter_args(%x = %d) -> (tensor<128x128xf32, #blocked>) : i32 {
+      %a2 = ttg.convert_layout %x : tensor<128x128xf32, #blocked> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+      %b2 = ttg.convert_layout %operand2 : tensor<128x128xf32, #col> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+      %d2 = tt.dot %a2, %b2, %acc, inputPrecision = tf32 : tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+      scf.yield %d2 : tensor<128x128xf32, #blocked>
+    }
+    tt.return %res : tensor<128x128xf32, #blocked>
+  }
+
+  // Nor when it reaches the operand through a branch.
+  // CHECK-LABEL: hopper_f32_result_feeds_dot_through_branch
+  // CHECK-NOT: tt.trans
+  // CHECK: ttng.warp_group_dot
+  // CHECK: ttng.warp_group_dot
+  tt.func public @hopper_f32_result_feeds_dot_through_branch(
+   %operand0: tensor<128x64xf32, #blocked>,
+   %operand1: tensor<64x128xf32, #blocked>,
+   %operand2: tensor<128x128xf32, #col>,
+   %acc: tensor<128x128xf32, #blocked>,
+   %cond: i1) -> tensor<128x128xf32, #blocked> {
+    %a = ttg.convert_layout %operand0 : tensor<128x64xf32, #blocked> -> tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<64x128xf32, #blocked> -> tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    cf.cond_br %cond, ^join(%d : tensor<128x128xf32, #blocked>), ^join(%acc : tensor<128x128xf32, #blocked>)
+  ^join(%x: tensor<128x128xf32, #blocked>):
+    %a2 = ttg.convert_layout %x : tensor<128x128xf32, #blocked> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b2 = ttg.convert_layout %operand2 : tensor<128x128xf32, #col> -> tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %d2 = tt.dot %a2, %b2, %acc, inputPrecision = tf32 : tensor<128x128xf32, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x128xf32, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    tt.return %d2 : tensor<128x128xf32, #blocked>
+  }
+
+  // Nor when the transposed dot would have an lhs type MMAv3 does not support.
+  // CHECK-LABEL: hopper_fp8_unsupported_transposed_lhs
+  // CHECK-NOT: tt.trans
+  // CHECK: ttng.warp_group_dot
+  tt.func public @hopper_fp8_unsupported_transposed_lhs(
+   %operand0: tensor<128x128xf8E5M2, #blocked>,
+   %operand1: tensor<128x256xf8E4M3FNUZ, #blocked>,
+   %acc: tensor<128x256xf32, #blocked>) -> tensor<128x256xf32, #blocked> {
+    %a = ttg.convert_layout %operand0 : tensor<128x128xf8E5M2, #blocked> -> tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<128x256xf8E4M3FNUZ, #blocked> -> tensor<128x256xf8E4M3FNUZ, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 {maxNumImpreciseAcc = 1073741824 : i32} : tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x256xf8E4M3FNUZ, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x256xf32, #blocked>
+    tt.return %d : tensor<128x256xf32, #blocked>
+  }
+
+  // CHECK-LABEL: hopper_mixed_lhs_restriction
+  // CHECK-NOT: tt.trans
+  // CHECK: ttng.warp_group_dot
+  tt.func public @hopper_mixed_lhs_restriction(
+   %operand0: tensor<128x128xi8, #blocked>,
+   %operand1: tensor<128x256xf8E4M3FN, #blocked>,
+   %acc: tensor<128x256xf32, #blocked>) -> tensor<128x256xf32, #blocked> {
+    %a = ttg.convert_layout %operand0 : tensor<128x128xi8, #blocked> -> tensor<128x128xi8, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<128x256xf8E4M3FN, #blocked> -> tensor<128x256xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x128xi8, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<128x256xf8E4M3FN, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x256xf32, #blocked>
+    tt.return %d : tensor<128x256xf32, #blocked>
+  }
+
+  // Only a blocked accumulator is transposed.
+  // CHECK-LABEL: hopper_fp8_non_blocked_accumulator
+  // CHECK-NOT: tt.trans
+  // CHECK: ttng.warp_group_dot
+  tt.func public @hopper_fp8_non_blocked_accumulator(
+   %operand0: tensor<128x128xf8E5M2, #blocked>,
+   %operand1: tensor<128x256xf8E5M2, #blocked>,
+   %acc: tensor<128x256xf32, #wmma>) -> tensor<128x256xf32, #wmma> {
+    %a = ttg.convert_layout %operand0 : tensor<128x128xf8E5M2, #blocked> -> tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #wmma, kWidth = 8}>>
+    %b = ttg.convert_layout %operand1 : tensor<128x256xf8E5M2, #blocked> -> tensor<128x256xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #wmma, kWidth = 8}>>
+    // expected-warning @below {{Forcing a different order [0, 1] on SMEM than the register order for the operand 1}}
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 {maxNumImpreciseAcc = 1073741824 : i32} : tensor<128x128xf8E5M2, #ttg.dot_op<{opIdx = 0, parent = #wmma, kWidth = 8}>> * tensor<128x256xf8E5M2, #ttg.dot_op<{opIdx = 1, parent = #wmma, kWidth = 8}>> -> tensor<128x256xf32, #wmma>
+    tt.return %d : tensor<128x256xf32, #wmma>
+  }
+
+  // f16 operands are transposed by the MMA instruction.
+  // CHECK-LABEL: hopper_f16_smem_transpose
+  // CHECK-NOT: tt.trans
+  // CHECK-DAG: %[[A_SMEM:.+]] = ttg.local_alloc %arg0
+  // CHECK-DAG: %[[B_SMEM:.+]] = ttg.local_alloc %arg1
+  // CHECK: ttng.warp_group_dot %[[A_SMEM]], %[[B_SMEM]]
+  tt.func public @hopper_f16_smem_transpose(
+   %operand0: tensor<128x64xf16, #blocked>,
+   %operand1: tensor<64x128xf16, #blocked>,
+   %acc: tensor<128x128xf32, #blocked>) -> tensor<128x128xf32, #blocked> {
+    %a = ttg.convert_layout %operand0 : tensor<128x64xf16, #blocked> -> tensor<128x64xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>>
+    %b = ttg.convert_layout %operand1 : tensor<64x128xf16, #blocked> -> tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>>
+    %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<128x64xf16, #ttg.dot_op<{opIdx = 0, parent = #blocked}>> * tensor<64x128xf16, #ttg.dot_op<{opIdx = 1, parent = #blocked}>> -> tensor<128x128xf32, #blocked>
+    tt.return %d : tensor<128x128xf32, #blocked>
   }
 }
 
