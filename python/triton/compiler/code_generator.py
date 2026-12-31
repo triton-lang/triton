@@ -286,9 +286,36 @@ class ASTFunction:
 
 
 @dataclass(frozen=True)
-class BoundJITMethod:
+class BoundJITMethodType(base_type):
+    receiver_type: base_type
+    fn: JITFunction
+
+    def _flatten_ir_types(self, builder, out):
+        self.receiver_type._flatten_ir_types(builder, out)
+
+    def _unflatten_ir(self, handles, cursor):
+        receiver, cursor = self.receiver_type._unflatten_ir(handles, cursor)
+        return BoundJITMethod(receiver, self.fn), cursor
+
+    def mangle(self):
+        return f"bound<{self.receiver_type.mangle()},{self.fn.type.mangle()}>"
+
+
+@dataclass(frozen=True)
+class BoundJITMethod(base_value):
     __self__: base_value
     __func__: JITFunction
+
+    @property
+    def type(self):
+        # Only the function is static. A bound receiver can carry runtime values.
+        return BoundJITMethodType(self.__self__.type, self.__func__)
+
+    def _flatten_ir(self, handles):
+        self.__self__._flatten_ir(handles)
+
+    def _set_name(self, builder, name):
+        self.__self__._set_name(builder, name)
 
 
 class CodeGenerator(ast.NodeVisitor):

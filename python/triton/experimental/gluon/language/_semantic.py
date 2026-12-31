@@ -7,7 +7,7 @@ from . import _core as ttgl
 from ._layouts import AutoLayout, DistributedLayout, DistributedLinearLayout, SliceLayout, SharedLayout, CoalescedLayout, SharedLinearLayout
 from triton._C.libtriton.gluon_ir import compute_tmem_reg_layout
 from triton._C.libtriton import ir
-from triton.compiler.code_generator import flatten_values_to_ir, unflatten_ir_values
+from triton.compiler.code_generator import BoundJITMethod, flatten_values_to_ir, unflatten_ir_values
 from triton.runtime.jit import BoundConstexprFunction, ConstexprFunction
 
 if TYPE_CHECKING:
@@ -638,14 +638,19 @@ class GluonSemantic(TritonSemantic[TensorTy]):
 
     def warp_specialize(self, functions_and_args, worker_num_warps: Sequence[int], worker_num_regs: Sequence[int],
                         generator):
-        for _, args in functions_and_args:
+        partitions = []
+        for fn, args in functions_and_args:
             _check(isinstance(args, (tuple, ttgl.tuple)),
                    lambda: f"function arguments must be a tuple of arguments, but got {type(args)}")
 
-        assert len(functions_and_args) >= 1, "expected at least one function for the default partition"
-        default_partition, default_args = functions_and_args[0]
-        num_partitions = len(functions_and_args) - 1
-        workers = functions_and_args[1:]
+            # Pass the receiver as an explicit operand across the worker region boundary.
+            if isinstance(fn, BoundJITMethod):
+                fn, args = fn.__func__, (fn.__self__, *args)
+            partitions.append((fn, args))
+
+        assert partitions, "expected at least one function for the default partition"
+        (default_partition, default_args), *workers = partitions
+        num_partitions = len(workers)
 
         assert num_partitions == len(
             worker_num_warps

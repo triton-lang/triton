@@ -1093,6 +1093,48 @@ def test_reinterpret_parent_then_multibuffer_subslice():
     anchor_noinline(b_stages.index(0))
 
 
+@gluon.aggregate
+class Partition:
+    base: ttgl.tensor
+
+    @gluon.jit
+    def run(self, offset):
+        anchor(self.base + offset)
+
+
+@filecheck_test
+@gluon.jit
+def test_warp_specialize_bound_methods():
+    # CHECK-LABEL: test_warp_specialize_bound_methods
+    # CHECK: [[BASE:%.*]] = tt.get_program_id x
+    # CHECK: [[OFFSET:%.*]] = tt.get_program_id y
+    # CHECK: ttg.warp_specialize([[BASE]], [[OFFSET]])
+    # CHECK: default {
+    # CHECK: tt.call @{{.*}}run{{.*}}([[BASE]], [[OFFSET]])
+    # CHECK: partition0([[ARG0:%[^:]+]]: i32, [[ARG1:%[^:]+]]: i32) num_warps(4)
+    # CHECK: tt.call @{{.*}}run{{.*}}([[ARG0]], [[ARG1]])
+    p = Partition(ttgl.program_id(0))
+    offset = ttgl.program_id(1)
+    ttgl.warp_specialize([(p.run, (offset, )), (p.run, (offset, ))], [4])
+
+
+@gluon.jit
+def invoke_partition(callback, offset):
+    ttgl.warp_specialize([(callback, (offset, ))], [])
+
+
+@filecheck_test
+@gluon.jit
+def test_bound_partition_through_jit_call():
+    # CHECK-LABEL: test_bound_partition_through_jit_call
+    # CHECK: [[BASE:%.*]] = tt.get_program_id x
+    # CHECK: [[OFFSET:%.*]] = tt.get_program_id y
+    # CHECK: tt.call @{{.*}}invoke_partition{{.*}}([[BASE]], [[OFFSET]])
+    # CHECK: tt.call @{{.*}}run{{.*}}(%arg0, %arg1)
+    p = Partition(ttgl.program_id(0))
+    invoke_partition(p.run, ttgl.program_id(1))
+
+
 @filecheck_test
 @gluon.jit
 def test_warp_specialize():
