@@ -1206,7 +1206,10 @@ class ReduceOps(ReduceScanOpInterface):
         return self.to_tensor(reduce_op(input.handle.data, axis=self.axis, keepdims=self.keep_dims), input.dtype)
 
     def sum(self, input):
-        return self.to_tensor(np.sum(input.handle.data, axis=self.axis, keepdims=self.keep_dims), input.dtype)
+        res = np.sum(input.handle.data, axis=self.axis, keepdims=self.keep_dims)
+        if input.dtype == tl.int1:
+            res = (res % 2).astype(bool)
+        return self.to_tensor(res, input.dtype)
 
     def apply_impl(self, input):
         if self.combine_fn is tl.standard._elementwise_max_ignore_nan:

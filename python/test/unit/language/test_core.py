@@ -3994,6 +3994,20 @@ def test_sum_dtype(device):
     torch.testing.assert_close(out[0], torch.tensor(32 * 32, dtype=torch.bfloat16, device=device))
 
 
+@pytest.mark.interpreter
+def test_sum_int1_dtype(device):
+
+    @triton.jit
+    def kernel(out_ptr, init, out_dtype: tl.constexpr):
+        x = tl.full((32, 32), init, dtype=tl.int1)
+        x = tl.sum(x, dtype=out_dtype)
+        tl.store(out_ptr, x.to(tl.int32))
+
+    out = torch.empty(1, dtype=torch.int32, device=device)
+    kernel[(1, )](out, init=1, out_dtype=tl.int1)
+    assert out[0] == 0
+
+
 # trivial associative but not commutative function
 @triton.jit
 def get_first_element(a, b):
