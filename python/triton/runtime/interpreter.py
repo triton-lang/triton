@@ -1206,7 +1206,11 @@ class ReduceOps(ReduceScanOpInterface):
         return self.to_tensor(reduce_op(input.handle.data, axis=self.axis, keepdims=self.keep_dims), input.dtype)
 
     def sum(self, input):
-        return self.to_tensor(np.sum(input.handle.data, axis=self.axis, keepdims=self.keep_dims), input.dtype)
+        ret = np.sum(input.handle.data, axis=self.axis, keepdims=self.keep_dims)
+        if input.dtype.scalar.is_int1():
+            # np.sum counts True lanes; Triton int1 addition wraps modulo 2.
+            ret = ret & 1
+        return self.to_tensor(ret, input.dtype)
 
     def apply_impl(self, input):
         if self.combine_fn is tl.standard._elementwise_max_ignore_nan:
@@ -1231,7 +1235,11 @@ class ScanOps(ReduceScanOpInterface):
         self.reverse = reverse
 
     def cumsum(self, input):
-        return [self.to_tensor(np.cumsum(input.handle.data, axis=self.axis), dtype=input.dtype)]
+        ret = np.cumsum(input.handle.data, axis=self.axis)
+        if input.dtype.scalar.is_int1():
+            # np.cumsum counts True lanes; Triton int1 addition wraps modulo 2.
+            ret = ret & 1
+        return [self.to_tensor(ret, dtype=input.dtype)]
 
     def cumprod(self, input):
         return [self.to_tensor(np.cumprod(input.handle.data, axis=self.axis), dtype=input.dtype)]
