@@ -541,6 +541,9 @@ def _reduce_forward(X, stride_xr: tl.int64, stride_x0: tl.int64, stride_x1,  # x
                     Y_MX_BLOCK_SIZE: tl.constexpr,  #
                     Y_VALUE_PACK_FACTOR: tl.constexpr,  #
                     SUBTILE_HEAVY_BLOCKS: tl.constexpr,  #
+                    HAS_BATCH: tl.constexpr,  #
+                    stride_xb, stride_yb,  #
+                    Y_FLEX_IS_PER_BATCH: tl.constexpr,  #
                     DIM,  # only used for launch_metadata
                     ):
     grid_m = tl.cdiv(S0, BLOCK_S0)
@@ -558,6 +561,22 @@ def _reduce_forward(X, stride_xr: tl.int64, stride_x0: tl.int64, stride_x1,  # x
         pid %= (grid_m * grid_subtile)
         pid_s0 = pid // grid_subtile
     subtile_id = pid % grid_subtile
+
+    if HAS_BATCH:
+        # Batched reduction: `tl.program_id(1)` selects the slice of the batch
+        # dimension, so a program tile never straddles two batches (which would
+        # make the per-batch output scales ambiguous), even when S0 % BLOCK_S0
+        # is non-zero.  The batch index is uniform across the program.
+        pid_b = tl.program_id(1).to(tl.int64)
+        X = X + pid_b * stride_xb
+        Y = Y + pid_b * stride_yb
+        if Y_FLEX_IS_PER_BATCH:
+            if YFlexExpected is not None:
+                YFlexExpected = YFlexExpected + pid_b
+            if YFlexActual is not None:
+                YFlexActual = YFlexActual + pid_b
+            if YFlexChecksum is not None:
+                YFlexChecksum = YFlexChecksum + pid_b
 
     offs_s0 = pid_s0 * BLOCK_S0 + tl.arange(0, BLOCK_S0)
     if UnpaddedBatchSize is not None:
@@ -666,6 +685,44 @@ forward_specializations = SpecializationModule(
 )
 
 
+def _check_out_flex_scales(y_flex: Optional[OutFlexData], batch: Optional[int]) -> None:
+    """Validate the output flexpoint scale tensors against the batch layout.
+
+    `OutFlexData.is_per_batch` is decided by `expected_scale`, and the kernel
+    decides once, for all three tensors, whether to walk them by batch index
+    (`+ pid_b`).  So the other two tensors have to agree with `expected_scale`:
+    one entry per batch and contiguous 1D when the scales are per batch, and
+    exactly one entry when they are shared (the kernel does not offset in that
+    case, so any extra entries would be left stale at whatever value the caller
+    passed in).  `batch is None` means the input has no batch dimension, which
+    only the single-entry form can express.
+    """
+    if y_flex is None:
+        return
+    if batch == 0:
+        # No programs are launched, so no scale entry is read or written.
+        return
+    n_entries = 1
+    if y_flex.is_per_batch:
+        if batch is None:
+            raise ValueError("per-batch output flexpoint scales require a 4D (K, B, S0, S1) input with dim=0; "
+                             "a 3D input only supports a single `expected_scale` entry")
+        n_entries = batch
+    for name, value in (("expected_scale", y_flex.expected_scale), ("actual_scale", y_flex.actual_scale),
+                        ("checksum_scale", y_flex.checksum_scale)):
+        if value is None:
+            continue
+        if value.numel() != n_entries:
+            expected = "1 entry" if n_entries == 1 else f"1 entry per batch ({n_entries})"
+            got = f"{value.numel()} {'entry' if value.numel() == 1 else 'entries'}"
+            raise ValueError(f"y_flex.{name} has {got} but `expected_scale` implies {expected}; "
+                             "`OutFlexData.is_per_batch` is defined by `expected_scale`, so every scale tensor "
+                             "must agree with it")
+        if n_entries > 1 and (value.ndim != 1 or not value.is_contiguous()):
+            raise ValueError(f"y_flex.{name} must be a contiguous 1D tensor when it holds one entry per batch, "
+                             f"got shape {tuple(value.shape)} and strides {tuple(value.stride())}")
+
+
 def reduce_forward(
     x: torch.Tensor,
     dim: int,
@@ -693,7 +750,9 @@ def reduce_forward(
 
     Arguments:
         - x: Tensor
-          input tensor to reduce.
+          input tensor to reduce. Either 3D `(S0, K, S1)`-style, or 4D
+          `(K, B, S0, S1)` with `dim=0`, in which case each batch is reduced
+          independently (this is what per-batch output scales require).
         - dim: int
           dimension along which `x` should be reduce.
         - mask: Optional[torch.Tensor]
@@ -707,24 +766,50 @@ def reduce_forward(
         - unpadded_batch_size: Optional[torch.Tensor]
           Optional single-element tensor specifying the number of entries to reduce along the first dimension.
 
+    `y_flex` scales are either shared by every batch (a single entry) or given
+    one entry per batch as contiguous 1D tensors; which of the two applies is
+    decided by `y_flex.expected_scale` (see `OutFlexData.is_per_batch`), and the
+    other two tensors must agree with it.  Only the 4D layout can index batches.
+
     Returns:
         - output: torch.Tensor
           The reduced tensor with `dim` removed.
         - output_mxscale: Optional[torch.Tensor]
           The output mx scale if input is micro-scaled, else None.
     """
-    if x.ndim != 3:
-        raise NotImplementedError("reduce only supports 3D inputs in this implementation")
+    if x.ndim not in (3, 4):
+        raise NotImplementedError("reduce only supports 3D and 4D inputs in this implementation")
     if dim < 0:
         dim += x.ndim
     if dim not in (0, 1, 2):
         raise ValueError("dim must be in {0,1,2}")
+    batch = None
+    if x.ndim == 4:
+        # 4D inputs are (K, B, S0, S1) with the reduction over the leading dim:
+        # the batch dim becomes `tl.program_id(1)`, so each program works on a
+        # single batch slice and the per-batch output scales are unambiguous.
+        if dim != 0:
+            raise ValueError("4D inputs are only supported with dim=0, i.e. x of shape (K, B, S0, S1)")
+        batch = x.shape[1]
+        if x_mxscale is not None:
+            raise NotImplementedError("micro-scaled inputs are not supported with 4D (batched) inputs")
+        if y_has_mx:
+            raise NotImplementedError("micro-scaled outputs are not supported with 4D (batched) inputs")
+        if mask is not None:
+            raise NotImplementedError("`mask` is not supported with 4D (batched) inputs")
+        if scale is not None:
+            raise NotImplementedError("`scale` is not supported with 4D (batched) inputs")
+        if unpadded_batch_size is not None:
+            raise NotImplementedError("`unpadded_batch_size` is not supported with 4D (batched) inputs")
     if x_mxscale is not None:
         if dim == 2:
             raise ValueError("reduction over the micro-scaled dimension not supported")
         assert x.shape[:-1] == x_mxscale.shape[:-1]
         assert triton.cdiv(x.shape[-1], 32) * 32 == x_mxscale.shape[-1] * 32
-    # assert not y_flex.is_per_batch
+    # A scale tensor holds either one entry shared by every batch, or one entry
+    # per batch; only the 4D layout can index batches, and the kernel walks all
+    # three tensors by batch index as soon as `expected_scale` says so.
+    _check_out_flex_scales(y_flex, batch)
     if postprocess_fn1 is None:
         postprocess_fn1 = PostprocessFn()
     if postprocess_fn2 is None:
@@ -740,29 +825,37 @@ def reduce_forward(
     if y_mx_scale_dtype is None:
         y_mx_scale_dtype = torch.uint8
     # input shapes
-    dims = (0, 1, 2)
+    dims = tuple(range(x.ndim))
     nonred = tuple(d for d in dims if d != dim)
-    S0, X_S1 = x.shape[nonred[0]], x.shape[nonred[1]]
+    batch_shape = (batch, ) if batch is not None else ()
+    S0, X_S1 = x.shape[nonred[-2]], x.shape[nonred[-1]]
     Y_S1 = X_S1 // postprocess_fn1.specs.reduction_n
+    y_shape = (*batch_shape, S0, Y_S1 // y_value_pack_factor)
     if y is None:
-        y = torch.empty((S0, Y_S1 // y_value_pack_factor), device=x.device, dtype=y_dtype)
-    assert y.shape == (S0, Y_S1 // y_value_pack_factor), f"y.shape: {y.shape} != {(S0, Y_S1 // y_value_pack_factor)}"
+        y = torch.empty(y_shape, device=x.device, dtype=y_dtype)
+    assert y.shape == y_shape, f"y.shape: {y.shape} != {y_shape}"
     y_mxscale = None
     if y_has_mx:
-        y_mxscale = torch.empty((S0, triton.cdiv(Y_S1, y_microblock_size)), device=x.device, dtype=y_mx_scale_dtype)
-    if S0 == 0 or Y_S1 == 0:
+        y_mxscale = torch.empty((*batch_shape, S0, triton.cdiv(Y_S1, y_microblock_size)), device=x.device,
+                                dtype=y_mx_scale_dtype)
+    if S0 == 0 or Y_S1 == 0 or (batch is not None and batch == 0):
         return y, y_mxscale
     # Strides for X along reduced and non-reduced dims
     stride_xr = x.stride(dim)
-    stride_x0 = x.stride(nonred[0])
-    stride_x1 = x.stride(nonred[1])
+    stride_xb = None if batch is None else x.stride(nonred[0])
+    stride_x0 = x.stride(nonred[-2])
+    stride_x1 = x.stride(nonred[-1])
     # Strides for X mx scales
     stride_xmxr = None if x_mxscale is None else x_mxscale.stride(dim)
-    stride_xmx0 = None if x_mxscale is None else x_mxscale.stride(nonred[0])
-    stride_xmx1 = None if x_mxscale is None else x_mxscale.stride(nonred[1])
+    stride_xmx0 = None if x_mxscale is None else x_mxscale.stride(nonred[-2])
+    stride_xmx1 = None if x_mxscale is None else x_mxscale.stride(nonred[-1])
     # Strides for Y mx scales
-    stride_ymx0 = None if y_mxscale is None else y_mxscale.stride(0)
-    stride_ymx1 = None if y_mxscale is None else y_mxscale.stride(1)
+    stride_ymx0 = None if y_mxscale is None else y_mxscale.stride(-2)
+    stride_ymx1 = None if y_mxscale is None else y_mxscale.stride(-1)
+    # Strides for Y (batched outputs have a leading batch dim)
+    stride_yb = None if batch is None else y.stride(0)
+    stride_y0 = y.stride(-2)
+    stride_y1 = y.stride(-1)
     # Mask strides (broadcast allowed via stride 0)
     stride_mr, stride_m0, stride_m1 = _get_strides(mask, dim)
     # Scale strides (broadcast allowed via stride 0)
@@ -783,6 +876,8 @@ def reduce_forward(
     grid = triton.cdiv(S0, opt_flags.block_s0) * triton.cdiv(Y_S1, block_y_s1_chain)
     if opt_flags.subtile_heavy_blocks:
         grid *= 2
+    # One program_id(1) slice per batch keeps every tile inside a single batch.
+    launch_grid = (grid, ) if batch is None else (grid, batch)
     if y_has_mx:
         if y_dtype == torch.float8_e4m3fn:
             postprocess_mx_fn = FnSpecs("quantize_mxfp8", quantize_mxfp8_fn, tuple(), tuple())
@@ -799,6 +894,7 @@ def reduce_forward(
     if opt_flags.use_rowidxs:
         # Optimize for the common case with per-row mask and most output rows
         # are expected to have one corresponding input row.
+        assert batch is None, "the row-index bitmap path does not support 4D (batched) inputs"
         assert S0 < 2**32  # Just in case.
         assert stride_m1 == 0
         active_input_counts = torch.empty((S0,), dtype=torch.int16, device=x.device)
@@ -823,10 +919,10 @@ def reduce_forward(
     else:
         active_input_counts = row_idxs = None
 
-    reduce_kernel[(grid,)](
+    reduce_kernel[launch_grid](
         x_flex.reinterpret(x), stride_xr, stride_x0, stride_x1,  #
         x_mxscale, stride_xmxr, stride_xmx0, stride_xmx1,  #
-        y_flex.reinterpret(y), y.stride(0), y.stride(1),  #
+        y_flex.reinterpret(y), stride_y0, stride_y1,  #
         y_mxscale, stride_ymx0, stride_ymx1,  #
         mask, stride_mr, stride_m0, stride_m1,  #
         scale, stride_sr, stride_s0, stride_s1,  #
@@ -852,6 +948,9 @@ def reduce_forward(
         Y_MX_BLOCK_SIZE=y_microblock_size,  #
         Y_VALUE_PACK_FACTOR=y_value_pack_factor,  #
         SUBTILE_HEAVY_BLOCKS=opt_flags.subtile_heavy_blocks,
+        HAS_BATCH=(batch is not None),  #
+        stride_xb=stride_xb, stride_yb=stride_yb,  #
+        Y_FLEX_IS_PER_BATCH=y_flex.is_per_batch,  #
         DIM=dim,  #
         num_warps=opt_flags.num_warps,  #
         **{name: value for name in ("maxnreg", "sched4reg")
@@ -984,6 +1083,8 @@ def reduce_backward(
     unpadded_batch_size: Optional[torch.Tensor] = None,
 ):
     # Shapes/axes handling mirrors `reduce(...)`
+    if len(x_shape) != 3:
+        raise NotImplementedError("reduce_backward only supports 3D inputs, matching `reduce`'s forward")
     if dim < 0:
         dim += 3
     dims = (0, 1, 2)
@@ -1193,6 +1294,8 @@ def reduce_torch(x: torch.Tensor, dim: int, mask: Optional[torch.Tensor] = None,
                  unpadded_batch_size: Optional[torch.Tensor] = None):
     from triton_kernels.numerics_details.mxfp import downcast_to_mxfp_torch, upcast_from_mxfp_torch
     x_dtype = x.dtype
+    dim_normalized = dim if dim >= 0 else dim + x.ndim
+    _check_out_flex_scales(y_flex, x.shape[1] if x.ndim == 4 and dim_normalized == 0 else None)
     # upcast input
     if x_mxscale is not None:
         x = upcast_from_mxfp_torch(x, x_mxscale, torch.float32, axis=-1)
@@ -1211,8 +1314,19 @@ def reduce_torch(x: torch.Tensor, dim: int, mask: Optional[torch.Tensor] = None,
     if postprocess_fn1 is not None:
         ret = postprocess_fn1(ret)
     if y_flex is not None:
-        y_flex.actual_scale.copy_(compute_actual_scale(ret, x_dtype, y_flex.is_per_batch))
-        ret = (ret / y_flex.expected_scale).to(x_dtype)
+        # Mirror the kernel: `is_per_batch` (from `expected_scale`) decides
+        # whether the statistics are per batch, and `_check_out_flex_scales`
+        # guarantees every scale tensor agrees with it.
+        actual_scale = y_flex.actual_scale
+        if actual_scale is not None:
+            actual_scale.copy_(compute_actual_scale(ret, x_dtype, y_flex.is_per_batch))
+        expected_scale = y_flex.expected_scale
+        if expected_scale is not None:
+            if y_flex.is_per_batch and ret.ndim > 1:
+                # one expected scale per batch: (B,) -> (B, 1, ..., 1)
+                expected_scale = expected_scale.view(-1, *([1] * (ret.ndim - 1)))
+            ret = ret / expected_scale
+        ret = ret.to(x_dtype)
     # downcast output
     ret_mxscale = None
     if x_mxscale is not None:
