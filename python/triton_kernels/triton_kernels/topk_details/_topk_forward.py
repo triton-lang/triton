@@ -36,8 +36,8 @@ def key_to_indx(indx, N_EXPTS_PAD: tl.constexpr):
 
 
 @triton.jit
-def streaming_topk(X, stride_xm, n_expts_tot, offs_m, mask_m, N_EXPTS_PAD: tl.constexpr, N_EXPTS_ACT: tl.constexpr,
-                   BLOCK_N: tl.constexpr):
+def streaming_topk(X, stride_xm, stride_xn, n_expts_tot, offs_m, mask_m, N_EXPTS_PAD: tl.constexpr,
+                   N_EXPTS_ACT: tl.constexpr, BLOCK_N: tl.constexpr):
     N_EXPTS_ACT_PAD: tl.constexpr = triton.next_power_of_2(N_EXPTS_ACT)
     x_nbits: tl.constexpr = X.dtype.element_ty.primitive_bitwidth
     x_utype: tl.constexpr = tl.dtype(f"uint{x_nbits}")
@@ -56,7 +56,7 @@ def streaming_topk(X, stride_xm, n_expts_tot, offs_m, mask_m, N_EXPTS_PAD: tl.co
     mask_n = offs_x_n[None, :] < n_expts_tot
 
     # first iteration:
-    X_ptrs = X + offs_m[:, None] * stride_xm + offs_x_n[None, :]
+    X_ptrs = X + offs_m[:, None] * stride_xm + offs_x_n[None, :] * stride_xn
     x = tl.load(X_ptrs, mask=(mask_m & mask_n), other=float("-inf"))
     x = fpval_to_key(x.to(x_utype, bitcast=True))
     x = (x.to(x_ultype) << 16) | indx_to_key(offs_x_n, N_EXPTS_PAD)[None, :]
@@ -69,7 +69,7 @@ def streaming_topk(X, stride_xm, n_expts_tot, offs_m, mask_m, N_EXPTS_PAD: tl.co
     # subsequent iterations:
     for _i in (tl.static_range if loop_iterations <= 4 else range)(loop_iterations):
         acc = tl.bitonic_merge(acc)  # ensure sorted ascending for the merge
-        X_ptrs -= BLOCK_N
+        X_ptrs -= BLOCK_N * stride_xn
         offs_x_n -= BLOCK_N
         x = tl.load(X_ptrs, mask=mask_m, other=float("-inf"))
         x = fpval_to_key(x.to(x_utype, bitcast=True))
@@ -90,7 +90,7 @@ def streaming_topk(X, stride_xm, n_expts_tot, offs_m, mask_m, N_EXPTS_PAD: tl.co
 
 
 @triton.jit
-def _topk_forward(X, stride_xm,  # inputs
+def _topk_forward(X, stride_xm, stride_xn,  # inputs
                   PeerYvs, PeerYis, stride_ym,  # topk values/indices
                   USE_PROVIDED_INDX: tl.constexpr, PeerBits, stride_rm, stride_rn,  # bitmatrix
                   n_rows, n_expts_tot,  # shape
@@ -121,10 +121,10 @@ def _topk_forward(X, stride_xm,  # inputs
         tl.static_assert(len(PeerYis) == 1)
         Yi_ptrs = PeerYis[0] + (dst_offs_m + offs_m[:, None]) * stride_ym + offs_y_n[None, :]
         y_indices = tl.load(Yi_ptrs, mask=mask_m & mask_y_n[None, :], other=0)
-        Xv_ptrs = X + offs_m[:, None] * stride_xm + y_indices
+        Xv_ptrs = X + offs_m[:, None] * stride_xm + y_indices * stride_xn
         y_values = tl.load(Xv_ptrs, mask=mask_m & mask_y_n[None, :], other=float("-inf"))
     else:
-        y_values, y_indices = streaming_topk(X, stride_xm, n_expts_tot, offs_m, mask_m,  #
+        y_values, y_indices = streaming_topk(X, stride_xm, stride_xn, n_expts_tot, offs_m, mask_m,  #
                                              N_EXPTS_PAD, N_EXPTS_ACT, BLOCK_N)
 
     # normalize selected values

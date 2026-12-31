@@ -9,9 +9,11 @@ def _topk_backward(
     DY,
     stride_dym,  # output gradient values
     X,
-    stride_xm,  # input values
+    stride_xm,
+    stride_xn,  # input values
     DX,
-    stride_dxm,  # input gradient values
+    stride_dxm,
+    stride_dxn,  # input gradient values
     n_rows,
     NRows,
     n_expts_tot,
@@ -36,7 +38,7 @@ def _topk_backward(
     mask_xn = offs_xn < n_expts_tot
     # recompute softmax
     y_indx = tl.load(Yi + offs_yn, mask=mask_yn, other=0)
-    x = tl.load(X + y_indx, mask=mask_yn, other=float("-inf"))
+    x = tl.load(X + y_indx * stride_xn, mask=mask_yn, other=float("-inf"))
     x = x.to(tl.float32)
     y = tl.softmax(x)
     # compute input-gradient
@@ -44,10 +46,10 @@ def _topk_backward(
     dy = dy.to(tl.float32)
     s = tl.sum(y * dy, 0)
     # write-back input gradient
-    tl.store(DX + offs_xn, 0, mask=mask_xn)
+    tl.store(DX + offs_xn * stride_dxn, 0, mask=mask_xn)
     tl.debug_barrier()
     if APPLY_SOFTMAX:
         dx = y * (dy - s)
     else:
         dx = dy
-    tl.store(DX + y_indx, dx, mask=mask_yn)
+    tl.store(DX + y_indx * stride_dxn, dx, mask=mask_yn)
