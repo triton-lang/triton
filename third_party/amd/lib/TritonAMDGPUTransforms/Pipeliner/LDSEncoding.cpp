@@ -4,6 +4,8 @@
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/CGAEncodingAttr.h"
 #include "triton/Dialect/TritonGPU/Transforms/PipeliningUtility.h"
+#include "triton/Tools/GenericSwizzling.h"
+#include "triton/Tools/LayoutUtils.h"
 #include "llvm/Support/Debug.h"
 
 #undef DEBUG_TYPE
@@ -95,6 +97,31 @@ bool canBeConvertedToAsyncLoad(unsigned numBuffers, tt::LoadOp loadOp,
   return true;
 }
 
+// Returns an unswizzled encoding for the LDS buffer of a load of type `srcTy`
+// if reading it as `userTy` has no bank conflicts, and null otherwise.
+static ttg::SwizzledSharedEncodingAttr
+getFlatEncIfConflictFree(RankedTensorType srcTy, RankedTensorType userTy,
+                         unsigned vecSize, ArrayRef<unsigned> order,
+                         const tt::AMD::TargetInfo &targetInfo) {
+  auto *ctx = srcTy.getContext();
+  auto flatEnc = ttg::SwizzledSharedEncodingAttr::get(
+      ctx, vecSize, /*perPhase=*/1, /*maxPhase=*/1, order,
+      ttg::getCGALayout(srcTy.getEncoding()));
+  auto regLayout = ttg::toLinearLayout(userTy);
+  auto sharedLayout = ttg::toLinearLayout(srcTy.getShape(), flatEnc);
+
+  // The number of banks and the lanes read together depend on the read width.
+  int bitWidth = getIntOrFloatOrPtrBitWidth(srcTy.getElementType());
+  auto cvt = regLayout.invertAndCompose(sharedLayout);
+  int readWidth = tt::largestVectorisation(ctx, cvt, bitWidth).first * bitWidth;
+  int numBanks = targetInfo.getSharedMemoryBanks(readWidth);
+  auto loadTile = targetInfo.getSharedLdStTiles(readWidth).first;
+  if (ttg::bankConflictsMemDesc(regLayout, sharedLayout, bitWidth, numBanks,
+                                loadTile) != 0)
+    return {};
+  return flatEnc;
+}
+
 std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
     Operation *loadOp, tt::ModuleAxisInfoAnalysis &axisInfoAnalysis,
     const TargetFeatures &targetFeatures, const tt::AMD::TargetInfo &targetInfo,
@@ -178,17 +205,17 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
         sharedOrder = order;
       }
 
+      // We pass numBuffers=2 because we assume the schedule will not determine
+      // a single buffer (which does not work with AsyncCopy)
+      auto load = dyn_cast<tt::LoadOp>(loadOp);
+      bool canUseAsyncCopy =
+          useAsyncCopy && load &&
+          canBeConvertedToAsyncLoad(2, load, {}, axisInfoAnalysis, targetInfo);
+
       auto userResEnc = cast<ttg::TensorOrMemDesc>(userResType).getEncoding();
       if (auto dotOpEnc = dyn_cast<ttg::DotOperandEncodingAttr>(userResEnc)) {
         // Determine if we can use padded layouts and fallback to swizzled
         // layouts if not
-        bool canUseAsyncCopy = false;
-        if (useAsyncCopy && isa<tt::LoadOp>(loadOp)) {
-          // We pass numBuffers=2 because we assume the schedule will not
-          // determine a single buffer (which does not work with AsyncCopy)
-          canUseAsyncCopy = canBeConvertedToAsyncLoad(
-              2, cast<tt::LoadOp>(loadOp), {}, axisInfoAnalysis, targetInfo);
-        }
         tempAttr = composePaddedLayout(targetFeatures, dotOpEnc.getOpIdx(),
                                        dotOpEnc.getKWidth(), srcTy, sharedOrder,
                                        dotOpEnc, canUseAsyncCopy);
@@ -211,6 +238,18 @@ std::optional<ttg::SharedEncodingTrait> getSharedEncIfAllUsersAreDotEnc(
           tempAttr = mfmaEnc.composeSharedLayoutForOperand(
               cgaLayout, opIdx, srcTy.getShape(), order, vecSize, bitWidth,
               /*needTrans=*/false);
+          // Without scatter support, an async copy swizzles the global address
+          // by shuffling it across lanes. Avoid that if the operand, e.g. a
+          // preshuffled weight, is read without conflicts anyway. All users
+          // share the LDS layout, so require a single user.
+          if (canUseAsyncCopy && !targetInfo.supportsDirectToLdsScatter() &&
+              opIdx < 2 && loadOp->hasOneUse()) {
+            if (auto flatEnc = getFlatEncIfConflictFree(
+                    cast<RankedTensorType>(srcTy),
+                    cast<RankedTensorType>(userResType), vecSize, order,
+                    targetInfo))
+              tempAttr = flatEnc;
+          }
           LDBG("Deduced shared encoding candidate from mfma layout: "
                << tempAttr);
           sharedEncs.push_back(tempAttr);
