@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 import triton
-from triton._utils import is_power_of_two, validate_block_shape
+from triton._utils import canonicalize_dtype, canonicalize_ptr_dtype, is_power_of_two, validate_block_shape
 from triton.runtime import driver
 from triton.testing import Benchmark, get_dram_gbps, perf_report
 
@@ -115,3 +115,29 @@ def test_perf_report_provider_diff(providers, x_names):
         assert df["Diff"].tolist() == [5.0]
     else:
         assert "Diff" not in df
+
+
+@pytest.mark.parametrize("dtype,expected_real", [
+    ("complex32", "float16"),
+    ("chalf", "float16"),
+    ("complex64", "float32"),
+    ("torch.complex64", "float32"),
+    ("cfloat", "float32"),
+    ("complex128", "float64"),
+    ("cdouble", "float64"),
+])
+def test_canonicalize_dtype_rejects_complex(dtype, expected_real):
+    with pytest.raises(ValueError, match=f"Complex dtype.*not supported.*torch\\.{expected_real}"):
+        canonicalize_dtype(dtype)
+    with pytest.raises(ValueError, match=f"Complex dtype.*not supported.*torch\\.{expected_real}"):
+        canonicalize_ptr_dtype(dtype, False)
+    with pytest.raises(ValueError, match=f"Complex dtype.*not supported.*torch\\.{expected_real}"):
+        canonicalize_ptr_dtype(dtype, True)
+
+
+def test_canonicalize_dtype_preserves_valid_and_unknown_behavior():
+    assert canonicalize_dtype("torch.float32") == "fp32"
+    assert canonicalize_dtype("int64") == "i64"
+    assert canonicalize_ptr_dtype("torch.float16", True) == "*kfp16"
+    with pytest.raises(KeyError, match="not_a_real_dtype"):
+        canonicalize_dtype("not_a_real_dtype")

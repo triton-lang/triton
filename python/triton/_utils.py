@@ -136,9 +136,30 @@ for v in list(type_canonicalisation_dict.values()):
     type_canonicalisation_dict[v] = v
 
 
+_UNSUPPORTED_COMPLEX_REAL_DTYPES: Dict[str, str] = {
+    "complex32": "float16",
+    "chalf": "float16",
+    "complex64": "float32",
+    "cfloat": "float32",
+    "complex128": "float64",
+    "cdouble": "float64",
+}
+
+
 def canonicalize_dtype(dtype):
     dtype_str = str(dtype).split(".")[-1]
-    return type_canonicalisation_dict[dtype_str]
+    try:
+        return type_canonicalisation_dict[dtype_str]
+    except KeyError:
+        real_dtype = _UNSUPPORTED_COMPLEX_REAL_DTYPES.get(dtype_str)
+        if real_dtype is not None:
+            raise ValueError(
+                f"Complex dtype ({dtype}) is not supported as a kernel argument; "
+                f"reinterpret the tensor as its underlying float dtype "
+                f"(e.g., x.view(torch.{real_dtype}) for {dtype_str}) and operate on "
+                "the interleaved real/imaginary components."
+            ) from None
+        raise
 
 
 def canonicalize_ptr_dtype(dtype, is_const):
