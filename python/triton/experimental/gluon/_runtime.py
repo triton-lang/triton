@@ -6,6 +6,7 @@ from typing import TypeVar, Optional, Callable, Iterable, Union, overload
 from triton._C.libtriton import ir
 
 T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
 
 __all__ = ["GluonASTSource", "GluonJITFunction", "constexpr_function", "jit"]
 
@@ -48,7 +49,7 @@ class GluonASTSource(ASTSource):
         return module
 
 
-class GluonJITFunction(JITFunction[T]):
+class GluonJITFunction(JITFunction[T_co]):
 
     def create_binder(self):
         result = super().create_binder()

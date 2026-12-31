@@ -22,7 +22,7 @@ from .._C.libtriton import interpreter as _interpreter  # type: ignore
 from .._C.libtriton import ir as _ir  # type: ignore
 from .._utils import _tuple_create
 
-T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
 
 
 @dataclass
@@ -1725,7 +1725,7 @@ class FunctionRewriter:
         return local_namespace[self.fn.__name__]
 
 
-class InterpretedFunction(KernelInterface[T]):
+class InterpretedFunction(KernelInterface[T_co]):
     # Cache all rewritten functions
     rewritten_fn: Dict[Callable, Callable] = {}
 
