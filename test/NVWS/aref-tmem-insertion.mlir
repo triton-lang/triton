@@ -156,6 +156,60 @@ module attributes {"ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
     tt.return
   }
 
+  // The first TMEM access in the loop body is a conditional read before the
+  // MMA, so the loop's token argument is used in both branches of the if.
+  // CHECK-LABEL: @matmul_tma_acc_with_conditional_user_before_mma
+  tt.func @matmul_tma_acc_with_conditional_user_before_mma(%arg0: !tt.tensordesc<128x64xf16, #shared>, %arg1: !tt.tensordesc<64x128xf16, #shared>) {
+    %c32_i32 = arith.constant 32 : i32
+    %cst_0 = arith.constant dense<0.000000e+00> : tensor<128x128xf32, #blocked>
+    %true = arith.constant true
+    %c1_i32 = arith.constant 1 : i32
+    %c0_i32 = arith.constant 0 : i32
+
+    // CHECK: [[AREF:%.*]] = nvws.aref.create
+    // CHECK-NEXT: {{.*}}, [[ATOK:%.*]] = nvws.aref.put.enter [[AREF]]
+    %result, %token = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %0 = ttng.tmem_store %cst_0, %result[%token], %true : tensor<128x128xf32, #blocked> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+    // CHECK: [[TOK2:%.*]] = scf.for {{.*}} iter_args([[TOK:%.*]] = [[ATOK]])
+    %1 = scf.for %arg2 = %c0_i32 to %c32_i32 step %c1_i32 iter_args(%arg3 = %0) -> (!ttg.async.token)  : i32 {
+      %2:3 = "get_offsets"(%arg2) {ttg.partition = array<i32: 2>} : (i32) -> (i32, i32, i32)
+      %3 = tt.descriptor_load %arg0[%2#0, %2#2] {ttg.partition = array<i32: 2>} : !tt.tensordesc<128x64xf16, #shared> -> tensor<128x64xf16, #blocked1>
+      %4 = tt.descriptor_load %arg1[%2#1, %2#2] {ttg.partition = array<i32: 2>} : !tt.tensordesc<64x128xf16, #shared> -> tensor<64x128xf16, #blocked1>
+      %5 = ttg.local_alloc %3 {ttg.partition = array<i32: 2>} : (tensor<128x64xf16, #blocked1>) -> !ttg.memdesc<128x64xf16, #shared, #smem>
+      %6 = ttg.local_alloc %4 {ttg.partition = array<i32: 2>} : (tensor<64x128xf16, #blocked1>) -> !ttg.memdesc<64x128xf16, #shared, #smem>
+      %7 = arith.cmpi eq, %arg2, %c0_i32 {ttg.partition = array<i32: 0>} : i32
+      // Partition 0 owns the accumulator on loop entry: no ownership change
+      // inside the if, the read uses the loop-carried token directly.
+      // CHECK: [[TOK1:%.*]] = scf.if
+      // CHECK-NEXT: [[BUF:%.*]] = nvws.aref.buffer [[AREF]], [[TOK]] {ttg.partition = array<i32: 0>}
+      // CHECK-NEXT: tmem_load [[BUF]]
+      // CHECK-NEXT: "acc_user"
+      // CHECK-NEXT: scf.yield {ttg.partition = array<i32: 0>} [[TOK]]
+      // CHECK-NEXT: } else {
+      // CHECK-NEXT: scf.yield {ttg.partition = array<i32: 0>} [[TOK]]
+      %8 = scf.if %7 -> (!ttg.async.token) {
+        %result_1, %token_2 = ttng.tmem_load %result[%arg3] {ttg.partition = array<i32: 0>} : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+        "acc_user"(%result_1) {ttg.partition = array<i32: 0>} : (tensor<128x128xf32, #blocked>) -> ()
+        scf.yield {ttg.partition = array<i32: 0>} %token_2 : !ttg.async.token
+      } else {
+        scf.yield {ttg.partition = array<i32: 0>} %arg3 : !ttg.async.token
+      } {ttg.partition = array<i32: 0>, ttg.partition.outputs = [array<i32: 0>]}
+      // CHECK: nvws.aref.put.exit [[AREF]], [[TOK1]] [#nvws.async_op<none>] {ttg.partition = array<i32: 0>}
+      // CHECK-NEXT: {{.*}}, [[TOK3:%.*]] = nvws.aref.get.enter [[AREF]] {ttg.partition = array<i32: 1>}
+      // CHECK-NEXT: [[BUF:%.*]] = nvws.aref.buffer [[AREF]], [[TOK3]]
+      // CHECK-NEXT: tc_gen5_mma {{.*}}, [[BUF]][]
+      // CHECK-NEXT: nvws.aref.get.exit [[AREF]], [[TOK3]] [#nvws.async_op<tc5mma>] {ttg.partition = array<i32: 1>}
+      // CHECK-NEXT: {{.*}}, [[TOK4:%.*]] = nvws.aref.put.enter [[AREF]] {ttg.partition = array<i32: 0>}
+      // CHECK-NEXT: scf.yield {{.*}} [[TOK4]]
+      %9 = ttng.tc_gen5_mma %5, %6, %result[%8], %true, %true {ttg.partition = array<i32: 1>} : !ttg.memdesc<128x64xf16, #shared, #smem>, !ttg.memdesc<64x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      scf.yield {ttg.partition = array<i32: 0, 1, 2>} %9 : !ttg.async.token
+    } {tt.num_stages = 2 : i32, tt.warp_specialize, ttg.partition.stages = [0 : i32, 1 : i32, 0 : i32], ttg.warp_specialize.tag = 5 : i32, ttg.partition = array<i32: 0, 1, 2>, ttg.partition.outputs = [array<i32: 0>]}
+    // CHECK: nvws.aref.put.exit [[AREF]], [[TOK2]] [#nvws.async_op<none>] {ttg.partition = array<i32: 0>, ttg.warp_specialize.tag = 5 : i32}
+    %result_3, %token_4 = ttng.tmem_load %result[%1] : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+    "use"(%result_3) : (tensor<128x128xf32, #blocked>) -> ()
+    tt.return
+  }
+
   // CHECK-LABEL: @matmul_tma_acc_with_conditional_def
   tt.func @matmul_tma_acc_with_conditional_def(%arg0: !tt.tensordesc<128x64xf16, #shared>, %arg1: !tt.tensordesc<64x128xf16, #shared>) {
     %c32_i32 = arith.constant 32 : i32
@@ -1153,6 +1207,45 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     } attributes {tt.disallow_acc_multi_buffer, tt.warp_specialize, ttg.partition = array<i32: 0, 1>, ttg.partition.outputs = [array<i32: 0, 1>, array<i32: 0, 1>, array<i32: 1>], ttg.partition.stages = [0 : i32, 1 : i32], ttg.warp_specialize.tag = 0 : i32}
     // CHECK: nvws.aref.put.exit [[TMEM_AREF]], [[WHILE]]#2
     // CHECK: nvws.aref.get.enter [[TMEM_AREF]] {ttg.partition = array<i32: 0>
+    tt.return
+  }
+}
+
+// -----
+
+// The first TMEM access after the alloc is conditional, so the alloc's token
+// is used in both branches of the if.
+
+// CHECK-LABEL: @tmem_alloc_if_diamond
+// CHECK: %[[BUF:.*]], %[[TOK:.*]] = ttng.tmem_alloc
+// CHECK: scf.if
+// CHECK:   ttng.tmem_load %[[BUF]][%[[TOK]]]
+// CHECK: } else {
+// CHECK:   ttng.tmem_load %[[BUF]][%[[TOK]]]
+// CHECK: scf.for
+// CHECK:   ttng.tmem_load %[[BUF]]
+// CHECK-NOT: nvws.aref.create
+#linear_tmem_alloc_if = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [0, 32]], warp = [[16, 0], [32, 0]], block = []}>
+#tmem_tmem_alloc_if = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func public @tmem_alloc_if_diamond(%o_ptr: !tt.ptr<f32>, %cond: i1) {
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c2 = arith.constant 2 : i32
+    %buf, %t0 = ttng.tmem_alloc : () -> (!ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %v, %t_if = scf.if %cond -> (tensor<64x64xf32, #linear_tmem_alloc_if>, !ttg.async.token) {
+      %v1, %t1 = ttng.tmem_load %buf[%t0] : !ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable> -> tensor<64x64xf32, #linear_tmem_alloc_if>
+      scf.yield %v1, %t1 : tensor<64x64xf32, #linear_tmem_alloc_if>, !ttg.async.token
+    } else {
+      %v2, %t2 = ttng.tmem_load %buf[%t0] : !ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable> -> tensor<64x64xf32, #linear_tmem_alloc_if>
+      scf.yield %v2, %t2 : tensor<64x64xf32, #linear_tmem_alloc_if>, !ttg.async.token
+    }
+    scf.for %i = %c0 to %c2 step %c1 : i32 {
+      %v3, %t3 = ttng.tmem_load %buf[%t_if] : !ttg.memdesc<64x64xf32, #tmem_tmem_alloc_if, #ttng.tensor_memory, mutable> -> tensor<64x64xf32, #linear_tmem_alloc_if>
+      %sum = arith.addf %v, %v3 : tensor<64x64xf32, #linear_tmem_alloc_if>
+      %p = tt.splat %o_ptr : !tt.ptr<f32> -> tensor<64x64x!tt.ptr<f32>, #linear_tmem_alloc_if>
+      tt.store %p, %sum : tensor<64x64x!tt.ptr<f32>, #linear_tmem_alloc_if>
+    } {tt.warp_specialize}
     tt.return
   }
 }

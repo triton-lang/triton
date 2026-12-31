@@ -345,7 +345,6 @@ template <class T> struct AssignStagePhase {
     ifOp.erase();
 
     SetVector<int> stageIds;
-    // at least one of the then/else block must have producing op
     for (auto arg : {thenIndex.stage, elseIndex.stage}) {
       if (auto defOp = arg.getDefiningOp()) {
         auto argIds = getPartitionIds(defOp);
@@ -359,6 +358,13 @@ template <class T> struct AssignStagePhase {
         phaseIds.insert(argIds.begin(), argIds.end());
       }
     }
+    // Neither branch enters the aref when the if only uses an already acquired
+    // buffer. Unchanged stage/phase inherits this aref put/get group's owners,
+    // as in assignArefIndexInForOp.
+    if (stageIds.empty())
+      stageIds = getOwnerPartitions();
+    if (phaseIds.empty())
+      phaseIds = getOwnerPartitions();
     ifOpOutputsIds.push_back(stageIds);
     ifOpOutputsIds.push_back(phaseIds);
     setPartition(newIfOp, ifOpIds);
