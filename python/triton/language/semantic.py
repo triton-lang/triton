@@ -1098,16 +1098,18 @@ class TritonSemantic(Generic[TensorTy]):
         ptr_ty = ptr.type.scalar
         elt_ty = ptr_ty.element_ty
 
+        # Cast `other` into `elt_ty` type
+        if other is not None:
+            other = self.cast(other, elt_ty)
+
         # Treat `pointer_type<tl.int1>` as `pointer_type<tl.int8>`
         is_bool = elt_ty == tl.int1
         if is_bool:
             elt_ty = tl.int8
             ptr_ty = tl.pointer_type(elt_ty, ptr_ty.address_space)
             ptr = self.cast(ptr, ptr_ty)
-
-        # Cast `other` into `elt_ty` type
-        if other is not None:
-            other = self.cast(other, elt_ty)
+            if other is not None:
+                other = self.cast(other, elt_ty)
 
         # Create loaded result type `dst_ty`
         if ptr.type.is_block():
@@ -1350,11 +1352,13 @@ class TritonSemantic(Generic[TensorTy]):
             ptr, val, mask = self._broadcast_ptr_val_mask(ptr, val, mask)
 
         element_ty = ptr.type.scalar.element_ty
+        if val is not None:
+            val = self.cast(val, element_ty)
         if op in ("load", "store") and element_ty == tl.int1:
             element_ty = tl.int8
             ptr = self.cast(ptr, tl.pointer_type(element_ty, ptr.type.scalar.address_space))
-        if val is not None:
-            val = self.cast(val, element_ty)
+            if val is not None:
+                val = self.cast(val, element_ty)
 
         if mask is None:
             mask_ir = self.builder.get_int1(True)

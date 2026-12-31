@@ -293,6 +293,30 @@ def test_store_int_to_bool():
     run_filecheck_test(kernel, args=(MockTensor(tl.int1), 256))
 
 
+def test_atomic_store_int_to_bool():
+
+    @triton.jit
+    def kernel(output_ptr, value):
+        # CHECK: [[COND:%.*]] = arith.cmpi ne, %arg1, %c0_i32 : i32
+        # CHECK: [[BYTE:%.*]] = arith.extui [[COND]] : i1 to i8
+        # CHECK: tt.atomic_store {{.*}}[[BYTE]]
+        tl.atomic_store(output_ptr, value)
+
+    run_filecheck_test(kernel, args=(MockTensor(tl.int1), 256))
+
+
+def test_masked_load_bool_other():
+
+    @triton.jit
+    def kernel(input_ptr, output_ptr, mask, other):
+        # CHECK: [[COND:%.*]] = arith.cmpi ne, %arg3, %c0_i32 : i32
+        # CHECK: [[BYTE:%.*]] = arith.extui [[COND]] : i1 to i8
+        # CHECK: tt.load {{.*}}[[BYTE]]
+        tl.store(output_ptr, tl.load(input_ptr, mask=mask, other=other))
+
+    run_filecheck_test(kernel, args=(MockTensor(tl.int1), MockTensor(tl.int1), True, 256))
+
+
 @pytest.mark.parametrize("flag", [False, True])
 def test_bool_parameter_annotation(flag):
 
