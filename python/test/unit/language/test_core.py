@@ -2734,6 +2734,40 @@ def test_tensor_atomic_use_result(dtype_str, size, op, device):
 
 
 @pytest.mark.interpreter
+def test_atomic_add_dot_accumulator_loop(device):
+    if is_cuda() and torch.cuda.get_device_capability()[0] < 7:
+        pytest.skip("Only test tl.dot() on devices with sm >= 70")
+
+    M, N, K = 64, 64, 64
+
+    @triton.jit
+    def kernel(a_ptr, b_ptr, c_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+        om, on, ok = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+        acc = tl.zeros([M, N], tl.float32)
+        for _ in range(4):
+            a = tl.load(a_ptr + om[:, None] * K + ok[None, :])
+            b = tl.load(b_ptr + ok[:, None] * N + on[None, :])
+            old = tl.atomic_add(c_ptr + om[:, None] * N + on[None, :], acc)
+            acc = tl.dot(a, b, old)
+        tl.store(out_ptr + om[:, None] * N + on[None, :], acc)
+
+    torch.manual_seed(0)
+    a = torch.randint(-2, 3, (M, K), device=device, dtype=torch.float16)
+    b = torch.randint(-2, 3, (K, N), device=device, dtype=torch.float16)
+    c_init = torch.randint(-2, 3, (M, N), device=device, dtype=torch.float32)
+    c = c_init.clone()
+    out = torch.empty((M, N), device=device, dtype=torch.float32)
+
+    kernel[(1, )](a, b, c, out, M, N, K, num_warps=4)
+
+    ab = torch.matmul(a.float(), b.float())
+    expected_out = 3 * c_init + 3 * ab
+    expected_c = 5 * c_init + 4 * ab
+    torch.testing.assert_close(out, expected_out, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(c, expected_c, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.interpreter
 @pytest.mark.parametrize("dtype_str", ["int32", "int64", "float32", "float64"])
 @pytest.mark.parametrize("use_result", [True, False])
 def test_tensor_atomic_xchg(dtype_str, use_result, device):
