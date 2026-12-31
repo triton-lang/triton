@@ -66,6 +66,36 @@ def max_xorsign_abs_f32(a, b, propagate_nan: core.constexpr = core.PropagateNan.
 
 
 @core.extern
+def _word_intrinsic(symbol, args, result_dtype, _semantic=None):
+    symbol = core._unwrap_if_constexpr(symbol)
+    args = [_semantic.to_tensor(arg) for arg in args]
+    types = tuple(arg.dtype for arg in args)
+    if any(dtype not in (core.int32, core.uint32) for dtype in types):
+        raise TypeError("expected int32 or uint32 operands")
+    return core.extern_elementwise("", "", args, {types: (symbol, result_dtype)}, is_pure=True, _semantic=_semantic)
+
+
+@core.extern
+def prmt(a, b, selector, _semantic=None):
+    """Permute bytes of broadcastable 32-bit words, returning uint32.
+
+    Number bytes from least to most significant, 0–3 in ``a`` and 4–7 in
+    ``b``. Each of the four low nibbles of ``selector`` controls the
+    corresponding output byte. Bits 0–2 select a byte. Bit 3 replaces it
+    with its sign bit replicated eight times.
+    """
+    return _word_intrinsic("llvm.nvvm.prmt", [a, b, selector], core.uint32, _semantic=_semantic)
+
+
+@core.extern
+def f32_to_e4m3x2_satfinite(hi, lo, _semantic=None):
+    """Round two float32 values to finite E4M3, with hi in the high byte."""
+    return core.extern_elementwise("", "", [hi, lo, False], {
+        (core.float32, core.float32, core.int1): ("llvm.nvvm.ff.to.e4m3x2.rn", core.uint16),
+    }, is_pure=True, _semantic=_semantic)
+
+
+@core.extern
 def f32_to_e2m1x2_satfinite(hi, lo, _semantic=None):
     """Round two float32 values to finite E2M1, with hi in the high nibble."""
     return core.extern_elementwise("", "", [hi, lo, False], {

@@ -1,6 +1,8 @@
 from typing import TypeVar
 from triton.runtime.jit import JITFunction
 import triton.language.standard as tl_standard
+from triton.language import target_info
+from triton.language.extra.cuda.utils import _word_intrinsic, f32_to_e2m1x2_satfinite, f32_to_e4m3x2_satfinite
 from .._runtime import GluonJITFunction, jit
 from triton import knobs
 from . import _core as ttgl
@@ -83,3 +85,50 @@ def zeros_like(input, shape=None, dtype=None, layout=None):
         tensor: A tensor where every element is zero.
     """
     return full_like(input, 0, shape=shape, dtype=dtype, layout=layout)
+
+
+@jit
+def dp4a_s32(a, b, acc):
+    """Multiply corresponding signed bytes of a and b and add all four products to acc.
+
+    The int32 or uint32 operands broadcast together. The int32 result wraps
+    modulo ``2**32``. Requires NVIDIA compute capability 6.1 or higher.
+    """
+    ttgl.static_assert(target_info.cuda_capability_geq(6, 1), "dp4a_s32 requires NVIDIA SM61 or newer")
+    return _word_intrinsic("llvm.nvvm.idp4a.s.s", [a, b, acc], ttgl.int32)
+
+
+@jit
+def pack_e4m3x4(a, b, c, d):
+    """Round four broadcastable float32 operands to E4M3 and pack them into uint32.
+
+    Requires NVIDIA compute capability 8.9 or higher.
+
+    Round to nearest with ties to even and saturate overflow and infinities to
+    the largest finite magnitude. Bytes run from ``a`` (least significant)
+    through ``d`` (most significant).
+    """
+    ttgl.static_assert(target_info.cuda_capability_geq(8, 9), "pack_e4m3x4 requires NVIDIA SM89 or newer")
+    a, b = ttgl.to_tensor(a), ttgl.to_tensor(b)
+    c, d = ttgl.to_tensor(c), ttgl.to_tensor(d)
+    ttgl.static_assert(
+        a.dtype == ttgl.float32 and b.dtype == ttgl.float32 and c.dtype == ttgl.float32 and d.dtype == ttgl.float32,
+        "pack_e4m3x4 requires float32 operands")
+    lo = f32_to_e4m3x2_satfinite(b, a)
+    hi = f32_to_e4m3x2_satfinite(d, c)
+    # mov.b32 lets ptxas merge the halves in the second conversion on Hopper.
+    return ttgl.inline_asm_elementwise("mov.b32 $0, {$1, $2};", "=r,h,h", [lo, hi], dtype=ttgl.uint32, is_pure=True,
+                                       pack=1)
+
+
+@jit
+def pack_e2m1x2(a, b):
+    """Pack two broadcastable float32 values as E2M1 into uint8, with a in the low nibble.
+
+    Requires NVIDIA compute capability 10.0 or higher.
+    Round to nearest with ties to even and saturate to finite values.
+    """
+    ttgl.static_assert(target_info.cuda_capability_geq(10, 0), "pack_e2m1x2 requires NVIDIA SM100 or newer")
+    a, b = ttgl.to_tensor(a), ttgl.to_tensor(b)
+    ttgl.static_assert(a.dtype == ttgl.float32 and b.dtype == ttgl.float32, "pack_e2m1x2 requires float32 operands")
+    return f32_to_e2m1x2_satfinite(b, a).to(ttgl.uint8)

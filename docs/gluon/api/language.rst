@@ -140,6 +140,7 @@ Math Ops
     clmul
     cos
     div_rn
+    dp4a_s32
     erf
     exp
     exp2
@@ -147,6 +148,8 @@ Math Ops
     floor
     fma
     fp4_to_fp
+    pack_e2m1x2
+    pack_e4m3x4
     log
     log2
     maximum
