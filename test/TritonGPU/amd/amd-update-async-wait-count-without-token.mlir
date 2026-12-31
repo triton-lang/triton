@@ -572,6 +572,32 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 #idx_i32_parent = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
 #idx_i16_parent = #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [1, 4], order = [0, 1]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx1250", "ttg.threads-per-warp" = 32 : i32} {
+  tt.func private @issue_load(%desc: !tt.tensordesc<64x128xf16>, %dst: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>) attributes {noinline = true} {
+    amdg.async_tdm_copy_global_to_local %desc into %dst : !tt.tensordesc<64x128xf16> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: @tdm_wait_across_call
+  tt.func public @tdm_wait_across_call(
+    %desc: !tt.tensordesc<64x128xf16>,
+    %rows: tensor<64xi32, #ttg.slice<{dim = 0, parent = #idx_i32_parent}>>,
+    %x: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
+    %y: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>,
+    %z: !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
+  ) {
+    amdg.async_tdm_gather %desc[%rows] to %x : tensor<64xi32, #ttg.slice<{dim = 0, parent = #idx_i32_parent}>>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable> -> !tt.tensordesc<64x128xf16>
+    tt.call @issue_load(%desc, %y) : (!tt.tensordesc<64x128xf16>, !ttg.memdesc<64x128xf16, #shared, #smem, mutable>) -> ()
+    // issue_load will do 1 instruction, so we should not count it or else we undercount.
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 0 : i32, ttg.num_tdm_ops = 1
+    amdg.async_tdm_wait {num = 1 : i32}
+    amdg.async_tdm_copy_global_to_local %desc into %z : !tt.tensordesc<64x128xf16> -> !ttg.memdesc<64x128xf16, #shared, #smem, mutable>
+    // The load after the call can still be counted.
+    // CHECK: amdg.async_tdm_intrinsic_wait {{.*}}count = 1 : i32, ttg.num_tdm_ops = 2
+    amdg.async_tdm_wait {num = 2 : i32}
+    amdg.async_tdm_wait {num = 0 : i32}
+    tt.return
+  }
+
   // CHECK-LABEL: tdm_gather_scatter_multiple_instructions
   tt.func public @tdm_gather_scatter_multiple_instructions(
     %memDesc: !ttg.memdesc<256x128xf16, #shared, #smem, mutable>,

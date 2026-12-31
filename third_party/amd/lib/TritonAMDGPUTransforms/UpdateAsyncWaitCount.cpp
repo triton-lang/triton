@@ -381,16 +381,15 @@ int getOpNumberOfAsyncCopyInstructions(Operation *op,
 // from Gluon are unrolled right now)
 using MemoCache = llvm::DenseSet<std::tuple<Operation *, int, int>>;
 
-// Whether any op nested in `op`'s regions is counted by `countFunc` or, when
-// counting commit groups, is an async commit group, i.e. whether `op` can
-// change the outstanding count. Commit groups do not affect TDM waits.
+// Return true if a nested op may affect the async wait count. Assume calls can
+// issue async work because the backward walk does not inspect callees.
 template <bool countCommitGroups>
 static bool
 regionsContainAsyncOps(Operation *op,
                        llvm::function_ref<int(Operation *)> countFunc) {
   for (Region &region : op->getRegions()) {
     WalkResult result = region.walk([&](Operation *inner) {
-      if (countFunc(inner) > 0 ||
+      if (isa<CallOpInterface>(inner) || countFunc(inner) > 0 ||
           (countCommitGroups && isa<ttg::AsyncCommitGroupOp>(inner)))
         return WalkResult::interrupt();
       return WalkResult::advance();
@@ -512,8 +511,8 @@ int computeMinCountBackward(Operation *cursor, Operation *cameFrom,
         continueWalkFrom(body->getTerminator());
       }
       return bestPath;
-    } else if (isa<triton::FuncOp>(cursor)) {
-      // Reached function boundary; return current sum (conservative)
+    } else if (isa<triton::FuncOp, CallOpInterface>(cursor)) {
+      // Reached function entry or a call; return current sum (conservative).
       return std::min(bestPath, pathSum);
     } else if (cursor->getNumRegions() > 0 &&
                regionsContainAsyncOps<countCommitGroups>(cursor, countFunc)) {
