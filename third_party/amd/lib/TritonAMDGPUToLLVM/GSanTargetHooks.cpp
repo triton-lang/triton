@@ -6,6 +6,7 @@
 #include "python/triton/experimental/gsan/src/GSan.h"
 #include "triton/Conversion/TritonGPUToLLVM/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
+#include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 
 namespace mlir::triton::AMD {
 namespace {
@@ -170,6 +171,61 @@ public:
           return SmallVector<Value>{b.extract_val(intTy, cas, 0)};
         }).front();
     return valueElemTy == intTy ? oldInt : b.bitcast(oldInt, valueElemTy);
+  }
+
+  // Descriptors are SSA structs, including positioned bounds and pred. Spill
+  // the current value at the access site so loops and branches retain their
+  // dynamic descriptor state without tracing defining operations.
+  Value materializeDescriptorArg(ConversionPatternRewriter &rewriter,
+                                 Location loc, Value desc) const override {
+    Value storage = createArgBuffer(rewriter, loc, desc.getType());
+    TritonLLVMOpBuilder b(loc, rewriter);
+    b.store(desc, storage);
+    return storage;
+  }
+
+  // TDM gathers and scatters move whole rows of any 2-D block.
+  bool isSupportedIndexedDescriptorBlock(
+      ArrayRef<int64_t> blockShape) const override {
+    return blockShape.size() == 2;
+  }
+
+  // Each CTA of a multi-CTA kernel issues a TDM copy for its own slice of the
+  // block, and checks that slice.
+  GSanDescriptorCTASlice
+  getDescriptorCTASlice(ConversionPatternRewriter &rewriter, Location loc,
+                        TensorDescType descTy, int numCTAs) const override {
+    if (numCTAs == 1)
+      return {{}, llvm::to_vector(descTy.getShape())};
+    auto layout = triton::gpu::toLinearLayoutIgnoringPadding(
+        descTy.getShape(), descTy.getSharedLayout());
+    auto block = rewriter.getStringAttr("block");
+    auto cga = layout.sublayout({block}, to_vector(layout.getOutDimNames()));
+    auto offsets =
+        applyLinearLayout(loc, rewriter, cga,
+                          {{block, targetInfo.getClusterCTAId(rewriter, loc)}});
+    return {
+        llvm::map_to_vector(offsets, [](auto offset) { return offset.second; }),
+        triton::gpu::getShapePerCTA(descTy.getSharedLayout(),
+                                    descTy.getShape())};
+  }
+
+  std::pair<Value, int>
+  getDescriptorCheckWarp(ConversionPatternRewriter &rewriter, Location loc,
+                         int numWarps, int numCTAs) const override {
+    return {getLaneAndWarpId(rewriter, loc).second, numWarps};
+  }
+
+  // Cluster arrive/wait on AMD is execution-only, with no memory fence. After
+  // the representative CTA stores replicated data and the cluster barrier, a
+  // replicated load in another CTA is unordered with that store and may read
+  // stale data; checking each reading CTA reports this race.
+  bool checksReplicatedLoadsPerCTA() const override { return true; }
+
+  Value emitElectWarp0Predicate(ConversionPatternRewriter &rewriter,
+                                Location loc) const override {
+    TritonLLVMOpBuilder b(loc, rewriter);
+    return b.icmp_eq(getThreadId(rewriter, loc), b.i32_val(0));
   }
 
 private:

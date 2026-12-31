@@ -63,6 +63,11 @@ def TritonInstrumentGlobalSanitizer: Pass<"tritoninstrument-global-sanitizer", "
                            "mlir::triton::TritonDialect",
                            "mlir::triton::nvidia_gpu::TritonNvidiaGPUDialect",
                            "mlir::triton::instrument::TritonInstrumentDialect"];
+
+  let options = [
+    Option<"target", "target", "std::string", /*default*/"\"nvidia\"",
+           "GSan instrumentation hook key, e.g. amd or nvidia">
+  ];
 }
 
 #endif // TRITON_INSTRUMENT_PASSES

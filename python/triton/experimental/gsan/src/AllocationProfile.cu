@@ -1,5 +1,5 @@
 #include "AllocationProfile.h"
-#include "TMA.cuh"
+#include "TensorDesc.cuh"
 
 namespace gsan_profile {
 using namespace gsan;
@@ -74,10 +74,10 @@ GSAN_DEVICE void tensor(void *state, const char *stack, int count, int nbytes,
 }
 
 GSAN_DEVICE void descriptor(void *state, const void *descriptor,
-                            const int *coords, int rank, const int16_t *shape,
+                            const int *coords, int rank, const uint16_t *shape,
                             int bytesPerElem, int warpId, int numWarps,
                             uint32_t flags) {
-  auto desc = gsan::decodeTensorDesc(descriptor, rank, bytesPerElem);
+  auto desc = gsan::decodeTMADesc(descriptor, rank, bytesPerElem);
   int first[5], extent[5];
   int64_t rows = 1;
   for (int dim = 0; dim < rank; ++dim) {
@@ -105,7 +105,7 @@ GSAN_DEVICE void descriptor(void *state, const void *descriptor,
 GSAN_DEVICE void indexed(void *state, const void *descriptor,
                          const int *indices, int count, int y, int columns,
                          int bytesPerElem, uint32_t flags) {
-  auto desc = gsan::decodeTensorDesc(descriptor, 2, bytesPerElem);
+  auto desc = gsan::decodeTMADesc(descriptor, 2, bytesPerElem);
   int64_t first = y > 0 ? y : 0;
   int64_t end = static_cast<int64_t>(y) + columns;
   end = end < desc.shape(1) ? end : desc.shape(1);
@@ -152,18 +152,17 @@ extern "C" GSAN_DEVICE void __triton_gsan_store_range(void *state,
 }
 extern "C" GSAN_DEVICE void
 __triton_gsan_load_tensor_desc(void *state, const void *desc, const int *coords,
-                               int rank, const gsan::int16_t *shape, int bytes,
+                               int rank, const gsan::uint16_t *shape, int bytes,
                                int pred, int warp, int warps, const char *,
                                unsigned) {
   if (pred)
     gsan_profile::descriptor(state, desc, coords, rank, shape, bytes, warp,
                              warps, gsan_profile::kRead);
 }
-extern "C" GSAN_DEVICE void
-__triton_gsan_store_tensor_desc(void *state, const void *desc,
-                                const int *coords, int rank,
-                                const gsan::int16_t *shape, int bytes, int pred,
-                                int warp, int warps, const char *, unsigned) {
+extern "C" GSAN_DEVICE void __triton_gsan_store_tensor_desc(
+    void *state, const void *desc, const int *coords, int rank,
+    const gsan::uint16_t *shape, int bytes, int pred, int warp, int warps,
+    const char *, unsigned) {
   if (pred)
     gsan_profile::descriptor(state, desc, coords, rank, shape, bytes, warp,
                              warps, gsan_profile::kWrite);
@@ -198,7 +197,7 @@ extern "C" GSAN_DEVICE void __triton_gsan_store_indexed_tensor_desc(
 }
 extern "C" GSAN_DEVICE void __triton_gsan_atomic_tensor_desc(
     void *state, const void *desc, const int *coords, int rank,
-    const gsan::int16_t *shape, int bytes, int, int, int warp, int warps,
+    const gsan::uint16_t *shape, int bytes, int, int, int warp, int warps,
     const char *, unsigned) {
   gsan_profile::descriptor(state, desc, coords, rank, shape, bytes, warp, warps,
                            gsan_profile::kAtomic);
@@ -235,10 +234,9 @@ extern "C" GSAN_DEVICE void
 __triton_gsan_grid_dependency_wait(void *, const void *, gsan::uint64_t,
                                    unsigned, unsigned, unsigned) {}
 extern "C" GSAN_DEVICE void __triton_gsan_cluster_barrier_init(void *, int) {}
-extern "C" GSAN_DEVICE void __triton_gsan_cluster_barrier_sync(void *, void *,
-                                                               int, int, int,
-                                                               const char *,
-                                                               unsigned) {}
+extern "C" GSAN_DEVICE void
+__triton_gsan_cluster_barrier_sync(void *, void *, int, int, int, int,
+                                   const char *, unsigned) {}
 extern "C" GSAN_DEVICE void __triton_gsan_mbarrier_table_init(void *, int,
                                                               unsigned) {}
 extern "C" GSAN_DEVICE void __triton_gsan_mbarrier_init(void *, unsigned, int,

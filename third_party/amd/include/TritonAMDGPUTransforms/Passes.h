@@ -15,6 +15,7 @@ std::unique_ptr<Pass> createTritonAMDGPUExpandTDMReduce();
 std::unique_ptr<Pass> createTritonAMDGPULowerGlobalReduce();
 
 void registerConSanAMDHooks();
+void registerGSanAMDHooks();
 
 /// Generate the code for registering passes.
 #define GEN_PASS_REGISTRATION

@@ -156,9 +156,13 @@ Differences from NVIDIA:
 * Workgroups can be preempted and resumed on another CU, so CU ids cannot identify participants.
   Each block instead acquires a slot from a fixed table at kernel entry (see `num_slots` in `configure()`).
   A block that reuses a slot inherits its predecessor's epoch, so a race between two blocks that never run concurrently can be missed.
+* Cluster arrive/wait only synchronize execution; they do not order memory between CTAs.
+  Loads replicated across CTAs are checked in every reading CTA.
+  The cluster barriers that multi-CTA atomics add around their release and acquire do order memory, since the lowering pairs them with fences: a release atomic publishes the earlier writes of every CTA of the cluster.
+  A release does not make the CTAs that do not issue the atomic acquire anything.
 * Instrumented kernels reserve the maximum LDS, which limits occupancy.
 
 Limitations:
 
 * Event waits and host synchronization between streams are not tracked; same-stream order is. Graphs are not yet supported (TODO).
-* TDM copies, warp specialization, local barriers, and multi-CTA launches are not supported yet.
+* Warp specialization is not supported.

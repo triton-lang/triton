@@ -141,6 +141,7 @@ void init_triton_amd_passes_ttgpuir(py::module_ &m) {
   ADD_PASS_WRAPPER_0("add_lower_global_reduce",
                      mlir::createTritonAMDGPULowerGlobalReduce);
   mlir::registerConSanAMDHooks();
+  mlir::registerGSanAMDHooks();
   m.def("add_in_thread_transpose", [](mlir::PassManager &pm) {
     pm.addNestedPass<mlir::triton::FuncOp>(
         mlir::createTritonAMDGPUInThreadTranspose());
