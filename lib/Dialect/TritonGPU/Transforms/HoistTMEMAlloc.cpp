@@ -306,8 +306,15 @@ public:
                                 PatternRewriter &rewriter) const override {
     if (!store.getDep())
       return failure();
+    // Only rotate stores that always execute. With a runtime predicate, TMEM
+    // may hold other data, e.g. the other operand of a select folded into the
+    // store: the post-loop load would return it when the predicate is false,
+    // and the store copied before the loop would overwrite it when the loop
+    // runs zero times.
+    if (!matchPattern(store.getPred(), m_One()))
+      return failure();
     // Pattern match stores whose source comes from a loop region argument and
-    // whose predicate is loop-invariant.
+    // whose predicate and destination are defined outside the loop.
     scf::ForOp forOp = dyn_cast<scf::ForOp>(store->getParentOp());
     if (!forOp || !forOp.isDefinedOutsideOfLoop(store.getPred()) ||
         !forOp.isDefinedOutsideOfLoop(store.getDst())) {

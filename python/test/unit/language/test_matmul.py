@@ -470,6 +470,43 @@ def test_matmul_pipelined_if_else_side_effects(then_pure, else_pure, device):
     assert torch.all(c == 0)
 
 
+@pytest.mark.parametrize("cond", [False, True])
+@pytest.mark.parametrize("N", [0, 2])
+def test_matmul_pipelined_select_runtime_cond(cond, N, device):
+    # On Blackwell the select of the MMA result becomes a TMEM store predicated
+    # on `cond`. With no iterations, neither `acc` nor `prev` may pick up the
+    # other's value.
+
+    @triton.jit(do_not_specialize=["N"])
+    def kernel(A, B, C, cond, N):
+        rows = tl.arange(0, 128)
+        cols = tl.arange(0, 64)
+        ks = tl.arange(0, 32)
+        acc = tl.zeros((128, 64), tl.float32)
+        prev = tl.full((128, 64), 5.0, tl.float32)
+        for k in tl.range(N, num_stages=3):
+            a = tl.load(A + rows[:, None] * 64 + k * 32 + ks[None, :])
+            b = tl.load(B + (k * 32 + ks[:, None]) * 64 + cols[None, :])
+            acc = tl.where(cond, prev, tl.dot(a, b, acc))
+            prev = tl.full((128, 64), 3.0, tl.float32)
+        tl.store(C + rows[:, None] * 64 + cols[None, :], acc + prev)
+
+    torch.manual_seed(0)
+    a = torch.randint(-2, 3, (128, 64), device=device).to(torch.float16)
+    b = torch.randint(-2, 3, (64, 64), device=device).to(torch.float16)
+    c = torch.full((128, 64), float("nan"), device=device)
+    kernel[(1, )](a, b, c, cond, N, num_stages=3, num_warps=4)
+    if is_compile_warmup():
+        return
+    acc = torch.zeros((128, 64), device=device)
+    prev = torch.full((128, 64), 5.0, device=device)
+    for k in range(N):
+        dot = acc + a[:, k * 32:(k + 1) * 32].float() @ b[k * 32:(k + 1) * 32].float()
+        acc = prev if cond else dot
+        prev = torch.full((128, 64), 3.0, device=device)
+    torch.testing.assert_close(c, acc + prev, atol=0, rtol=0)
+
+
 @pytest.mark.skipif(not is_blackwell(), reason="Requires Blackwell")
 @pytest.mark.parametrize("num_ctas", [1, 2])
 def test_tma_matmul_two_ctas_lagging_peer(num_ctas, device):
