@@ -107,17 +107,12 @@ def is_tma_compliant(tensor):
     # TMAs only exist for 2D, 3D, 5D inputs
     if len(storage.data.shape) not in [2, 3, 5]:
         return False
-    # TMAs need at most one stride equal to 1
-    # and all other strides divisble by 16
+    # make_dense_tma can only swap the last two axes to make the final axis contiguous.
     strides = list(storage.data.stride())
-    try:
-        major_dim = strides.index(1)
-    except ValueError:
-        major_dim = -1
-    ndim = storage.data.ndim
-    bitwidth = storage.data.element_size() * 8
-    compliant = [strides[i] * bitwidth % 128 == 0 for i in range(ndim) if i != major_dim]
-    return all(compliant)
+    if strides[-1] != 1:
+        strides[-2], strides[-1] = strides[-1], strides[-2]
+    itemsize = storage.data.element_size()
+    return strides[-1] == 1 and all(stride * itemsize % 16 == 0 for stride in strides[:-1])
 
 
 def make_dense_tma(tensor, block_shape, is_scale):
