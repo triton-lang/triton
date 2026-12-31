@@ -1,4 +1,5 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/Matchers.h"
@@ -10,6 +11,7 @@
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/Triton/IR/DiscardableAttributes.h"
 #include "triton/Dialect/Triton/Transforms/Passes.h"
+#include "llvm/ADT/STLExtras.h"
 
 namespace mlir::triton {
 
@@ -271,6 +273,57 @@ using CombineDotAddFPattern = CombineDotAddPattern<DotOp, arith::AddFOp>;
 using CombineDotScaledAddFPattern =
     CombineDotAddPattern<DotScaledOp, arith::AddFOp>;
 
+// On the first iteration the loop argument is exactly its initial value.
+// Use it directly to expose a single loop-carried dot to the pipeliner.
+struct CombineFirstIterationDot : OpRewritePattern<scf::IfOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::IfOp ifOp,
+                                PatternRewriter &rewriter) const override {
+    auto loop = dyn_cast<scf::ForOp>(ifOp->getParentOp());
+    if (!loop || ifOp.getNumResults() != 1 || !ifOp->hasOneUse() ||
+        !ifOp->getAttrs().empty())
+      return failure();
+
+    auto cmp = ifOp.getCondition().getDefiningOp<arith::CmpIOp>();
+    if (!cmp || (cmp.getPredicate() != arith::CmpIPredicate::eq &&
+                 cmp.getPredicate() != arith::CmpIPredicate::ne))
+      return failure();
+    Value iv = loop.getInductionVar(), lb = loop.getLowerBound();
+    if (!((cmp.getLhs() == iv && cmp.getRhs() == lb) ||
+          (cmp.getRhs() == iv && cmp.getLhs() == lb)))
+      return failure();
+    llvm::APInt step;
+    if (!matchPattern(loop.getStep(), m_ConstantInt(&step)) ||
+        !step.isStrictlyPositive())
+      return failure();
+
+    // Each arm must only compute and yield a dot. Identical A and B values
+    // in sibling regions necessarily dominate the if.
+    auto getDot = [](Block *block) -> DotOp {
+      if (!llvm::hasSingleElement(block->without_terminator()))
+        return {};
+      auto dot = dyn_cast<DotOp>(block->front());
+      return dot && dot->hasOneUse() ? dot : DotOp();
+    };
+    DotOp first = getDot(ifOp.thenBlock()), later = getDot(ifOp.elseBlock());
+    if (!first || !later || first.getA() != later.getA() ||
+        first.getB() != later.getB() || first.getType() != later.getType() ||
+        first->getAttrDictionary() != later->getAttrDictionary())
+      return failure();
+    if (cmp.getPredicate() == arith::CmpIPredicate::ne)
+      std::swap(first, later);
+
+    auto arg = dyn_cast<BlockArgument>(later.getC());
+    auto *init = arg ? loop.getTiedLoopInit(arg) : nullptr;
+    if (!init || init->get() != first.getC())
+      return failure();
+
+    rewriter.replaceOp(ifOp, rewriter.clone(*later));
+    return success();
+  }
+};
+
 } // anonymous namespace
 
 class CombineOpsPass : public impl::TritonCombineOpsBase<CombineOpsPass> {
@@ -280,6 +333,7 @@ public:
     RewritePatternSet patterns(context);
     ModuleOp m = getOperation();
 
+    patterns.add<CombineFirstIterationDot>(context);
     patterns.add<CombineDotAddIPattern>(context);
     patterns.add<CombineDotAddFPattern>(context);
     patterns.add<CombineDotScaledAddFPattern>(context);

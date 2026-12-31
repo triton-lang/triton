@@ -641,3 +641,119 @@ tt.func @test_combine_broadcast_mul_reduce_multiple_results(%arg0: tensor<32x16x
     }) : (tensor<32x16x32xf32>, tensor<32x16x32xf32>) -> (tensor<32x32xf32>, tensor<32x32xf32>)
     tt.return %5#0 : tensor<32x32xf32>
 }
+
+// CHECK-LABEL: @first_iteration_dot(
+// CHECK-SAME: %[[A:[^:]+]]: tensor<16x16xf16>, %[[B:[^:]+]]:
+// CHECK: scf.for {{.*}} iter_args(%[[ACC:.*]] =
+// CHECK-NEXT: %[[D:.*]] = tt.dot %[[A]], %[[B]], %[[ACC]], inputPrecision = tf32
+// CHECK-NEXT: scf.yield %[[D]]
+tt.func @first_iteration_dot(%a: tensor<16x16xf16>, %b: tensor<16x16xf16>, %n: i32) -> tensor<16x16xf32> {
+  %c0 = arith.constant 0 : i32
+  %c16 = arith.constant 16 : i32
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c16 iter_args(%acc = %zero) -> (tensor<16x16xf32>) : i32 {
+    %first = arith.cmpi eq, %i, %c0 : i32
+    %v = scf.if %first -> (tensor<16x16xf32>) {
+      %d = tt.dot %a, %b, %zero, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    } else {
+      %d = tt.dot %a, %b, %acc, inputPrecision = tf32 : tensor<16x16xf16> * tensor<16x16xf16> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    }
+    scf.yield %v : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
+
+// CHECK-LABEL: @first_iteration_dot_ne(
+// CHECK: %[[INIT:.*]] = arith.constant dense<1.000000e+00>
+// CHECK: scf.for {{.*}} iter_args(%[[ACC:.*]] = %[[INIT]])
+// CHECK-NEXT: %[[D:.*]] = tt.dot %{{.*}}, %{{.*}}, %[[ACC]] :
+// CHECK-NEXT: scf.yield %[[D]]
+tt.func @first_iteration_dot_ne(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+  %lb = arith.constant 5 : i32
+  %step = arith.constant 2 : i32
+  %init = arith.constant dense<1.0> : tensor<16x16xf32>
+  %r = scf.for %i = %lb to %n step %step iter_args(%acc = %init) -> (tensor<16x16xf32>) : i32 {
+    %later = arith.cmpi ne, %lb, %i : i32
+    %v = scf.if %later -> (tensor<16x16xf32>) {
+      %d = tt.dot %a, %b, %acc : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    } else {
+      %d = tt.dot %a, %b, %init : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    }
+    scf.yield %v : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
+
+// CHECK-LABEL: @first_iteration_different_zero(
+// CHECK: scf.if
+// CHECK: tt.dot
+// CHECK: } else {
+// CHECK: tt.dot
+tt.func @first_iteration_different_zero(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %zero = arith.constant dense<0.0> : tensor<16x16xf32>
+  %neg = arith.constant dense<-0.0> : tensor<16x16xf32>
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %zero) -> (tensor<16x16xf32>) : i32 {
+    %first = arith.cmpi eq, %i, %c0 : i32
+    %v = scf.if %first -> (tensor<16x16xf32>) {
+      %d = tt.dot %a, %b, %neg : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    } else {
+      %d = tt.dot %a, %b, %acc : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    }
+    scf.yield %v : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
+
+// CHECK-LABEL: @first_iteration_different_precision(
+// CHECK: scf.if
+// CHECK: tt.dot {{.*}}, inputPrecision = tf32
+// CHECK: } else {
+// CHECK: tt.dot
+tt.func @first_iteration_different_precision(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>, %init: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %init) -> (tensor<16x16xf32>) : i32 {
+    %first = arith.cmpi eq, %i, %c0 : i32
+    %v = scf.if %first -> (tensor<16x16xf32>) {
+      %d = tt.dot %a, %b, %init, inputPrecision = tf32 : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    } else {
+      %d = tt.dot %a, %b, %acc : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    }
+    scf.yield %v : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
+
+// CHECK-LABEL: @first_iteration_barrier(
+// CHECK: scf.if
+// CHECK: ttg.barrier all
+// CHECK: tt.dot
+// CHECK: } else {
+// CHECK: tt.dot
+tt.func @first_iteration_barrier(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>, %init: tensor<16x16xf32>, %n: i32) -> tensor<16x16xf32> {
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %r = scf.for %i = %c0 to %n step %c1 iter_args(%acc = %init) -> (tensor<16x16xf32>) : i32 {
+    %first = arith.cmpi eq, %i, %c0 : i32
+    %v = scf.if %first -> (tensor<16x16xf32>) {
+      ttg.barrier all
+      %d = tt.dot %a, %b, %init : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    } else {
+      %d = tt.dot %a, %b, %acc : tensor<16x16xf32> * tensor<16x16xf32> -> tensor<16x16xf32>
+      scf.yield %d : tensor<16x16xf32>
+    }
+    scf.yield %v : tensor<16x16xf32>
+  }
+  tt.return %r : tensor<16x16xf32>
+}
