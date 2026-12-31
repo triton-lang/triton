@@ -109,6 +109,12 @@ class Autotuner(KernelInterface):
         while not inspect.isfunction(self.base_fn):
             self.base_fn = self.base_fn.fn
 
+        self._key_defaults = {
+            name: param.default
+            for name, param in inspect.signature(self.base_fn).parameters.items()
+            if name in self.keys and param.default is not inspect.Parameter.empty
+        }
+
         self._do_bench = do_bench
         self.num_warmups = warmup
         self.num_reps = rep
@@ -235,6 +241,9 @@ class Autotuner(KernelInterface):
         if len(self.configs) > 1:
             all_args = {**self.nargs, **kwargs}
             _args = {k: v for (k, v) in all_args.items() if k in self.arg_names}
+            # Keep omitted keys in their positions without changing what pruning callbacks receive.
+            for name, default in self._key_defaults.items():
+                _args.setdefault(name, default)
             key = [_args[key] for key in self.keys if key in _args]
             for _, arg in _args.items():
                 if hasattr(arg, "dtype"):

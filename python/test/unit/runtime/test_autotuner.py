@@ -41,6 +41,27 @@ def test_kwargs(use_cuda_graph: bool, device: str):
     assert len(_kernel.cache) == 2
 
 
+@pytest.mark.interpreter
+def test_omitted_key_defaults(device: str):
+    configs = [triton.Config({'BLOCK': block}) for block in (8, 32)]
+
+    def prune(configs, named_args, **kwargs):
+        return [c for c in configs if c.kwargs['BLOCK'] == kwargs.get('WIDTH', 8)]
+
+    @triton.autotune(configs=configs, key=['WIDTH', 'HEIGHT'], prune_configs_by={'early_config_prune': prune})
+    @triton.jit
+    def kernel(out, BLOCK: tl.constexpr, WIDTH: tl.constexpr = 8, HEIGHT: tl.constexpr = 16):
+        tl.store(out, BLOCK * HEIGHT)
+
+    out = torch.empty((), device=device, dtype=torch.int32)
+    kernel[(1, )](out, WIDTH=32)
+    assert out.item() == 32 * 16
+    kernel[(1, )](out, HEIGHT=32)
+    assert out.item() == 8 * 32
+    kernel[(1, )](out, WIDTH=8, HEIGHT=32)
+    assert len(kernel.cache) == 2
+
+
 def test_no_do_bench(device: str):
     M, N = 1024, 16
     src = torch.randn(M * N, device=device)
