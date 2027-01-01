@@ -1273,20 +1273,30 @@ void init_gluon_ir(py::module_ &m) {
           "create_async_tma_copy_local_to_global",
           [](GluonOpBuilder &self, Value descPtr, std::vector<Value> &coord,
              Value src, Attribute cachePolicy) {
-            self.create<ttng::AsyncTMACopyLocalToGlobalOp>(descPtr, coord, src,
-                                                           cachePolicy);
+            return Value(self.create<ttng::AsyncTMACopyLocalToGlobalOp>(
+                                 descPtr, coord, src, cachePolicy)
+                             .getToken());
           },
           py::arg("descPtr"), py::arg("coord"), py::arg("src"),
           py::arg("cachePolicy") = Attribute())
       .def("create_async_tma_reduce",
            [](GluonOpBuilder &self, triton::DescriptorReduceKind kind,
               Value descPtr, std::vector<Value> &coord, Value src) {
-             self.create<ttng::AsyncTMAReduceOp>(kind, descPtr, coord, src);
+             return Value(
+                 self.create<ttng::AsyncTMAReduceOp>(kind, descPtr, coord, src)
+                     .getToken());
            })
       .def("create_async_tma_store_wait",
            [](GluonOpBuilder &self, int pendings, bool readOnly,
               std::vector<Value> &deps) {
-             self.create<ttng::TMAStoreWaitOp>(pendings, readOnly, deps);
+             self.create<ttng::TMAStoreWaitOp>(static_cast<uint32_t>(pendings),
+                                               readOnly, ValueRange(deps));
+           })
+      .def("create_async_tma_store_wait",
+           [](GluonOpBuilder &self, Value token, bool readOnly,
+              std::vector<Value> &deps) {
+             self.create<ttng::TMAStoreWaitOp>(token, readOnly,
+                                               ValueRange(deps));
            })
       .def(
           "create_async_tma_gather",
@@ -1306,8 +1316,9 @@ void init_gluon_ir(py::module_ &m) {
           "create_async_tma_scatter",
           [](GluonOpBuilder &self, Value descPtr, Value xOffsets, Value yOffset,
              Value src, Attribute cachePolicy) {
-            self.create<ttng::AsyncTMAScatterOp>(descPtr, xOffsets, yOffset,
-                                                 src, cachePolicy);
+            return Value(self.create<ttng::AsyncTMAScatterOp>(
+                                 descPtr, xOffsets, yOffset, src, cachePolicy)
+                             .getToken());
           },
           py::arg("descPtr"), py::arg("xOffsets"), py::arg("yOffset"),
           py::arg("src"), py::arg("cachePolicy") = Attribute())

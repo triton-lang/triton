@@ -1976,6 +1976,16 @@ def async_tma_kernel(input_desc, XBLOCK: ttgl.constexpr):
 
 
 @gluon.jit
+def async_tma_store_wait_token_kernel(input_desc, XBLOCK: ttgl.constexpr):
+    smem = ttgl.allocate_shared_memory(ttgl.float16, [XBLOCK, XBLOCK], input_desc.layout)
+    token = tma.async_store(input_desc, [0, 0], smem)
+    later = tma.async_store(input_desc, [0, 0], smem)
+    # The token names the store to wait for; deps still keeps smem live.
+    tma.store_wait(token, deps=[smem])
+    tma.store_wait(later, read_only=False, deps=[smem])
+
+
+@gluon.jit
 def rubin_tma_validity_kernel(input_desc, XBLOCK: ttgl.constexpr, cache_policy: ttgl.constexpr,
                               report_validity: ttgl.constexpr):
     smem = ttgl.allocate_shared_memory(input_desc.dtype, [XBLOCK, XBLOCK], input_desc.layout)
@@ -2106,12 +2116,33 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.inval_barrier %1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     %c0_i32_4 = arith.constant 0 : i32
     %c0_i32_5 = arith.constant 0 : i32
-    ttng.async_tma_copy_local_to_global %arg0[%c0_i32_4, %c0_i32_5] %0 : !tt.tensordesc<128x128xf16, #shared>, !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+    %2 = ttng.async_tma_copy_local_to_global %arg0[%c0_i32_4, %c0_i32_5] %0 : !tt.tensordesc<128x128xf16, #shared>, !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32, read_only} deps %0 : !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
     tt.return
   }
 }
 """)
+
+
+@pytest.mark.parametrize("target", [HOPPER_TARGET, BLACKWELL_TARGET])
+def test_async_tma_store_wait_token(target):
+    input = MockTensor(ttgl.float16, (1024, 1024))
+    XBLOCK = 128
+    shared_layout = ttgl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16, rank=2)
+    input_desc = TensorDescriptor.from_tensor(input, [XBLOCK, XBLOCK], shared_layout)
+
+    mod = run_parser(
+        async_tma_store_wait_token_kernel,
+        *make_args(input_desc, XBLOCK, num_warps=4),
+        target=target,
+    )
+    ttgir = anonymize_ir(mod.str_nodebug())
+    tokens = re.findall(r"(%[\w]+) = ttng\.async_tma_copy_local_to_global", ttgir)
+    assert len(tokens) == 2
+    # Each wait carries its own token and the source dependency.
+    assert re.search(rf"ttng\.async_tma_store_wait {re.escape(tokens[0])} \{{read_only\}} deps %[\w]+ :", ttgir)
+    assert re.search(rf"ttng\.async_tma_store_wait {re.escape(tokens[1])} deps %[\w]+ :", ttgir)
+    assert "pendings" not in ttgir
 
 
 @gluon.jit
@@ -2165,7 +2196,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttng.wait_barrier %1, %c0_i32_1, %true_2 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     ttng.inval_barrier %1 : !ttg.memdesc<1xi64, #shared1, #smem, mutable>
     %c0_i32_3 = arith.constant 0 : i32
-    ttng.async_tma_scatter %arg0[%2, %c0_i32_3] %0 : !tt.tensordesc<1x128xf16, #shared>, tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
+    %3 = ttng.async_tma_scatter %arg0[%2, %c0_i32_3] %0 : !tt.tensordesc<1x128xf16, #shared>, tensor<128xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32, read_only} deps %0 : !ttg.memdesc<128x128xf16, #shared, #smem, mutable>
     tt.return
   }
@@ -6153,7 +6184,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %1 = ttg.local_alloc : () -> !ttg.memdesc<128x128xf32, #shared, #smem, mutable>
     %c0_i32 = arith.constant 0 : i32
     %c0_i32_1 = arith.constant 0 : i32
-    ttng.async_tma_copy_local_to_global %0[%c0_i32, %c0_i32_1] %1 : !tt.tensordesc<128x128xf32, #shared>, !ttg.memdesc<128x128xf32, #shared, #smem, mutable>
+    %2 = ttng.async_tma_copy_local_to_global %0[%c0_i32, %c0_i32_1] %1 : !tt.tensordesc<128x128xf32, #shared>, !ttg.memdesc<128x128xf32, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32, read_only} deps %1 : !ttg.memdesc<128x128xf32, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32, read_only} deps %1 : !ttg.memdesc<128x128xf32, #shared, #smem, mutable>
     tt.return

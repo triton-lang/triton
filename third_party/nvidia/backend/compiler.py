@@ -445,6 +445,10 @@ class CUDABackend(BaseBackend):
         nvidia.passes.ttnvgpuir.add_allocate_tensor_memory(pm)
         # Instrumentation point here so an extension can override IRs above (e.g., ttir and ttgir).
         instrument(pm, point="ttgpuir-to-llvmir", context=mod.context)
+        # Resolve TMA store tokens here, so proxy fence insertion, membar,
+        # ConSan and LLVM lowering all see explicit pending counts. No pass
+        # after this point creates TMA stores, so the counts can't go stale.
+        nvidia.passes.ttnvgpuir.add_resolve_tma_store_tokens(pm)
         nvidia.passes.ttnvgpuir.add_proxy_fence_insertion(pm, capability)
         nvidia.passes.ttgpuir.add_membar(pm, capability, ptx_version)
         if consan:

@@ -96,6 +96,10 @@ static unsigned getResultBroadcastScratchSize(Value result) {
 }
 
 unsigned getAtomicResultScratchSize(Value result) {
+  // A TMA reduce's token is a scheduling handle, not atomic data. It needs
+  // no shared scratch and no cross-CTA broadcast.
+  if (isa<gpu::AsyncTokenType>(result.getType()))
+    return 0;
   if (getAtomicResultShuffleMask(result))
     return 0;
   return getResultBroadcastScratchSize(result);
@@ -164,6 +168,8 @@ std::optional<uint16_t> getResultScratchBroadcastMask(Operation *op) {
     return std::nullopt;
 
   Type resultTy = op->getResult(0).getType();
+  if (isa<gpu::AsyncTokenType>(resultTy))
+    return std::nullopt;
   if (auto tensorTy = dyn_cast<RankedTensorType>(resultTy)) {
     auto block = StringAttr::get(op->getContext(), "block");
     return gpu::toLinearLayout(tensorTy).getFreeVariableMasks().lookup(block);

@@ -1745,7 +1745,9 @@ convertTMAStoreLikeOp(Operation *op, const TypeConverter *typeConverter,
   // be able to schedule them at the high level.
   NVVM::CpAsyncBulkCommitGroupOp::create(rewriter, loc);
 
-  rewriter.eraseOp(op);
+  // The token has no runtime value; the resolve pass has already turned
+  // token waits into pending counts.
+  rewriter.replaceOp(op, b.i32_val(0));
   return success();
 };
 
@@ -2097,7 +2099,7 @@ LogicalResult AsyncTMAScatterOpConversion::matchAndRewrite(
   // be able to schedule them at the high level.
   NVVM::CpAsyncBulkCommitGroupOp::create(rewriter, loc);
 
-  rewriter.eraseOp(op);
+  rewriter.replaceOp(op, b.i32_val(0));
   return success();
 }
 
@@ -2166,6 +2168,9 @@ struct TMAStoreWaitOpConversion
   LogicalResult
   matchAndRewrite(triton::nvidia_gpu::TMAStoreWaitOp op, OpAdaptor adaptor,
                   ConversionPatternRewriter &rewriter) const override {
+    if (!op.getPendingsAttr())
+      return op.emitOpError("TMA store tokens must be resolved to a pending "
+                            "count before LLVM lowering");
     rewriter.replaceOpWithNewOp<NVVM::CpAsyncBulkWaitGroupOp>(
         op, op.getPendingsAttr(), op.getReadOnlyAttr());
     return success();

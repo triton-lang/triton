@@ -167,7 +167,7 @@ tt.func @tma_scatter(%arg0: !tt.tensordesc<1x128xbf16, #shared1>, %arg1: tensor<
   // CHECK: [[PTR:%.*]] = getelementptr {{.*}} [[BASE_PTR]]
   // CHECK-NEXT: "@$0 cp.async.bulk.tensor.2d.tile::scatter4.global.shared::cta.bulk_group [$1, {$2, $3, $4, $5, $6}], [$7];"
   // CHECK-SAME: (i1 [[PRED]], ptr nonnull %0, i32 %2, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, i32 {{%[0-9]+}}, ptr addrspace(3) [[PTR]])
-  ttng.async_tma_scatter %arg0[%arg1, %arg2] %arg3 : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>
+  %tma_token_1 = ttng.async_tma_scatter %arg0[%arg1, %arg2] %arg3 : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>
 
   // CHECK: nvvm.cp.async.bulk.commit.group()
 
@@ -183,7 +183,7 @@ tt.func @tma_gather_scatter_column_subslice(%desc: !tt.tensordesc<1x128xbf16, #s
   // CHECK: cp.async.bulk.tensor.2d.tile::scatter4.global.shared::cta
   %view = ttg.memdesc_subslice %parent [0, 128] : !ttg.memdesc<32x256xbf16, #shared1, #smem, mutable> -> !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable, 32x256>
   ttng.async_tma_gather %desc[%indices, %y] %view, %barrier, %pred : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<1xi64, #shared, #smem, mutable>, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable, 32x256>, i1
-  ttng.async_tma_scatter %desc[%indices, %y] %view : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable, 32x256>
+  %tma_token_2 = ttng.async_tma_scatter %desc[%indices, %y] %view : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable, 32x256>
   tt.return
 }
 
@@ -254,7 +254,7 @@ tt.func @tma_cache_gather(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %dst: !tt
 // CHECK-SAME: i64 [[POLICY]])
 // CHECK: ret void
 tt.func @tma_cache_scatter(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %dst: !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, %indices: tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %coord: i32) {
-  ttng.async_tma_scatter %desc[%indices, %coord] %dst {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>
+  %tma_token_3 = ttng.async_tma_scatter %desc[%indices, %coord] %dst {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>
   tt.return
 }
 
@@ -264,7 +264,7 @@ tt.func @tma_cache_scatter(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %dst: !t
 // CHECK-SAME: i64 [[POLICY]])
 // CHECK: ret void
 tt.func @tma_cache_store(%desc: !tma_cache_desc, %dst: !tma_cache_dst, %coord: i32) {
-  ttng.async_tma_copy_local_to_global %desc[%coord, %coord] %dst {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tma_cache_desc, !tma_cache_dst
+  %tma_token_4 = ttng.async_tma_copy_local_to_global %desc[%coord, %coord] %dst {cachePolicy = #ttng.cache_policy<l2_primary = evict_last, l2_secondary = evict_first, l2_fraction = 5.000000e-01 : f32>} : !tma_cache_desc, !tma_cache_dst
   tt.return
 }
 

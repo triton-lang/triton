@@ -727,7 +727,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
   ^ordered:
     ttng.cluster_barrier
     ttng.inval_barrier %bar : !counter
-    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %a : !tt.tensordesc<256x32xf16, #sharedA>, !aTile
+    %tma_token_1 = ttng.async_tma_copy_local_to_global %out[%c0, %c0] %a : !tt.tensordesc<256x32xf16, #sharedA>, !aTile
     tt.return
   ^pending:
     ttng.cluster_barrier {relaxed = true}
@@ -1172,7 +1172,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
     scf.if %issue {
       ttg.local_store %values, %tile : !input -> !tile
       ttng.fence_async_shared {bCluster = false}
-      ttng.async_tma_copy_local_to_global %desc[%zero, %zero] %tile : !desc, !tile
+      %tma_token_2 = ttng.async_tma_copy_local_to_global %desc[%zero, %zero] %tile : !desc, !tile
     }
     ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
     ttg.local_dealloc %tile : !tile
@@ -1196,7 +1196,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
     scf.if %issue {
       %tile = ttg.local_alloc %values : (!input) -> !tile
       ttng.fence_async_shared {bCluster = false}
-      ttng.async_tma_copy_local_to_global %desc[%zero, %zero] %tile : !desc, !tile
+      %tma_token_3 = ttng.async_tma_copy_local_to_global %desc[%zero, %zero] %tile : !desc, !tile
       ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
       ttng.cluster_barrier
     } else {
@@ -1217,7 +1217,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 8 : i32, "ttng.tw
     %zero = arith.constant 0 : i32
     %tile = ttg.local_alloc %values : (!input) -> !tile
     ttng.fence_async_shared {bCluster = false}
-    ttng.async_tma_copy_local_to_global %desc[%zero, %zero] %tile : !desc, !tile
+    %tma_token_4 = ttng.async_tma_copy_local_to_global %desc[%zero, %zero] %tile : !desc, !tile
     ttng.cluster_barrier
     ttg.inline_asm "cp.async.bulk.wait_group.read 0;" {constraints = "", pure = false} : () -> ()
     ttg.local_dealloc %tile : !tile
