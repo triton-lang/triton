@@ -723,7 +723,8 @@ def test_make_ragged_tensor_metadata(n_slices):
 
 
 @pytest.mark.parametrize("n_slices,capacity", [(1, 0), (1, 1), (1, 15), (1, 16), (1, 17), (1, 512), (1, 3072),
-                                               (1, 131072), (2, 512), (6, 3072)])
+                                               (1, 131072), (2, 0), (2, 1), (2, 512), (6, 3072), (8, 17), (32, 68),
+                                               (256, 256), (257, 256), (256, 257)])
 def test_ragged_tensor_metadata_replay(n_slices, capacity):
     sizes = torch.zeros(n_slices, device="cuda", dtype=torch.int32)
     make_ragged_tensor_metadata(sizes, capacity)
@@ -732,10 +733,12 @@ def test_ragged_tensor_metadata_replay(n_slices, capacity):
         actual = make_ragged_tensor_metadata(sizes, capacity)
     fields = (actual.slice_offs, actual.block_offs_data, actual.block_schedule_data)
     pointers = [field.data_ptr() for field in fields]
-    for active in (capacity, capacity // 2, 0):
-        sizes.copy_(
-            torch.tensor([active // n_slices + (i < active % n_slices) for i in range(n_slices)], device="cuda",
-                         dtype=torch.int32))
+    counts = [[active // n_slices + (i < active % n_slices)
+               for i in range(n_slices)]
+              for active in (capacity, capacity // 2, 0)]
+    counts.append([0] * (n_slices - 1) + [capacity])
+    for per_slice in counts:
+        sizes.copy_(torch.tensor(per_slice, device="cuda", dtype=torch.int32))
         expected = make_ragged_tensor_metadata_torch(sizes, capacity)
         graph.replay()
         for result, reference in zip(fields,
