@@ -371,6 +371,31 @@ def test_downcast_to_mxfp_accepts_pitched_strided_input(device):
     assert_equal(expected_scale, scale)
 
 
+@pytest.mark.parametrize("shape, pitch", [((3, 160, 35), 0), ((3, 160, 35), 5), ((2, 96, 1), 0), ((0, 160, 35), 0)])
+@pytest.mark.parametrize("axis", [1, -2])
+@pytest.mark.parametrize("quant_dtype, scale_dtype, block_size", [
+    (torch.uint8, torch.uint8, 32),
+    (torch.float8_e4m3fn, torch.uint8, 32),
+])
+def test_downcast_to_mxfp_batched_strided(shape, pitch, axis, quant_dtype, scale_dtype, block_size, device):
+    if torch.float8_e4m3fn in (quant_dtype, scale_dtype) and is_cuda() and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("E4M3 conversion requires CUDA capability 8.9 or newer")
+    torch.manual_seed(0)
+    experts, k, n = shape
+    storage = torch.randn((experts, k, n + pitch), device=device, dtype=torch.bfloat16)
+    x = storage[..., :n]
+    kwargs = {"scale_dtype": scale_dtype, "microblock_size": block_size}
+    values, scales = downcast_to_mxfp(x, quant_dtype, axis, **kwargs)
+    assert values.shape == (experts, k // (2 if quant_dtype == torch.uint8 else 1), n)
+    assert scales.shape == (experts, k // block_size, n)
+    for expert in range(experts):
+        expected_values, expected_scales = downcast_to_mxfp(x[expert], quant_dtype, 0, **kwargs)
+        assert values[expert].stride() == expected_values.stride()
+        assert scales[expert].stride() == expected_scales.stride()
+        assert_equal(expected_values.view(torch.uint8), values[expert].view(torch.uint8))
+        assert_equal(expected_scales.view(torch.uint8), scales[expert].view(torch.uint8))
+
+
 # fmt: off
 @pytest.mark.parametrize(
     "shape, axis, quant_dtype, rounding_mode, scale_dtype, microblock_size",
