@@ -1,5 +1,6 @@
 // RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering --convert-scf-to-cf --allocate-shared-memory -test-print-membar | FileCheck %s
 // RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering --convert-scf-to-cf --allocate-shared-memory --triton-nvidia-gpu-membar='compute-capability=90 ptx-version=80' | FileCheck %s --check-prefixes=PREP,FOLD,CLEANUP
+// RUN: triton-opt %s -split-input-file --triton-nvidia-tma-lowering --convert-scf-to-cf --allocate-shared-memory --triton-nvidia-gpu-membar='compute-capability=100 ptx-version=94 infer-sync-restrict' | FileCheck %s --check-prefix=INFER
 
 #shared0 = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
 #blocked0 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
@@ -210,8 +211,55 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 !rhs = !ttg.memdesc<128x128xf16, #shared1, #smem>
 !src = !ttg.memdesc<128x128xf32, #copy, #smem, mutable>
 !dst = !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+!acc_data = tensor<128x128xf32, #ttg.blocked<{sizePerThread = [1, 64], threadsPerWarp = [32, 1], warpsPerCTA = [4, 2], order = [0, 1]}>>
 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32} {
+
+// A software barrier publishes shared inputs to MMA. The MMA completion
+// barrier remains independent and the subsequent TMEM load still waits.
+// INFER-LABEL: @infer_mma_inputs
+// INFER: ttng.fence_sync_restrict async_release
+// INFER-NEXT: ttng.arrive_barrier {{.*}} sem relaxed scope cluster
+// INFER: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+// INFER-NEXT: ttng.fence_sync_restrict async_acquire
+// INFER: ttng.tc_gen5_mma
+// INFER: ttng.wait_barrier %{{[^,]+}}, %{{[^ ]+}} :
+// INFER: ttng.tmem_load
+tt.func @infer_mma_inputs(%x: tensor<128x128xf16, #blocked>, %y: tensor<128x128xf16, #blocked>) -> !acc_data {
+  %true = arith.constant true
+  %false = arith.constant false
+  %phase = arith.constant 0 : i32
+  %ready = ttg.local_alloc : () -> !counter
+  %done = ttg.local_alloc : () -> !counter
+  ttng.init_barrier %ready, 1 : !counter
+  ttng.init_barrier %done, 1 : !counter
+  %acc = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !dst
+  %a = ttg.local_alloc %x : (tensor<128x128xf16, #blocked>) -> !lhs
+  %b = ttg.local_alloc %y : (tensor<128x128xf16, #blocked>) -> !rhs
+  ttng.arrive_barrier %ready, 1 : !counter
+  ttng.wait_barrier %ready, %phase : !counter
+  ttng.tc_gen5_mma %a, %b, %acc, %false, %true, %done[%true] {is_async} : !lhs, !rhs, !dst, !counter
+  ttng.wait_barrier %done, %phase : !counter
+  %result = ttng.tmem_load %acc : !dst -> !acc_data
+  tt.return %result : !acc_data
+}
+
+// INFER-LABEL: @keep_tmem_publication
+// INFER-NOT: fence_sync_restrict
+// INFER-NOT: sem relaxed
+// INFER: tt.return
+tt.func @keep_tmem_publication(%x: !acc_data) -> (!acc_data, !acc_data) {
+  %phase = arith.constant 0 : i32
+  %bar = ttg.local_alloc : () -> !counter
+  ttng.init_barrier %bar, 1 : !counter
+  %mem = ttg.local_alloc %x : (!acc_data) -> !src
+  %acc = ttng.tmem_alloc %x {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : (!acc_data) -> !dst
+  ttng.arrive_barrier %bar, 1 : !counter
+  ttng.wait_barrier %bar, %phase : !counter
+  %a = ttg.local_load %mem : !src -> !acc_data
+  %b = ttng.tmem_load %acc : !dst -> !acc_data
+  tt.return %a, %b : !acc_data, !acc_data
+}
 
 // CHECK-LABEL: @wait_after_mma
 tt.func @wait_after_mma(
@@ -371,6 +419,118 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.return
   }
 
+  // Both arms must acquire. The differing layouts independently require
+  // a CTA barrier for the payload, which can also cover the release.
+  // FOLD-LABEL: @infer_shared
+  // FOLD-NOT: fence_sync_restrict
+  // FOLD: tt.return
+  // INFER-LABEL: @infer_shared
+  // INFER: ttg.local_store
+  // INFER-NEXT: ttg.barrier local
+  // INFER-NEXT: ttng.fence_sync_restrict release
+  // INFER-NEXT: ttng.arrive_barrier {{.*}}, 1 sem relaxed scope cluster :
+  // INFER: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+  // INFER-NEXT: ttng.fence_sync_restrict acquire
+  // INFER: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+  // INFER-NEXT: ttng.fence_sync_restrict acquire
+  // INFER: ttg.local_load
+  tt.func @infer_shared(%data: !values, %cond: i1) -> !result {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    %mem = ttg.local_alloc : () -> !buffer
+    ttng.init_barrier %bar, 1 : !counter
+    ttg.barrier local
+    ttg.local_store %data, %mem : !values -> !buffer
+    ttng.arrive_barrier %bar, 1 : !counter
+    scf.if %cond {
+      ttng.wait_barrier %bar, %phase : !counter
+    } else {
+      ttng.wait_barrier %bar, %phase deps %mem : !counter, !buffer
+    }
+    %val = ttg.local_load %mem : !buffer -> !result
+    tt.return %val : !result
+  }
+
+  // Even one explicitly ordered wait prevents changing the arrival.
+  // INFER-LABEL: @keep_explicit_wait
+  // INFER-NOT: fence_sync_restrict
+  // INFER-NOT: sem relaxed
+  // INFER: tt.return
+  tt.func @keep_explicit_wait(%data: !values, %cond: i1) -> !result {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 1 : !counter
+    %mem = ttg.local_alloc %data : (!values) -> !buffer
+    ttng.arrive_barrier %bar, 1 : !counter
+    scf.if %cond {
+      ttng.wait_barrier %bar, %phase : !counter
+    } else {
+      ttng.wait_barrier %bar, %phase sem acquire scope cta : !counter
+    }
+    %val = ttg.local_load %mem : !buffer -> !result
+    tt.return %val : !result
+  }
+
+  // A deps list is not an exhaustive description of the published memory.
+  // INFER-LABEL: @keep_global_publication
+  // INFER-NOT: fence_sync_restrict
+  // INFER-NOT: sem relaxed
+  // INFER: tt.return
+  tt.func @keep_global_publication(%data: !values, %flag: !tt.ptr<i32>) -> (!result, i32) {
+    %phase = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 1 : !counter
+    %mem = ttg.local_alloc %data : (!values) -> !buffer
+    tt.store %flag, %phase : !tt.ptr<i32>
+    ttng.arrive_barrier %bar, 1 : !counter
+    ttng.wait_barrier %bar, %phase deps %mem : !counter, !buffer
+    %val = ttg.local_load %mem : !buffer -> !result
+    %v = tt.load %flag : !tt.ptr<i32>
+    tt.return %val, %v : !result, i32
+  }
+
+  // A wait can import effects of another role, even without deps.
+  // INFER-LABEL: @keep_relay
+  // INFER-NOT: fence_sync_restrict
+  // INFER-NOT: sem relaxed
+  // INFER: tt.return
+  tt.func @keep_relay(%data: !values) -> !result {
+    %phase = arith.constant 0 : i32
+    %a = ttg.local_alloc : () -> !counter
+    %b = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %a, 1 : !counter
+    ttng.init_barrier %b, 1 : !counter
+    %mem = ttg.local_alloc %data : (!values) -> !buffer
+    ttng.arrive_barrier %a, 1 : !counter
+    ttng.wait_barrier %a, %phase : !counter
+    ttng.arrive_barrier %b, 1 : !counter
+    ttng.wait_barrier %b, %phase : !counter
+    %val = ttg.local_load %mem : !buffer -> !result
+    tt.return %val : !result
+  }
+
+  // The global write in iteration i reaches the arrival in iteration i+1.
+  // INFER-LABEL: @keep_loop_publication
+  // INFER-NOT: fence_sync_restrict
+  // INFER-NOT: sem relaxed
+  // INFER: tt.return
+  tt.func @keep_loop_publication(%data: !values, %flag: !tt.ptr<i32>, %n: i32) {
+    %zero = arith.constant 0 : i32
+    %one = arith.constant 1 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    %mem = ttg.local_alloc : () -> !buffer
+    ttng.init_barrier %bar, 1 : !counter
+    scf.for %i = %zero to %n step %one : i32 {
+      %phase = arith.andi %i, %one : i32
+      ttg.local_store %data, %mem : !values -> !buffer
+      ttng.arrive_barrier %bar, 1 : !counter
+      ttng.wait_barrier %bar, %phase : !counter
+      %val = ttg.local_load %mem : !buffer -> !result
+      tt.store %flag, %i : !tt.ptr<i32>
+    }
+    tt.return
+  }
+
   // Each warp leader must see its warp's writes before executing the
   // cumulative release. A rendezvous after the fence would be too late.
   // CHECK-LABEL: @restricted_release_before_arrival
@@ -463,6 +623,12 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 
   // Initialized allocations still write shared memory before publication.
   // Counts divisible by the warp count need no scaling.
+  // INFER-LABEL: @arrival_after_initialized_shared_alloc
+  // INFER: ttg.barrier warp local
+  // INFER-NEXT: ttng.fence_sync_restrict release
+  // INFER-NEXT: ttng.arrive_barrier {{.*}}, 4 sem relaxed scope cluster {per_warp}
+  // INFER-NEXT: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+  // INFER-NEXT: ttng.fence_sync_restrict acquire
   // CLEANUP-LABEL: @arrival_after_initialized_shared_alloc
   // CLEANUP: ttng.init_barrier {{.*}}, 4 :
   // CLEANUP: ttg.barrier local
@@ -1021,7 +1187,103 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
 !desc = !tt.tensordesc<16x64xf16, #shared>
 !tile = !ttg.memdesc<16x64xf16, #shared, #smem, mutable>
 !values = tensor<16x64xf16, #blocked>
+!counter = !ttg.memdesc<1xi64, #barrier, #smem, mutable>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
+  // INFER-LABEL: @infer_async
+  // INFER: ttng.fence_sync_restrict async_release
+  // INFER-NEXT: ttng.arrive_barrier {{.*}} sem relaxed scope cluster
+  // INFER: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+  // INFER-NEXT: ttng.fence_sync_restrict async_acquire
+  // INFER: ttng.async_tma_copy_local_to_global
+  tt.func @infer_async(%desc: !desc, %data: !values) {
+    %c0 = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 1 : !counter
+    %mem = ttg.local_alloc %data : (!values) -> !tile
+    ttng.arrive_barrier %bar, 1 : !counter
+    ttng.wait_barrier %bar, %c0 : !counter
+    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %mem : !desc, !tile
+    ttng.async_tma_store_wait {pendings = 0 : i32}
+    tt.return
+  }
+
+  // All readers execute the non-cumulative release before the warp leader
+  // signals that the TMA partition can overwrite the tile.
+  // INFER-LABEL: @infer_read_before_tma
+  // INFER: ttg.local_load
+  // INFER-NEXT: ttng.fence_sync_restrict async_release_read
+  // INFER-NEXT: ttg.barrier warp local
+  // INFER-NEXT: ttng.arrive_barrier {{.*}} sem relaxed scope cluster
+  // INFER: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+  // INFER-NEXT: ttng.fence_sync_restrict async_acquire
+  // INFER: ttng.barrier_expect
+  // INFER: ttng.async_tma_copy_global_to_local
+  // INFER: ttng.wait_barrier {{.*}} :
+  tt.func @infer_read_before_tma(%desc: !desc, %data: !values) -> !values {
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 1 : !counter
+    %mem = ttg.local_alloc %data : (!values) -> !tile
+    %value = ttg.warp_specialize(%mem, %bar, %desc)
+    default {
+      %old = ttg.local_load %mem : !tile -> !values
+      ttng.arrive_barrier %bar, 1 : !counter
+      ttg.warp_yield %old : !values
+    }
+    partition0(%dst: !tile, %empty: !counter, %src: !desc) num_warps(4) {
+      %c0 = arith.constant 0 : i32
+      %true = arith.constant true
+      %done = ttg.local_alloc : () -> !counter
+      ttng.init_barrier %done, 1 : !counter
+      ttng.wait_barrier %empty, %c0 : !counter
+      ttng.barrier_expect %done, 2048, %true : !counter
+      ttng.async_tma_copy_global_to_local %src[%c0, %c0] %dst, %done, %true : !desc, !counter -> !tile
+      ttng.wait_barrier %done, %c0 : !counter
+      ttng.inval_barrier %done : !counter
+      ttg.warp_return
+    } : (!tile, !counter, !desc) -> !values
+    ttng.inval_barrier %bar : !counter
+    tt.return %value : !values
+  }
+
+  // Waiting on this counter also acquires a hardware completion.
+  // INFER-LABEL: @keep_mixed_completion
+  // INFER-NOT: fence_sync_restrict
+  // INFER-NOT: sem relaxed
+  // INFER: tt.return
+  tt.func @keep_mixed_completion(%desc: !desc, %data: !values) -> (!values, !values) {
+    %c0 = arith.constant 0 : i32
+    %true = arith.constant true
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 2 : !counter
+    %a = ttg.local_alloc %data : (!values) -> !tile
+    %b = ttg.local_alloc : () -> !tile
+    ttng.arrive_barrier %bar, 1 : !counter
+    ttng.barrier_expect %bar, 2048, %true : !counter
+    ttng.async_tma_copy_global_to_local %desc[%c0, %c0] %b, %bar, %true : !desc, !counter -> !tile
+    ttng.wait_barrier %bar, %c0 : !counter
+    %x = ttg.local_load %a : !tile -> !values
+    %y = ttg.local_load %b : !tile -> !values
+    tt.return %x, %y : !values, !values
+  }
+
+  // Both proxies read the same shared writes.
+  // INFER-LABEL: @keep_mixed_consumers
+  // INFER-NOT: fence_sync_restrict
+  // INFER-NOT: sem relaxed
+  // INFER: tt.return
+  tt.func @keep_mixed_consumers(%desc: !desc, %data: !values) -> !values {
+    %c0 = arith.constant 0 : i32
+    %bar = ttg.local_alloc : () -> !counter
+    ttng.init_barrier %bar, 1 : !counter
+    %mem = ttg.local_alloc %data : (!values) -> !tile
+    ttng.arrive_barrier %bar, 1 : !counter
+    ttng.wait_barrier %bar, %c0 : !counter
+    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %mem : !desc, !tile
+    %value = ttg.local_load %mem : !tile -> !values
+    ttng.async_tma_store_wait {pendings = 0 : i32}
+    tt.return %value : !values
+  }
+
   // Per-warp publication does not order another warp's old payload read.
   // The barrier before the expectation finishes every warp's old payload read.
   // FOLD-LABEL: @distributed_expect_keeps_payload_war
