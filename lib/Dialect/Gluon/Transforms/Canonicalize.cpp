@@ -1,6 +1,7 @@
 #include "mlir/IR/OperationSupport.h"
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
 
+#include "triton/Dialect/Triton/IR/OpInterfaces.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
 #include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
@@ -23,6 +24,17 @@ namespace mlir::triton::gluon {
 } // namespace mlir::triton::gluon
 
 namespace {
+// Do not use TMEMStoreOp's general canonicalizer in Gluon: it also folds
+// layout conversions into stores.
+struct EraseFalseTMEMStore : OpRewritePattern<ttng::TMEMStoreOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(ttng::TMEMStoreOp op,
+                                PatternRewriter &rewriter) const override {
+    return eraseIfPredicateIsFalse(op, rewriter);
+  }
+};
+
 struct Canonicalize : public gluon::impl::GluonCanonicalizeBase<Canonicalize> {
   void runOnOperation() override;
 };
@@ -77,7 +89,7 @@ void Canonicalize::runOnOperation() {
   ttng::AsyncBulkCopyLocalToGlobalOp::getCanonicalizationPatterns(patterns,
                                                                   ctx);
   ttng::TCGen5CommitOp::getCanonicalizationPatterns(patterns, ctx);
-  ttng::TMEMStoreOp::getCanonicalizationPatterns(patterns, ctx);
+  patterns.add<EraseFalseTMEMStore>(ctx);
 
   (void)applyPatternsGreedily(getOperation(), std::move(patterns));
 }

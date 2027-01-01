@@ -9,7 +9,6 @@
 #include "triton/Dialect/TritonGPU/IR/LinearLayoutConversions.h"
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
-#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/Casting.h"
@@ -55,7 +54,8 @@ void InlineAsmOp::getEffects(
   // memory synchronization remains the threadwise assembly caller's job.
   for (OpOperand &operand : getOperation()->getOpOperands()) {
     auto desc = dyn_cast<MemDescType>(operand.get().getType());
-    if (desc && isa<nvidia_gpu::TensorMemorySpaceAttr>(desc.getMemorySpace()))
+    if (desc &&
+        DialectTensorMemoryInterface::forMemorySpace(desc.getMemorySpace()))
       cast<DialectInlineAsmInterface>(&desc.getDialect())
           ->getOperandEffects(operand, effects);
   }
@@ -137,31 +137,6 @@ Type AsyncCopyGlobalToLocalOp::getPredicateOperandTypeLike() {
 //===----------------------------------------------------------------------===//
 // Canonicalizer
 //===----------------------------------------------------------------------===//
-
-// tmem_store(cvt) -> tmem_store
-struct CanonicalizeConvertFromTMEMStore
-    : public mlir::OpRewritePattern<nvidia_gpu::TMEMStoreOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  mlir::LogicalResult
-  matchAndRewrite(nvidia_gpu::TMEMStoreOp op,
-                  PatternRewriter &rewriter) const override {
-    auto convert = op.getSrc().getDefiningOp<ConvertLayoutOp>();
-    if (!convert)
-      return failure();
-
-    // bail for incompatible layouts
-    auto cvtSrcType = convert.getSrc().getType();
-    if (!nvidia_gpu::isDistributedLayoutTMemCompatible(
-            op.getOperation(), cvtSrcType, op.getDst().getType())) {
-      return failure();
-    }
-
-    rewriter.modifyOpInPlace(
-        op, [&]() { op.getSrcMutable().assign(convert.getSrc()); });
-    return mlir::success();
-  }
-};
 
 // reshape(cvt) -> reshape
 struct CanonicalizeConvertFromReshape
@@ -435,7 +410,6 @@ void ConvertLayoutOp::getCanonicalizationPatterns(RewritePatternSet &patterns,
   patterns.add<CanonicalizeConvertFromAlloc>(context);
   patterns.add<CanonicalizeConvertFromLocalStore>(context);
   patterns.add<CanonicalizeConvertFromSplit>(context);
-  patterns.add<CanonicalizeConvertFromTMEMStore>(context);
 }
 
 LogicalResult Fp4ToFpOp::verify() {
@@ -747,13 +721,13 @@ LogicalResult MemDescReinterpretOp::verify() {
   if (srcTy.getMutableMemory() != dstTy.getMutableMemory())
     return emitError("source and result must have the same mutability");
   bool srcIsLayoutSubview = isLayoutSubview(srcTy);
-  bool srcIsTmem =
-      isa<nvidia_gpu::TensorMemorySpaceAttr>(srcTy.getMemorySpace());
+  const auto *tensorMemory =
+      DialectTensorMemoryInterface::forMemorySpace(srcTy.getMemorySpace());
+  bool srcIsTmem = tensorMemory != nullptr;
   if (isLayoutSubview(dstTy))
     return emitError("result must not be a subview");
-  assert((isa<SharedMemorySpaceAttr, nvidia_gpu::TensorMemorySpaceAttr>(
-              srcTy.getMemorySpace()) &&
-          "expected shared or tensor memory"));
+  assert((srcIsTmem || isa<SharedMemorySpaceAttr>(srcTy.getMemorySpace())) &&
+         "expected shared or tensor memory");
 
   auto srcAllocation = toLinearLayoutIgnoringPadding(
       dropPipeliningDim(srcTy.getAllocShape(), srcEnc), srcEnc);
@@ -767,27 +741,10 @@ LogicalResult MemDescReinterpretOp::verify() {
         return emitError("cannot reinterpret a source subview sliced across "
                          "CTAs");
 
-  if (srcIsTmem) {
-    auto srcAlloc = nvidia_gpu::getTmemAllocSizes(srcTy);
-    auto dstAlloc = nvidia_gpu::getTmemAllocSizes(dstTy);
-    if (dstAlloc.numRows > srcAlloc.numRows)
-      return emitError() << "result tensor-memory row footprint ("
-                         << dstAlloc.numRows << ") exceeds the source view ("
-                         << srcAlloc.numRows << ")";
-
-    auto row = StringAttr::get(getContext(), "row");
-    auto srcLogicalDims = llvm::to_vector(srcAllocation.getOutDimNames());
-    auto dstLogicalDims = llvm::to_vector(dstAllocation.getOutDimNames());
-    uint64_t allocationRows =
-        getInputBasisMask(srcAllocation, row, srcLogicalDims);
-    uint64_t visibleRows =
-        getInputBasisMask(toLinearLayout(srcTy), row, srcLogicalDims);
-    uint64_t destinationRows =
-        getInputBasisMask(dstAllocation, row, dstLogicalDims);
-    if (destinationRows & (allocationRows & ~visibleRows))
-      return emitError(
-          "result accesses tensor-memory rows outside the source subview");
-  }
+  if (tensorMemory && failed(tensorMemory->verifyReinterpretRows(
+                          srcTy, dstTy, srcAllocation, dstAllocation,
+                          [this] { return emitError(); })))
+    return failure();
 
   auto addressDim = StringAttr::get(getContext(), srcIsTmem ? "col" : "offset");
   unsigned unitBits = srcIsTmem ? 32 : 8;
@@ -1265,14 +1222,8 @@ LogicalResult MemDescIndexOp::verify() {
     return emitError("alloc shape must match shape for the result");
   }
 
-  if (isa<triton::nvidia_gpu::TensorMemoryEncodingAttr>(srcEnc)) {
-    // We support only 3D -> 2D subviews with only first offset being non-zero.
-    if (srcTy.getRank() != 3 || dstTy.getRank() != 2) {
-      return emitError("only 3D -> 2D subviews are supported for "
-                       "TensorMemoryEncodingAttr");
-    }
-    return success();
-  }
+  if (const auto *iface = DialectTensorMemoryInterface::forEncoding(srcEnc))
+    return iface->verifyIndex(srcTy, dstTy, [this] { return emitError(); });
   return success();
 }
 

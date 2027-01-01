@@ -2,7 +2,6 @@
 #include "mlir/IR/DialectImplementation.h" // required by `Types.cpp.inc`
 #include "triton/Dialect/Triton/IR/Utility.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
-#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/TypeSwitch.h" // required by `Types.cpp.inc`
 
@@ -115,25 +114,18 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
     return emitError()
            << "alloc shape must have at least as many dimensions as shape";
   auto layoutEncoding = dyn_cast_if_present<LayoutEncodingTrait>(encoding);
-  if (!layoutEncoding ||
-      !isa<nvidia_gpu::TensorMemoryEncodingAttr, SharedEncodingTrait,
-           nvidia_gpu::TensorMemoryScalesEncodingAttr>(encoding))
+  const auto *tensorMemory =
+      DialectTensorMemoryInterface::forEncoding(encoding);
+  if (!layoutEncoding || (!isa<SharedEncodingTrait>(encoding) && !tensorMemory))
     return emitError() << encoding << " is not a valid encoding";
   auto rank = layoutEncoding.getRank();
-  if (isa<nvidia_gpu::TensorMemoryEncodingAttr>(encoding)) {
-    if (shape.size() != 2 && shape.size() != 3)
-      return emitError() << "rank must be 2 or 3";
-  } else if (isa<SharedEncodingTrait>(encoding)) {
-    if (!(rank == shape.size() || rank == shape.size() - 1))
-      return emitError() << "rank must be equal to or one less than "
-                         << "the shape size. Got " << rank << " and "
-                         << shape.size();
-  } else {
-    assert(isa<nvidia_gpu::TensorMemoryScalesEncodingAttr>(encoding) &&
-           "expected tensor-memory scales encoding");
-    if (shape.size() != 2)
-      return emitError() << "tensor-memory scale descriptors must have rank 2; "
-                         << "got " << shape.size();
+  if (tensorMemory) {
+    if (failed(tensorMemory->verifyRank(encoding, shape, emitError)))
+      return failure();
+  } else if (!(rank == shape.size() || rank == shape.size() - 1)) {
+    return emitError() << "rank must be equal to or one less than "
+                       << "the shape size. Got " << rank << " and "
+                       << shape.size();
   }
   // Every layout dimension must be a power of 2; only a leading pipeline
   // dimension may have another positive size.
@@ -154,29 +146,11 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
                        << "shape = " << shape
                        << ", allocShape = " << allocShape;
   auto ctx = encoding.getContext();
-  if (auto enc = dyn_cast<nvidia_gpu::TensorMemoryEncodingAttr>(encoding)) {
-    if (memorySpace != nvidia_gpu::TensorMemorySpaceAttr::get(ctx)) {
-      return emitError() << "memorySpace must be TensorMemorySpace";
-    }
-    unsigned bitwidth = getIntOrFloatOrPtrBitWidth(elementType);
-    if (bitwidth < 8)
-      return emitError()
-             << "tensor-memory element type bit width must be at least 8; got "
-             << bitwidth;
-    if (bitwidth * enc.getColStride() > 32) {
-      return emitError()
-             << "bitwidth * colStride must be less than or equal to 32. Got "
-             << bitwidth << " and " << enc.getColStride();
-    }
-    auto ctaSplit = enc.getCGALayout().getCTASplitNum();
-    auto blockN = std::min<int32_t>(enc.getBlockN(), shape.back());
-    if (shape[shape.size() - 2] < enc.getBlockM() * ctaSplit[0] ||
-        shape[shape.size() - 1] < blockN * ctaSplit[1]) {
-      return emitError() << "the tensor shape must be at least "
-                         << enc.getBlockM() * ctaSplit[0] << "x"
-                         << blockN * ctaSplit[1] << ". Got " << shape;
-    }
-  } else if (isa<SharedEncodingTrait>(encoding)) {
+  if (tensorMemory) {
+    if (failed(tensorMemory->verifyDescriptor(
+            encoding, memorySpace, elementType, shape, allocShape, emitError)))
+      return failure();
+  } else {
     if (memorySpace != SharedMemorySpaceAttr::get(ctx)) {
       return emitError()
              << "memorySpace must be SharedMemorySpace for shared encoding. "
@@ -187,24 +161,6 @@ LogicalResult MemDescType::verify(function_ref<InFlightDiagnostic()> emitError,
              << "shared-memory element type bit width must be a multiple of 8; "
                 "got "
              << bitwidth;
-  } else if (auto enc = dyn_cast<nvidia_gpu::TensorMemoryScalesEncodingAttr>(
-                 encoding)) {
-    if (memorySpace != nvidia_gpu::TensorMemorySpaceAttr::get(ctx)) {
-      return emitError() << "memorySpace must be TensorMemorySpace";
-    }
-    if (allocShape.size() != 2) {
-      return emitError() << "Scales don't currently support multibuffering";
-    }
-    auto bitwidth = getIntOrFloatOrPtrBitWidth(elementType);
-    if (bitwidth != 8) {
-      return emitError() << "bitwidth must be 8";
-    }
-    // TMEM stores require 16 independently addressable rows per CTA.
-    auto shapePerCTA = getShapePerCTA(enc, allocShape);
-    if (shapePerCTA[0] < 16)
-      return emitError() << "tensor-memory scale allocations require at least "
-                            "16 rows per CTA; got "
-                         << shapePerCTA[0];
   }
 
   // These encodings are also SharedEncodingTraits but have additional rules.

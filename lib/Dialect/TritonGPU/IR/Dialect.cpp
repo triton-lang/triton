@@ -18,7 +18,6 @@
 #include "triton/Dialect/TritonGPU/IR/TritonGPUInterfaces.h"
 #include "triton/Dialect/TritonGPU/IR/Types.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
-#include "triton/Dialect/TritonNvidiaGPU/IR/Dialect.h"
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "triton/Tools/StrUtil.h"
@@ -3960,11 +3959,12 @@ struct TritonGPUInlineAsmInterface : public DialectInlineAsmInterface {
           makeShared<MemoryEffects::Read>(&operand, SharedKind::Generic));
       effects.push_back(
           makeShared<MemoryEffects::Write>(&operand, SharedKind::Generic));
-    } else {
+    } else if (const auto *iface = DialectTensorMemoryInterface::forMemorySpace(
+                   desc.getMemorySpace())) {
       effects.emplace_back(MemoryEffects::Read::get(), &operand,
-                           nvidia_gpu::TensorMemory::get());
+                           iface->getMemoryResource());
       effects.emplace_back(MemoryEffects::Write::get(), &operand,
-                           nvidia_gpu::TensorMemory::get());
+                           iface->getMemoryResource());
     }
   }
 

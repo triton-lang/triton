@@ -46,6 +46,7 @@
 #include "triton/Tools/LayoutUtils.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/MathExtras.h"
 
 #include <cmath>
 
@@ -58,6 +59,230 @@ using namespace mlir::triton::nvidia_gpu;
 namespace mlir {
 namespace triton {
 namespace nvidia_gpu {
+
+namespace {
+
+LinearLayout tensorMemoryToLinearLayout(ArrayRef<int64_t> shape,
+                                        TensorMemoryEncodingAttr encoding) {
+  // [Zeros in TMEM LinearLayouts]
+  // If there is a zero in bases rows=32,64 this means that there is
+  // broadcasting, i.e. the same tensor element is duplicated in different
+  // addressable blocks If the zero is in any other row/col (i.e. within a given
+  // warp-addressable tmem space) it means it is not defined
+
+  // We model packed layouts as having the rows/cols dimensions of bitWidth=16
+  // This means that a layout with unpacked=True is the same as one with
+  // unpacked=False
+  assert(shape.size() == 2);
+  auto *ctx = encoding.getContext();
+  auto kRow = StringAttr::get(ctx, "row");
+  auto kCol = StringAttr::get(ctx, "col");
+  auto dims = standardOutDimNames(ctx, 2);
+  auto cgaLayout = encoding.getCGALayout();
+  bool isM64TwoCTA = encoding.getBlockM() == 64 && encoding.getTwoCTAs();
+
+  auto blockM = encoding.getBlockM();
+  int32_t blockN = encoding.getBlockN();
+  assert(blockM == 64 || blockM == 128);
+  LinearLayout tile =
+      LinearLayout::zeros1D(encoding.getColStride(), kCol, dims[1]);
+
+  LinearLayout colLayout;
+  if (encoding.getFp4Padded()) {
+    // The physical low column bit selects the real/padded half, so the logical
+    // column bits start one bit later than they do for dense TMEM layouts.
+    colLayout *= LinearLayout::zeros1D(2, kCol, dims[1]);
+  }
+  colLayout *= LinearLayout::identity1D(
+      llvm::divideCeil(blockN, isM64TwoCTA ? 2 : 1), kCol, dims[1]);
+
+  if (blockM == 64 && !encoding.getTwoCTAs()) {
+    tile *= LinearLayout::identity1D(16, kRow, dims[0]) * colLayout;
+    auto bases = tile.getBases();
+    auto shapePerCTA = getShapePerCTA(cgaLayout.getCTASplitNum(), shape);
+    if (shapePerCTA[0] > blockM) {
+      bases[kRow].push_back({64, 0});
+    } else {
+      bases[kRow].push_back({0, blockN});
+    }
+    bases[kRow].push_back({16, 0});
+    bases[kRow].push_back({32, 0});
+    tile = LinearLayout(std::move(bases), dims);
+  } else {
+    tile *= LinearLayout::identity1D(blockM, kRow, dims[0]) * colLayout;
+    if (isM64TwoCTA) {
+      auto bases = tile.getBases();
+      bases[kRow].push_back({0, blockN / 2});
+      tile = LinearLayout(std::move(bases), dims);
+    }
+  }
+  return combineCtaCgaWithShape(tile, cgaLayout, shape);
+}
+
+LinearLayout
+tensorMemoryScalesToLinearLayout(ArrayRef<int64_t> shape,
+                                 TensorMemoryScalesEncodingAttr encoding) {
+  assert(shape.size() == 2);
+  auto *ctx = encoding.getContext();
+  auto kRow = StringAttr::get(ctx, "row");
+  auto kCol = StringAttr::get(ctx, "col");
+  auto dims = standardOutDimNames(ctx, 2);
+  auto cgaLayout = encoding.getCGALayout();
+  auto shapePerCTA = getShapePerCTA(cgaLayout.getCTASplitNum(), shape);
+
+  // https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-scale-factor-a-layout-1x
+  auto tile = LinearLayout::identity1D(32, kRow, dims[0]) *
+              // Broadcasting along 'warps'
+              LinearLayout::zeros1D(4, kRow, dims[0]) *
+              LinearLayout::identity1D(4, kCol, dims[1]) *
+              LinearLayout::identity1D(2, kCol, dims[0]);
+  if (shapePerCTA[0] > tile.getOutDimSize(dims[0])) {
+    // Pair adjacent 64x4 pieces before applying blockRepOrder.
+    tile *= LinearLayout::identity1D(2, kCol, dims[0]);
+  }
+
+  if (encoding.getBlockRepOrder() == TensorMemoryScalesBlockRepOrder::K_THEN_MN)
+    tile = tile.transposeOuts({dims[1], dims[0]});
+  return combineCtaCgaWithShape(tile, cgaLayout, shape);
+}
+
+struct TritonNvidiaGPUTensorMemoryInterface : DialectTensorMemoryInterface {
+  using DialectTensorMemoryInterface::DialectTensorMemoryInterface;
+
+  bool supportsEncoding(Attribute encoding) const override {
+    return isa<TensorMemoryEncodingAttr, TensorMemoryScalesEncodingAttr>(
+        encoding);
+  }
+
+  bool isMemorySpace(Attribute memorySpace) const override {
+    return isa<TensorMemorySpaceAttr>(memorySpace);
+  }
+
+  SideEffects::Resource *getMemoryResource() const override {
+    return TensorMemory::get();
+  }
+
+  LinearLayout toLinearLayout(ArrayRef<int64_t> shape,
+                              Attribute encoding) const override {
+    if (auto enc = dyn_cast<TensorMemoryEncodingAttr>(encoding))
+      return tensorMemoryToLinearLayout(shape, enc);
+    return tensorMemoryScalesToLinearLayout(
+        shape, cast<TensorMemoryScalesEncodingAttr>(encoding));
+  }
+
+  LinearLayout toLinearLayout(MemDescType type) const override {
+    // TMEM is unswizzled: trim the allocation layout to the logical subview.
+    auto shape = dropPipeliningDim(type.getShape(), type.getEncoding());
+    auto allocShape =
+        dropPipeliningDim(type.getAllocShape(), type.getEncoding());
+    auto ll = gpu::toLinearLayout(allocShape, type.getEncoding());
+    auto outDims = llvm::to_vector(ll.getOutDimNames());
+    ll = ensureLayoutNotLargerThan(ll, outDims, shape);
+
+    auto kCol = StringAttr::get(type.getContext(), "col");
+    unsigned minCols = 32 / type.getElementTypeBitWidth();
+    // Keep padding declared by a complete allocation.
+    unsigned nCols =
+        shape == allocShape
+            ? ll.getInDimSize(kCol)
+            : 1u << llvm::bit_width(getInputBasisMask(ll, kCol, outDims));
+    return ll.resizeInDim(kCol, std::max(minCols, nCols));
+  }
+
+  LogicalResult
+  verifyRank(Attribute encoding, ArrayRef<int64_t> shape,
+             function_ref<InFlightDiagnostic()> emitError) const override {
+    if (isa<TensorMemoryEncodingAttr>(encoding)) {
+      if (shape.size() != 2 && shape.size() != 3)
+        return emitError() << "rank must be 2 or 3";
+    } else if (shape.size() != 2) {
+      return emitError() << "tensor-memory scale descriptors must have rank 2; "
+                         << "got " << shape.size();
+    }
+    return success();
+  }
+
+  LogicalResult verifyDescriptor(
+      Attribute encoding, Attribute memorySpace, Type elementType,
+      ArrayRef<int64_t> shape, ArrayRef<int64_t> allocShape,
+      function_ref<InFlightDiagnostic()> emitError) const override {
+    if (!isa<TensorMemorySpaceAttr>(memorySpace))
+      return emitError() << "memorySpace must be TensorMemorySpace";
+    unsigned bitwidth = getIntOrFloatOrPtrBitWidth(elementType);
+    if (auto enc = dyn_cast<TensorMemoryEncodingAttr>(encoding)) {
+      if (bitwidth < 8)
+        return emitError() << "tensor-memory element type bit width must be at "
+                              "least 8; got "
+                           << bitwidth;
+      if (bitwidth * enc.getColStride() > 32) {
+        return emitError()
+               << "bitwidth * colStride must be less than or equal to 32. Got "
+               << bitwidth << " and " << enc.getColStride();
+      }
+      auto ctaSplit = enc.getCGALayout().getCTASplitNum();
+      auto blockN = std::min<int32_t>(enc.getBlockN(), shape.back());
+      if (shape[shape.size() - 2] < enc.getBlockM() * ctaSplit[0] ||
+          shape[shape.size() - 1] < blockN * ctaSplit[1]) {
+        return emitError() << "the tensor shape must be at least "
+                           << enc.getBlockM() * ctaSplit[0] << "x"
+                           << blockN * ctaSplit[1] << ". Got " << shape;
+      }
+      return success();
+    }
+    auto enc = cast<TensorMemoryScalesEncodingAttr>(encoding);
+    if (allocShape.size() != 2) {
+      return emitError() << "Scales don't currently support multibuffering";
+    }
+    if (bitwidth != 8) {
+      return emitError() << "bitwidth must be 8";
+    }
+    // TMEM stores require 16 independently addressable rows per CTA.
+    auto shapePerCTA = getShapePerCTA(enc, allocShape);
+    if (shapePerCTA[0] < 16)
+      return emitError() << "tensor-memory scale allocations require at least "
+                            "16 rows per CTA; got "
+                         << shapePerCTA[0];
+    return success();
+  }
+
+  LogicalResult verifyReinterpretRows(
+      MemDescType srcTy, MemDescType dstTy, const LinearLayout &srcAllocation,
+      const LinearLayout &dstAllocation,
+      function_ref<InFlightDiagnostic()> emitError) const override {
+    auto srcAlloc = getTmemAllocSizes(srcTy);
+    auto dstAlloc = getTmemAllocSizes(dstTy);
+    if (dstAlloc.numRows > srcAlloc.numRows)
+      return emitError() << "result tensor-memory row footprint ("
+                         << dstAlloc.numRows << ") exceeds the source view ("
+                         << srcAlloc.numRows << ")";
+
+    auto row = StringAttr::get(srcTy.getContext(), "row");
+    auto srcLogicalDims = llvm::to_vector(srcAllocation.getOutDimNames());
+    auto dstLogicalDims = llvm::to_vector(dstAllocation.getOutDimNames());
+    uint64_t allocationRows =
+        getInputBasisMask(srcAllocation, row, srcLogicalDims);
+    uint64_t visibleRows =
+        getInputBasisMask(toLinearLayout(srcTy), row, srcLogicalDims);
+    uint64_t destinationRows =
+        getInputBasisMask(dstAllocation, row, dstLogicalDims);
+    if (destinationRows & (allocationRows & ~visibleRows))
+      return emitError()
+             << "result accesses tensor-memory rows outside the source subview";
+    return success();
+  }
+
+  LogicalResult
+  verifyIndex(MemDescType src, MemDescType dst,
+              function_ref<InFlightDiagnostic()> emitError) const override {
+    if (isa<TensorMemoryEncodingAttr>(src.getEncoding()) &&
+        (src.getRank() != 3 || dst.getRank() != 2))
+      return emitError() << "only 3D -> 2D subviews are supported for "
+                            "TensorMemoryEncodingAttr";
+    return success();
+  }
+};
+
+} // namespace
 
 LogicalResult
 CachePolicyAttr::verify(function_ref<InFlightDiagnostic()> emitError,
@@ -946,6 +1171,7 @@ void TritonNvidiaGPUDialect::initialize() {
 #include "triton/Dialect/TritonNvidiaGPU/IR/Types.cpp.inc"
       >();
   addInterfaces<TritonNvidiaGPUCachePolicyInterface>();
+  addInterfaces<TritonNvidiaGPUTensorMemoryInterface>();
   addInterfaces<TritonNvidiaGPUVerifyTensorLayoutInterface>();
   addInterfaces<TritonGPUOpAsmInterface>();
   addInterfaces<TritonInlinerInterface>();

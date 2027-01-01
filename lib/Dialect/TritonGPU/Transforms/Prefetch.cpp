@@ -737,8 +737,7 @@ struct PrefetchPass : public impl::TritonGPUPrefetchBase<PrefetchPass> {
         targetAttr && targetAttr.getValue().starts_with("cuda:")) {
       computeCapability = getNVIDIAComputeCapability(m);
     }
-    triton::gpu::ConvertLayoutOp::getCanonicalizationPatterns(cleanUpPatterns,
-                                                              &getContext());
+    triton::gpu::populateConvertLayoutCleanupPatterns(cleanUpPatterns);
     if (mlir::applyPatternsGreedily(getOperation(), std::move(cleanUpPatterns))
             .failed()) {
       signalPassFailure();

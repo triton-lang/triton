@@ -1,5 +1,5 @@
 // RUN: triton-opt %s -canonicalize | FileCheck %s --check-prefixes=CHECK,BARRIER,COMMON
-// RUN: triton-opt %s -gluon-canonicalize | FileCheck %s --check-prefixes=BARRIER,COMMON
+// RUN: triton-opt %s -gluon-canonicalize | FileCheck %s --check-prefixes=BARRIER,COMMON,GLUON
 
 #linear = #ttg.linear<{register = [[0, 1], [0, 2], [32, 0]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[0, 0], [0, 0], [64, 0]], block = []}>
 #tmem_scales = #ttng.tensor_memory_scales_encoding<>
@@ -130,6 +130,26 @@ tt.func @false_tmem_store_keeps_token(%value: tensor<128x128xf32, #data>, %mem: 
   %token = ttng.tmem_store %value, %mem[%dep], %false : tensor<128x128xf32, #data> -> !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
   tt.return %token : !ttg.async.token
 }
+}
+
+// Generic layout cleanup may fold the conversion into the TMEM store, but
+// Gluon must respect the explicit layout chosen by the program.
+#store_blocked = #ttg.blocked<{sizePerThread = [1, 32], threadsPerWarp = [32, 1], warpsPerCTA = [4, 2], order = [0, 1]}>
+#store_linear = #ttg.linear<{register = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], lane = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]], warp = [[32, 0], [64, 0], [0, 32]], block = []}>
+#store_tmem = #ttng.tensor_memory_encoding<blockM = 128, blockN = 64, colStride = 1>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 8 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
+  // CHECK-LABEL: @test_tmem_store_layout_conversion
+  // GLUON-LABEL: @test_tmem_store_layout_conversion
+  tt.func @test_tmem_store_layout_conversion(%arg0: tensor<128x64xbf16, #store_linear>, %arg1: !ttg.memdesc<128x64xbf16, #store_tmem, #ttng.tensor_memory, mutable>) {
+    %true = arith.constant true
+    // CHECK-NOT: ttg.convert_layout
+    // GLUON: %[[CONVERTED:.*]] = ttg.convert_layout %arg0
+    %0 = ttg.convert_layout %arg0 : tensor<128x64xbf16, #store_linear> -> tensor<128x64xbf16, #store_blocked>
+    // CHECK: ttng.tmem_store %arg0, %arg1,
+    // GLUON: ttng.tmem_store %[[CONVERTED]], %arg1,
+    ttng.tmem_store %0, %arg1, %true : tensor<128x64xbf16, #store_blocked> -> !ttg.memdesc<128x64xbf16, #store_tmem, #ttng.tensor_memory, mutable>
+    tt.return
+  }
 }
 
 #div_layout = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>

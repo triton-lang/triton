@@ -180,6 +180,9 @@ SmallVector<gpu::DistributedEncodingTrait>
 getTmemCompatibleLayouts(Operation *op, RankedTensorType tensorType,
                          gpu::MemDescType memType);
 
+// Add the TMEM-specific rewrite used by explicit layout-cleanup passes.
+void populateTMEMStoreConvertLayoutPatterns(RewritePatternSet &patterns);
+
 bool isDistributedLayoutTMemCompatible(Operation *op,
                                        RankedTensorType tensorType,
                                        gpu::MemDescType memType);

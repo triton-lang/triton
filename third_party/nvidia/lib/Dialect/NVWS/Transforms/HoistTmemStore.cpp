@@ -353,6 +353,7 @@ public:
     mlir::RewritePatternSet patterns(context);
     patterns.add<FoldTmemStoreIntoAlloc>(context);
     ConvertLayoutOp::getCanonicalizationPatterns(patterns, context);
+    ttng::populateTMEMStoreConvertLayoutPatterns(patterns);
     if (failed(applyPatternsGreedily(m, std::move(patterns))))
       signalPassFailure();
 

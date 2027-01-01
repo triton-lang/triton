@@ -45,6 +45,54 @@ template <> struct hash<CacheKey> {
 
 namespace mlir::triton::gpu {
 
+// Backend dialects own tensor-memory layouts and effects. Generic TTGIR
+// dispatches through this interface without importing backend dialect headers.
+class DialectTensorMemoryInterface
+    : public DialectInterface::Base<DialectTensorMemoryInterface> {
+public:
+  DialectTensorMemoryInterface(Dialect *dialect) : Base(dialect) {}
+
+  virtual bool supportsEncoding(Attribute encoding) const = 0;
+  virtual bool isMemorySpace(Attribute memorySpace) const = 0;
+  virtual SideEffects::Resource *getMemoryResource() const = 0;
+  virtual LinearLayout toLinearLayout(ArrayRef<int64_t> shape,
+                                      Attribute encoding) const = 0;
+  virtual LinearLayout toLinearLayout(MemDescType type) const = 0;
+  virtual LogicalResult
+  verifyRank(Attribute encoding, ArrayRef<int64_t> shape,
+             function_ref<InFlightDiagnostic()> emitError) const = 0;
+  virtual LogicalResult
+  verifyDescriptor(Attribute encoding, Attribute memorySpace, Type elementType,
+                   ArrayRef<int64_t> shape, ArrayRef<int64_t> allocShape,
+                   function_ref<InFlightDiagnostic()> emitError) const = 0;
+  virtual LogicalResult
+  verifyReinterpretRows(MemDescType src, MemDescType dst,
+                        const LinearLayout &srcAllocation,
+                        const LinearLayout &dstAllocation,
+                        function_ref<InFlightDiagnostic()> emitError) const = 0;
+  virtual LogicalResult
+  verifyIndex(MemDescType src, MemDescType dst,
+              function_ref<InFlightDiagnostic()> emitError) const = 0;
+
+  static const DialectTensorMemoryInterface *forEncoding(Attribute attr) {
+    if (!attr)
+      return nullptr;
+    const auto *iface =
+        attr.getDialect()
+            .getRegisteredInterface<DialectTensorMemoryInterface>();
+    return iface && iface->supportsEncoding(attr) ? iface : nullptr;
+  }
+
+  static const DialectTensorMemoryInterface *forMemorySpace(Attribute attr) {
+    if (!attr)
+      return nullptr;
+    const auto *iface =
+        attr.getDialect()
+            .getRegisteredInterface<DialectTensorMemoryInterface>();
+    return iface && iface->isMemorySpace(attr) ? iface : nullptr;
+  }
+};
+
 constexpr static char AttrMaxRegistersName[] = "ttg.maxnreg";
 constexpr static char AttrNumWarpsName[] = "ttg.num-warps";
 constexpr static char AttrWarpIdOffsetName[] = "ttg.warp-id-offset";

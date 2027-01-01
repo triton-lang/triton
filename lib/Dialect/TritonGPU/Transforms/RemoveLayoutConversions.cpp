@@ -1568,7 +1568,7 @@ public:
     MLIRContext *context = &getContext();
     ModuleOp m = getOperation();
     RewritePatternSet cleanUpPatterns(context);
-    ConvertLayoutOp::getCanonicalizationPatterns(cleanUpPatterns, context);
+    populateConvertLayoutCleanupPatterns(cleanUpPatterns);
     if (applyPatternsGreedily(m, std::move(cleanUpPatterns)).failed()) {
       signalPassFailure();
     }
@@ -1631,7 +1631,7 @@ public:
     // by the previous transformations.
     // scf canonicalization is best effort and doesn't need to converge
     RewritePatternSet convertCleanup(context);
-    ConvertLayoutOp::getCanonicalizationPatterns(convertCleanup, context);
+    populateConvertLayoutCleanupPatterns(convertCleanup);
     if (applyPatternsGreedily(m, std::move(convertCleanup)).failed()) {
       signalPassFailure();
     }
