@@ -8889,6 +8889,94 @@ def test_scan_dtype(op, in_dtype, dtype, member, device):
 
 
 @pytest.mark.interpreter
+@pytest.mark.parametrize("mode, dtype, K", [
+    ("bool", tl.int32, 4),
+    ("bool", tl.int64, 16),
+    ("bool", tl.int32, 32),
+    ("bool", tl.int64, 32),
+    ("bool", tl.int32, 64),
+    ("bool", tl.int64, 128),
+    ("bool", tl.int32, 512),
+    ("bit_and", tl.int32, 32),
+    ("bit_and", tl.int64, 64),
+    ("bit_and", tl.int32, 512),
+    ("where", tl.int32, 32),
+    ("where", tl.int64, 64),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cumsum_bool_1d(mode, dtype, K, reverse, device):
+
+    @triton.jit
+    def kernel(X, Z, K: tl.constexpr, MODE: tl.constexpr, DTYPE: tl.constexpr, REVERSE: tl.constexpr):
+        offs = tl.arange(0, K)
+        x = tl.load(X + offs)
+        if MODE == "bool":
+            bits = x
+        elif MODE == "bit_and":
+            bits = (x >> (offs % 32)) & 1
+        else:
+            bits = tl.where(x > 0, 1, 0)
+        z = tl.cumsum(bits, axis=0, reverse=REVERSE, dtype=DTYPE)
+        tl.store(Z + offs, z)
+
+    torch.manual_seed(0)
+    torch_dtype = torch.int32 if dtype == tl.int32 else torch.int64
+    if mode == "bool":
+        x = torch.randint(0, 2, (K, ), dtype=torch.bool, device=device)
+        ref_in = x.to(torch_dtype)
+    elif mode == "bit_and":
+        x = torch.randint(0, 2**31 - 1, (K, ), dtype=torch.int32, device=device)
+        offs = torch.arange(K, dtype=torch.int32, device=device)
+        ref_in = ((x >> (offs % 32)) & 1).to(torch_dtype)
+    else:
+        x = torch.randint(-2, 3, (K, ), dtype=torch.int32, device=device)
+        ref_in = (x > 0).to(torch_dtype)
+
+    z = torch.empty(K, dtype=torch_dtype, device=device)
+    num_warps = 16 if K == 512 else 4
+    kernel[(1, )](x, z, K=K, MODE=mode, DTYPE=dtype, REVERSE=reverse, num_warps=num_warps)
+    if reverse:
+        ref = torch.flip(torch.cumsum(torch.flip(ref_in, [0]), dim=0, dtype=torch_dtype), [0])
+    else:
+        ref = torch.cumsum(ref_in, dim=0, dtype=torch_dtype)
+    torch.testing.assert_close(z, ref)
+
+
+@pytest.mark.interpreter
+@pytest.mark.parametrize("shape, axis, dtype", [
+    ((4, 8), 1, tl.int32),
+    ((4, 8), 0, tl.int32),
+    ((8, 16), 1, tl.int64),
+    ((8, 16), 0, tl.int64),
+    ((2, 32), 1, tl.int32),
+    ((32, 2), 0, tl.int32),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cumsum_bool_2d(shape, axis, dtype, reverse, device):
+
+    @triton.jit
+    def kernel(X, Z, M: tl.constexpr, N: tl.constexpr, AXIS: tl.constexpr, DTYPE: tl.constexpr, REVERSE: tl.constexpr):
+        offs_m = tl.arange(0, M)[:, None]
+        offs_n = tl.arange(0, N)[None, :]
+        x = tl.load(X + offs_m * N + offs_n)
+        z = tl.cumsum(x, axis=AXIS, reverse=REVERSE, dtype=DTYPE)
+        tl.store(Z + offs_m * N + offs_n, z)
+
+    torch.manual_seed(0)
+    M, N = shape
+    torch_dtype = torch.int32 if dtype == tl.int32 else torch.int64
+    x = torch.randint(0, 2, shape, dtype=torch.bool, device=device)
+    z = torch.empty(shape, dtype=torch_dtype, device=device)
+    kernel[(1, )](x, z, M=M, N=N, AXIS=axis, DTYPE=dtype, REVERSE=reverse)
+    ref_in = x.to(torch_dtype)
+    if reverse:
+        ref = torch.flip(torch.cumsum(torch.flip(ref_in, [axis]), dim=axis, dtype=torch_dtype), [axis])
+    else:
+        ref = torch.cumsum(ref_in, dim=axis, dtype=torch_dtype)
+    torch.testing.assert_close(z, ref)
+
+
+@pytest.mark.interpreter
 @pytest.mark.parametrize("rank", [2, 3, 4, 5, 6])
 @pytest.mark.parametrize("trans_a", [False, True])
 @pytest.mark.parametrize("trans_b", [False, True])

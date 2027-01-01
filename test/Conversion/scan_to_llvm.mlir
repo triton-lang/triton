@@ -21,6 +21,11 @@
 // RUN: triton-opt %t/lane-local-carries.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=LOCAL
 // RUN: triton-opt %t/lane-local-carries.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=LOCAL
 
+// RUN: triton-opt %t/bool-scan.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=BOOL
+// RUN: triton-opt %t/bool-scan.mlir --allocate-amdgpu-shared-memory=arch=gfx1250 --convert-triton-amdgpu-to-llvm=gfx-arch=gfx1250 --canonicalize | FileCheck %s --check-prefix=AMD-BOOL
+// RUN: triton-opt %t/bool-scan-multiwarp.mlir --allocate-shared-memory --convert-triton-gpu-to-llvm --canonicalize | FileCheck %s --check-prefix=BOOL-MW
+// RUN: triton-opt %t/bool-scan-wave64.mlir --allocate-amdgpu-shared-memory=arch=gfx90a --convert-triton-amdgpu-to-llvm=gfx-arch=gfx90a --canonicalize | FileCheck %s --check-prefix=AMD-BOOL64
+
 //--- cross-cta.mlir
 // SCRATCH-REUSE-LABEL: @cross_cta
 // SCRATCH-REUSE: "tt.scan"
@@ -567,4 +572,362 @@ tt.func private @test_scan_lane_local_carries_broadcast_lanes_reverse(%arg: tens
   tt.return %result : tensor<8x16xi32, #lane_local>
 }
 
+}
+
+//--- bool-scan.mlir
+
+#full = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#subwarp = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
+#strided = #ttg.linear<{register = [], lane = [[1, 0], [0, 1], [0, 2], [0, 4], [0, 8]], warp = [[0, 0], [0, 0]], block = []}>
+#non_monotonic = #ttg.linear<{register = [], lane = [[2], [1], [4], [8], [16]], warp = [[0], [0]], block = []}>
+#seg2 = #ttg.blocked<{sizePerThread = [2], threadsPerWarp = [32], warpsPerCTA = [4], order = [0]}>
+#two_lanes = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [16, 2], warpsPerCTA = [4, 1], order = [1, 0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {
+// Full-warp forward boolean scan lowers directly to ballot + ctpop.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_full_forward_extui(
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL-DAG: %[[ALL:.*]] = llvm.mlir.constant(-1 : i32)
+// BOOL-DAG: %[[W31:.*]] = llvm.mlir.constant(31 : i32)
+// BOOL: %[[SHIFT:.*]] = llvm.xor %{{.*}}, %[[W31]] : i32
+// BOOL: %[[MASK:.*]] = llvm.lshr %[[ALL]], %[[SHIFT]] : i32
+// BOOL: %[[BALLOT:.*]] = nvvm.vote.sync ballot %{{.*}}, %{{.*}} -> i32
+// BOOL: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i32
+// BOOL: llvm.intr.ctpop(%[[MASKED]]) : (i32) -> i32
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL: llvm.return
+// AMD-BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_full_forward_extui(
+// AMD-BOOL-NOT: rocdl.ds_bpermute
+// AMD-BOOL: %[[BALLOT:.*]] = rocdl.ballot %{{.*}} : i32
+// AMD-BOOL: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %{{.*}} : i32
+// AMD-BOOL: llvm.intr.ctpop(%[[MASKED]]) : (i32) -> i32
+// AMD-BOOL-NOT: rocdl.ds_bpermute
+// AMD-BOOL: llvm.return
+tt.func private @test_bool_scan_full_forward_extui(%arg: tensor<32xi1, #full>) -> tensor<32xi32, #full> {
+  %ext = arith.extui %arg : tensor<32xi1, #full> to tensor<32xi32, #full>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<32xi32, #full>) -> tensor<32xi32, #full>
+  tt.return %result : tensor<32xi32, #full>
+}
+
+// Full-warp reverse i64 scan on (x & 1) uses ballot + ctpop + zext.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_full_reverse_andi_i64(
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL: %[[ALL:.*]] = llvm.mlir.constant(-1 : i32)
+// BOOL: %[[MASK:.*]] = llvm.shl %[[ALL]], %{{.*}} : i32
+// BOOL: %[[BALLOT:.*]] = nvvm.vote.sync ballot %{{.*}}, %{{.*}} -> i32
+// BOOL: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i32
+// BOOL: %[[CNT:.*]] = llvm.intr.ctpop(%[[MASKED]]) : (i32) -> i32
+// BOOL: llvm.zext %[[CNT]] : i32 to i64
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL: llvm.return
+// AMD-BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_full_reverse_andi_i64(
+// AMD-BOOL-NOT: rocdl.ds_bpermute
+// AMD-BOOL: %[[BALLOT:.*]] = rocdl.ballot %{{.*}} : i32
+// AMD-BOOL: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %{{.*}} : i32
+// AMD-BOOL: %[[CNT:.*]] = llvm.intr.ctpop(%[[MASKED]]) : (i32) -> i32
+// AMD-BOOL: llvm.zext %[[CNT]] : i32 to i64
+// AMD-BOOL-NOT: rocdl.ds_bpermute
+// AMD-BOOL: llvm.return
+tt.func private @test_bool_scan_full_reverse_andi_i64(%arg: tensor<32xi64, #full>) -> tensor<32xi64, #full> {
+  %c1 = arith.constant dense<1> : tensor<32xi64, #full>
+  %bits = arith.andi %arg, %c1 : tensor<32xi64, #full>
+  %result = "tt.scan"(%bits) <{axis = 0 : i32, reverse = true}> ({
+  ^bb0(%lhs: i64, %rhs: i64):
+    %sum = arith.addi %lhs, %rhs : i64
+    tt.scan.return %sum : i64
+  }) : (tensor<32xi64, #full>) -> tensor<32xi64, #full>
+  tt.return %result : tensor<32xi64, #full>
+}
+
+// Sub-warp contiguous 2D boolean scan intersects prefix mask with group mask.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_subwarp_contiguous(
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL-DAG: %[[GBITS:.*]] = llvm.mlir.constant(24 : i32)
+// BOOL-DAG: %[[ZMASK:.*]] = llvm.mlir.constant(255 : i32)
+// BOOL: %[[LEADER:.*]] = llvm.and %{{.*}}, %[[GBITS]] : i32
+// BOOL: %[[GMASK:.*]] = llvm.shl %[[ZMASK]], %[[LEADER]] : i32
+// BOOL: %[[MASK:.*]] = llvm.and %{{.*}}, %[[GMASK]] : i32
+// BOOL: %[[BALLOT:.*]] = nvvm.vote.sync ballot %{{.*}}, %{{.*}} -> i32
+// BOOL: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i32
+// BOOL: llvm.intr.ctpop(%[[MASKED]]) : (i32) -> i32
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL: llvm.return
+tt.func private @test_bool_scan_subwarp_contiguous(%arg: tensor<16x8xi1, #subwarp>) -> tensor<16x8xi32, #subwarp> {
+  %ext = arith.extui %arg : tensor<16x8xi1, #subwarp> to tensor<16x8xi32, #subwarp>
+  %result = "tt.scan"(%ext) <{axis = 1 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<16x8xi32, #subwarp>) -> tensor<16x8xi32, #subwarp>
+  tt.return %result : tensor<16x8xi32, #subwarp>
+}
+
+// Sub-warp strided 2D reverse boolean scan isolates even/odd rows via 0x55555555.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_subwarp_strided_reverse(
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL-DAG: %[[GBITS:.*]] = llvm.mlir.constant(1 : i32)
+// BOOL-DAG: %[[ZMASK:.*]] = llvm.mlir.constant(1431655765 : i32)
+// BOOL: %[[LEADER:.*]] = llvm.and %{{.*}}, %[[GBITS]] : i32
+// BOOL: %[[GMASK:.*]] = llvm.shl %[[ZMASK]], %[[LEADER]] : i32
+// BOOL: %[[MASK:.*]] = llvm.and %{{.*}}, %[[GMASK]] : i32
+// BOOL: %[[BALLOT:.*]] = nvvm.vote.sync ballot %{{.*}}, %{{.*}} -> i32
+// BOOL: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i32
+// BOOL: llvm.intr.ctpop(%[[MASKED]]) : (i32) -> i32
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL: llvm.return
+// AMD-BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_subwarp_strided_reverse(
+// AMD-BOOL-NOT: rocdl.ds_bpermute
+// AMD-BOOL-DAG: %[[GBITS:.*]] = llvm.mlir.constant(1 : i32)
+// AMD-BOOL-DAG: %[[ZMASK:.*]] = llvm.mlir.constant(1431655765 : i32)
+// AMD-BOOL: %[[LEADER:.*]] = llvm.and %{{.*}}, %[[GBITS]] : i32
+// AMD-BOOL: %[[GMASK:.*]] = llvm.shl %[[ZMASK]], %[[LEADER]] : i32
+// AMD-BOOL: %[[MASK:.*]] = llvm.and %{{.*}}, %[[GMASK]] : i32
+// AMD-BOOL: %[[BALLOT:.*]] = rocdl.ballot %{{.*}} : i32
+// AMD-BOOL: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i32
+// AMD-BOOL: llvm.intr.ctpop(%[[MASKED]]) : (i32) -> i32
+// AMD-BOOL-NOT: rocdl.ds_bpermute
+// AMD-BOOL: llvm.return
+tt.func private @test_bool_scan_subwarp_strided_reverse(%arg: tensor<2x16xi1, #strided>) -> tensor<2x16xi32, #strided> {
+  %ext = arith.extui %arg : tensor<2x16xi1, #strided> to tensor<2x16xi32, #strided>
+  %result = "tt.scan"(%ext) <{axis = 1 : i32, reverse = true}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<2x16xi32, #strided>) -> tensor<2x16xi32, #strided>
+  tt.return %result : tensor<2x16xi32, #strided>
+}
+
+// Multi-warp (K=128, 4 warps) uses ballot + ctpop intra-warp and shared memory
+// for warp totals.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_multiwarp_registers(
+// BOOL-NOT: nvvm.shfl.sync
+// BOOL: nvvm.vote.sync ballot
+// BOOL: llvm.intr.ctpop
+// BOOL: nvvm.barrier
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: llvm.intr.ctpop
+// BOOL: llvm.return
+tt.func private @test_bool_scan_multiwarp_registers(%arg: tensor<128xi1, #full>) -> tensor<128xi32, #full> {
+  %ext = arith.extui %arg : tensor<128xi1, #full> to tensor<128xi32, #full>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<128xi32, #full>) -> tensor<128xi32, #full>
+  tt.return %result : tensor<128xi32, #full>
+}
+
+// Negative: general i32 input without [0, 1] proof keeps shuffle scan.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_negative_general_i32(
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL-COUNT-5: nvvm.shfl.sync up
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL: llvm.return
+tt.func private @test_bool_scan_negative_general_i32(%arg: tensor<32xi32, #full>) -> tensor<32xi32, #full> {
+  %result = "tt.scan"(%arg) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<32xi32, #full>) -> tensor<32xi32, #full>
+  tt.return %result : tensor<32xi32, #full>
+}
+
+// Negative: sign-extending i1 produces {0, -1}, not {0, 1}.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_negative_extsi_i1(
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL-COUNT-5: nvvm.shfl.sync up
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL: llvm.return
+tt.func private @test_bool_scan_negative_extsi_i1(%arg: tensor<32xi1, #full>) -> tensor<32xi32, #full> {
+  %ext = arith.extsi %arg : tensor<32xi1, #full> to tensor<32xi32, #full>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<32xi32, #full>) -> tensor<32xi32, #full>
+  tt.return %result : tensor<32xi32, #full>
+}
+
+// Negative: non-add combiner keeps shuffle scan.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_negative_non_add(
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL-COUNT-5: nvvm.shfl.sync up
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL: llvm.return
+tt.func private @test_bool_scan_negative_non_add(%arg: tensor<32xi1, #full>) -> tensor<32xi32, #full> {
+  %ext = arith.extui %arg : tensor<32xi1, #full> to tensor<32xi32, #full>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %prod = arith.muli %lhs, %rhs : i32
+    tt.scan.return %prod : i32
+  }) : (tensor<32xi32, #full>) -> tensor<32xi32, #full>
+  tt.return %result : tensor<32xi32, #full>
+}
+
+// Negative: threadSegmentSize > 1 sums elements within each thread first.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_negative_thread_segment(
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL: nvvm.shfl.sync up
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL: llvm.return
+tt.func private @test_bool_scan_negative_thread_segment(%arg: tensor<64xi1, #seg2>) -> tensor<64xi32, #seg2> {
+  %ext = arith.extui %arg : tensor<64xi1, #seg2> to tensor<64xi32, #seg2>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<64xi32, #seg2>) -> tensor<64xi32, #seg2>
+  tt.return %result : tensor<64xi32, #seg2>
+}
+
+// Non-monotonic lane basis is canonicalized into the monotonic scan layout via
+// shfl.sync idx, scanned with ballot + ctpop, and transposed back.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_non_monotonic_canonicalized(
+// BOOL-NOT: nvvm.shfl.sync up
+// BOOL: nvvm.shfl.sync idx
+// BOOL: nvvm.vote.sync ballot
+// BOOL: llvm.intr.ctpop
+// BOOL: nvvm.shfl.sync idx
+// BOOL-NOT: nvvm.shfl.sync up
+// BOOL: llvm.return
+tt.func private @test_bool_scan_non_monotonic_canonicalized(%arg: tensor<32xi1, #non_monotonic>) -> tensor<32xi32, #non_monotonic> {
+  %ext = arith.extui %arg : tensor<32xi1, #non_monotonic> to tensor<32xi32, #non_monotonic>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<32xi32, #non_monotonic>) -> tensor<32xi32, #non_monotonic>
+  tt.return %result : tensor<32xi32, #non_monotonic>
+}
+
+// Negative: 2-lane i32 scan stays on a single shuffle round.
+// BOOL-LABEL: llvm.func {{.*}}@test_bool_scan_negative_two_lanes(
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL: nvvm.shfl.sync up
+// BOOL-NOT: nvvm.vote.sync
+// BOOL-NOT: ctpop
+// BOOL: llvm.return
+tt.func private @test_bool_scan_negative_two_lanes(%arg: tensor<64x2xi1, #two_lanes>) -> tensor<64x2xi32, #two_lanes> {
+  %ext = arith.extui %arg : tensor<64x2xi1, #two_lanes> to tensor<64x2xi32, #two_lanes>
+  %result = "tt.scan"(%ext) <{axis = 1 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<64x2xi32, #two_lanes>) -> tensor<64x2xi32, #two_lanes>
+  tt.return %result : tensor<64x2xi32, #two_lanes>
+}
+}
+
+//--- bool-scan-multiwarp.mlir
+
+#full16 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [32], warpsPerCTA = [16], order = [0]}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 16 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:100"} {
+// Intra-warp scan uses ballot + ctpop, while the recursive inter-warp scan on
+// 16 warp totals in [0, 32] uses shfl.sync.
+// BOOL-MW-LABEL: llvm.func {{.*}}@test_bool_scan_multiwarp_shfl_totals(
+// BOOL-MW-NOT: nvvm.shfl.sync
+// BOOL-MW: nvvm.vote.sync ballot
+// BOOL-MW: llvm.intr.ctpop
+// BOOL-MW: nvvm.barrier
+// BOOL-MW-NOT: nvvm.vote.sync
+// BOOL-MW-NOT: llvm.intr.ctpop
+// BOOL-MW: nvvm.shfl.sync idx
+// BOOL-MW-NOT: nvvm.vote.sync
+// BOOL-MW-NOT: llvm.intr.ctpop
+// BOOL-MW: llvm.return
+tt.func private @test_bool_scan_multiwarp_shfl_totals(%arg: tensor<512xi1, #full16>) -> tensor<512xi32, #full16> {
+  %ext = arith.extui %arg : tensor<512xi1, #full16> to tensor<512xi32, #full16>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<512xi32, #full16>) -> tensor<512xi32, #full16>
+  tt.return %result : tensor<512xi32, #full16>
+}
+}
+
+//--- bool-scan-wave64.mlir
+
+#wave64 = #ttg.blocked<{sizePerThread = [1], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
+#wave64_strided = #ttg.linear<{register = [], lane = [[1, 0], [0, 1], [0, 2], [0, 4], [0, 8], [0, 16]], warp = [[0, 0], [0, 0]], block = []}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32, ttg.target = "hip:gfx90a"} {
+// Full wave64 forward boolean scan uses i64 ballot + ctpop + trunc to i32.
+// AMD-BOOL64-LABEL: llvm.func {{.*}}@test_bool_scan_wave64_forward_i32(
+// AMD-BOOL64-NOT: rocdl.ds_bpermute
+// AMD-BOOL64-DAG: %[[ALL:.*]] = llvm.mlir.constant(-1 : i64)
+// AMD-BOOL64-DAG: %[[W63:.*]] = llvm.mlir.constant(63 : i64)
+// AMD-BOOL64: %[[SHIFT:.*]] = llvm.xor %{{.*}}, %[[W63]] : i64
+// AMD-BOOL64: %[[MASK:.*]] = llvm.lshr %[[ALL]], %[[SHIFT]] : i64
+// AMD-BOOL64: %[[BALLOT:.*]] = rocdl.ballot %{{.*}} : i64
+// AMD-BOOL64: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i64
+// AMD-BOOL64: %[[CNT:.*]] = llvm.intr.ctpop(%[[MASKED]]) : (i64) -> i64
+// AMD-BOOL64: llvm.trunc %[[CNT]] : i64 to i32
+// AMD-BOOL64-NOT: rocdl.ds_bpermute
+// AMD-BOOL64: llvm.return
+tt.func private @test_bool_scan_wave64_forward_i32(%arg: tensor<64xi1, #wave64>) -> tensor<64xi32, #wave64> {
+  %ext = arith.extui %arg : tensor<64xi1, #wave64> to tensor<64xi32, #wave64>
+  %result = "tt.scan"(%ext) <{axis = 0 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<64xi32, #wave64>) -> tensor<64xi32, #wave64>
+  tt.return %result : tensor<64xi32, #wave64>
+}
+
+// Full wave64 reverse i64 scan on (x & 1) uses i64 ballot + ctpop directly.
+// AMD-BOOL64-LABEL: llvm.func {{.*}}@test_bool_scan_wave64_reverse_i64(
+// AMD-BOOL64-NOT: rocdl.ds_bpermute
+// AMD-BOOL64: %[[ALL:.*]] = llvm.mlir.constant(-1 : i64)
+// AMD-BOOL64: %[[MASK:.*]] = llvm.shl %[[ALL]], %{{.*}} : i64
+// AMD-BOOL64: %[[BALLOT:.*]] = rocdl.ballot %{{.*}} : i64
+// AMD-BOOL64: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i64
+// AMD-BOOL64: llvm.intr.ctpop(%[[MASKED]]) : (i64) -> i64
+// AMD-BOOL64-NOT: rocdl.ds_bpermute
+// AMD-BOOL64: llvm.return
+tt.func private @test_bool_scan_wave64_reverse_i64(%arg: tensor<64xi64, #wave64>) -> tensor<64xi64, #wave64> {
+  %c1 = arith.constant dense<1> : tensor<64xi64, #wave64>
+  %bits = arith.andi %arg, %c1 : tensor<64xi64, #wave64>
+  %result = "tt.scan"(%bits) <{axis = 0 : i32, reverse = true}> ({
+  ^bb0(%lhs: i64, %rhs: i64):
+    %sum = arith.addi %lhs, %rhs : i64
+    tt.scan.return %sum : i64
+  }) : (tensor<64xi64, #wave64>) -> tensor<64xi64, #wave64>
+  tt.return %result : tensor<64xi64, #wave64>
+}
+
+// Sub-wave64 strided 2D boolean scan uses the 64-bit group mask 0x5555555555555555.
+// AMD-BOOL64-LABEL: llvm.func {{.*}}@test_bool_scan_wave64_strided(
+// AMD-BOOL64-NOT: rocdl.ds_bpermute
+// AMD-BOOL64-DAG: %[[GBITS:.*]] = llvm.mlir.constant(1 : i64)
+// AMD-BOOL64-DAG: %[[ZMASK:.*]] = llvm.mlir.constant(6148914691236517205 : i64)
+// AMD-BOOL64: %[[LEADER:.*]] = llvm.and %{{.*}}, %[[GBITS]] : i64
+// AMD-BOOL64: %[[GMASK:.*]] = llvm.shl %[[ZMASK]], %[[LEADER]] : i64
+// AMD-BOOL64: %[[MASK:.*]] = llvm.and %{{.*}}, %[[GMASK]] : i64
+// AMD-BOOL64: %[[BALLOT:.*]] = rocdl.ballot %{{.*}} : i64
+// AMD-BOOL64: %[[MASKED:.*]] = llvm.and %[[BALLOT]], %[[MASK]] : i64
+// AMD-BOOL64: %[[CNT:.*]] = llvm.intr.ctpop(%[[MASKED]]) : (i64) -> i64
+// AMD-BOOL64: llvm.trunc %[[CNT]] : i64 to i32
+// AMD-BOOL64-NOT: rocdl.ds_bpermute
+// AMD-BOOL64: llvm.return
+tt.func private @test_bool_scan_wave64_strided(%arg: tensor<2x32xi1, #wave64_strided>) -> tensor<2x32xi32, #wave64_strided> {
+  %ext = arith.extui %arg : tensor<2x32xi1, #wave64_strided> to tensor<2x32xi32, #wave64_strided>
+  %result = "tt.scan"(%ext) <{axis = 1 : i32, reverse = false}> ({
+  ^bb0(%lhs: i32, %rhs: i32):
+    %sum = arith.addi %lhs, %rhs : i32
+    tt.scan.return %sum : i32
+  }) : (tensor<2x32xi32, #wave64_strided>) -> tensor<2x32xi32, #wave64_strided>
+  tt.return %result : tensor<2x32xi32, #wave64_strided>
+}
 }

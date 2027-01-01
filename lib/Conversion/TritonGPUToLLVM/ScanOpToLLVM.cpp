@@ -1,4 +1,5 @@
 #include "ReduceScanCommon.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "triton/Analysis/Utility.h"
 #include "triton/Conversion/TritonGPUToLLVM/PatternTritonGPUOpToLLVM.h"
 #include "triton/Conversion/TritonGPUToLLVM/TargetInfoBase.h"
@@ -11,6 +12,180 @@ using namespace mlir;
 using namespace mlir::triton;
 
 namespace {
+constexpr unsigned kMaxZeroOrOneDepth = 6;
+
+bool matchConstantIntAttr(arith::ConstantOp constOp,
+                          function_ref<bool(const APInt &)> pred) {
+  Attribute attr = constOp.getValueAttr();
+  if (auto intAttr = dyn_cast<IntegerAttr>(attr))
+    return pred(intAttr.getValue());
+  if (auto denseAttr = dyn_cast<DenseIntElementsAttr>(attr)) {
+    if (denseAttr.isSplat())
+      return pred(denseAttr.getSplatValue<APInt>());
+    return llvm::all_of(denseAttr.getValues<APInt>(), pred);
+  }
+  return false;
+}
+
+bool matchConstantInt(Value v, function_ref<bool(const APInt &)> pred,
+                      unsigned depth = 0) {
+  if (depth > kMaxZeroOrOneDepth)
+    return false;
+  Operation *defOp = v.getDefiningOp();
+  if (!defOp)
+    return false;
+  if (auto constOp = dyn_cast<arith::ConstantOp>(defOp))
+    return matchConstantIntAttr(constOp, pred);
+  if (auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(defOp))
+    return matchConstantInt(cvt.getSrc(), pred, depth + 1);
+  if (auto splat = dyn_cast<triton::SplatOp>(defOp))
+    return matchConstantInt(splat.getSrc(), pred, depth + 1);
+  if (auto broadcast = dyn_cast<triton::BroadcastOp>(defOp))
+    return matchConstantInt(broadcast.getSrc(), pred, depth + 1);
+  if (auto expand = dyn_cast<triton::ExpandDimsOp>(defOp))
+    return matchConstantInt(expand.getSrc(), pred, depth + 1);
+  if (auto reshape = dyn_cast<triton::ReshapeOp>(defOp))
+    return matchConstantInt(reshape.getSrc(), pred, depth + 1);
+  if (auto trans = dyn_cast<triton::TransOp>(defOp))
+    return matchConstantInt(trans.getSrc(), pred, depth + 1);
+  return false;
+}
+
+bool isZeroOrOneValue(Value v, unsigned depth = 0) {
+  auto intTy = dyn_cast<IntegerType>(getElementTypeOrSelf(v.getType()));
+  if (!intTy)
+    return false;
+  if (intTy.getWidth() == 1)
+    return true;
+  if (depth > kMaxZeroOrOneDepth)
+    return false;
+  Operation *defOp = v.getDefiningOp();
+  if (!defOp)
+    return false;
+  if (auto constOp = dyn_cast<arith::ConstantOp>(defOp))
+    return matchConstantIntAttr(constOp,
+                                [](const APInt &val) { return val.ule(1); });
+  if (auto extUI = dyn_cast<arith::ExtUIOp>(defOp))
+    return isZeroOrOneValue(extUI.getIn(), depth + 1);
+  if (auto extSI = dyn_cast<arith::ExtSIOp>(defOp)) {
+    auto srcIntTy =
+        dyn_cast<IntegerType>(getElementTypeOrSelf(extSI.getIn().getType()));
+    return srcIntTy && srcIntTy.getWidth() > 1 &&
+           isZeroOrOneValue(extSI.getIn(), depth + 1);
+  }
+  if (auto truncI = dyn_cast<arith::TruncIOp>(defOp))
+    return isZeroOrOneValue(truncI.getIn(), depth + 1);
+  if (auto andI = dyn_cast<arith::AndIOp>(defOp))
+    return isZeroOrOneValue(andI.getLhs(), depth + 1) ||
+           isZeroOrOneValue(andI.getRhs(), depth + 1);
+  if (auto orI = dyn_cast<arith::OrIOp>(defOp))
+    return isZeroOrOneValue(orI.getLhs(), depth + 1) &&
+           isZeroOrOneValue(orI.getRhs(), depth + 1);
+  if (auto xorI = dyn_cast<arith::XOrIOp>(defOp))
+    return isZeroOrOneValue(xorI.getLhs(), depth + 1) &&
+           isZeroOrOneValue(xorI.getRhs(), depth + 1);
+  if (auto mulI = dyn_cast<arith::MulIOp>(defOp))
+    return isZeroOrOneValue(mulI.getLhs(), depth + 1) &&
+           isZeroOrOneValue(mulI.getRhs(), depth + 1);
+  if (auto subI = dyn_cast<arith::SubIOp>(defOp))
+    return matchConstantInt(
+               subI.getLhs(), [](const APInt &val) { return val.isOne(); },
+               depth + 1) &&
+           isZeroOrOneValue(subI.getRhs(), depth + 1);
+  if (auto remUI = dyn_cast<arith::RemUIOp>(defOp))
+    return matchConstantInt(
+        remUI.getRhs(), [](const APInt &val) { return val == 2; }, depth + 1);
+  if (auto shrUI = dyn_cast<arith::ShRUIOp>(defOp)) {
+    unsigned bitWidth = intTy.getWidth();
+    return matchConstantInt(
+        shrUI.getRhs(),
+        [bitWidth](const APInt &val) { return val == bitWidth - 1; },
+        depth + 1);
+  }
+  if (auto selectOp = dyn_cast<arith::SelectOp>(defOp))
+    return isZeroOrOneValue(selectOp.getTrueValue(), depth + 1) &&
+           isZeroOrOneValue(selectOp.getFalseValue(), depth + 1);
+  if (auto cvt = dyn_cast<triton::gpu::ConvertLayoutOp>(defOp))
+    return isZeroOrOneValue(cvt.getSrc(), depth + 1);
+  if (auto splat = dyn_cast<triton::SplatOp>(defOp))
+    return isZeroOrOneValue(splat.getSrc(), depth + 1);
+  if (auto broadcast = dyn_cast<triton::BroadcastOp>(defOp))
+    return isZeroOrOneValue(broadcast.getSrc(), depth + 1);
+  if (auto expand = dyn_cast<triton::ExpandDimsOp>(defOp))
+    return isZeroOrOneValue(expand.getSrc(), depth + 1);
+  if (auto reshape = dyn_cast<triton::ReshapeOp>(defOp))
+    return isZeroOrOneValue(reshape.getSrc(), depth + 1);
+  if (auto trans = dyn_cast<triton::TransOp>(defOp))
+    return isZeroOrOneValue(trans.getSrc(), depth + 1);
+  if (auto split = dyn_cast<triton::SplitOp>(defOp))
+    return isZeroOrOneValue(split.getSrc(), depth + 1);
+  if (auto join = dyn_cast<triton::JoinOp>(defOp))
+    return isZeroOrOneValue(join.getLhs(), depth + 1) &&
+           isZeroOrOneValue(join.getRhs(), depth + 1);
+  if (auto castOp = dyn_cast<UnrealizedConversionCastOp>(defOp))
+    return castOp->getNumOperands() == 1 &&
+           getElementTypeOrSelf(castOp->getOperand(0).getType()) == intTy &&
+           isZeroOrOneValue(castOp->getOperand(0), depth + 1);
+  return false;
+}
+
+bool isIntegerAddScan(triton::ScanOp op) {
+  if (op.getNumOperands() != 1 || op.getNumResults() != 1)
+    return false;
+  auto intTy = dyn_cast<IntegerType>(op.getElementTypes().front());
+  if (!intTy || intTy.getWidth() > 64)
+    return false;
+  Block &block = op.getCombineOp().front();
+  if (!llvm::hasSingleElement(block.without_terminator()))
+    return false;
+  auto addOp = dyn_cast<arith::AddIOp>(&block.front());
+  if (!addOp)
+    return false;
+  auto returnOp = dyn_cast<triton::ScanReturnOp>(block.getTerminator());
+  if (!returnOp || returnOp->getNumOperands() != 1 ||
+      returnOp->getOperand(0) != addOp.getResult())
+    return false;
+  Value arg0 = block.getArgument(0);
+  Value arg1 = block.getArgument(1);
+  Value lhs = addOp.getLhs();
+  Value rhs = addOp.getRhs();
+  return (lhs == arg0 && rhs == arg1) || (lhs == arg1 && rhs == arg0);
+}
+
+// If every segment bit < numSegments along `axis` is owned exclusively by
+// distinct pure lane basis vectors in strictly increasing lane-bit order,
+// return the bitmask of those lane bit indices.
+std::optional<unsigned> getMonotonicAxisLaneBits(const LinearLayout &layout,
+                                                 unsigned axis,
+                                                 unsigned numSegments) {
+  auto *ctx = layout.getInDimNames().begin()->getContext();
+  auto kReg = StringAttr::get(ctx, "register");
+  auto kLane = StringAttr::get(ctx, "lane");
+  auto kWarp = StringAttr::get(ctx, "warp");
+  auto kBlock = StringAttr::get(ctx, "block");
+  auto dims = llvm::to_vector(layout.getOutDimNames());
+  unsigned segMask = numSegments - 1;
+  if (getOutputBasisMask(layout, {kReg, kWarp, kBlock}, dims[axis]) & segMask)
+    return std::nullopt;
+
+  unsigned expected = 1;
+  unsigned axisLaneBits = 0;
+  for (auto [bit, basis] : llvm::enumerate(layout.getBases().lookup(kLane))) {
+    if ((static_cast<unsigned>(basis[axis]) & segMask) == 0)
+      continue;
+    if (static_cast<unsigned>(basis[axis]) != expected)
+      return std::nullopt;
+    for (unsigned d = 0; d < basis.size(); ++d)
+      if (d != axis && basis[d] != 0)
+        return std::nullopt;
+    axisLaneBits |= 1u << bit;
+    expected <<= 1;
+  }
+  if (expected != numSegments)
+    return std::nullopt;
+  return axisLaneBits;
+}
+
 struct ScanOpConversion : public ConvertOpToLLVMPattern<triton::ScanOp> {
   // Values are indexed by register, then by combiner operand.
   using ScanValues = SmallVector<SmallVector<Value>>;
@@ -46,7 +221,9 @@ struct ScanOpConversion : public ConvertOpToLLVMPattern<triton::ScanOp> {
     Value laneId = b.urem(threadId, b.i32_val(warpSize));
     Value warpId = b.udiv(threadId, b.i32_val(warpSize));
 
-    emitScan(op, helper, values, laneId, warpId, rewriter);
+    bool isBooleanAdd =
+        isIntegerAddScan(op) && isZeroOrOneValue(op.getOperand(0));
+    emitScan(op, helper, values, laneId, warpId, rewriter, isBooleanAdd);
 
     SmallVector<Value> results;
     for (unsigned i = 0; i < op.getNumOperands(); ++i) {
@@ -64,13 +241,16 @@ struct ScanOpConversion : public ConvertOpToLLVMPattern<triton::ScanOp> {
 private:
   void emitScan(triton::ScanOp op, const ScanLoweringHelper &helper,
                 ScanValues &values, Value laneId, Value warpId,
-                ConversionPatternRewriter &rewriter) const {
+                ConversionPatternRewriter &rewriter,
+                bool isBooleanInput) const {
     permuteRegisters(values, helper.getRegisterOrder());
     scanWithinThreads(op, values, helper.getThreadSegmentSize(), rewriter);
     ScanValues intraWarpTotals;
     SmallVector<ScanCarry> interWarpCarries;
     if (helper.getIntraWarpTotalsLayout())
-      intraWarpTotals = scanWithinWarps(op, helper, values, laneId, rewriter);
+      intraWarpTotals =
+          scanWithinWarps(op, helper, values, laneId, rewriter,
+                          isBooleanInput && helper.getThreadSegmentSize() == 1);
     if (helper.getInterWarpTotalsLayout())
       interWarpCarries = scanAcrossWarps(
           op, helper, intraWarpTotals.empty() ? values : intraWarpTotals,
@@ -167,12 +347,84 @@ private:
       }
   }
 
+  bool tryScanBooleanLaneTotals(triton::ScanOp op, ScanValues &values,
+                                const LinearLayout &layout, unsigned numRegs,
+                                unsigned numSegments, Value laneId,
+                                ConversionPatternRewriter &rewriter) const {
+    if (numRegs != 1 || values.empty())
+      return false;
+    auto kLane = StringAttr::get(op.getContext(), "lane");
+    unsigned warpSize = layout.getInDimSize(kLane);
+    if (warpSize != 32 && warpSize != 64)
+      return false;
+    assert(values.front().size() == 1);
+    auto valIntTy = dyn_cast<IntegerType>(values.front().front().getType());
+    if (!valIntTy)
+      return false;
+    unsigned bitWidth = valIntTy.getWidth();
+    unsigned numLanes = numSegments;
+    // A single 32-bit shuffle round is already shorter than constructing a
+    // sub-warp group mask and running ballot + popcount. For 64-bit values
+    // (two shuffles per round) or >= 4 lanes (2+ rounds), ballot + popcount
+    // uses strictly fewer instructions and lower latency.
+    if (numLanes < 4 && bitWidth <= 32)
+      return false;
+
+    auto axisLaneBits =
+        getMonotonicAxisLaneBits(layout, op.getAxis(), numSegments);
+    if (!axisLaneBits)
+      return false;
+
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    bool reverse = op.getReverse();
+    Type ballotTy = int_ty(warpSize);
+    Value laneIdW = warpSize > 32 ? Value(b.zext(ballotTy, laneId)) : laneId;
+    Value allOnes = b.int_val(warpSize, -1);
+    // Keep shift amounts strictly in [0, warpSize - 1] to avoid poison.
+    Value prefixMask =
+        reverse
+            ? Value(b.shl(allOnes, laneIdW))
+            : Value(b.lshr(allOnes,
+                           b.xor_(laneIdW, b.int_val(warpSize, warpSize - 1))));
+
+    Value mask = prefixMask;
+    unsigned groupBits = (warpSize - 1) & ~*axisLaneBits;
+    if (groupBits != 0) {
+      Value groupLeader = b.and_(laneIdW, b.int_val(warpSize, groupBits));
+      uint64_t zeroMask = getGroupZeroMask(*axisLaneBits);
+      Value groupMask = b.shl(
+          b.int_val(warpSize, static_cast<int64_t>(zeroMask)), groupLeader);
+      mask = b.and_(prefixMask, groupMask);
+    }
+
+    Value zero = bitWidth == 1 ? Value() : b.int_val(bitWidth, 0);
+    for (unsigned base = 0; base < values.size(); ++base) {
+      Value val = values[base][0];
+      Value pred = bitWidth == 1 ? val : Value(b.icmp_ne(val, zero));
+      Value ballot = targetInfo.ballot(rewriter, loc, ballotTy, pred);
+      Value masked = b.and_(ballot, mask);
+      Value count = LLVM::CtPopOp::create(rewriter, loc, ballotTy, masked);
+      if (bitWidth < warpSize)
+        count = b.trunc(valIntTy, count);
+      else if (bitWidth > warpSize)
+        count = b.zext(valIntTy, count);
+      values[base][0] = count;
+    }
+    return true;
+  }
+
   void scanLaneTotals(triton::ScanOp op, ScanValues &values,
                       const LinearLayout &layout, unsigned numRegs,
                       unsigned numSegments, Value laneId,
-                      ConversionPatternRewriter &rewriter) const {
+                      ConversionPatternRewriter &rewriter,
+                      bool isBooleanInput) const {
     unsigned numLanes = numSegments / numRegs;
     if (numLanes == 1)
+      return;
+    if (isBooleanInput &&
+        tryScanBooleanLaneTotals(op, values, layout, numRegs, numSegments,
+                                 laneId, rewriter))
       return;
     auto loc = op.getLoc();
     auto b = TritonLLVMOpBuilder(loc, rewriter);
@@ -243,7 +495,8 @@ private:
   ScanValues scanWithinWarps(triton::ScanOp op,
                              const ScanLoweringHelper &helper,
                              const ScanValues &values, Value laneId,
-                             ConversionPatternRewriter &rewriter) const {
+                             ConversionPatternRewriter &rewriter,
+                             bool isBooleanInput) const {
     const auto &intraWarpTotalsLayout = *helper.getIntraWarpTotalsLayout();
     const auto &scanLayout = *helper.getIntraWarpScanLayout();
     unsigned segmentRegs = helper.getThreadSegmentSize();
@@ -260,7 +513,7 @@ private:
         scanLayout.sublayout({kReg}, {axis}).getNumConsecutiveInOut();
     scanWithinThreads(op, totals, numRegs, rewriter);
     scanLaneTotals(op, totals, scanLayout, numRegs, numSegments, laneId,
-                   rewriter);
+                   rewriter, isBooleanInput && numRegs == 1);
     return totals;
   }
 
@@ -311,7 +564,8 @@ private:
                       /*forceWarpShuffle=*/false, storePred, segmentLaneMask);
 
     ScanLoweringHelper totalsHelper(totalsLayout, op.getAxis());
-    emitScan(op, totalsHelper, totals, laneId, warpId, rewriter);
+    emitScan(op, totalsHelper, totals, laneId, warpId, rewriter,
+             /*isBooleanInput=*/false);
     return getSegmentCarries(op, totals, interWarpTotalsLayout, totalsLayout,
                              interWarpTotalsLayout.getOutDimSize(axis), laneId,
                              warpId, rewriter);
