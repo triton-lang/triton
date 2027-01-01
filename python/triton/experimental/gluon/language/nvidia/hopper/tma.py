@@ -25,12 +25,44 @@ __all__ = [
     "async_load_im2col",
     "async_store",
     "store_wait",
+    "tma_store_token",
     "tensor_descriptor",
     "tensor_descriptor_im2col",
     "tensor_descriptor_type",
     "tensor_descriptor_im2col_type",
     "make_tensor_descriptor",
 ]
+
+
+class tma_store_token_type(base_type):
+
+    def __eq__(self, other) -> bool:
+        return type(self) is type(other)
+
+    def __hash__(self) -> int:
+        return hash(type(self))
+
+    def __str__(self) -> str:
+        return "tma_store_token"
+
+
+class tma_store_token(base_value):
+    """Handle for one issued TMA store, for use with ``store_wait``.
+
+    The token names the store to wait for instead of a pending-group count.
+    It doesn't keep the store's shared-memory source live, so pass the source
+    in ``store_wait(..., deps=[src])`` as you would with a count.
+    """
+
+    def __init__(self, handle):
+        self.handle = handle
+        self.type = tma_store_token_type()
+
+    def _set_name(self, builder: "ir.builder", name: str) -> None:
+        self.handle.set_loc(builder.create_name_loc(name, self.handle.get_loc()))
+
+    def _flatten_ir(self, handles: List["ir.value"]) -> None:
+        handles.append(self.handle)
 
 
 @dataclass(eq=True)
@@ -312,12 +344,18 @@ def async_store(tensor_desc, coord, src, cache_policy=None, _semantic=None):
         cache_policy: A compile-time ``CachePolicy`` containing only an L2
             eviction policy. None leaves the policy unspecified. Cache policies
             are performance hints and do not affect synchronization.
+
+    Returns:
+        tma_store_token: A token naming this store, which ``store_wait``
+            accepts in place of a pending-group count. Callers who wait by
+            count can ignore it.
     """
     if _semantic.builder.options.enable_iisan:
         _emit_alignment_check(tensor_desc, coord, "async_store", "innermost coordinate", _semantic=_semantic)
     coord = _semantic._convert_to_ir_values(coord, require_i64=False)
     cache_policy = _tma_cache_policy(cache_policy, _semantic.builder)
-    _semantic.builder.create_async_tma_copy_local_to_global(tensor_desc.handle, coord, src.handle, cache_policy)
+    return tma_store_token(
+        _semantic.builder.create_async_tma_copy_local_to_global(tensor_desc.handle, coord, src.handle, cache_policy))
 
 
 @builtin
@@ -339,7 +377,7 @@ def _async_atomic_shared_to_global(kind, tensor_desc, coord, src, fn_name: str, 
     if _semantic.builder.options.enable_iisan:
         _emit_alignment_check(tensor_desc, coord, fn_name, "innermost coordinate", _semantic=_semantic)
     coord = _semantic._convert_to_ir_values(coord, require_i64=False)
-    _semantic.builder.create_async_tma_reduce(kind, tensor_desc.handle, coord, src.handle)
+    return tma_store_token(_semantic.builder.create_async_tma_reduce(kind, tensor_desc.handle, coord, src.handle))
 
 
 @builtin
@@ -352,8 +390,8 @@ def async_atomic_add(tensor_desc, coord, src, _semantic=None):
         coord (Sequence[int | ttgl.constexpr | ttgl.tensor]): Coordinates in the destination tensor.
         src (ttgl.shared_memory_descriptor): Source memory descriptor.
     """
-    _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.ADD, tensor_desc, coord, src, "async_atomic_add",
-                                   _semantic=_semantic)
+    return _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.ADD, tensor_desc, coord, src,
+                                          "async_atomic_add", _semantic=_semantic)
 
 
 @builtin
@@ -366,8 +404,8 @@ def async_atomic_min(tensor_desc, coord, src, _semantic=None):
         coord (Sequence[int | ttgl.constexpr | ttgl.tensor]): Coordinates in the destination tensor.
         src (ttgl.shared_memory_descriptor): Source memory descriptor.
     """
-    _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.MIN, tensor_desc, coord, src, "async_atomic_min",
-                                   _semantic=_semantic)
+    return _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.MIN, tensor_desc, coord, src,
+                                          "async_atomic_min", _semantic=_semantic)
 
 
 @builtin
@@ -380,8 +418,8 @@ def async_atomic_max(tensor_desc, coord, src, _semantic=None):
         coord (Sequence[int | ttgl.constexpr | ttgl.tensor]): Coordinates in the destination tensor.
         src (ttgl.shared_memory_descriptor): Source memory descriptor.
     """
-    _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.MAX, tensor_desc, coord, src, "async_atomic_max",
-                                   _semantic=_semantic)
+    return _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.MAX, tensor_desc, coord, src,
+                                          "async_atomic_max", _semantic=_semantic)
 
 
 @builtin
@@ -394,8 +432,8 @@ def async_atomic_and(tensor_desc, coord, src, _semantic=None):
         coord (Sequence[int | ttgl.constexpr | ttgl.tensor]): Coordinates in the destination tensor.
         src (ttgl.shared_memory_descriptor): Source memory descriptor.
     """
-    _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.AND, tensor_desc, coord, src, "async_atomic_and",
-                                   _semantic=_semantic)
+    return _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.AND, tensor_desc, coord, src,
+                                          "async_atomic_and", _semantic=_semantic)
 
 
 @builtin
@@ -408,8 +446,8 @@ def async_atomic_or(tensor_desc, coord, src, _semantic=None):
         coord (Sequence[int | ttgl.constexpr | ttgl.tensor]): Coordinates in the destination tensor.
         src (ttgl.shared_memory_descriptor): Source memory descriptor.
     """
-    _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.OR, tensor_desc, coord, src, "async_atomic_or",
-                                   _semantic=_semantic)
+    return _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.OR, tensor_desc, coord, src, "async_atomic_or",
+                                          _semantic=_semantic)
 
 
 @builtin
@@ -422,8 +460,8 @@ def async_atomic_xor(tensor_desc, coord, src, _semantic=None):
         coord (Sequence[int | ttgl.constexpr | ttgl.tensor]): Coordinates in the destination tensor.
         src (ttgl.shared_memory_descriptor): Source memory descriptor.
     """
-    _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.XOR, tensor_desc, coord, src, "async_atomic_xor",
-                                   _semantic=_semantic)
+    return _async_atomic_shared_to_global(ttgl.ir.DESCRIPTOR_REDUCE_KIND.XOR, tensor_desc, coord, src,
+                                          "async_atomic_xor", _semantic=_semantic)
 
 
 @builtin
@@ -432,10 +470,13 @@ def store_wait(pendings, read_only=True, deps=(), _semantic=None):
     Wait for pending bulk and TMA stores in their shared completion queue.
 
     Args:
-        pendings (int | ttgl.constexpr): Maximum number of committed store groups allowed to remain pending.
+        pendings (int | ttgl.constexpr | tma_store_token): Maximum number of committed store groups allowed to
+            remain pending, or a token returned by a TMA store operation, in which case the wait covers that
+            store and lets later TMA stores stay pending.
         read_only (bool | ttgl.constexpr): If true, wait only until the pending stores have finished reading
             their shared-memory sources, but writes may not be visible in HBM. Defaults to true.
         deps (Sequence[shared_memory_descriptor]): Shared-memory sources to keep live through this wait.
+            A token doesn't replace them.
 
     Notes:
         By default, ``tma.store_wait`` only waits for the TMA store to finish reading from the shared memory,
@@ -443,9 +484,13 @@ def store_wait(pendings, read_only=True, deps=(), _semantic=None):
         messages between CTAs, or between nvlink devices then you will need to use ``read_only=False`` before any
         release operation.
     """
-    pendings = _unwrap_if_constexpr(pendings)
     read_only = _unwrap_if_constexpr(read_only)
-    _semantic.builder.create_async_tma_store_wait(pendings, read_only, [src.handle for src in deps])
+    dep_handles = [src.handle for src in deps]
+    if isinstance(pendings, tma_store_token):
+        _semantic.builder.create_async_tma_store_wait(pendings.handle, read_only, dep_handles)
+    else:
+        pendings = _unwrap_if_constexpr(pendings)
+        _semantic.builder.create_async_tma_store_wait(pendings, read_only, dep_handles)
 
 
 @builtin

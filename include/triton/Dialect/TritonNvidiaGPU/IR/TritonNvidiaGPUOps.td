@@ -811,6 +811,7 @@ def TTNG_AsyncTMACopyLocalToGlobalOp : TTNG_Op<"async_tma_copy_local_to_global",
     Arg<TTG_MemDescType, "", AsyncSharedRead>:$src,
     OptionalAttr<AnyAttr>:$cachePolicy
   );
+  let results = (outs TTG_AsyncToken:$token);
 
   let builders = [
     OpBuilder<(ins "Value":$desc, "ValueRange":$coord, "Value":$src), [{
@@ -841,6 +842,7 @@ def TTNG_AsyncTMAReduceOp : TTNG_Op<"async_tma_reduce", [AtomicOpInterface, TMAS
     Variadic<I32>:$coord,
     Arg<TTG_MemDescType, "", AsyncSharedRead>:$src
   );
+  let results = (outs TTG_AsyncToken:$token);
 
   let assemblyFormat = [{
     $kind `,` $desc `[` $coord `]` $src
@@ -923,6 +925,7 @@ def TTNG_AsyncTMAScatterOp : TTNG_Op<"async_tma_scatter", [
     Arg<TTG_MemDescType, "", AsyncSharedRead>:$src,
     OptionalAttr<AnyAttr>:$cachePolicy
   );
+  let results = (outs TTG_AsyncToken:$token);
 
   let builders = [
     OpBuilder<(ins "Value":$desc, "Value":$xOffsets, "Value":$yOffset, "Value":$src), [{
@@ -938,22 +941,42 @@ def TTNG_AsyncTMAScatterOp : TTNG_Op<"async_tma_scatter", [
   let hasVerifier = 1;
 }
 
-def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [MemWaitOpInterface]> {
+def TTNG_TMAStoreWaitOp : TTNG_Op<"async_tma_store_wait", [AttrSizedOperandSegments, MemWaitOpInterface]> {
   let summary = "wait for pending bulk and TMA store operations.";
-  let arguments = (ins I32Attr:$pendings, UnitAttr:$read_only, Variadic<TTG_MemDescType>:$deps);
+  let arguments = (ins Optional<TTG_AsyncToken>:$token,
+                       OptionalAttr<I32Attr>:$pendings,
+                       UnitAttr:$read_only,
+                       Variadic<TTG_MemDescType>:$deps);
   let description = [{
-    Wait for the associated store operations to complete. When `read_only` is
-    set, only wait until their reads from shared memory have completed. This is
-    needed before shared memory can be written to again. Optional dependencies
-    keep the source buffers live through this wait.
+    Wait for the associated store operations to complete. Exactly one of
+    `token` and `pendings` must be present: `pendings` allows that many
+    committed store groups to remain pending, while `token` waits for the
+    TMA store that produced the token (a later pass resolves it to an
+    explicit pending count). When `read_only` is set, only wait until their
+    reads from shared memory have completed. This is needed before shared
+    memory can be written to again. Optional dependencies keep the source
+    buffers live through this wait; a token does not replace them.
   }];
 
   let builders = [
     OpBuilder<(ins "uint32_t":$pendings, "bool":$readOnly), [{
-      build($_builder, $_state, pendings, readOnly, ValueRange{});
+      build($_builder, $_state, Value(),
+            $_builder.getI32IntegerAttr(pendings), readOnly, ValueRange{});
+    }]>,
+    OpBuilder<(ins "uint32_t":$pendings, "bool":$readOnly,
+                   "ValueRange":$deps), [{
+      build($_builder, $_state, Value(),
+            $_builder.getI32IntegerAttr(pendings), readOnly, deps);
+    }]>,
+    OpBuilder<(ins "Value":$token, "bool":$readOnly), [{
+      build($_builder, $_state, token, IntegerAttr(), readOnly, ValueRange{});
+    }]>,
+    OpBuilder<(ins "Value":$token, "bool":$readOnly, "ValueRange":$deps), [{
+      build($_builder, $_state, token, IntegerAttr(), readOnly, deps);
     }]>
   ];
-  let assemblyFormat = "attr-dict (`deps` $deps^ `:` type($deps))?";
+  let assemblyFormat = "($token^)? attr-dict (`deps` $deps^ `:` type($deps))?";
+  let hasVerifier = 1;
   let extraClassDeclaration = [{
     bool getMayCompleteGlobalWrites() { return !getReadOnly(); }
   }];

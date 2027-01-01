@@ -1774,7 +1774,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @async_tma_reduce_rejects_unsupported_kind(%arg0: !tt.tensordesc<32x32xf32, #shared>, %x: i32) {
     %src = ttg.local_alloc : () -> !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     // expected-error @below {{unsupported reduce kind inc for element type 'f32'}}
-    ttng.async_tma_reduce inc, %arg0[%x, %x] %src : !tt.tensordesc<32x32xf32, #shared>, !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
+    %tma_token_1 = ttng.async_tma_reduce inc, %arg0[%x, %x] %src : !tt.tensordesc<32x32xf32, #shared>, !ttg.memdesc<32x32xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -1806,7 +1806,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func public @async_tma_reduce_rejects_signed_i64_add(%arg0: !tt.tensordesc<32x32xsi64, #shared>, %x: i32) {
     %src = ttg.local_alloc : () -> !ttg.memdesc<32x32xi64, #shared, #smem, mutable>
     // expected-error @below {{unsupported reduce kind add for element type 'si64'}}
-    ttng.async_tma_reduce add, %arg0[%x, %x] %src : !tt.tensordesc<32x32xsi64, #shared>, !ttg.memdesc<32x32xi64, #shared, #smem, mutable>
+    %tma_token_2 = ttng.async_tma_reduce add, %arg0[%x, %x] %src : !tt.tensordesc<32x32xsi64, #shared>, !ttg.memdesc<32x32xi64, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -2043,18 +2043,18 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
   tt.func @tma_store_rejects_remote_source(%desc: !tt.tensordesc<128x64xi32, #shared>, %view: !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>, %x: i32) {
     // expected-error @below {{source subview may have an origin in another CTA}}
-    ttng.async_tma_copy_local_to_global %desc[%x, %x] %view : !tt.tensordesc<128x64xi32, #shared>, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
+    %tma_token_3 = ttng.async_tma_copy_local_to_global %desc[%x, %x] %view : !tt.tensordesc<128x64xi32, #shared>, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
     tt.return
   }
   tt.func @tma_reduce_rejects_remote_source(%desc: !tt.tensordesc<128x64xi32, #shared>, %view: !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>, %x: i32) {
     // expected-error @below {{source subview may have an origin in another CTA}}
-    ttng.async_tma_reduce add, %desc[%x, %x] %view : !tt.tensordesc<128x64xi32, #shared>, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
+    %tma_token_4 = ttng.async_tma_reduce add, %desc[%x, %x] %view : !tt.tensordesc<128x64xi32, #shared>, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
     tt.return
   }
 
   tt.func @tma_scatter_rejects_remote_source(%desc: !tt.tensordesc<1x64xi32, #shared>, %view: !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>, %indices: tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>, %y: i32) {
     // expected-error @below {{source subview may have an origin in another CTA}}
-    ttng.async_tma_scatter %desc[%indices, %y] %view : !tt.tensordesc<1x64xi32, #shared>, tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>, i32, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
+    %tma_token_5 = ttng.async_tma_scatter %desc[%indices, %y] %view : !tt.tensordesc<1x64xi32, #shared>, tensor<128xi32, #ttg.slice<{dim = 1, parent = #blocked}>>, i32, !ttg.memdesc<128x64xi32, #shared, #smem, mutable, 256x64>
     tt.return
   }
 }
@@ -2086,13 +2086,13 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   tt.func @tma_store_rejects_rows_smaller_than_cta_split(%desc: !tt.tensordesc<1x64xf16, #shared>, %src: !ttg.memdesc<1x64xf16, #shared, #smem, mutable>, %x: i32) {
     // expected-error @below {{TMA shared-memory shape must cover every CTA split: dimension 0 has size 1 but 2 CTA splits}}
-    ttng.async_tma_copy_local_to_global %desc[%x, %x] %src : !tt.tensordesc<1x64xf16, #shared>, !ttg.memdesc<1x64xf16, #shared, #smem, mutable>
+    %tma_token_6 = ttng.async_tma_copy_local_to_global %desc[%x, %x] %src : !tt.tensordesc<1x64xf16, #shared>, !ttg.memdesc<1x64xf16, #shared, #smem, mutable>
     tt.return
   }
 
   tt.func @tma_reduce_rejects_rows_smaller_than_cta_split(%desc: !tt.tensordesc<1x64xf16, #shared>, %src: !ttg.memdesc<1x64xf16, #shared, #smem, mutable>, %x: i32) {
     // expected-error @below {{TMA shared-memory shape must cover every CTA split: dimension 0 has size 1 but 2 CTA splits}}
-    ttng.async_tma_reduce add, %desc[%x, %x] %src : !tt.tensordesc<1x64xf16, #shared>, !ttg.memdesc<1x64xf16, #shared, #smem, mutable>
+    %tma_token_7 = ttng.async_tma_reduce add, %desc[%x, %x] %src : !tt.tensordesc<1x64xf16, #shared>, !ttg.memdesc<1x64xf16, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -2113,7 +2113,7 @@ module attributes {"ttg.num-ctas" = 16 : i32, "ttg.num-warps" = 4 : i32, ttg.tar
 
   tt.func @tma_scatter_rejects_columns_smaller_than_cta_split(%desc: !tt.tensordesc<1x8xf32, #shared>, %src: !ttg.memdesc<8x8xf32, #shared, #smem, mutable>, %indices: tensor<8xi32, #offsets>, %y: i32) {
     // expected-error @below {{TMA shared-memory shape must cover every CTA split: dimension 1 has size 8 but 16 CTA splits}}
-    ttng.async_tma_scatter %desc[%indices, %y] %src : !tt.tensordesc<1x8xf32, #shared>, tensor<8xi32, #offsets>, i32, !ttg.memdesc<8x8xf32, #shared, #smem, mutable>
+    %tma_token_8 = ttng.async_tma_scatter %desc[%indices, %y] %src : !tt.tensordesc<1x8xf32, #shared>, tensor<8xi32, #offsets>, i32, !ttg.memdesc<8x8xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -2160,13 +2160,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
 
   tt.func @tma_store_rejects_merged_leading_dims(%desc: !tt.tensordesc<2x128x64xf16, #tma_rank3>, %src: !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>, %x: i32) {
     // expected-error @below {{descriptor block shape [2, 128, 64] and tensor shape [256, 64] must match up to leading unit dimensions}}
-    ttng.async_tma_copy_local_to_global %desc[%x, %x, %x] %src : !tt.tensordesc<2x128x64xf16, #tma_rank3>, !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>
+    %tma_token_9 = ttng.async_tma_copy_local_to_global %desc[%x, %x, %x] %src : !tt.tensordesc<2x128x64xf16, #tma_rank3>, !ttg.memdesc<256x64xf16, #tma_rank2, #smem, mutable>
     tt.return
   }
 
   tt.func @tma_reduce_rejects_merged_leading_dims(%desc: !tt.tensordesc<2x128x32xi32, #tma_rank3_i32>, %src: !ttg.memdesc<256x32xi32, #tma_rank2_i32, #smem, mutable>, %x: i32) {
     // expected-error @below {{descriptor block shape [2, 128, 32] and tensor shape [256, 32] must match up to leading unit dimensions}}
-    ttng.async_tma_reduce add, %desc[%x, %x, %x] %src : !tt.tensordesc<2x128x32xi32, #tma_rank3_i32>, !ttg.memdesc<256x32xi32, #tma_rank2_i32, #smem, mutable>
+    %tma_token_10 = ttng.async_tma_reduce add, %desc[%x, %x, %x] %src : !tt.tensordesc<2x128x32xi32, #tma_rank3_i32>, !ttg.memdesc<256x32xi32, #tma_rank2_i32, #smem, mutable>
     tt.return
   }
 
@@ -2417,7 +2417,7 @@ tt.func @tma_cache_invalid_gather(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
 tt.func @tma_cache_invalid_scatter(%desc: !tt.tensordesc<1x128xbf16, #shared1>, %dst: !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>, %indices: tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, %coord: i32) {
   // expected-error @below {{TMA operations do not support L2 prefetch size}}
-  ttng.async_tma_scatter %desc[%indices, %coord] %dst {cachePolicy = #ttng.cache_policy<l2_prefetch_size = 128 : i32>} : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>
+  %tma_token_11 = ttng.async_tma_scatter %desc[%indices, %coord] %dst {cachePolicy = #ttng.cache_policy<l2_prefetch_size = 128 : i32>} : !tt.tensordesc<1x128xbf16, #shared1>, tensor<32xi32, #ttg.slice<{dim = 0, parent = #blocked}>>, i32, !ttg.memdesc<32x128xbf16, #shared1, #smem, mutable>
   tt.return
 }
 }
@@ -2434,7 +2434,7 @@ tt.func @tma_cache_invalid_scatter(%desc: !tt.tensordesc<1x128xbf16, #shared1>, 
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100"} {
 tt.func @tma_cache_invalid_store(%desc: !tma_cache_desc, %dst: !tma_cache_dst, %coord: i32) {
   // expected-error @below {{TMA operations do not support cache modifiers}}
-  ttng.async_tma_copy_local_to_global %desc[%coord, %coord] %dst {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_normal>} : !tma_cache_desc, !tma_cache_dst
+  %tma_token_12 = ttng.async_tma_copy_local_to_global %desc[%coord, %coord] %dst {cachePolicy = #tt.cache_policy<cache_modifier = cg, eviction_policy = evict_normal>} : !tma_cache_desc, !tma_cache_dst
   tt.return
 }
 }
@@ -2447,7 +2447,7 @@ tt.func @tma_cache_invalid_store(%desc: !tma_cache_desc, %dst: !tma_cache_dst, %
 !src = !ttg.memdesc<1x64xi8, #bytes, #ttg.shared_memory>
 tt.func @fp6_tma_store_box_width(%desc: !desc, %coord: i32, %src: !src) {
   // expected-error @below {{TMA descriptor and shared memory packing must match}}
-  ttng.async_tma_copy_local_to_global %desc[%coord, %coord] %src : !desc, !src
+  %tma_token_13 = ttng.async_tma_copy_local_to_global %desc[%coord, %coord] %src : !desc, !src
   tt.return
 }
 
@@ -2748,6 +2748,29 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   tt.func @tcgen5_mma_scaled_remote_origin(%a: !a, %b: !b, %acc: !d, %sa: !scale, %sb: !scale, %pred: i1) {
     // expected-error @below {{B subview may have an origin in another CTA}}
     ttng.tc_gen5_mma_scaled %a, %b, %acc, %sa, %sb, %pred, %pred lhs = e5m2 rhs = e5m2 : !a, !b, !d, !scale, !scale
+    tt.return
+  }
+}
+
+// -----
+
+#shared = #ttg.nvmma_shared<{swizzlingByteWidth = 0, transposed = false, elementBitWidth = 32}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @tma_store_wait_token_and_pendings(%desc: !tt.tensordesc<128x128xf32, #shared>, %alloc: !ttg.memdesc<128x128xf32, #shared, #smem>, %x: i32) {
+    %tok = ttng.async_tma_copy_local_to_global %desc[%x, %x] %alloc : !tt.tensordesc<128x128xf32, #shared>, !ttg.memdesc<128x128xf32, #shared, #smem>
+    // expected-error @below {{requires exactly one of token or pendings}}
+    ttng.async_tma_store_wait %tok {pendings = 0 : i32} deps %alloc : !ttg.memdesc<128x128xf32, #shared, #smem>
+    tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  tt.func @tma_store_wait_neither_token_nor_pendings() {
+    // expected-error @below {{requires exactly one of token or pendings}}
+    ttng.async_tma_store_wait
     tt.return
   }
 }

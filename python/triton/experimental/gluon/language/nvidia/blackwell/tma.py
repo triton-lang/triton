@@ -14,6 +14,7 @@ from triton.experimental.gluon.language.nvidia.hopper.tma import (
     async_store,
     store_wait,
     tensor_descriptor,
+    tma_store_token,
     tensor_descriptor_type,
     make_tensor_descriptor,
     _emit_alignment_check,
@@ -101,5 +102,6 @@ def async_scatter(tensor_desc, x_offsets, y_offset, src, cache_policy=None, _sem
 
     y_offset = _semantic.to_tensor(y_offset)
     cache_policy = _tma_cache_policy(cache_policy, _semantic.builder)
-    _semantic.builder.create_async_tma_scatter(tensor_desc.handle, x_offsets.handle, y_offset.handle, src.handle,
-                                               cache_policy)
+    return tma_store_token(
+        _semantic.builder.create_async_tma_scatter(tensor_desc.handle, x_offsets.handle, y_offset.handle, src.handle,
+                                                   cache_policy))

@@ -157,7 +157,7 @@ tt.func private @sync_restrict_acquire_before_tma(%desc: !tt.tensordesc<16x64xf1
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: ttng.async_tma_copy_local_to_global
   ttng.fence_sync_restrict async_acquire
-  ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %mem : !tt.tensordesc<16x64xf16, #tma_shared>, !ttg.memdesc<16x64xf16, #tma_shared, #smem, mutable>
+  %tma_token_1 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %mem : !tt.tensordesc<16x64xf16, #tma_shared>, !ttg.memdesc<16x64xf16, #tma_shared, #smem, mutable>
   ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
   tt.return
 }
@@ -344,7 +344,7 @@ tt.func @tma_store_disjoint_footprints(%desc: !tt.tensordesc<64x64xf16, #shared>
   // CHECK-NEXT: ttng.async_tma_store_wait
   // CHECK-NEXT: ttg.barrier local
   // CHECK-NEXT: {{.*}} = ttg.local_load
-  ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %low : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<64x64xf16, #shared, #ttg.shared_memory, mutable>
+  %tma_token_2 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %low : !tt.tensordesc<64x64xf16, #shared>, !ttg.memdesc<64x64xf16, #shared, #ttg.shared_memory, mutable>
   ttg.local_store %input, %high : tensor<64x64xf16, #blocked> -> !ttg.memdesc<64x64xf16, #shared, #ttg.shared_memory, mutable>
   ttng.async_tma_store_wait {pendings = 0 : i32}
   %output = ttg.local_load %high : !ttg.memdesc<64x64xf16, #shared, #ttg.shared_memory, mutable> -> tensor<64x64xf16, #blocked>

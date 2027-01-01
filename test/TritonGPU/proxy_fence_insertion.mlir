@@ -29,7 +29,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
       %done, %report = ttng.barrier_test_wait_report %bar, %zero : !ttg.memdesc<1xi64, #poll_bar, #poll_smem, mutable> -> (i1, i1)
       scf.yield %done : i1
     }
-    ttng.async_tma_copy_local_to_global %desc[%zero] %mem : !tt.tensordesc<128xi32, #poll_shared>, !ttg.memdesc<128xi32, #poll_shared, #poll_smem, mutable>
+    %tma_token_1 = ttng.async_tma_copy_local_to_global %desc[%zero] %mem : !tt.tensordesc<128xi32, #poll_shared>, !ttg.memdesc<128xi32, #poll_shared, #poll_smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     ttng.inval_barrier %bar : !ttg.memdesc<1xi64, #poll_bar, #poll_smem, mutable>
     tt.return
@@ -68,7 +68,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     "test.keep"(%value) : (tensor<64x64xf32, #blocked>) -> ()
     // CHECK-NOT: ttng.fence_async_shared
     // CHECK: ttng.async_tma_copy_local_to_global
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %buffer : !tt.tensordesc<64x64xf32, #shared>, !ttg.memdesc<64x64xf32, #shared, #smem, mutable>
+    %tma_token_2 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %buffer : !tt.tensordesc<64x64xf32, #shared>, !ttg.memdesc<64x64xf32, #shared, #smem, mutable>
     tt.return
   }
 
@@ -109,7 +109,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     // CHECK-NEXT: ttng.fence_async_shared {bCluster = false}
     // CHECK-NEXT: ttng.async_tma_copy_local_to_global
     ttng.fence_sync_restrict async_release
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %buffer : !tt.tensordesc<64x64xf32, #shared>, !ttg.memdesc<64x64xf32, #shared, #smem, mutable>
+    %tma_token_3 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %buffer : !tt.tensordesc<64x64xf32, #shared>, !ttg.memdesc<64x64xf32, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32, read_only}
     tt.return
   }
@@ -163,7 +163,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
            !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
     ttng.fence_async_shared {bCluster = false}
     ttng.wait_barrier %completion, %c0 deps %dst : !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>, !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %dst
+    %tma_token_4 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %dst
         : !tt.tensordesc<32x32xf32, #store_shared>,
           !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
     tt.return
@@ -194,7 +194,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     // CHECK: ttng.fence_async_shared {bCluster = false}
     // CHECK-NEXT: ttng.async_tma_copy_local_to_global
     ttng.fence_async_shared {bCluster = false}
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %dst : !tt.tensordesc<32x32xf32, #store_shared>, !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
+    %tma_token_5 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %dst : !tt.tensordesc<32x32xf32, #store_shared>, !ttg.memdesc<32x32xf32, #store_shared, #store_smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     ttng.inval_barrier %bar : !ttg.memdesc<2xi64, #store_barrier, #store_smem, mutable>
     tt.return
@@ -257,7 +257,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %c0 = arith.constant 0 : i32
     // CHECK-NOT: ttng.fence_async_shared
     // CHECK: ttng.async_tma_copy_local_to_global
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<8x32xi32, #shared>, !ttg.memdesc<8x32xi32, #shared, #smem, mutable>
+    %tma_token_6 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<8x32xi32, #shared>, !ttg.memdesc<8x32xi32, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
@@ -787,7 +787,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     %0 = ttg.local_alloc {allocation.offset = 16 : i32} : () -> !ttg.memdesc<128x256xf32, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 1 : i32}
     ttg.local_store %arg1, %0 : tensor<128x256xf32, #blocked> -> !ttg.memdesc<128x256xf32, #shared, #smem, mutable>
-    ttng.async_tma_copy_local_to_global %arg0[%c0_i32, %c0_i32] %0 : !tt.tensordesc<128x256xf32, #shared>, !ttg.memdesc<128x256xf32, #shared, #smem, mutable>
+    %tma_token_7 = ttng.async_tma_copy_local_to_global %arg0[%c0_i32, %c0_i32] %0 : !tt.tensordesc<128x256xf32, #shared>, !ttg.memdesc<128x256xf32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -864,7 +864,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     ttng.async_copy_mbarrier_arrive %bar {noIncrement} : !copy_barrier
     ttng.fence_async_shared {bCluster = false}
     ttng.wait_barrier %bar, %c0 deps %tile : !copy_barrier, !copy_tile
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %tile : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_tile
+    %tma_token_8 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %tile : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     ttng.inval_barrier %bar : !copy_barrier
 
@@ -881,7 +881,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     ttng.async_tma_copy_global_to_local %desc[%c64, %c0] %tile, %next, %true : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_barrier -> !copy_tile
     ttng.wait_barrier %next, %c0 deps %tile : !copy_barrier, !copy_tile
     ttng.inval_barrier %next : !copy_barrier
-    ttng.async_tma_copy_local_to_global %desc[%c128, %c0] %tile : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_tile
+    %tma_token_9 = ttng.async_tma_copy_local_to_global %desc[%c128, %c0] %tile : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !copy_tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
@@ -894,7 +894,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
   tt.func private @wait_then_tma(%src: !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>, %desc: !tt.tensordesc<64x32xf8E4M3FN, #mma_a>) {
     %c0 = arith.constant 0 : i32
     %wait = ttg.async_wait {num = 0 : i32}
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>
+    %tma_token_10 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
@@ -937,9 +937,9 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
     tt.call @issue_copy(%ptrs, %src) : (tensor<64x32x!tt.ptr<f8E4M3FN>, #blocked_a>, !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>) -> ()
     %wait = ttg.async_wait {num = 0 : i32}
     // Only %src was copied. The fence before the call still covers %other.
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %other : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>
+    %tma_token_11 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %other : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>
+    %tma_token_12 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<64x32xf8E4M3FN, #mma_a>, !ttg.memdesc<64x32xf8E4M3FN, #mma_a, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
@@ -1655,7 +1655,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     %src = ttg.local_alloc {allocation.offset = 0 : i32} : () -> !ttg.memdesc<8x32xi32, #shared, #smem, mutable>
     // CHECK: ttng.fence_async_shared {bCluster = false}
     // CHECK: ttng.async_tma_copy_local_to_global
-    ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<8x32xi32, #shared>, !ttg.memdesc<8x32xi32, #shared, #smem, mutable>
+    %tma_token_13 = ttng.async_tma_copy_local_to_global %desc[%c0, %c0] %src : !tt.tensordesc<8x32xi32, #shared>, !ttg.memdesc<8x32xi32, #shared, #smem, mutable>
     tt.return
   }
 }
@@ -2080,13 +2080,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
     }
     partition0(%src: !ttg.memdesc<64xi32, #shared, #smem, mutable>, %out: !tt.tensordesc<64xi32, #shared>) num_warps(2) {
       %c0 = arith.constant 0 : i32
-      ttng.async_tma_copy_local_to_global %out[%c0] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+      %tma_token_14 = ttng.async_tma_copy_local_to_global %out[%c0] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
       ttng.async_tma_store_wait {pendings = 0 : i32}
       ttg.warp_return
     }
     partition1(%src: !ttg.memdesc<64xi32, #shared, #smem, mutable>, %out: !tt.tensordesc<64xi32, #shared>) num_warps(2) {
       %c64 = arith.constant 64 : i32
-      ttng.async_tma_copy_local_to_global %out[%c64] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+      %tma_token_15 = ttng.async_tma_copy_local_to_global %out[%c64] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
       ttng.async_tma_store_wait {pendings = 0 : i32}
       ttg.warp_return
     } : (!ttg.memdesc<64xi32, #shared, #smem, mutable>, !tt.tensordesc<64xi32, #shared>) -> ()
@@ -2103,7 +2103,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
   tt.func private @store_role_tile(%out: !tt.tensordesc<64xi32, #shared>, %offset: i32) attributes {noinline = true} {
     %value = arith.constant dense<1> : tensor<64xi32, #src>
     %tile = ttg.local_alloc %value {allocation.offset = 0 : i32} : (tensor<64xi32, #src>) -> !ttg.memdesc<64xi32, #shared, #smem, mutable>
-    ttng.async_tma_copy_local_to_global %out[%offset] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+    %tma_token_16 = ttng.async_tma_copy_local_to_global %out[%offset] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
@@ -2141,7 +2141,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
       %c0 = arith.constant 0 : i32
       // CHECK-NOT: ttng.fence_async_shared
       // CHECK: ttng.async_tma_copy_local_to_global
-      ttng.async_tma_copy_local_to_global %out[%c0] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+      %tma_token_17 = ttng.async_tma_copy_local_to_global %out[%c0] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
       ttng.async_tma_store_wait {pendings = 0 : i32}
       ttg.warp_return
     } : (!ttg.memdesc<64xi32, #shared, #smem, mutable>, !tt.tensordesc<64xi32, #shared>) -> ()
@@ -2167,7 +2167,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
       // CHECK-NEXT: ttng.async_tma_copy_local_to_global
       ttng.fence_async_shared {bCluster = false}
       %wait = ttg.async_wait {num = 0 : i32}
-      ttng.async_tma_copy_local_to_global %desc[%c0] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+      %tma_token_18 = ttng.async_tma_copy_local_to_global %desc[%c0] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
       ttng.async_tma_store_wait {pendings = 0 : i32}
       ttg.warp_yield
     }
@@ -2192,7 +2192,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
         ttg.warp_yield
       }
       partition0(%src: !ttg.memdesc<64xi32, #shared, #smem, mutable>, %out: !tt.tensordesc<64xi32, #shared>, %i: i32) num_warps(4) {
-        ttng.async_tma_copy_local_to_global %out[%i] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+        %tma_token_19 = ttng.async_tma_copy_local_to_global %out[%i] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
         ttng.async_tma_store_wait {pendings = 0 : i32}
         ttg.warp_return
       } : (!ttg.memdesc<64xi32, #shared, #smem, mutable>, !tt.tensordesc<64xi32, #shared>, i32) -> ()
@@ -2226,7 +2226,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
       } : (!tt.ptr<i32>) -> ()
       // CHECK-NOT: ttng.fence_async_shared
       // CHECK: ttng.async_tma_copy_local_to_global
-      ttng.async_tma_copy_local_to_global %desc[%offset] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+      %tma_token_20 = ttng.async_tma_copy_local_to_global %desc[%offset] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
       ttng.async_tma_store_wait {pendings = 0 : i32}
     }
     tt.return
@@ -2256,7 +2256,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
     } : (!tt.ptr<i32>) -> ()
     // CHECK-NOT: ttng.fence_async_shared
     // CHECK: ttng.async_tma_copy_local_to_global
-    ttng.async_tma_copy_local_to_global %desc[%c0] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+    %tma_token_21 = ttng.async_tma_copy_local_to_global %desc[%c0] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
@@ -2288,7 +2288,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
       } : (!tt.ptr<i32>) -> ()
       // CHECK-NOT: ttng.fence_async_shared
       // CHECK: ttng.async_tma_copy_local_to_global
-      ttng.async_tma_copy_local_to_global %desc[%offset] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+      %tma_token_22 = ttng.async_tma_copy_local_to_global %desc[%offset] %tile : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
       ttng.async_tma_store_wait {pendings = 0 : i32}
     }
     tt.return
@@ -2319,7 +2319,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.tot
         scf.if %ready {
           // CHECK-NOT: ttng.fence_async_shared
           // CHECK: ttng.async_tma_copy_local_to_global
-          ttng.async_tma_copy_local_to_global %out[%out_offset] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
+          %tma_token_23 = ttng.async_tma_copy_local_to_global %out[%out_offset] %src : !tt.tensordesc<64xi32, #shared>, !ttg.memdesc<64xi32, #shared, #smem, mutable>
           ttng.async_tma_store_wait {pendings = 0 : i32}
         }
         ttg.warp_return
@@ -2355,7 +2355,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.local_store %value, %tile : !rows -> !tile
     ttng.fence_async_shared {bCluster = false}
     ttng.cluster_barrier
-    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
+    %tma_token_24 = ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     ttng.cluster_barrier
 
@@ -2367,7 +2367,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.local_store %value, %tile : !rows -> !tile
     ttng.fence_async_shared {bCluster = true}
     ttng.cluster_barrier
-    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
+    %tma_token_25 = ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     ttng.cluster_barrier
 
@@ -2379,7 +2379,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.local_store %value, %tile : !rows -> !tile
     ttng.cluster_barrier
     ttng.fence_async_shared {bCluster = false}
-    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
+    %tma_token_26 = ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
@@ -2397,7 +2397,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     ttg.local_store %value, %tile : !rows -> !tile
     %cols = ttg.convert_layout %value {allocation.offset = 4096 : i32, allocation.size = 2048 : i32} : !rows -> !cols
     ttng.fence_async_shared {bCluster = false}
-    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
+    %tma_token_27 = ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return %cols : !cols
   }
@@ -2412,7 +2412,7 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
   // CHECK-NEXT: ttng.async_tma_copy_local_to_global
   tt.func private @copy_replica(%tile: !tile, %out: !desc) {
     %c0 = arith.constant 0 : i32
-    ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
+    %tma_token_28 = ttng.async_tma_copy_local_to_global %out[%c0, %c0] %tile : !desc, !tile
     ttng.async_tma_store_wait {pendings = 0 : i32}
     tt.return
   }
