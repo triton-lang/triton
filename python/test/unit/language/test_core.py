@@ -3521,6 +3521,31 @@ def test_max_min_with_nan(device):
 
 
 @pytest.mark.interpreter
+@pytest.mark.filterwarnings("error:All-NaN slice encountered:RuntimeWarning")
+@pytest.mark.parametrize("op, expected_value, expected_index", [("max", 3., 1), ("min", -2., 2)])
+def test_min_max_all_nan_row(op, expected_value, expected_index, device):
+
+    @triton.jit
+    def kernel(X, V, I, OP: tl.constexpr):
+        rows = tl.arange(0, 2)
+        x = tl.load(X + rows[:, None] * 4 + tl.arange(0, 4)[None, :])
+        if OP == "max":
+            value, index = tl.max(x, axis=1, return_indices=True)
+        else:
+            value, index = tl.min(x, axis=1, return_indices=True)
+        tl.store(V + rows, value)
+        tl.store(I + rows, index)
+
+    nan = float("nan")
+    x = torch.tensor([[nan] * 4, [nan, 3., -2., nan]], device=device)
+    values = torch.empty(2, device=device)
+    indices = torch.empty(2, device=device, dtype=torch.int32)
+    kernel[(1, )](x, values, indices, op)
+    torch.testing.assert_close(values, torch.tensor([nan, expected_value], device=device), equal_nan=True)
+    assert indices.tolist() == [0, expected_index]
+
+
+@pytest.mark.interpreter
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_argmax_argmin_with_nan(dtype, device):
     check_type_supported(dtype, device)
