@@ -1,29 +1,27 @@
 from triton.language import core
 
 
+def _hwreg(reg_id, offset, size):
+    # llvm.amdgcn.s.getreg takes the s_getreg_b32 simm16 operand:
+    # id[5:0] | offset[10:6] | (size - 1)[15:11].
+    return reg_id | (offset << 6) | ((size - 1) << 11)
+
+
 @core.extern
 def memrealtime(_semantic=None):
     """
     Returns a 64-bit real time-counter value
     """
     target_arch = _semantic.builder.options.arch
-    asm_str = """s_memrealtime $0
-                 s_waitcnt lgkmcnt(0)"""
-    if 'gfx11' in target_arch:
-        asm_str = """s_sendmsg_rtn_b64 $0, sendmsg(MSG_RTN_GET_REALTIME)
-                     s_waitcnt lgkmcnt(0)"""
-    elif 'gfx12' in target_arch:
-        asm_str = """s_sendmsg_rtn_b64 $0, sendmsg(MSG_RTN_GET_REALTIME)
-                     s_wait_kmcnt 0"""
-    return core.inline_asm_elementwise(
-        asm_str,
-        "=r",
-        [],
-        dtype=core.int64,
-        is_pure=False,
-        pack=1,
-        _semantic=_semantic,
-    )
+    # LLVM tracks s_memrealtime as an SMEM access and s_sendmsg_rtn as a
+    # SQ message, so SIInsertWaitcnts emits the lgkmcnt/kmcnt wait the
+    # inline asm here used to spell out, placed at the first use.
+    if 'gfx11' in target_arch or 'gfx12' in target_arch:
+        return core.extern_elementwise("", "", [131],  # MSG_RTN_GET_REALTIME
+                                       {(core.int32, ): ("llvm.amdgcn.s.sendmsg.rtn.i64", core.int64)}, is_pure=False,
+                                       _semantic=_semantic)
+    return core.extern_elementwise("", "", [], {(): ("llvm.amdgcn.s.memrealtime", core.int64)}, is_pure=False,
+                                   _semantic=_semantic)
 
 
 @core.extern
@@ -44,21 +42,14 @@ def smid(_semantic=None):
         #   [11:8]  CU_ID  (4 bits)
         #   [12]    SH_ID  (1 bit)
         #   [15:13] SE_ID  (2-3 bits depending on chip)
-        asm_str = "s_getreg_b32 $0, hwreg(4, 8, 8)"
+        hwreg = _hwreg(4, 8, 8)
     elif 'gfx11' in target_arch or 'gfx12' in target_arch:
         # HW_REG_HW_ID1 (reg 23), bits [13:10]: WGP_ID (4 bits)
-        asm_str = "s_getreg_b32 $0, hwreg(23, 10, 4)"
+        hwreg = _hwreg(23, 10, 4)
     else:
         raise ValueError(f"smid is not supported on {target_arch}")
-    return core.inline_asm_elementwise(
-        asm_str,
-        "=r",
-        [],
-        dtype=core.int32,
-        is_pure=True,
-        pack=1,
-        _semantic=_semantic,
-    )
+    return core.extern_elementwise("", "", [hwreg], {(core.int32, ): ("llvm.amdgcn.s.getreg", core.int32)},
+                                   is_pure=True, _semantic=_semantic)
 
 
 @core.builtin
