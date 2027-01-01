@@ -93,6 +93,9 @@ def get_min_time_flops(df, device_info):
 
 def get_min_time_bytes(df, device_info):
     min_time_bytes = pd.DataFrame(0.0, index=df.index, columns=["min_time"])
+    if "bytes" not in df.columns:
+        # A FLOP-only profile has no memory bandwidth bound.
+        return min_time_bytes
     for device_type in device_info:
         for device_index in device_info[device_type]:
             idx = df["device_id"] == device_index
@@ -141,6 +144,8 @@ def derive_metrics(gf, metrics, inclusive_metrics, exclusive_metrics, device_inf
 
     for metric in metrics:
         if metric == "util":  # exclusive
+            if "bytes" not in gf.dataframe and not any(f"flops{width}" in gf.dataframe for width in FLOPS_WIDTHS):
+                raise RuntimeError("Computing util requires bytes or a width-specific FLOP count")
             min_time_bytes = get_min_time_bytes(gf.dataframe, device_info)
             min_time_flops = get_min_time_flops(gf.dataframe, device_info)
             time_sec = get_time_seconds(gf.dataframe, "time", time_factor_dict)
