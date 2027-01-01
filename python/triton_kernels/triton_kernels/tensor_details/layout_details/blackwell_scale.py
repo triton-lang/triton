@@ -323,7 +323,7 @@ def pad_segments_kernel(
         # get expert index and block index within the expert
         block_schedule = tl.load(block_schedule_ptr + blk_m_idx)  # always should get a valid block
         slice_idx = block_schedule & 0x0000FFFF
-        blk_m_idx_in_slice = block_schedule >> 16
+        blk_m_idx_in_slice = (block_schedule.to(tl.uint32) >> 16).to(tl.int32)
 
         # for the current output block, get the masked input block
         slice_size = tl.load(slice_sizes_ptr + slice_idx)  # actual rows
@@ -451,7 +451,7 @@ def unpad_segments_kernel(
 
         block_schedule = tl.load(block_schedule_ptr + blk_m_idx)
         slice_idx = block_schedule & 0x0000FFFF
-        blk_m_idx_out_slice = block_schedule >> 16
+        blk_m_idx_out_slice = (block_schedule.to(tl.uint32) >> 16).to(tl.int32)
 
         slice_size = tl.load(slice_sizes_ptr + slice_idx)
         out_slice_base = tl.load(slice_offs_ptr + slice_idx)  # output is unpadded format
@@ -640,7 +640,7 @@ def _convert_blackwell_mx_scale(
         active = n_block < tl.load(BlockOffs + N_SLICES)
         schedule = tl.load(BlockSchedule + n_block, active, other=0)
         slice_index = schedule & 0xFFFF
-        block_in_slice = schedule >> 16
+        block_in_slice = (schedule.to(tl.uint32) >> 16).to(tl.int32)
         slice_size = tl.load(SliceSizes + slice_index, active, other=0)
         slice_start = tl.load(SliceOffs + slice_index, active, other=0).to(tl.int64)
         slice_rows = block_in_slice * 128 + tl.arange(0, 128)

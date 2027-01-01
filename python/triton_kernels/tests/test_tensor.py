@@ -10,6 +10,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 import triton
 import triton.language as tl
 from triton_kernels.fpsan import embed, unembed
+from triton_kernels.matmul_details._common import compute_offsets
 from triton_kernels.tensor_details.bitmatrix import _keyed_add
 from triton_kernels.tensor_details.dtype import BIT, FP4, UINT8
 from triton_kernels.tensor import (
@@ -763,6 +764,42 @@ def test_remap_ragged_tensor_metadata(n_slices):
     assert_equal(tri_metadata.slice_offs, ref_metadata.slice_offs)
     assert_equal(tri_metadata.block_offs_data, ref_metadata.block_offs_data)
     assert_equal(tri_metadata.block_schedule_data, ref_metadata.block_schedule_data)
+
+
+@triton.jit
+def _compute_offsets_ragged_m_kernel(XBlockSchedule, XSliceOffs, XBlockOffs, OutM, OutZ, pid_m,
+                                     BLOCK_M: tl.constexpr):
+    off_w_z, _, _, _, _, off_x_m, _, _ = compute_offsets(
+        0, pid_m, 0,
+        XBlockSchedule, XSliceOffs, XBlockOffs, None,
+        None, None, None,
+        "M",
+        BLOCK_M, 32, 32, 1,
+    )
+    tl.store(OutM, off_x_m)
+    tl.store(OutZ, off_w_z)
+
+
+def test_compute_offsets_ragged_m_unsigned_block_id():
+    device = "cuda"
+    block_m = 16
+    block_id = 32768  # sets bit 31 in packed int32 block_schedule
+    n_rows = (block_id + 1) * block_m
+    slice_sizes = torch.tensor([n_rows], dtype=torch.int32, device=device)
+    meta = make_ragged_tensor_metadata(slice_sizes, n_rows)
+    out_m = torch.empty(1, dtype=torch.int32, device=device)
+    out_z = torch.empty(1, dtype=torch.int32, device=device)
+    _compute_offsets_ragged_m_kernel[(1, )](
+        meta.block_schedule(block_m),
+        meta.slice_offs,
+        meta.block_offs(block_m),
+        out_m,
+        out_z,
+        block_id,
+        BLOCK_M=block_m,
+    )
+    assert out_z.item() == 0
+    assert out_m.item() == block_id * block_m
 
 
 @pytest.mark.parametrize("n_rows", [0, 7, 256, 17111])
