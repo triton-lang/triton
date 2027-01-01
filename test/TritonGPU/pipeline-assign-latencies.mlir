@@ -1333,4 +1333,57 @@ module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
     }
     tt.return
   }
+
+  // A runtime-predicated MMA does not guarantee an overwrite when switching.
+  // CHECK-LABEL: @tc_gen5_mma_pred_read
+  tt.func @tc_gen5_mma_pred_read(%a: !ttg.memdesc<128x128xf16, #shared, #smem>, %b: !ttg.memdesc<128x128xf16, #shared, #smem>, %out: tensor<128x128x!tt.ptr<f32>, #blocked>, %n: i32, %pred: i1) {
+    %false = arith.constant false
+    %true = arith.constant true
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c3 = arith.constant 3 : i32
+    %acc, %init = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %last:2 = scf.for %i = %c0 to %n step %c1 iter_args(%tok = %init, %use_acc = %false) -> (!ttg.async.token, i1) : i32 {
+      // CHECK: ttng.tc_gen5_mma {{.*}} {tt.self_latency = 1 : i32}
+      %mma = ttng.tc_gen5_mma %a, %b, %acc[%tok], %use_acc, %pred : !ttg.memdesc<128x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      %mod = arith.andi %i, %c3 : i32
+      %read = arith.cmpi eq, %mod, %c3 : i32
+      %done = scf.if %read -> !ttg.async.token {
+        %v, %v_tok = ttng.tmem_load %acc[%mma] : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+        tt.store %out, %v : tensor<128x128x!tt.ptr<f32>, #blocked>
+        scf.yield %v_tok : !ttg.async.token
+      } else {
+        scf.yield %mma : !ttg.async.token
+      }
+      %next_use = arith.select %read, %false, %true : i1
+      scf.yield %done, %next_use : !ttg.async.token, i1
+    }
+    tt.return
+  }
+
+  // CHECK-LABEL: @tc_gen5_mma_pred_read_ws
+  tt.func @tc_gen5_mma_pred_read_ws(%a: !ttg.memdesc<128x128xf16, #shared, #smem>, %b: !ttg.memdesc<128x128xf16, #shared, #smem>, %out: tensor<128x128x!tt.ptr<f32>, #blocked>, %n: i32, %pred: i1) {
+    %false = arith.constant false
+    %true = arith.constant true
+    %c0 = arith.constant 0 : i32
+    %c1 = arith.constant 1 : i32
+    %c3 = arith.constant 3 : i32
+    %acc, %init = ttng.tmem_alloc : () -> (!ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>, !ttg.async.token)
+    %last:2 = scf.for %i = %c0 to %n step %c1 iter_args(%tok = %init, %use_acc = %false) -> (!ttg.async.token, i1) : i32 {
+      // CHECK: ttng.tc_gen5_mma {{.*}} {tt.self_latency = 0 : i32}
+      %mma = ttng.tc_gen5_mma %a, %b, %acc[%tok], %use_acc, %pred : !ttg.memdesc<128x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf16, #shared, #smem>, !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable>
+      %mod = arith.andi %i, %c3 : i32
+      %read = arith.cmpi eq, %mod, %c3 : i32
+      %done = scf.if %read -> !ttg.async.token {
+        %v, %v_tok = ttng.tmem_load %acc[%mma] : !ttg.memdesc<128x128xf32, #tmem, #ttng.tensor_memory, mutable> -> tensor<128x128xf32, #blocked>
+        tt.store %out, %v : tensor<128x128x!tt.ptr<f32>, #blocked>
+        scf.yield %v_tok : !ttg.async.token
+      } else {
+        scf.yield %mma : !ttg.async.token
+      }
+      %next_use = arith.select %read, %false, %true : i1
+      scf.yield %done, %next_use : !ttg.async.token, i1
+    } {tt.warp_specialize}
+    tt.return
+  }
 }

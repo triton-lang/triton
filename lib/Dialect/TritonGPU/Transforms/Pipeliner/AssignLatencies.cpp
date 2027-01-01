@@ -252,7 +252,7 @@ public:
           if (isWarpSpecialized(forOp)) {
             if (ttng::hasAccReadModifyWrite(mma, forOp))
               opLatency.erase(&op); // can't pipeline the MMA
-            else
+            else if (opLatency.contains(&op))
               opLatency[&op] += 1;
             // If all inputs to the MMA are warp specialized, set the self
             // latency to 0 since the MMA won't need to wait on itself.

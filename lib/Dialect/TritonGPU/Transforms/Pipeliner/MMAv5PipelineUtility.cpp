@@ -323,7 +323,8 @@ bool ttng::isAccMultibufferingPossible(ttng::MMAv5OpInterface mma,
   // If the accumulator is never overwritten in the loop, we can't multibuffer
   // it, as the overwrite point is the only place where we can swap the
   // buffer.
-  return (accReadsForceBufferSwitch(mma, forOp) &&
+  return (matchPattern(mma.getPredicate(), m_One()) &&
+          accReadsForceBufferSwitch(mma, forOp) &&
           accUseFlagSetToFalse(mma, forOp)) ||
          accOverwrittenInLoop(mma, forOp);
 }
