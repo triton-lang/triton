@@ -38,6 +38,45 @@ TEST_F(LinearLayoutTest, Empty) {
   EXPECT_THAT(to_vector(layout.getOutDimNames()), IsEmpty());
 }
 
+TEST_F(LinearLayoutTest, MatrixBitOrder) {
+  // The last input bit contributes to both outputs across a size-one
+  // dimension. Keep the intervening zero columns in their original positions.
+  BasesT bases;
+  bases[S("a")].resize(30, {0, 0, 0});
+  bases[S("b")].resize(30, {0, 0, 0});
+  bases[S("c")].resize(4, {0, 0, 0});
+  bases[S("a")][0] = {2, 0, 0};
+  bases[S("b")][2] = {0, 0, 1};
+  bases[S("c")][3] = {3, 0, 2};
+  LinearLayout layout(std::move(bases),
+                      {{S("x"), 4}, {S("unit"), 1}, {S("y"), 4}},
+                      /*requireSurjective=*/false);
+  auto rows = getMatrix(layout);
+  uint64_t high = uint64_t{1} << 63;
+  EXPECT_EQ(rows[0], high);
+  EXPECT_EQ(rows[1], high | 1);
+  EXPECT_EQ(rows[2], uint64_t{1} << 32);
+  EXPECT_EQ(rows[3], high);
+}
+
+TEST_F(LinearLayoutTest, RemoveZeroBasesPreservesImage) {
+  LinearLayout layout({{S("a"), {{0, 0}, {1, 2}, {0, 0}}}, {S("b"), {{0, 0}}}},
+                      {{S("x"), 2}, {S("y"), 4}},
+                      /*requireSurjective=*/false);
+  auto trimmed = layout.removeZeroBasesAlongDim(S("a"));
+  EXPECT_EQ(trimmed.getInDimSize(S("a")), 2);
+  EXPECT_EQ(trimmed.getInDimSize(S("b")), 2);
+  EXPECT_FALSE(trimmed.isSurjective());
+  EXPECT_FALSE(trimmed.isInjective());
+  auto injective = trimmed.removeZeroBasesAlongDim(S("b"));
+  EXPECT_TRUE(injective.isInjective());
+  EXPECT_EQ(injective.getInDimSize(S("b")), 1);
+  EXPECT_EQ(injective.resizeOutDim(S("y"), 4), injective);
+  auto small = injective.resizeOutDim(S("y"), 2);
+  EXPECT_EQ(small.getBasis(S("a"), 0, S("y")), 0);
+  EXPECT_EQ(small.getBasis(S("a"), 0, S("x")), 1);
+}
+
 TEST_F(LinearLayoutTest, Identity1D) {
   LinearLayout layout =
       LinearLayout::identity1D(32, S("testIns"), S("testOuts"));

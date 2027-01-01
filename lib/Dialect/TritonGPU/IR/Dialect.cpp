@@ -4056,9 +4056,26 @@ struct TritonGPUVerifyTensorLayoutInterface
                triton::gpu::LocalLoadOp, triton::gpu::LocalStoreOp>(op);
   }
 
+  // The encoding is part of the uniqued tensor type. The execution dimensions
+  // can change between modules, functions and warp partitions.
+  using LayoutKey = std::tuple<RankedTensorType, int, int, int>;
+  mutable VerifiedLayouts<LayoutKey> verified;
+
   LogicalResult verifyTensorLayout(
       Attribute layout, RankedTensorType rankedTy, Operation *op,
       function_ref<InFlightDiagnostic()> makeErr) const override {
+    ModuleOp module = op->getParentOfType<ModuleOp>();
+    // Generic encodings depend on the operation and target as well.
+    std::optional<LayoutKey> key;
+    if (module && layout == rankedTy.getEncoding() &&
+        !isGenericLinearEncoding(layout)) {
+      if (auto warps = maybeLookupNumWarps(op)) {
+        key.emplace(rankedTy, lookupNumCTAs(op), *warps,
+                    TritonGPUDialect::getThreadsPerWarp(module));
+        if (verified.contains(*key))
+          return success();
+      }
+    }
     if (failed(verifyTensorRank(layout, rankedTy, makeErr)) ||
         failed(verifyCTAs(layout, op, makeErr)))
       return failure();
@@ -4089,7 +4106,6 @@ struct TritonGPUVerifyTensorLayoutInterface
                        << " which is not a power of two.";
     }
     auto ll = toLinearLayout(rankedTy);
-    ModuleOp module = op->getParentOfType<ModuleOp>();
 
     // Number of threads per warp.
     auto kLane = StringAttr::get(module.getContext(), "lane");
@@ -4113,6 +4129,8 @@ struct TritonGPUVerifyTensorLayoutInterface
                        << " warps per CTA, but the context requires "
                        << *moduleWarpsPerCTA << " warps per CTA.";
     }
+    if (key)
+      verified.insert(*key);
     return success();
   }
 

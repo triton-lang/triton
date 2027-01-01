@@ -4,6 +4,7 @@
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
+#include "llvm/ADT/DenseSet.h"
 
 // TritonGPU depends on Triton
 #include "triton/Dialect/Triton/IR/Dialect.h"
@@ -85,6 +86,25 @@ public:
 private:
   std::unordered_map<Key, Value> cache;
   llvm::sys::SmartRWMutex<true> mutex;
+};
+
+// Verification can run concurrently on functions in the same context.
+// Only cache successes. Failures must diagnose the particular use.
+template <typename Key> class VerifiedLayouts {
+public:
+  bool contains(const Key &key) const {
+    std::shared_lock lock(mutex);
+    return layouts.contains(key);
+  }
+
+  void insert(const Key &key) {
+    std::scoped_lock lock(mutex);
+    layouts.insert(key);
+  }
+
+private:
+  llvm::DenseSet<Key> layouts;
+  mutable llvm::sys::SmartRWMutex<true> mutex;
 };
 
 using LinearLayoutCache = Cache<CacheKey, LinearLayout>;

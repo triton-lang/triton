@@ -11,6 +11,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
@@ -191,13 +192,13 @@ LinearLayout::checkInvariants(bool requireSurjective) {
   }
 
   // Check that the bases are smaller than the out-dim sizes.
-  SmallVector<StringAttr> outDimNames = llvm::to_vector(getOutDimNames());
-  for (const auto &[inDim, inDimBases] : this->bases) {
+  for (const auto &[inDim, inDimBases] : bases) {
     for (const auto &basis : inDimBases) {
-      for (int i = 0; i < basis.size(); i++) {
-        if (basis[i] >= outDims[outDimNames[i]]) {
-          return "Invalid basis " + std::to_string(basis[i]) + " for in-dim '" +
-                 inDim.str() + "' and out-dim '" + outDimNames[i].str() +
+      for (auto [value, out] : llvm::zip_equal(basis, outDims)) {
+        auto [name, size] = out;
+        if (value >= size) {
+          return "Invalid basis " + std::to_string(value) + " for in-dim '" +
+                 inDim.str() + "' and out-dim '" + name.str() +
                  "'.  Basis must be less than the out-dim size.\n";
         }
       }
@@ -288,10 +289,10 @@ int32_t LinearLayout::getInDimSizeLog2(StringAttr inDim) const {
 }
 
 int32_t LinearLayout::getTotalInDimSizeLog2() const {
-  return std::accumulate(getInDimNames().begin(), getInDimNames().end(), 0,
-                         [&](int32_t acc, StringAttr inDim) {
-                           return acc + getInDimSizeLog2(inDim);
-                         });
+  int32_t bits = 0;
+  for (const auto &dimBases : llvm::make_second_range(bases))
+    bits += dimBases.size();
+  return bits;
 }
 
 int32_t LinearLayout::getOutDimSizeLog2(StringAttr outDim) const {
@@ -301,10 +302,10 @@ int32_t LinearLayout::getOutDimSizeLog2(StringAttr outDim) const {
 }
 
 int32_t LinearLayout::getTotalOutDimSizeLog2() const {
-  return std::accumulate(getOutDimNames().begin(), getOutDimNames().end(), 0,
-                         [&](int32_t acc, StringAttr outDim) {
-                           return acc + getOutDimSizeLog2(outDim);
-                         });
+  int32_t bits = 0;
+  for (int32_t size : getOutDimSizes())
+    bits += llvm::Log2_32(size);
+  return bits;
 }
 
 int32_t LinearLayout::getNumConsecutiveInOut() const {
@@ -465,12 +466,16 @@ LinearLayout LinearLayout::resizeInDim(StringAttr inDim,
 LinearLayout LinearLayout::resizeOutDim(StringAttr outDim,
                                         int32_t newSize) const {
   assert(llvm::isPowerOf2_32(newSize));
-  assert(newSize <= getOutDimSize(outDim));
+  int32_t oldSize = getOutDimSize(outDim);
+  assert(newSize <= oldSize);
+  if (newSize == oldSize)
+    return *this;
+  int index = getOutDimIndex(outDim);
   auto newBases = bases;
   // Zero-out the basis vectors that are greater than or equal to the new size
   for (auto &[inDim, inDimBases] : newBases) {
     for (auto &basis : inDimBases) {
-      auto &b = basis[getOutDimIndex(outDim)];
+      auto &b = basis[index];
       if (b >= newSize) {
         b = 0;
       }
@@ -1199,28 +1204,16 @@ LinearLayout::getFreeVariableMasks() const {
 }
 
 LinearLayout LinearLayout::removeZeroBasesAlongDim(StringAttr stripDim) const {
-  uint64_t nonZeroBases =
-      getInputBasisMask(*this, stripDim, llvm::to_vector(getOutDimNames()));
-  LinearLayout::BasesT result;
-  for (auto &[inDim, inDimBases] : getBases()) {
-    auto &newInDimBases = result[inDim];
-    if (inDim != stripDim) {
-      newInDimBases = inDimBases;
-      continue;
-    }
-    for (auto [i, basis] : llvm::enumerate(inDimBases)) {
-      if (nonZeroBases & (uint64_t{1} << i)) {
-        newInDimBases.push_back(basis);
-      }
-    }
-  }
-  SmallVector<std::pair<StringAttr, int32_t>> newOutDimSizes;
-  for (auto outDim : getOutDimNames()) {
-    newOutDimSizes.push_back({outDim, getOutDimSize(outDim)});
-  }
-  auto newLayout = LinearLayout(std::move(result), ArrayRef(newOutDimSizes),
-                                this->isSurjective());
-  return newLayout;
+  // Removing zero columns preserves the rank and all output dimensions.
+  auto result = *this;
+  auto it = result.bases.find(stripDim);
+  assert(it != result.bases.end() && "inDim not found in layout");
+  if (it == result.bases.end())
+    return result;
+  llvm::erase_if(it->second, [](const auto &basis) {
+    return llvm::all_of(basis, [](int32_t value) { return value == 0; });
+  });
+  return result;
 }
 
 size_t hash_value(const LinearLayout &layout) {
@@ -1416,21 +1409,20 @@ std::unique_ptr<uint64_t[]> getMatrix(const LinearLayout &layout) {
   //
   // Note `new uint64_t[n]()` is zero-initialized, but `new uint64_t[n]` is not.
   std::unique_ptr<uint64_t[]> m(new uint64_t[numRows]());
-  int r = 0;
-  for (StringAttr outDim : layout.getOutDimNames()) {
-    int c = 0;
-    for (StringAttr inDim : layout.getInDimNames()) {
-      for (int i = 0; i < layout.getInDimSizeLog2(inDim); i++) {
-        uint64_t basis = layout.getBasis(inDim, i, outDim);
-        for (int j = 0; j < layout.getOutDimSizeLog2(outDim); j++) {
-          m[r + j] |= ((basis >> j) & 1) << c;
-        }
-        c++;
+  // Each set bit contributes its column to one row. Iterate the
+  // nonzero bits directly since most bases have just one.
+  int row = 0;
+  for (auto [dim, size] : llvm::enumerate(layout.getOutDimSizes())) {
+    int column = 0;
+    for (const auto &bases : llvm::make_second_range(layout.getBases())) {
+      for (const auto &basis : bases) {
+        for (uint32_t bits = basis[dim]; bits; bits &= bits - 1)
+          m[row + llvm::countr_zero(bits)] |= uint64_t{1} << column;
+        ++column;
       }
     }
-    r += layout.getOutDimSizeLog2(outDim);
+    row += llvm::Log2_32(size);
   }
-
   return m;
 }
 
