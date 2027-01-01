@@ -134,6 +134,9 @@ public:
   bool backwardRematerialization(ConvertLayoutOp convertOp,
                                  bool disableRematSplitting);
 
+  /// Re-encode slices whose only external uses are ConvertLayoutOps in place.
+  void rematConvertClosedSlices();
+
   void runHoistConvertPass(std::function<bool(ConvertLayoutOp)> tryHoist);
   void hoistConvertDotOperand();
   void hoistConvertOnTopOfExtOrBroadcast(bool disableRematSplitting);
@@ -1046,6 +1049,22 @@ static unsigned getCostFactor(Value result, Attribute rematEncoding) {
   return std::max(1u, newElemsPerThread / oldElemsPerThread);
 }
 
+static bool isRegionBranchUseInSlice(OpOperand &use,
+                                     const SetVector<Value> &slice) {
+  Operation *user = use.getOwner();
+  if (isa<RegionBranchTerminatorOpInterface>(user))
+    user = user->getParentOp();
+  if (!isa<scf::ForOp, scf::IfOp>(user))
+    return false;
+  auto rbi = cast<RegionBranchOpInterface>(user);
+  RegionBranchSuccessorMapping mapping;
+  rbi.getSuccessorOperandInputMapping(mapping);
+  auto it = mapping.find(&use);
+  return it != mapping.end() && llvm::all_of(it->second, [&](Value v) {
+           return slice.contains(v) || v.use_empty();
+         });
+}
+
 /// Determine whether rematerializing \p slice is beneficial given that it will
 /// eliminate \p convertOp and require creating new convert ops with cost \p
 /// newCvtCost.
@@ -1071,24 +1090,8 @@ bool isRematBeneficial(ConvertLayoutOp convertOp, const SetVector<Value> &slice,
       auto *user = use.getOwner();
       if (user == convertOp || sliceOps.contains(user))
         continue;
-      // For region branch ops, check whether the values they flow into are in
-      // the slice or unused instead.
-      if (isa<RegionBranchTerminatorOpInterface>(user))
-        user = user->getParentOp();
-      if (auto rbi = dyn_cast<RegionBranchOpInterface>(user)) {
-        RegionBranchSuccessorMapping mapping;
-        rbi.getSuccessorOperandInputMapping(mapping);
-        auto it = mapping.find(&use);
-        if (it != mapping.end()) {
-          // We have found the values this use flows into, check if they are
-          // used outside the slice.
-          bool isSliceOnly = llvm::all_of(it->second, [&](Value v) {
-            return slice.contains(v) || v.use_empty();
-          });
-          if (isSliceOnly)
-            continue;
-        }
-      }
+      if (isRegionBranchUseInSlice(use, slice))
+        continue;
       nonSliceOnlyValues.insert(v);
       break;
     }
@@ -1191,6 +1194,143 @@ bool isRematBeneficial(ConvertLayoutOp convertOp, const SetVector<Value> &slice,
   });
 
   return convertLayoutCost >= rematerialisationCost;
+}
+
+void LayoutRematerialization::rematConvertClosedSlices() {
+  SmallVector<ConvertLayoutOp> convertOps;
+  funcOp.walk([&](ConvertLayoutOp cvt) { convertOps.push_back(cvt); });
+  DenseSet<Operation *> erased;
+
+  auto tryRemat = [&](ConvertLayoutOp convertOp) {
+    if (erased.contains(convertOp) || convertOp.use_empty() ||
+        convertOp.getForceWarpShuffle())
+      return;
+    RankedTensorType targetType = convertOp.getType();
+    if (convertOp.getSrc().getType() == targetType ||
+        isa<DotOperandEncodingAttr>(targetType.getEncoding()))
+      return;
+
+    SetVector<Value> slice;
+    DenseMap<Value, Attribute> layout;
+    if (failed(mlir::getConvertBackwardSlice(convertOp.getSrcMutable(), slice,
+                                             targetType.getEncoding(), layout)))
+      return;
+
+    llvm::SmallSetVector<ConvertLayoutOp, 4> exitConverts;
+    for (size_t i = 0; i < slice.size(); ++i) {
+      Value v = slice[i];
+      if (v.getDefiningOp<arith::ConstantOp>())
+        continue;
+      if (Operation *defOp = v.getDefiningOp()) {
+        if (!canBeRematerialized(defOp) || isa<LoadOp, LocalLoadOp>(defOp))
+          return;
+        if (llvm::any_of(defOp->getResults(), [&](Value res) {
+              return !slice.contains(res) && !res.use_empty();
+            }))
+          return;
+      } else if (auto blockArg = dyn_cast<BlockArgument>(v)) {
+        auto forOp = dyn_cast<scf::ForOp>(blockArg.getOwner()->getParentOp());
+        if (!forOp)
+          return;
+        Value tiedRes =
+            forOp.getTiedLoopResult(forOp.getTiedLoopInit(blockArg));
+        if (!slice.contains(tiedRes) && !tiedRes.use_empty())
+          return;
+      }
+
+      Attribute enc = layout.lookup(v);
+      for (OpOperand &use : v.getUses()) {
+        Operation *user = use.getOwner();
+        if (user == convertOp || isRegionBranchUseInSlice(use, slice) ||
+            llvm::any_of(user->getResults(),
+                         [&](Value r) { return slice.contains(r); }))
+          continue;
+        if (auto extCvt = dyn_cast<ConvertLayoutOp>(user)) {
+          if (layout.contains(extCvt.getResult()) ||
+              extCvt.getForceWarpShuffle() ||
+              extCvt.getType().getEncoding() != enc)
+            return;
+          exitConverts.insert(extCvt);
+          continue;
+        }
+        if (!isPure(user) || !canBeRematerialized(user) ||
+            user->getNumRegions() != 0 ||
+            !user->hasTrait<OpTrait::Elementwise>() ||
+            isa<CastFpOpInterface>(user) ||
+            !llvm::all_of(user->getResultTypes(),
+                          [](Type t) { return isa<RankedTensorType>(t); }))
+          return;
+
+        for (OpOperand &opnd : user->getOpOperands()) {
+          if (!isa<RankedTensorType>(opnd.get().getType()) ||
+              layout.lookup(opnd.get()) == enc)
+            continue;
+          if (failed(mlir::getConvertBackwardSlice(opnd, slice, enc, layout)))
+            return;
+        }
+        for (Value res : user->getResults()) {
+          Attribute &existing = layout[res];
+          if (existing && existing != enc)
+            return;
+          existing = enc;
+          slice.insert(res);
+        }
+      }
+    }
+    if (exitConverts.empty())
+      return;
+
+    // Do not increase the weighted number of distinct elements per thread
+    // across the slice's arithmetic ops. HistogramOp's src and mask must also
+    // keep matching encodings after rewrite.
+    auto getPostEnc = [&](Value x) {
+      return slice.contains(x)
+                 ? layout.lookup(x)
+                 : cast<RankedTensorType>(x.getType()).getEncoding();
+    };
+    uint64_t oldArithElems = 0;
+    uint64_t newArithElems = 0;
+    for (Value v : slice) {
+      Operation *op = v.getDefiningOp();
+      if (!op || isa<arith::ConstantOp>(op))
+        continue;
+      if (auto upCvt = dyn_cast<ConvertLayoutOp>(op)) {
+        if (upCvt.getForceWarpShuffle() ||
+            getPostEnc(upCvt.getSrc()) != layout.lookup(v))
+          return;
+        continue;
+      }
+      if (auto hist = dyn_cast<HistogramOp>(op)) {
+        if (hist.getMask() &&
+            getPostEnc(hist.getSrc()) != getPostEnc(hist.getMask()))
+          return;
+      }
+      if (!op->hasTrait<OpTrait::Elementwise>())
+        continue;
+      uint64_t weight = isExpensiveMathOp(op) ? 8 : 1;
+      auto oldType = cast<RankedTensorType>(v.getType());
+      oldArithElems += weight * getUniqueElemsPerThread(oldType);
+      newArithElems += weight * getUniqueElemsPerThread(layout.lookup(v),
+                                                        oldType.getShape());
+    }
+    if (newArithElems > oldArithElems)
+      return;
+
+    rewriteSlice(slice, layout, {}, convertOp);
+    erased.insert(convertOp);
+    for (ConvertLayoutOp extCvt : exitConverts) {
+      Value remat =
+          getRematValue(extCvt.getSrc(), extCvt.getType().getEncoding());
+      assert(remat && "expected rematerialized value for exit convert");
+      extCvt.replaceAllUsesWith(remat);
+      extCvt.erase();
+      erased.insert(extCvt);
+    }
+    rematMapping.clear();
+  };
+
+  for (ConvertLayoutOp convertOp : convertOps)
+    tryRemat(convertOp);
 }
 
 bool LayoutRematerialization::backwardRematerialization(
@@ -1623,11 +1763,22 @@ public:
       m.dump();
     });
 
-    // 4. Prepare dead iter args to be cleaned up by dead code elimination in
+    cleanupConvertOps();
+
+    // 4. Re-encode remaining slices whose only external uses are converts.
+    m.walk([&](FuncOp funcOp) {
+      LayoutRematerialization(funcOp).rematConvertClosedSlices();
+    });
+    LLVM_DEBUG({
+      DBGS() << "Module after rematerializing convert-closed slices:\n";
+      m.dump();
+    });
+
+    // 5. Prepare dead iter args to be cleaned up by dead code elimination in
     // the pattern rewriter below.
     runDeadIterArgElimination(m);
 
-    // 5. Apply clean up patterns to remove dead convert and dead code generated
+    // 6. Apply clean up patterns to remove dead convert and dead code generated
     // by the previous transformations.
     // scf canonicalization is best effort and doesn't need to converge
     RewritePatternSet convertCleanup(context);
