@@ -297,6 +297,8 @@ def _umulhi_64(a, b):
 
 
 def _dot_scaled_scale_to_f32(scale_handle, compute_type):
+    if scale_handle.dtype == tl.float8e4nv:
+        return _mxfp_value_handle_to_float32(scale_handle)
     scale = scale_handle.data
     assert scale.dtype in (np.uint8, np.int8)
     bits = scale.view(np.uint8).astype(np.int32) << 23
