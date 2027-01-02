@@ -100,6 +100,28 @@ def test_perf_report_creates_save_path(tmp_path):
     assert (save_path / "results.html").exists()
 
 
+def test_perf_report_saves_displayed_plot(tmp_path, monkeypatch):
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    config = Benchmark(x_names=["size"], x_vals=[1, 2], line_arg="provider", line_vals=["test"], line_names=["test"],
+                       ylabel="value", plot_name="report", args={})
+
+    @perf_report(config)
+    def benchmark(size, provider):
+        return float(size)
+
+    def show():
+        # A blocking show unregisters the figure when the window is closed.
+        fig = plt.gcf()
+        fig.savefig(tmp_path / "displayed.png")
+        plt.close(fig)
+
+    monkeypatch.setattr(plt, "show", show)
+    benchmark.run(show_plots=True, save_path=str(tmp_path))
+    np.testing.assert_array_equal(plt.imread(tmp_path / "report.png"), plt.imread(tmp_path / "displayed.png"))
+
+
 @pytest.mark.parametrize("providers", [["a"], ["a", "b"]])
 @pytest.mark.parametrize("x_names", [["size"], ["size", "stride"]])
 def test_perf_report_provider_diff(providers, x_names):

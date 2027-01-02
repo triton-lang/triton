@@ -592,8 +592,7 @@ class Mark:
             df.loc[len(df)] = list(x) + row_mean + row_min + row_max
 
         if bench.plot_name:
-            plt.figure()
-            ax = plt.subplot()
+            fig, ax = plt.subplots()
             # Plot first x value on x axis if there are multiple.
             first_x = x_names[0]
             for i, (mean_label, min_label, max_label) in enumerate(zip(y_mean_labels, y_min_labels, y_max_labels)):
@@ -614,7 +613,7 @@ class Mark:
             if show_plots:
                 plt.show()
             if save_path:
-                plt.savefig(os.path.join(save_path, f"{bench.plot_name}.png"))
+                fig.savefig(os.path.join(save_path, f"{bench.plot_name}.png"))
         df = df[x_names + y_mean_labels]
         if diff_col and len(y_mean_labels) == 2:
             col0, col1 = y_mean_labels
