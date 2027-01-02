@@ -30,3 +30,17 @@ def test_op(M, N, limit, device, alpha=0.5):
     tri_y = swiglu(x, alpha, precision_config)
     ref_y = swiglu_torch(x, alpha, precision_config)
     assert_close(tri_y, ref_y)
+
+
+def test_large_row_offset(device, alpha=0.5):
+    # the input must have more than 2**31 elements to exercise the offset overflow
+    M, N = 2**31 // 64 + 4096, 64
+    needed = M * N * 2 + M * (N // 2) * 2 + 2**28
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < needed:
+        pytest.skip("not enough GPU memory")
+    x = torch.empty((M, N), device=device, dtype=torch.bfloat16).normal_()
+    precision_config = PrecisionConfig(limit=7.0)
+    tri_y = swiglu(x, alpha, precision_config)
+    ref_y = swiglu_torch(x[-4096:], alpha, precision_config)
+    assert_close(ref_y, tri_y[-4096:])
