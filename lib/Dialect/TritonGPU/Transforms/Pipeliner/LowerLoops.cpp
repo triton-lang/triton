@@ -79,8 +79,9 @@ int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
   int defStage = schedule[op].first;
   CoarseSchedule::Cluster defCluster = schedule[op].second;
   std::optional<int> useStage;
+  DenseSet<Operation *> sameIterationUsers;
   DenseSet<Operation *> topLevelUsers =
-      triton::getTopLevelUsersInLoop(op, forOp);
+      triton::getTopLevelUsersInLoop(op, forOp, nullptr, &sameIterationUsers);
   // Special case for loads used by local_alloc:
   // we must consider the uses of the local_alloc, as it may be removed and its
   // uses will become direct uses of the async load.
@@ -90,9 +91,13 @@ int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
     DenseSet<Operation *> allocUsers;
     for (Operation *topLevelUser : topLevelUsers) {
       if (auto localAlloc = dyn_cast<ttg::LocalAllocOp>(topLevelUser)) {
-        DenseSet<Operation *> users =
-            triton::getTopLevelUsersInLoop(localAlloc, forOp);
+        DenseSet<Operation *> allocSameIterationUsers;
+        DenseSet<Operation *> users = triton::getTopLevelUsersInLoop(
+            localAlloc, forOp, nullptr, &allocSameIterationUsers);
         allocUsers.insert(users.begin(), users.end());
+        if (sameIterationUsers.contains(localAlloc))
+          sameIterationUsers.insert(allocSameIterationUsers.begin(),
+                                    allocSameIterationUsers.end());
       }
     }
     topLevelUsers.insert(allocUsers.begin(), allocUsers.end());
@@ -106,6 +111,12 @@ int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
   for (Operation *topLevelUser : topLevelUsers) {
     int _useStage = schedule[topLevelUser].first;
     CoarseSchedule::Cluster _useCluster = schedule[topLevelUser].second;
+    // A user that reads the value only through the loop-carried iter_arg
+    // runs one iteration later. In an earlier stage than the def, that is the
+    // same pipelined iteration as the def (e.g. an index loaded one iteration
+    // ahead by hand): count it there, there is nothing to prefetch.
+    if (_useStage < defStage && !sameIterationUsers.contains(topLevelUser))
+      _useStage++;
     // This adds an *extra* buffer, so only bump already-pipelined loads:
     // stageDiff 0 -> 1 would create a never-prefetched single-buffered copy.
     if (*_useCluster > *defCluster && _useStage > defStage) {

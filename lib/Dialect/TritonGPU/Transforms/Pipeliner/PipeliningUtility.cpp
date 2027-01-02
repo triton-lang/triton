@@ -794,25 +794,27 @@ LoopLikeOpInterface triton::lowerTMADescriptors(LoopLikeOpInterface loop,
 
 DenseSet<Operation *>
 triton::getTopLevelUsersInLoop(Operation *op, scf::ForOp forOp,
-                               std::function<bool(Operation *)> filter) {
+                               std::function<bool(Operation *)> filter,
+                               DenseSet<Operation *> *sameIterationUsers) {
   DenseSet<Operation *> topLevelUsers;
-  SmallVector<OpOperand *> q;
+  // Each use with whether it was reached through the loop's yield.
+  SmallVector<std::pair<OpOperand *, bool>> q;
   for (auto &use : op->getUses())
-    q.push_back(&use);
+    q.push_back({&use, false});
   while (!q.empty()) {
-    auto use = q.pop_back_val();
+    auto [use, throughYield] = q.pop_back_val();
     auto yieldOp = dyn_cast<scf::YieldOp>(use->getOwner());
     if (yieldOp && yieldOp->getParentOp() == forOp) {
       for (auto &use :
            forOp.getRegionIterArgs()[use->getOperandNumber()].getUses())
-        q.push_back(&use);
+        q.push_back({&use, true});
       continue;
     }
     // Don't count view operations as uses. Follow them through to their
     // users.
     if (use->getOwner()->hasTrait<OpTrait::MemDescViewTrait>()) {
       for (auto &use : use->getOwner()->getUses())
-        q.push_back(&use);
+        q.push_back({&use, throughYield});
       continue;
     }
     if (filter && !filter(use->getOwner()))
@@ -820,6 +822,8 @@ triton::getTopLevelUsersInLoop(Operation *op, scf::ForOp forOp,
     Operation *topLevelUser =
         forOp.getBody()->findAncestorOpInBlock(*use->getOwner());
     topLevelUsers.insert(topLevelUser);
+    if (sameIterationUsers && !throughYield)
+      sameIterationUsers->insert(topLevelUser);
   }
   return topLevelUsers;
 }
