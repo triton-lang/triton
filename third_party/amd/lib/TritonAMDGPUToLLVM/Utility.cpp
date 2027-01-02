@@ -1064,12 +1064,37 @@ static Value resolveLoopBackedge(BlockArgument bbArg) {
   return yieldOp.getOperand(iterArgIdx);
 }
 
+// True if `a` and `b` are the same region, or one is nested in the other
+// through exactly one scf.if.
+static bool isSameOrAcrossOneIfLevel(Region *a, Region *b) {
+  if (a == b)
+    return true;
+  auto nestedViaIf = [](Region *inner, Region *outer) {
+    Operation *parentOp = inner->getParentOp();
+    return isa_and_nonnull<scf::IfOp>(parentOp) &&
+           parentOp->getParentRegion() == outer;
+  };
+  return nestedViaIf(a, b) || nestedViaIf(b, a);
+}
+
+// True if `head`'s result reaches `operandDef`. A forward slice that enters an
+// scf.if through its condition also contains the branch body, so slice
+// membership alone does not mean `head` feeds a dot there.
+static bool headFeedsDotOperand(Operation *head, Operation *operandDef) {
+  BackwardSliceOptions bwdOpt;
+  bwdOpt.omitBlockArguments = true;
+  SetVector<Operation *> bwdSlices;
+  (void)getBackwardSlice(operandDef, &bwdSlices, bwdOpt);
+  return bwdSlices.contains(head);
+}
+
 bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {
-  auto isInSameRegion = [&dotOp](Operation *op) {
-    return op->getParentRegion() == dotOp->getParentRegion();
+  auto isInSameOrAcrossOneIf = [&dotOp](Operation *op) {
+    return isSameOrAcrossOneIfLevel(op->getParentRegion(),
+                                    dotOp->getParentRegion());
   };
   ForwardSliceOptions fwdOpt;
-  fwdOpt.filter = isInSameRegion;
+  fwdOpt.filter = isInSameOrAcrossOneIf;
   SetVector<mlir::Operation *> fwdSlices;
   getForwardSlice(dotOp, &fwdSlices, fwdOpt);
   for (Operation *op : fwdSlices) {
@@ -1078,14 +1103,22 @@ bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {
       Operation *dotOperand = (opIdx == 0) ? dOp.getA().getDefiningOp()
                                            : dOp.getB().getDefiningOp();
       if (dotOperand && fwdSlices.contains(dotOperand)) {
-        return true;
+        // Across an scf.if, require that dotOp feeds the operand itself.
+        bool sameRegion = dOp->getParentRegion() == dotOp->getParentRegion();
+        if (sameRegion || headFeedsDotOperand(dotOp, dotOperand))
+          return true;
       }
     }
   }
 
   // Cross-iteration: for each op in the forward slice (including dotOp itself)
   // that is consumed by a scf.yield, resolve to the corresponding iter arg and
-  // check that iter arg's forward slice for a dot.
+  // check that iter arg's forward slice for a dot. This search stays within
+  // dotOp's region.
+  ForwardSliceOptions sameRegionOpt;
+  sameRegionOpt.filter = [&dotOp](Operation *op) {
+    return op->getParentRegion() == dotOp->getParentRegion();
+  };
   fwdSlices.insert(dotOp);
   for (Operation *op : fwdSlices) {
     for (Value result : op->getResults()) {
@@ -1099,7 +1132,7 @@ bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {
         BlockArgument nextIterArg =
             forOp.getRegionIterArg(use.getOperandNumber());
         SetVector<Operation *> argFwdSlices;
-        getForwardSlice(nextIterArg, &argFwdSlices, fwdOpt);
+        getForwardSlice(nextIterArg, &argFwdSlices, sameRegionOpt);
         for (Operation *argOp : argFwdSlices) {
           auto dOp = dyn_cast<tt::DotOpInterface>(argOp);
           if (!dOp || dOp == dotOp)
@@ -1117,12 +1150,13 @@ bool isChainDotHead(tt::DotOpInterface dotOp, unsigned opIdx) {
 }
 
 bool isChainDotTail(tt::DotOpInterface dotOp) {
-  auto isInSameRegion = [&dotOp](Operation *op) {
-    return op->getParentRegion() == dotOp->getParentRegion();
+  auto isInSameOrAcrossOneIf = [&dotOp](Operation *op) {
+    return isSameOrAcrossOneIfLevel(op->getParentRegion(),
+                                    dotOp->getParentRegion());
   };
   BackwardSliceOptions bwdOpt;
   bwdOpt.omitBlockArguments = true;
-  bwdOpt.filter = isInSameRegion;
+  bwdOpt.filter = isInSameOrAcrossOneIf;
   SetVector<Operation *> bwdSlices;
   Operation *opA = dotOp.getA().getDefiningOp();
   if (opA) {
@@ -1136,12 +1170,19 @@ bool isChainDotTail(tt::DotOpInterface dotOp) {
   // Cross-iteration: if operand A (or its backward slice) touches a block
   // arg, resolve via the yield back-edge and check the backward slice of
   // the yielded value for a dot (mirrors the intra-iteration check above).
+  // This search stays within dotOp's region.
+  BackwardSliceOptions sameRegionOpt = bwdOpt;
+  sameRegionOpt.filter = [&dotOp](Operation *op) {
+    return op->getParentRegion() == dotOp->getParentRegion();
+  };
   SmallVector<BlockArgument, 4> bbArgs;
   if (auto bbArg = dyn_cast<BlockArgument>(dotOp.getA())) {
     bbArgs.push_back(bbArg);
   } else if (opA) {
-    bwdSlices.insert(opA);
-    for (Operation *sliceOp : bwdSlices)
+    SetVector<Operation *> sameRegionSlices;
+    (void)getBackwardSlice(opA, &sameRegionSlices, sameRegionOpt);
+    sameRegionSlices.insert(opA);
+    for (Operation *sliceOp : sameRegionSlices)
       for (Value operand : sliceOp->getOperands())
         if (auto bbArg = dyn_cast<BlockArgument>(operand))
           bbArgs.push_back(bbArg);
@@ -1155,7 +1196,7 @@ bool isChainDotTail(tt::DotOpInterface dotOp) {
     if (!yieldDef)
       continue;
     SetVector<Operation *> yieldBwdSlices;
-    (void)getBackwardSlice(yieldDef, &yieldBwdSlices, bwdOpt);
+    (void)getBackwardSlice(yieldDef, &yieldBwdSlices, sameRegionOpt);
     yieldBwdSlices.insert(yieldDef);
     if (llvm::find_if(yieldBwdSlices, [&dotOp](Operation *op) {
           return isa<tt::DotOpInterface>(op) && op != dotOp;
