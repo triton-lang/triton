@@ -83,6 +83,12 @@ def scoped_opt_flags(opt_flags: OptFlags):
         _opt_flags.reset(token)
 
 
+def _broadcast_to_x(t: Optional[torch.Tensor], x_shape: tuple[int, int, int]) -> Optional[torch.Tensor]:
+    if t is None:
+        return None
+    return torch.broadcast_to(t, x_shape)
+
+
 # Return strides in this order: (reduction dim, non-reduction dim #0, non-reduction dim #1).
 def _get_strides(t, dim, strides=None):
     if t is None:
@@ -93,7 +99,11 @@ def _get_strides(t, dim, strides=None):
     nonred = tuple(d for d in (0, 1, 2) if d != dim)
     if strides is None:
         strides = t.stride()
-    return strides[dim], strides[nonred[0]], strides[nonred[1]]
+    return (
+        0 if t.shape[dim] == 1 else strides[dim],
+        0 if t.shape[nonred[0]] == 1 else strides[nonred[0]],
+        0 if t.shape[nonred[1]] == 1 else strides[nonred[1]],
+    )
 
 
 def reduce_launch_metadata(grid, kernel, args):
@@ -420,11 +430,14 @@ def _reduce_forward_inner(pid_s0, pid_s1,
         # Construct mask bitmap: we know each output row has at most LIMIT
         # active input rows, but they may be distributed over K (> LIMIT) rows.
         tl.static_assert(BROADCAST_S1)
-        k_term = 0 if BROADCAST_R else (tl.arange(0, BLOCK_K)[None, :] * stride_mr)
-        s0_term = 0 if BROADCAST_S0 else (offs_s0[:, None] * stride_m0)
-        m_ptrs = Mask + k_term + s0_term
         valid_k = tl.arange(0, BLOCK_K) < K
-        m = tl.load(m_ptrs, mask=valid_s0[:, None] & valid_k[None, :], other=0)
+        if BROADCAST_R and BROADCAST_S0:
+            m = tl.where(valid_s0[:, None] & valid_k[None, :], tl.load(Mask), 0)
+        else:
+            k_term = 0 if BROADCAST_R else (tl.arange(0, BLOCK_K)[None, :] * stride_mr)
+            s0_term = 0 if BROADCAST_S0 else (offs_s0[:, None] * stride_m0)
+            m_ptrs = Mask + k_term + s0_term
+            m = tl.load(m_ptrs, mask=valid_s0[:, None] & valid_k[None, :], other=0)
 
         # Compact each row into a bitmap.
         tl.static_assert(K <= 32)
@@ -457,10 +470,13 @@ def _reduce_forward_inner(pid_s0, pid_s1,
                 offs_r = tl.maximum(ffs - 1, 0)[:, None]
             elif Mask is not None:
                 k_term = 0 if BROADCAST_R else (offs_r * stride_mr)
-                s0_term = 0 if BROADCAST_S0 else (offs_s0[:, None] * stride_m0)
-                s1_term = 0 if BROADCAST_S1 else (offs_x_s1[None, :] * stride_m1)
-                m_ptrs = Mask + k_term + s0_term + s1_term
-                m = tl.load(m_ptrs, mask=mask, other=1).to(tl.int1)
+                if BROADCAST_S0 and BROADCAST_S1:
+                    m = tl.load(Mask + k_term).to(tl.int1)
+                else:
+                    s0_term = 0 if BROADCAST_S0 else (offs_s0[:, None] * stride_m0)
+                    s1_term = 0 if BROADCAST_S1 else (offs_x_s1[None, :] * stride_m1)
+                    m_ptrs = Mask + k_term + s0_term + s1_term
+                    m = tl.load(m_ptrs, mask=mask, other=1).to(tl.int1)
                 mask &= m
             x_ptrs = X + offs_r * stride_xr + offs_s0[:, None] * stride_x0 + offs_x_s1[None, :] * stride_x1
             x = tl.load(x_ptrs, mask=mask, other=0.0).to(compute_dtype)
@@ -472,10 +488,13 @@ def _reduce_forward_inner(pid_s0, pid_s1,
             x = x * x_flex_scale
             if not IS_SCALE_NONE:
                 k_term_s = 0 if SCALE_BROADCAST_R else (offs_r * stride_sr)
-                s0_term_s = 0 if SCALE_BROADCAST_S0 else (offs_s0[:, None] * stride_s0)
-                s1_term_s = 0 if SCALE_BROADCAST_S1 else (offs_x_s1[None, :] * stride_s1)
-                s_ptrs = Scale + k_term_s + s0_term_s + s1_term_s
-                s = tl.load(s_ptrs, mask=mask, other=1)
+                if SCALE_BROADCAST_S0 and SCALE_BROADCAST_S1:
+                    s = tl.load(Scale + k_term_s)
+                else:
+                    s0_term_s = 0 if SCALE_BROADCAST_S0 else (offs_s0[:, None] * stride_s0)
+                    s1_term_s = 0 if SCALE_BROADCAST_S1 else (offs_x_s1[None, :] * stride_s1)
+                    s_ptrs = Scale + k_term_s + s0_term_s + s1_term_s
+                    s = tl.load(s_ptrs, mask=mask, other=1)
                 x = tl.fma(x, s, 0.0)
             if USE_STATIC_LOOP and k == 0:
                 y = x
@@ -763,6 +782,9 @@ def reduce_forward(
     # Strides for Y mx scales
     stride_ymx0 = None if y_mxscale is None else y_mxscale.stride(0)
     stride_ymx1 = None if y_mxscale is None else y_mxscale.stride(1)
+    # Broadcast mask and scale to x.shape (zero-copy view) so singleton dims have stride 0
+    mask = _broadcast_to_x(mask, x.shape)
+    scale = _broadcast_to_x(scale, x.shape)
     # Mask strides (broadcast allowed via stride 0)
     stride_mr, stride_m0, stride_m1 = _get_strides(mask, dim)
     # Scale strides (broadcast allowed via stride 0)
@@ -948,18 +970,24 @@ def _reduce_backward(
         # Multiply by per-element Scale if provided
         if not IS_SCALE_NONE:
             k_term_s = 0 if SCALE_BROADCAST_R else (k * stride_sr)
-            s0_term_s = 0 if SCALE_BROADCAST_S0 else (offs_s0[:, None] * stride_s0)
-            s1_term_s = 0 if SCALE_BROADCAST_S1 else (offs_x_s1[None, :] * stride_s1)
-            s_ptrs = Scale + k_term_s + s0_term_s + s1_term_s
-            s = tl.load(s_ptrs, mask=valid_s0[:, None] & valid_x_s1[None, :], other=1)
+            if SCALE_BROADCAST_S0 and SCALE_BROADCAST_S1:
+                s = tl.load(Scale + k_term_s)
+            else:
+                s0_term_s = 0 if SCALE_BROADCAST_S0 else (offs_s0[:, None] * stride_s0)
+                s1_term_s = 0 if SCALE_BROADCAST_S1 else (offs_x_s1[None, :] * stride_s1)
+                s_ptrs = Scale + k_term_s + s0_term_s + s1_term_s
+                s = tl.load(s_ptrs, mask=valid_s0[:, None] & valid_x_s1[None, :], other=1)
             g = g * s
         # Apply mask if provided
         if not IS_MASK_NONE:
             k_term = 0 if BROADCAST_R else (k * stride_mr)
-            s0_term = 0 if BROADCAST_S0 else (offs_s0[:, None] * stride_m0)
-            s1_term = 0 if BROADCAST_S1 else (offs_x_s1[None, :] * stride_m1)
-            m_ptrs = Mask + k_term + s0_term + s1_term
-            m = tl.load(m_ptrs, mask=valid_s0[:, None] & valid_x_s1[None, :], other=1)
+            if BROADCAST_S0 and BROADCAST_S1:
+                m = tl.load(Mask + k_term)
+            else:
+                s0_term = 0 if BROADCAST_S0 else (offs_s0[:, None] * stride_m0)
+                s1_term = 0 if BROADCAST_S1 else (offs_x_s1[None, :] * stride_m1)
+                m_ptrs = Mask + k_term + s0_term + s1_term
+                m = tl.load(m_ptrs, mask=valid_s0[:, None] & valid_x_s1[None, :], other=1)
             g = tl.where(m != 0, g, 0.0)
         #
         dx_ptrs = dX + k * stride_xr + offs_s0[:, None] * stride_x0 + offs_x_s1[None, :] * stride_x1
@@ -1006,6 +1034,13 @@ def reduce_backward(
     stride_xmxr = stride_xmx0 = stride_xmx1 = 0
     if x_mxscale is not None:
         stride_xmxr, stride_xmx0, stride_xmx1 = x_mx_strides
+
+    if mask is not None and mask.shape != x_shape:
+        mask = _broadcast_to_x(mask, x_shape)
+        mask_strides = None
+    if scale is not None and scale.shape != x_shape:
+        scale = _broadcast_to_x(scale, x_shape)
+        scale_strides = None
 
     stride_mr, stride_m0, stride_m1 = _get_strides(mask, dim, mask_strides)
     stride_sr, stride_s0, stride_s1 = _get_strides(scale, dim, scale_strides)
@@ -1078,6 +1113,8 @@ class _ReduceAutograd(torch.autograd.Function):
                 y_has_mx: Optional[bool], y_mx_scale_dtype: Optional[torch.dtype], y_microblock_size: int,
                 y_value_pack_factor: int, y: Optional[torch.Tensor], postprocess_fn1: Optional[PostprocessFn],
                 postprocess_fn2: Optional[PostprocessFn], unpadded_batch_size: Optional[torch.Tensor]):
+        mask = _broadcast_to_x(mask, tuple(x.shape))
+        scale = _broadcast_to_x(scale, tuple(x.shape))
         # Run your existing Triton forward
         y, y_mx = reduce_forward(
             x=x,
