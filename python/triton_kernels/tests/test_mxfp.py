@@ -184,6 +184,34 @@ def test_mxfp_upcast_torch_nan_scale(dst_dtype):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
 
 
+@pytest.mark.parametrize("src_dtype", [torch.float8_e4m3fn, torch.float8_e5m2])
+@pytest.mark.parametrize("dst_dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("axis", [0, -1])
+def test_mxfp_upcast_nan_values(src_dtype, dst_dtype, axis, device):
+    if src_dtype == torch.float8_e4m3fn and is_cuda() and torch.cuda.get_device_capability() < (8, 9):
+        pytest.skip("E4M3 conversion requires CUDA capability 8.9 or newer")
+    row = [float("nan"), 1.5, -2.0, 0.0] * 8
+    tensor = torch.tensor([row, [0.5, -1.0, float("nan"), 4.0] * 8], dtype=src_dtype, device=device)
+    scale = torch.tensor([[127], [128]], dtype=torch.uint8, device=device)
+    if axis == 0:
+        tensor = tensor.T.contiguous()
+        scale = scale.T.contiguous()
+    actual = upcast_from_mxfp(tensor, scale, dst_dtype, axis=axis)
+    expected = upcast_from_mxfp_torch(tensor, scale, dst_dtype, axis=axis)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+@pytest.mark.parametrize("axis", [0, -1])
+def test_mxfp_upcast_rejects_mismatched_scale_shape(axis, device):
+    tensor = torch.zeros((4, 128), dtype=torch.float8_e4m3fn, device=device)
+    bad_scale = torch.full((4, 2), 127, dtype=torch.uint8, device=device)
+    if axis == 0:
+        tensor = tensor.T.contiguous()
+        bad_scale = bad_scale.T.contiguous()
+    with pytest.raises(AssertionError, match="Invalid scale shape"):
+        upcast_from_mxfp(tensor, bad_scale, torch.bfloat16, axis=axis)
+
+
 @pytest.mark.parametrize("dst_dtype", [torch.float16, torch.bfloat16, torch.float32])
 def test_mxfp4_tile_upcast_scale_boundaries(dst_dtype, device):
     tensor, scale, expected = _mxfp_scale_boundary_data(torch.uint8, dst_dtype, device)
