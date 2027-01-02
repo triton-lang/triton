@@ -1003,8 +1003,11 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [4], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @atomic_kernel_bf16(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
-    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) release
-    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) acquire
+    // CHECK-LABEL: llvm.func @atomic_kernel_bf16
+    // CHECK: llvm.fence syncscope("agent") release
+    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
+    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
+    // CHECK: llvm.fence syncscope("agent") acquire
     %cst = arith.constant dense<true> : tensor<1024xi1, #blocked>
     %cst_0 = arith.constant dense<1.000000e+00> : tensor<1024xbf16, #blocked>
     %c1024_i32 = arith.constant 1024 : i32
@@ -1024,10 +1027,13 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @atomic_kernel_bf16(%arg0: !tt.ptr<bf16> {tt.divisibility = 16 : i32, tt.pointer_range = 32 : i32}) {
-    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) release
+    // CHECK-LABEL: llvm.func @atomic_kernel_bf16
+    // CHECK: llvm.fence syncscope("agent") release
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
-    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) acquire
+    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
+    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
+    // CHECK: llvm.fence syncscope("agent") acquire
     %cst = arith.constant dense<true> : tensor<1024xi1, #blocked>
     %cst_0 = arith.constant dense<1.000000e+00> : tensor<1024xbf16, #blocked>
     %c1024_i32 = arith.constant 1024 : i32
@@ -1047,14 +1053,17 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
 #blocked = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [64], warpsPerCTA = [4], order = [0]}>
 module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 64 : i32} {
   tt.func public @atomic_kernel_fp32(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
-    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) release
+    // CHECK-LABEL: llvm.func @atomic_kernel_fp32
+    // CHECK: llvm.fence syncscope("agent") release
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
     // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
-    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) acquire
+    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
+    // CHECK: llvm.atomicrmw {{.*}}, {{.*}} syncscope({{"agent"}}) monotonic
+    // CHECK: llvm.fence syncscope("agent") acquire
     %cst = arith.constant dense<true> : tensor<1024xi1, #blocked>
     %cst_0 = arith.constant dense<1.000000e+00> : tensor<1024xf32, #blocked>
     %c1024_i32 = arith.constant 1024 : i32
@@ -1066,6 +1075,57 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     %5 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>, #blocked>
     %6 = tt.addptr %5, %4 : tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xi32, #blocked>
     %7 = tt.atomic_rmw fadd, acq_rel, gpu, %6, %cst_0, %cst : (tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xf32, #blocked>, tensor<1024xi1, #blocked>) -> tensor<1024xf32, #blocked>
+    tt.return
+  }
+
+  // Multi-element non-relaxed atomics with dynamic masks hoist unconditional
+  // release/acquire fences outside the per-element masked branches and lower
+  // all elements as monotonic across gpu, cta, and system scopes.
+  // CHECK-LABEL: llvm.func @atomic_kernel_fp32_release_masked
+  // CHECK: llvm.fence syncscope("agent") release
+  // CHECK-COUNT-8: llvm.atomicrmw fadd %{{.*}}, %{{.*}} syncscope("agent") monotonic
+  // CHECK-NOT: llvm.atomicrmw
+  // CHECK-NOT: llvm.fence {{.*}} acquire
+  tt.func public @atomic_kernel_fp32_release_masked(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32) {
+    %cst_0 = arith.constant dense<1.000000e+00> : tensor<1024xf32, #blocked>
+    %2 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32, #blocked>
+    %n_splat = tt.splat %n : i32 -> tensor<1024xi32, #blocked>
+    %mask = arith.cmpi slt, %2, %n_splat : tensor<1024xi32, #blocked>
+    %5 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>, #blocked>
+    %6 = tt.addptr %5, %2 : tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xi32, #blocked>
+    %7 = tt.atomic_rmw fadd, release, gpu, %6, %cst_0, %mask : (tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xf32, #blocked>, tensor<1024xi1, #blocked>) -> tensor<1024xf32, #blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func @atomic_kernel_fp32_acquire_masked
+  // CHECK-NOT: llvm.fence {{.*}} release
+  // CHECK-COUNT-8: llvm.atomicrmw fadd %{{.*}}, %{{.*}} syncscope("agent") monotonic
+  // CHECK-NOT: llvm.atomicrmw
+  // CHECK: llvm.fence syncscope("agent") acquire
+  tt.func public @atomic_kernel_fp32_acquire_masked(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32) {
+    %cst_0 = arith.constant dense<1.000000e+00> : tensor<1024xf32, #blocked>
+    %2 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32, #blocked>
+    %n_splat = tt.splat %n : i32 -> tensor<1024xi32, #blocked>
+    %mask = arith.cmpi slt, %2, %n_splat : tensor<1024xi32, #blocked>
+    %5 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>, #blocked>
+    %6 = tt.addptr %5, %2 : tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xi32, #blocked>
+    %7 = tt.atomic_rmw fadd, acquire, gpu, %6, %cst_0, %mask : (tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xf32, #blocked>, tensor<1024xi1, #blocked>) -> tensor<1024xf32, #blocked>
+    tt.return
+  }
+
+  // CHECK-LABEL: llvm.func @atomic_kernel_fp32_acq_rel_sys_masked
+  // CHECK: llvm.fence release
+  // CHECK-COUNT-8: llvm.atomicrmw fadd %{{.*}}, %{{.*}} monotonic
+  // CHECK-NOT: llvm.atomicrmw
+  // CHECK: llvm.fence acquire
+  tt.func public @atomic_kernel_fp32_acq_rel_sys_masked(%arg0: !tt.ptr<f32> {tt.divisibility = 16 : i32}, %n: i32) {
+    %cst_0 = arith.constant dense<1.000000e+00> : tensor<1024xf32, #blocked>
+    %2 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32, #blocked>
+    %n_splat = tt.splat %n : i32 -> tensor<1024xi32, #blocked>
+    %mask = arith.cmpi slt, %2, %n_splat : tensor<1024xi32, #blocked>
+    %5 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>, #blocked>
+    %6 = tt.addptr %5, %2 : tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xi32, #blocked>
+    %7 = tt.atomic_rmw fadd, acq_rel, sys, %6, %cst_0, %mask : (tensor<1024x!tt.ptr<f32>, #blocked>, tensor<1024xf32, #blocked>, tensor<1024xi1, #blocked>) -> tensor<1024xf32, #blocked>
     tt.return
   }
 }
@@ -1172,6 +1232,28 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
       %mask: tensor<1024xi1, #blocked4_atomic>) {
     tt.atomic_store release, gpu, %ptrs, %values, %mask : tensor<1024x!tt.ptr<i32>, #blocked4_atomic>
     tt.return
+  }
+}
+
+// -----
+
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // GFX1250-LABEL: @get_num_programs_multi_cta
+  tt.func private @get_num_programs_multi_cta() -> (i32, i32, i32) {
+    // GFX1250-DAG: [[NUM_CTAS:%.*]] = llvm.mlir.constant(2 : i32)
+    // GFX1250-DAG: [[AXIS_X:%.*]] = llvm.mlir.constant(0 : i32)
+    // GFX1250-DAG: [[GROUPS_X:%.*]] = llvm.call @__ockl_get_num_groups([[AXIS_X]])
+    // GFX1250-DAG: [[GROUPS_X32:%.*]] = llvm.trunc [[GROUPS_X]] : i64 to i32
+    // GFX1250-DAG: [[GRID_X:%.*]] = llvm.trunc [[GROUPS_X32]] : i32 to i32
+    // GFX1250: [[X:%.*]] = llvm.udiv [[GRID_X]], [[NUM_CTAS]] : i32
+    // GFX1250-NOT: llvm.udiv
+    // GFX1250: llvm.insertvalue [[X]], %{{.*}}[0]
+    // GFX1250-NOT: llvm.insertvalue [[X]],
+    // GFX1250: llvm.return
+    %x = tt.get_num_programs x : i32
+    %y = tt.get_num_programs y : i32
+    %z = tt.get_num_programs z : i32
+    tt.return %x, %y, %z : i32, i32, i32
   }
 }
 

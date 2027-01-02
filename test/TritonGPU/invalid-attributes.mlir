@@ -56,6 +56,17 @@
 
 // -----
 
+// expected-error@+1 {{expected only 'register' and 'warp' in 'ctaLayout'}}
+#wmma = #ttg.amd_wmma<{version = 1, ctaLayout = {warps = []}}>
+
+// -----
+
+#wmma = #ttg.amd_wmma<{version = 1, ctaLayout = {warp = 1}}>
+// expected-error@+1 {{Expected array of arrays for basis of 'warp'}}
+module {}
+
+// -----
+
 // expected-error@+1 {{invalid WMMA v1 instruction shape}}
 #wmma = #ttg.amd_wmma<{version = 1, ctaLayout = {warp = []}, instrShape = [16, 16, 32]}>
 

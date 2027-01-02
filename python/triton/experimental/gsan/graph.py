@@ -165,6 +165,8 @@ class GraphPlan:
     def __init__(self, device: int, nodes, stream: int = 0):
         import torch
 
+        if torch.version.hip is not None:
+            raise NotImplementedError("GSan graph plans are not supported on HIP yet")
         self.device = device
         self.nodes = tuple(nodes)
         self.entries, self.waits = dependency_frontiers(self.nodes)

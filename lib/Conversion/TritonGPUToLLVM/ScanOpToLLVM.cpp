@@ -378,12 +378,12 @@ private:
     auto loadLanes = lanes(dst);
     auto kOffset = StringAttr::get(ctx, "offset");
     int size = src.getTotalOutDimSize();
-    int numBanks = targetInfo.getSharedMemoryBanks();
     SmallVector<LinearLayout> layouts;
     SmallVector<unsigned> packLayouts;
     for (const auto &pack : packs) {
       int bits =
           pack.type.getNumElements() * pack.type.getElementTypeBitWidth();
+      int numBanks = targetInfo.getSharedMemoryBanks(bits);
       auto [loadTile, storeTile] = targetInfo.getSharedLdStTiles(bits);
       auto layout = gpu::optimalSwizzlingLdSt(storeLanes, loadLanes, bits,
                                               numBanks, storeTile, loadTile)

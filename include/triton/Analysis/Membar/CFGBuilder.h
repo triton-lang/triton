@@ -24,6 +24,8 @@ enum class SyncKind {
   ClusterBarrier,
   ClusterFenceMbarInit,
   ClusterTMemBarrier, // Drain native TMEM transfers before joining the cluster.
+  TMemRelease,
+  TMemAcquire,
 };
 
 constexpr unsigned bit(SyncKind kind) { return 1u << unsigned(kind); }

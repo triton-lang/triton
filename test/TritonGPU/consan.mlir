@@ -698,6 +698,23 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 1 : i32, ttg.shar
     // CHECK: ttng.wait_barrier {{.*}}, %[[PROXY_WAIT_PHASE:[^, ]+]],
     // CHECK: tt.call @__triton_consan_complete_barrier_wait{{.*}}(%{{[^,]+}}, %{{[^,]+}}, %[[PROXY_WAIT_PHASE]],
     ttng.wait_barrier %bar, %c0, %true : !ttg.memdesc<1xi64, #proxy_bar_shared, #proxy_smem, mutable>
+
+    // A relaxed phase still counts arrivals and checks for deadlock, but
+    // transfers neither the ordinary access frontier nor proxy visibility.
+    %c1 = arith.constant 1 : i32
+    // CHECK-NOT: tt.call @__triton_consan_track_visible_accesses
+    // CHECK-NOT: tt.call @__triton_consan_track_proxy_accesses
+    // CHECK: tt.call @__triton_consan_verify_and_update_barrier_state
+    // CHECK: ttng.arrive_barrier {{.*}} sem relaxed scope cta
+    ttng.arrive_barrier %bar, 1, %true sem relaxed scope cta : !ttg.memdesc<1xi64, #proxy_bar_shared, #proxy_smem, mutable>
+    // CHECK: tt.call @__triton_consan_set_waiting
+    // CHECK: tt.call @__triton_consan_check_all_active_waiting
+    // CHECK: ttng.wait_barrier {{.*}} sem relaxed scope cta
+    // CHECK-NOT: tt.call @__triton_consan_transfer_visible_accesses
+    // CHECK-NOT: tt.call @__triton_consan_complete_barrier_wait
+    // CHECK: tt.call @__triton_consan_clear_waiting
+    ttng.wait_barrier %bar, %c1, %true sem relaxed scope cta : !ttg.memdesc<1xi64, #proxy_bar_shared, #proxy_smem, mutable>
+
     // CHECK: tt.call @__triton_consan_fence_proxy_accesses
     ttng.fence_async_shared {bCluster = false}
     // CHECK: tt.call @__triton_consan_verify_proxy_access

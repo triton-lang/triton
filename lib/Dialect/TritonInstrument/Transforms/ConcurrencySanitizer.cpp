@@ -911,6 +911,7 @@ private:
   // is covered by the virtual frame on each call, but SSA-visible memory and
   // sanitizer state transitions cannot be represented by that summary.
   LogicalResult validateNonEntryFunctions() {
+    bool directed = tti::hasDirectedHandoff(module);
     SymbolTableCollection symbolTable;
     for (tt::FuncOp func : module.getOps<tt::FuncOp>()) {
       WalkResult result = func.walk([&](Operation *op) -> WalkResult {
@@ -965,6 +966,7 @@ private:
         bool hasAsyncState =
             hooks.getAsyncProxyFenceInfo(op) ||
             !hooks.getWaitOpInfo(op).empty() ||
+            (directed && tti::getDirectedFence(op)) ||
             isa<ttg::AsyncCommitGroupOp, ttng::WarpGroupDotWaitOp,
                 ttg::MemWaitOpInterface>(op);
         bool hasControlState =
@@ -1060,6 +1062,8 @@ private:
         return failure();
       }
       b.setLoc(op->getLoc());
+      if (auto fence = tti::getDirectedFence(op))
+        funcBuilder.createDirectedFenceCall(b, baseThread, *fence, op);
       if (auto info = hooks.getAsyncProxyFenceInfo(op)) {
         funcBuilder.createFenceProxyAccessesCall(
             b, baseThread, info->cluster, hooks.getIssuerCTAPred(b, op), op);
@@ -1236,7 +1240,7 @@ private:
   void instrumentBarrierWait(Operation *op, const tti::BarrierWaitInfo &info,
                              int thread, int baseThread,
                              tti::FunctionBuilder &funcBuilder) {
-    auto [alloc, phase, pred, done] = info;
+    auto [alloc, phase, pred, done, acquireShared, acquireTensor] = info;
     ImplicitLocOpBuilder wb(op->getLoc(), op);
     pred = tti::maybeAnd(wb, pred, hooks.getIssuerCTAPred(wb, op));
     Value lock = auxData.lock.at(op).value;
@@ -1253,8 +1257,8 @@ private:
     if (ok)
       tti::createAssertInThread(
           wb, ok, "Deadlock detected while waiting on an mbarrier");
-    // Post-wait: transfer the waited phase's visible writes and reads to all
-    // peer threads, and clear waiting for this barrier.
+    // All waits clear deadlock state. A tcgen05 acquire on a relaxed wait
+    // transfers only TMEM, leaving shared and async proxy accesses alone.
     assert(!auxData.barriers.empty() &&
            "barrier descriptors must exist when instrumenting wait");
     wb.setInsertionPointAfter(op);
@@ -1262,13 +1266,26 @@ private:
       pred = tti::maybeAnd(wb, pred, done);
     tti::ExperimentalLockAcquireOp::create(wb, lock, pred);
     funcBuilder.awaitReports(wb, op, pred);
-    for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {
+    auto transfer = [&](MemType memType) {
       funcBuilder.createTransferVisibleAccessesCall(
           wb, alloc, phase, getThreadPeersMask(thread, auxData.threadLayout),
           pred, memType, op);
+    };
+    if (acquireShared)
+      transfer(MemType::SHARED_MEM);
+    if (auto wait = dyn_cast<ttng::WaitBarrierOp>(op);
+        wait && wait.getScope() == ttng::MBarrierScope::CLUSTER)
+      funcBuilder.createTransferVisibleAccessesCall(
+          wb, alloc, phase, 1ULL << baseThread, pred, MemType::SHARED_MEM, op,
+          /*directed=*/true);
+    if (acquireTensor)
+      transfer(MemType::TENSOR_MEM);
+    if (acquireShared) {
+      funcBuilder.createCompleteBarrierWaitCall(wb, alloc, phase, baseThread,
+                                                pred, op);
+    } else {
+      funcBuilder.createClearWaitingCall(wb, alloc, baseThread, pred, op);
     }
-    funcBuilder.createCompleteBarrierWaitCall(wb, alloc, phase, baseThread,
-                                              pred, op);
     tti::ExperimentalLockReleaseOp::create(wb, lock, pred);
   }
 
@@ -1528,7 +1545,7 @@ private:
           // barrier makes the writes visible to peer readers.
           addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType,
                          effectThread, effect.operandName, effectCTAs,
-                         opInfo->commitKind);
+                         effect.sharedKind, opInfo->commitKind);
           addReadChecks(b, funcBuilder, op, bufferMask, pred, memType,
                         effectThread, effect.operandName, effectCTAs,
                         opInfo->commitKind);
@@ -1564,7 +1581,7 @@ private:
           // is writing to the same buffer.
           addWriteChecks(b, funcBuilder, op, bufferMask, pred, memType,
                          effectThread, effect.operandName, effectCTAs,
-                         opInfo->commitKind);
+                         effect.sharedKind, opInfo->commitKind);
           if (opInfo->trackingKind == MemEffectsOpInfo::TrackingKind::Barrier) {
             funcBuilder.createSetReadVisibilityCall(
                 b, bufferMask, effectThread,
@@ -1578,9 +1595,13 @@ private:
           if (!invalidatedBarrier)
             verifyWrite();
           if (opInfo->trackingKind == MemEffectsOpInfo::TrackingKind::Barrier) {
+            std::optional<unsigned> writer;
+            if (thread == baseThread &&
+                effect.sharedKind == ttg::SharedKind::Generic)
+              writer = baseThread;
             funcBuilder.createPublishWriteVisibilityCall(
                 b, bufferMask, getThreadPeersMask(thread, auxData.threadLayout),
-                pred, memType, op, effectCTAs);
+                pred, memType, op, effectCTAs, writer);
           }
         }
         if (opInfo->trackingKind ==
@@ -1605,6 +1626,11 @@ private:
               ? getAsyncSharedStoreBarrierRecipientCTAs(
                     b, barrier, materializedWrites.front().effectCTAs)
               : getBarrierRecipientCTAs(b, op);
+      if (auto arrive = dyn_cast<ttng::ArriveBarrierOp>(op);
+          arrive && arrive.getScope() == ttng::MBarrierScope::CLUSTER)
+        funcBuilder.createTrackVisibleAccessesCall(
+            b, barrier, thread, combinedPred, MemType::SHARED_MEM, op,
+            recipientCTAs, nullptr, /*directed=*/true);
       Value completionBufferMask;
       if (thread != baseThread) {
         auto completions = materializeBuffer(barrier, recipientCTAs,
@@ -1628,7 +1654,12 @@ private:
         funcBuilder.createVerifyBarrierInitializedCall(b, barrier, combinedPred,
                                                        op, recipientCTAs);
       if (barrierInfo.trackingMode ==
-          MemEffectsOpInfo::BarrierTrackingMode::Frontier) {
+          MemEffectsOpInfo::BarrierTrackingMode::TensorMemory) {
+        funcBuilder.createTrackVisibleAccessesCall(
+            b, barrier, thread, combinedPred, MemType::TENSOR_MEM, op,
+            recipientCTAs);
+      } else if (barrierInfo.trackingMode ==
+                 MemEffectsOpInfo::BarrierTrackingMode::Frontier) {
         // If the op has barriers, we treat it as a commit emitted for each
         // barrier.
         for (MemType memType : {MemType::SHARED_MEM, MemType::TENSOR_MEM}) {
@@ -1699,13 +1730,18 @@ private:
                       tti::FunctionBuilder &funcBuilder, Operation *op,
                       Value bufferMask, Value pred, MemType memType, int thread,
                       const std::string &operandName, Value effectCTAs,
+                      std::optional<ttg::SharedKind> kind,
                       CommitKind::Kind opCommitKind = CommitKind::None) {
-    funcBuilder.createVerifyWriteVisibilityCall(
-        b, bufferMask, thread, operandName, pred, memType, op, effectCTAs);
+    std::optional<int> asyncIssuer;
+    if (memType == MemType::SHARED_MEM && kind == ttg::SharedKind::Async)
+      asyncIssuer = getBaseThread(thread, auxData.threadLayout);
+    funcBuilder.createVerifyWriteVisibilityCall(b, bufferMask, thread,
+                                                operandName, pred, memType, op,
+                                                effectCTAs, asyncIssuer);
     if (hooks.isTMAOp(op) && !hooks.isOrderedCommitKind(CommitKind::TmaStore)) {
       funcBuilder.createVerifyWriteVisibilityCall(
           b, bufferMask, getBaseThread(thread, auxData.threadLayout),
-          operandName, pred, memType, op, effectCTAs);
+          operandName, pred, memType, op, effectCTAs, asyncIssuer);
     }
     // commit-num-based synchronization is only supported for shared memory
     if (memType == MemType::SHARED_MEM) {

@@ -12,6 +12,24 @@ using namespace mlir::triton::gpu;
 
 namespace mlir::triton::nvidia_gpu {
 
+bool hasExplicitTMemFence(Operation *op) {
+  assert((isa<ArriveBarrierOp, WaitBarrierOp>(op)));
+  bool release = isa<ArriveBarrierOp>(op);
+  // Predicates and descriptor views may separate the fence and barrier.
+  // Never move visibility across another access or a control-flow boundary.
+  auto next = [=](Operation *at) {
+    return release ? at->getPrevNode() : at->getNextNode();
+  };
+  for (Operation *at = next(op); at; at = next(at)) {
+    if (auto fence = dyn_cast<TCGen5FenceOp>(at))
+      return fence.getBefore() == release;
+    if (!isMemoryEffectFree(at) && !isa<gpu::BarrierOp>(at) &&
+        at->getName() != op->getName())
+      break;
+  }
+  return false;
+}
+
 namespace {
 
 constexpr int maxRegisters = 256;

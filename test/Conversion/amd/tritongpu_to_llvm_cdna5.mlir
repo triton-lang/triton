@@ -106,6 +106,68 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.thr
 
 // -----
 
+#inner_src = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#inner_dst = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [2, 1, 0]}>
+#src = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_src}>
+#dst = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 2, partitionLayout = #inner_dst}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // COMMON-LABEL: partitioned_reinterpret_bases
+  tt.func private @partitioned_reinterpret_bases(%arg: !ttg.memdesc<16x16xf16, #src, #smem, mutable>) -> !ttg.memdesc<4x4x8xf32, #dst, #smem, mutable> {
+    // COMMON-DAG: [[ZERO:%.*]] = llvm.mlir.constant(0 : i32)
+    // COMMON-DAG: [[UNDEF:%.*]] = llvm.mlir.undef : !llvm.struct<(ptr<3>, ptr<3>, i32, i32, i32)>
+    // COMMON-DAG: [[BASE0:%.*]] = llvm.extractvalue %arg0[0]
+    // COMMON-DAG: [[BASE1:%.*]] = llvm.extractvalue %arg0[1]
+    // COMMON: [[R0:%.*]] = llvm.insertvalue [[BASE0]], [[UNDEF]][0]
+    // COMMON: [[R1:%.*]] = llvm.insertvalue [[BASE1]], [[R0]][1]
+    // COMMON: [[R2:%.*]] = llvm.insertvalue [[ZERO]], [[R1]][2]
+    // COMMON: [[R3:%.*]] = llvm.insertvalue [[ZERO]], [[R2]][3]
+    // COMMON: [[R4:%.*]] = llvm.insertvalue [[ZERO]], [[R3]][4]
+    // COMMON: llvm.return [[R4]]
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<16x16xf16, #src, #smem, mutable> -> !ttg.memdesc<4x4x8xf32, #dst, #smem, mutable>
+    tt.return %view : !ttg.memdesc<4x4x8xf32, #dst, #smem, mutable>
+  }
+}
+
+// -----
+
+#inner = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0]}>
+#src = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner}>
+#dst = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 1, partitionDim = 0, partitionLayout = #inner}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  // COMMON-LABEL: partitioned_reinterpret_pipeline_slice
+  tt.func private @partitioned_reinterpret_pipeline_slice(%arg: !ttg.memdesc<4x16x16xf16, #src, #smem, mutable>) -> !ttg.memdesc<3x16x8xf32, #dst, #smem, mutable> {
+    // The subslice advances each partition base by one stage (16x16 / 2
+    // partitions = 128 elements).
+    // COMMON: [[BASE0:%.*]] = llvm.extractvalue %arg0[0]
+    // COMMON: [[BASE1:%.*]] = llvm.extractvalue %arg0[1]
+    // COMMON: [[STRIDE:%.*]] = llvm.mlir.constant(128 : i32)
+    // COMMON: [[GEP0:%.*]] = llvm.getelementptr [[BASE0]]{{\[}}[[STRIDE]]{{\]}}
+    // COMMON: [[GEP1:%.*]] = llvm.getelementptr [[BASE1]]{{\[}}[[STRIDE]]{{\]}}
+    // COMMON: [[S0:%.*]] = llvm.insertvalue [[GEP0]], {{.*}}[0]
+    // COMMON: [[S1:%.*]] = llvm.insertvalue [[GEP1]], [[S0]][1]
+    // COMMON: [[S2:%.*]] = llvm.insertvalue {{.*}}, [[S1]][2]
+    // COMMON: [[S3:%.*]] = llvm.insertvalue {{.*}}, [[S2]][3]
+    // COMMON: [[SLICE:%.*]] = llvm.insertvalue {{.*}}, [[S3]][4]
+    %slice = ttg.memdesc_subslice %arg [1, 0, 0] : !ttg.memdesc<4x16x16xf16, #src, #smem, mutable> -> !ttg.memdesc<3x16x16xf16, #src, #smem, mutable, 4x16x16>
+    // The reinterpret forwards the advanced bases and resets the offsets.
+    // COMMON: [[F0:%.*]] = llvm.extractvalue [[SLICE]][0]
+    // COMMON: [[F1:%.*]] = llvm.extractvalue [[SLICE]][1]
+    // COMMON: [[ZERO:%.*]] = llvm.mlir.constant(0 : i32)
+    // COMMON: [[R0:%.*]] = llvm.insertvalue [[F0]], {{.*}}[0]
+    // COMMON: [[R1:%.*]] = llvm.insertvalue [[F1]], [[R0]][1]
+    // COMMON: [[R2:%.*]] = llvm.insertvalue [[ZERO]], [[R1]][2]
+    // COMMON: [[R3:%.*]] = llvm.insertvalue [[ZERO]], [[R2]][3]
+    // COMMON: [[R4:%.*]] = llvm.insertvalue [[ZERO]], [[R3]][4]
+    // COMMON: llvm.return [[R4]]
+    %view = ttg.memdesc_reinterpret %slice : !ttg.memdesc<3x16x16xf16, #src, #smem, mutable, 4x16x16> -> !ttg.memdesc<3x16x8xf32, #dst, #smem, mutable>
+    tt.return %view : !ttg.memdesc<3x16x8xf32, #dst, #smem, mutable>
+  }
+}
+
+// -----
+
 #inner_shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [1, 0], CGALayout = [[1, 0], [0, 0]]}>
 #partitioned = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #inner_shared}>
 #smem = #ttg.shared_memory

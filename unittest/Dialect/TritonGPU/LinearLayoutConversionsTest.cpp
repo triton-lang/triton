@@ -3095,6 +3095,20 @@ TEST_F(LinearLayoutConversionsTest, AMDRotatingShared2D_8x16_ord10) {
                    {S("dim0"), S("dim1")}));
 }
 
+TEST_F(LinearLayoutConversionsTest, AMDRotatingShared2D_8x32_ctaSplit) {
+  EXPECT_EQ(
+      toLinearLayout({8, 32},
+                     AMDRotatingShared(/*vec=*/2, /*perPhase=*/2,
+                                       /*maxPhase=*/2, /*ctaPerCga=*/{1, 2},
+                                       /*cSplit=*/{1, 2},
+                                       /*order=*/{1, 0},
+                                       /*ctaOrder=*/{1, 0})),
+      LinearLayout({{S("offset"),
+                     {{0, 1}, {0, 2}, {0, 4}, {0, 8}, {1, 0}, {2, 2}, {4, 2}}},
+                    {S("block"), {{0, 16}}}},
+                   {S("dim0"), S("dim1")}));
+}
+
 TEST_F(LinearLayoutConversionsTest, AMDRotatingShared2D_8x16_ord01) {
   EXPECT_EQ(
       toLinearLayout({8, 16},

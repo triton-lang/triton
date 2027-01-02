@@ -14,6 +14,8 @@ LogicalResult convertFMADot(triton::DotOp op, triton::DotOp::Adaptor adaptor,
 namespace mlir {
 namespace triton {
 
+class GSanTargetHooks;
+
 constexpr int patternBenefitDefault = 1;
 constexpr int patternBenefitPrioritizeOverLLVMConversions = 10;
 constexpr int patternBenefitClampOptimizedPattern = 20;
@@ -120,7 +122,8 @@ void populateFpSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
 void populateGSanToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                 RewritePatternSet &patterns,
                                 ModuleAxisInfoAnalysis &axisInfoAnalysis,
-                                const TargetInfoBase &targetInfo);
+                                const TargetInfoBase &targetInfo,
+                                const GSanTargetHooks &hooks);
 
 } // namespace triton
 } // namespace mlir

@@ -104,11 +104,42 @@ module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-SAME: multicast = false, multicastMasks = array<i32>, sourceBroadcastMask = 0 : i32
     // CHECK-NEXT: ttg.barrier local
     // CHECK-NEXT: ttng.arrive_barrier %[[BARRIER]], 1, %{{.*}}
-    ttng.arrive_barrier %barrier, 1, %pred : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    ttng.arrive_barrier %barrier, 1, %pred sem release scope cluster : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
     // CHECK: ttng.wait_barrier %[[BARRIER]], %[[PHASE:.*]], %{{.*}}
     // CHECK-NEXT: tti.experimental_gsan_mbarrier_wait %[[SCRATCH]], %[[BARRIER]], %[[PHASE]], %{{.*}}
     // CHECK-NEXT: ttg.barrier local
-    ttng.wait_barrier %barrier, %phase, %pred : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    ttng.wait_barrier %barrier, %phase, %pred sem acquire scope cluster : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#mbarrier_pair = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0], CGALayout = [[0]]}>
+#smem = #ttg.shared_memory
+
+module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, "ttg.threads-per-warp" = 32 : i32, ttg.target = "cuda:90"} {
+  // CHECK-LABEL: tt.func @mbarrier_relaxed
+  tt.func @mbarrier_relaxed(%phase: i32) {
+    %barrier = ttg.local_alloc : () -> !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    ttng.init_barrier %barrier, 1 : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // CHECK: tti.experimental_gsan_mbarrier_arrive
+    // CHECK-SAME: publishClock = false
+    // CHECK: ttng.arrive_barrier
+    ttng.arrive_barrier %barrier, 1 sem relaxed scope cluster : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // CHECK: ttng.wait_barrier {{.*}} sem relaxed scope cluster
+    // CHECK: tti.experimental_gsan_mbarrier_wait
+    // CHECK-SAME: acquireClock = false
+    ttng.wait_barrier %barrier, %phase sem relaxed scope cluster : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // Explicit and implicit CTA scope only update phase state across CTAs.
+    // CHECK: tti.experimental_gsan_mbarrier_arrive {{.*}}publishClock = false
+    ttng.arrive_barrier %barrier, 1 sem release scope cta : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // CHECK: tti.experimental_gsan_mbarrier_wait {{.*}}acquireClock = false
+    ttng.wait_barrier %barrier, %phase sem acquire scope cta : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // CHECK: tti.experimental_gsan_mbarrier_arrive {{.*}}publishClock = false
+    ttng.arrive_barrier %barrier, 1 : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
+    // CHECK: tti.experimental_gsan_mbarrier_wait {{.*}}acquireClock = false
+    ttng.wait_barrier %barrier, %phase : !ttg.memdesc<1xi64, #mbarrier_pair, #smem, mutable>
     tt.return
   }
 }
@@ -260,7 +291,7 @@ module attributes {"ttg.num-ctas" = 4 : i32, "ttg.num-warps" = 4 : i32, "ttg.thr
     // CHECK-NEXT: tti.experimental_gsan_mbarrier_init %[[SCRATCH]], %[[BARRIER]], 2
     ttng.init_barrier %barrier, 1 : !ttg.memdesc<2xi64, #mbarrier_partial, #smem, mutable>
     // CHECK: tti.experimental_gsan_mbarrier_arrive %[[SCRATCH]], %[[BARRIER]], %{{.*}}, 1
-    // CHECK-SAME: multicast = false, multicastMasks = array<i32>, sourceBroadcastMask = 0 : i32
+    // CHECK-SAME: multicast = false, multicastMasks = array<i32>, publishClock = false, sourceBroadcastMask = 0 : i32
     ttng.barrier_expect %barrier, 32768, %true : !ttg.memdesc<2xi64, #mbarrier_partial, #smem, mutable>
     // CHECK: ttng.async_tma_copy_global_to_local %{{.*}}[%{{.*}}, %{{.*}}] %{{.*}}, %[[BARRIER]], %{{.*}} {multicast}
     ttng.async_tma_copy_global_to_local %desc[%zero, %zero] %signal, %barrier, %true {multicast} : !tt.tensordesc<256x128xf16, #tma_partial>, !ttg.memdesc<2xi64, #mbarrier_partial, #smem, mutable> -> !ttg.memdesc<256x128xf16, #tma_partial, #smem, mutable>

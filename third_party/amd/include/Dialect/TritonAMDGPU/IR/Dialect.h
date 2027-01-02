@@ -56,6 +56,19 @@ FailureOr<triton::LinearLayout> inferScaledUpcastFp4ScaleLayout(
     const triton::LinearLayout &outputLL, ArrayRef<int64_t> scaleShape,
     int64_t axis, function_ref<InFlightDiagnostic()> emitError = nullptr);
 
+// Effective warp count that drives hinted TDM descriptor layout.  A
+// `warp_used_hint` maps the active tile distribution to K = popcount(hint)
+// warps.
+int getTDMEffectiveWarps(int numWarps, std::optional<uint32_t> warpUsedHint);
+
+// Returns (warpsPerCTA, numTDMInstructions) for a given shared encoding.
+// For PartitionedSharedEncodingAttr, computes a partition-aligned warp
+// distribution.  For all other encodings, falls back to the default TDM warp
+// distribution with numTDMInstructions = 1.
+std::pair<SmallVector<unsigned>, unsigned>
+distributeTDMWarpsAlignToPartition(ArrayRef<int64_t> blockShape, int numWarps,
+                                   Attribute encoding);
+
 /// Number of elements of `elementType` in one 256-byte TDM prefetch.
 int getTDMPrefetchWidthInElem(Type elementType);
 
@@ -83,6 +96,10 @@ Attribute getTDMPrefetchIssueEncoding(MLIRContext *ctx,
 namespace mlir::triton::amdgpu {
 /// Byte bound of the default descriptor used by pointer-based buffer ops.
 inline constexpr int64_t kDefaultBufferSizeBytes = (1LL << 31) - 2;
+
+/// The bytes per element of a buffer op on elements of `elemTy`, the unit of
+/// its `offsets` and `soffset` (one for packed FP4 and other sub-byte types).
+int64_t getBufferOpElemBytes(Type elemTy);
 
 /// The element type accessed through the base of a buffer op: the pointee of
 /// a scalar pointer or the element type of a buffer descriptor.

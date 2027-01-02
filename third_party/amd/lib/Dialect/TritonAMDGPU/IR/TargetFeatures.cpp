@@ -124,7 +124,11 @@ int TargetFeatures::getSharedMemorySize() const {
   return info.getMaxAddressableLocalMemorySize().value_or(64 * 1024);
 }
 
-int TargetFeatures::getSharedMemoryBanks() const {
+int TargetFeatures::getSharedMemoryBanks(int32_t vecBitwidth) const {
+  // On CDNA4 (gfx950), wide LDS ops (b64/b128) access 64 banks (256 B/cycle),
+  // whereas <= 32-bit LDS ops (b8/b16/b32) only access 32 banks (128 B/cycle).
+  if (getISAFamily() == ISAFamily::CDNA4 && vecBitwidth < 64)
+    return 32;
   return info.getLDSBankCount().value_or(32);
 }
 
@@ -181,9 +185,8 @@ bool TargetFeatures::supportsDirectToLdsLoadBitWidth(int bitWidth) const {
     // Disable 8, 16, 96 bits because they get extended to 32/128 bit.
     return llvm::is_contained({128, /*96, */ 32, /*16, 8*/}, bitWidth);
   case ISAFamily::CDNA5:
-    // Disable 8, 16 bits because they get extended to 32 bit and therefore
-    // overwrite. 96 is not a pow2 and generally not useful in Triton.
-    return llvm::is_contained({128, 64, /*96, */ 32, /*16, 8*/}, bitWidth);
+    // 16 bit is not available on CDNA5
+    return llvm::is_contained({128, 64, 32, 8}, bitWidth);
   default:
     break;
   }

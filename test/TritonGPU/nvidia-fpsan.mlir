@@ -250,7 +250,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
   // With two K groups and no reuse across M tiles, avoid three live
   // accumulators while encoding raw operands.
   // CHECK-LABEL: @tcgen05_short_k
-  // CHECK: tti.dot_i16
+  // CHECK-COUNT-32: tti.dot_i8
   // CHECK-NOT: tti.dot_i8
   // CHECK: tt.return
   tt.func public @tcgen05_short_k() {
@@ -281,7 +281,7 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK: tt.load
     // B fits in one tile, so load the descriptor directly.
     // CHECK: ttg.local_load {{.*}} -> tensor<32x64xf16, #ttg.dot_op
-    // CHECK: tti.dot_i16
+    // CHECK: tti.dot_i8
     // CHECK-NOT: ttng.tc_gen5_mma
     %true = arith.constant true
     %a = ttng.tmem_alloc {tensor_memory_col_offset = 0 : i32, tensor_memory_row_offset = 0 : i32} : () -> !ttg.memdesc<128x32xf16, #tmem_a, #ttng.tensor_memory, mutable>
@@ -336,8 +336,8 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.shar
     // CHECK-NEXT: scf.for
     // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 0{{.*}}kWidth = 2
     // CHECK: tti.experimental_local_load_tile {{.*}}#ttg.dot_op<{{.*}}opIdx = 1{{.*}}kWidth = 2
-    // CHECK: tti.dot_i16
-    // CHECK-NOT: tti.dot_i16
+    // CHECK-COUNT-32: tti.dot_i8
+    // CHECK-NOT: tti.dot_i8
     // CHECK: ttg.barrier global_read|global_write
     // CHECK: tt.store
     // CHECK: ttg.barrier global_read|global_write

@@ -1,4 +1,4 @@
-// RUN: triton-opt --split-input-file %s | FileCheck %s
+// RUN: triton-opt --split-input-file %s | triton-opt --split-input-file | FileCheck %s
 
 // CHECK: #[[$WMMA_GEN1:.*]] = #ttg.amd_wmma<{{.*}}version = 1{{.*}}>
 // CHECK: #[[$WMMA_GEN2:.*]] = #ttg.amd_wmma<{{.*}}version = 2{{.*}}>
@@ -48,6 +48,16 @@ module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-w
     tt.return
   }
 }
+// -----
+
+// CHECK: #ttg.amd_wmma<{{.*}}rank = 3{{.*}}ctaLayout = {}
+#wmma = #ttg.amd_wmma<{version = 1, rank = 3, ctaLayout = {warp = []}}>
+module attributes {"ttg.num-warps" = 1 : i32, "ttg.threads-per-warp" = 32 : i32} {
+  tt.func @batched_wmma(%arg: tensor<2x16x16xf32, #wmma>) {
+    tt.return
+  }
+}
+
 // -----
 
 #blocked= #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [8, 4], warpsPerCTA = [4, 1], order = [1, 0]}>
@@ -246,6 +256,35 @@ module attributes {"ttg.target" = "cuda:0", "ttg.num-ctas" = 1 : i32, "ttg.num-w
   // CHECK: ttg.memdesc_reinterpret
   tt.func @memdesc_reinterpret_smaller_smem(%arg0 : !ttg.memdesc<32x2xi32, #shared2d, #smem, mutable>) {
     %0 = ttg.memdesc_reinterpret %arg0 : !ttg.memdesc<32x2xi32, #shared2d, #smem, mutable> -> !ttg.memdesc<32x2xi16, #shared2d, #smem, mutable>
+    tt.return
+  }
+}
+
+// -----
+
+#rows128 = #ttg.swizzled_shared<{vec = 16, perPhase = 2, maxPhase = 16, order = [1, 0]}>
+#rows256 = #ttg.swizzled_shared<{vec = 16, perPhase = 1, maxPhase = 8, order = [1, 0]}>
+#src = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #rows128}>
+#dst = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 4, partitionDim = 0, partitionLayout = #rows256}>
+#regrouped = #ttg.partitioned_shared<{numPartitions = 2, numGroups = 2, partitionDim = 0, partitionLayout = #rows256}>
+#smem = #ttg.shared_memory
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+  // CHECK-LABEL: @partitioned_reinterpret_rows
+  tt.func @partitioned_reinterpret_rows(%arg: !ttg.memdesc<512x128xi8, #src, #smem, mutable>) {
+    // The ticket's two views address the same bytes without moving them.
+    // CHECK: ttg.memdesc_reinterpret
+    %view = ttg.memdesc_reinterpret %arg : !ttg.memdesc<512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<256x256xi8, #dst, #smem, mutable>
+    // Capacity, not mapping equality, governs regrouping and dtype changes.
+    // CHECK: ttg.memdesc_reinterpret
+    %smaller = ttg.memdesc_reinterpret %arg : !ttg.memdesc<512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<128x128xi16, #regrouped, #smem, mutable>
+    tt.return
+  }
+
+  // CHECK-LABEL: @partitioned_reinterpret_pipeline_slice
+  tt.func @partitioned_reinterpret_pipeline_slice(%arg: !ttg.memdesc<4x512x128xi8, #src, #smem, mutable>) {
+    %slice = ttg.memdesc_subslice %arg [1, 0, 0] : !ttg.memdesc<4x512x128xi8, #src, #smem, mutable> -> !ttg.memdesc<2x512x128xi8, #src, #smem, mutable, 4x512x128>
+    // CHECK: ttg.memdesc_reinterpret
+    %view = ttg.memdesc_reinterpret %slice : !ttg.memdesc<2x512x128xi8, #src, #smem, mutable, 4x512x128> -> !ttg.memdesc<4x128x256xi8, #dst, #smem, mutable>
     tt.return
   }
 }
