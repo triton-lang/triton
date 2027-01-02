@@ -77,10 +77,15 @@ void scheduleDistanceOneDependencies(scf::ForOp forOp,
           auto yieldOp = op->getBlock()->getTerminator();
           Value v = yieldOp->getOperand(arg.getArgNumber() - 1);
           Operation *defOp = v.getDefiningOp();
-          if (defOp && !schedule.contains(defOp)) {
-            if (isa<tt::LoadOp>(defOp)) {
-              // Exception: Schedule loads with a distance of 1 together
-              // with the current op.
+          if (defOp) {
+            bool isLoad = isa<tt::LoadOp>(defOp);
+            bool scheduled = schedule.contains(defOp);
+            // A load scheduled through its address dependencies must be
+            // ready by the next iteration's use.
+            if (scheduled && (!isLoad || schedule[defOp].first <= stage + 1))
+              continue;
+            if (isLoad && !scheduled) {
+              // Place an unscheduled load alongside its user.
               schedule.insertIfAbsent(defOp, stage, cluster);
               schedule.insertDepsOfOp(defOp, stage, cluster,
                                       /*includeArg=*/true,
@@ -92,12 +97,12 @@ void scheduleDistanceOneDependencies(scf::ForOp forOp,
                 dist1Cluster[clusterHash] =
                     schedule.clusters.newBefore(cluster);
               }
-              schedule.insertIfAbsent(defOp, stage + 1,
-                                      dist1Cluster[clusterHash]);
+              schedule.insertMinimum(defOp, stage + 1,
+                                     dist1Cluster[clusterHash]);
               schedule.insertDepsOfOp(defOp, stage + 1,
                                       dist1Cluster[clusterHash],
                                       /*includeArg=*/true,
-                                      /*includeIfEarlier=*/true);
+                                      /*insertIfEarlier=*/true);
             }
           }
         }

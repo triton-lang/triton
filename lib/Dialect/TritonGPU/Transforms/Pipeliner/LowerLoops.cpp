@@ -125,10 +125,9 @@ int getDefUseStageDiff(Operation *op, scf::ForOp forOp,
     int _useStage = schedule[topLevelUser].first;
     useStage = std::max(_useStage, useStage.value_or(_useStage));
   }
-  if (!useStage)
-    return 0;
-  assert(useStage >= defStage && "Op used before defined");
-  return useStage.value() - defStage;
+  // A loop-carried use one stage earlier runs in the same pipeline
+  // iteration as the load, so there is nothing to prefetch.
+  return std::max(0, useStage.value_or(defStage) - defStage);
 }
 
 void replaceAllUsesDominatedBy(Operation *domOp, Value newValue, Value oldValue,
